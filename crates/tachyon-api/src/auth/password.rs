@@ -227,12 +227,22 @@ mod tests {
     async fn the_dummy_check_takes_as_long_as_a_real_one() {
         let h = Hasher::new(19_456).unwrap();
         let real = h.hash("correct horse battery").await.unwrap();
-        let start = Instant::now();
-        h.verify("nope nope nope", &real).await.unwrap();
-        let verify = start.elapsed();
-        let start = Instant::now();
-        h.dummy_verify().await.unwrap();
-        let dummy = start.elapsed();
+        // The fastest of many runs of each, taken in turns and in alternating order: a busy
+        // machine slows any one run, but seldom every run of one kind. Skipping the hash for
+        // an unknown email would make the dummy a thousand times faster, far past the bound.
+        let (mut verify, mut dummy) = (Duration::MAX, Duration::MAX);
+        for round in 0..30 {
+            for dummy_turn in [round % 2 == 0, round % 2 == 1] {
+                let start = Instant::now();
+                if dummy_turn {
+                    h.dummy_verify().await.unwrap();
+                    dummy = dummy.min(start.elapsed());
+                } else {
+                    h.verify("nope nope nope", &real).await.unwrap();
+                    verify = verify.min(start.elapsed());
+                }
+            }
+        }
         let (lo, hi) = (verify.min(dummy), verify.max(dummy));
         assert!(hi < lo * 3, "verify {verify:?} vs dummy {dummy:?}");
     }
