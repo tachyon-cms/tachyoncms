@@ -49,6 +49,8 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/users",
             get(super::users::list).post(super::users::create),
         )
+        // Before `/api/users/{id}`'s fallback could read "access" as an id.
+        .route("/api/users/access", get(crate::access::users_report))
         .route(
             "/api/users/{id}",
             get(super::users::get)

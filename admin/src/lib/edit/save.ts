@@ -24,18 +24,28 @@ let moving: string | null = null;
  * guard lets through. */
 export const isCreateRedirect = (to: URL | undefined): boolean => !!to && moving !== null && to.pathname === moving;
 
-/** A document as the edit screen opens it (D13), and what the caller may do with it (S5). */
+/** A document as the edit screen opens it (D13), and what the caller may do with it (S5).
+ * `published` when its draft is hidden from a caller who can't change it (an Author on
+ * someone else's post): what they get is its published copy, to read. */
 export async function loadDocument(
   slug: string,
   id: string,
   { draft, signal, global }: { draft: boolean; signal?: AbortSignal; global?: boolean },
-): Promise<{ doc: Obj; access: DocAccess }> {
+): Promise<{ doc: Obj; access: DocAccess; published?: boolean }> {
   const path = global ? globalPath(slug) : docPath(slug, id);
-  const [doc, access] = await Promise.all([
-    request<Obj>("GET", path, { query: { depth: 1, draft: draft || undefined }, signal }),
-    request<DocAccess>("GET", `${path}/access`, { signal }),
-  ]);
-  return { doc, access };
+  const read = (draft: boolean) => request<Obj>("GET", path, { query: { depth: 1, draft: draft || undefined }, signal });
+  const asked = request<DocAccess>("GET", `${path}/access`, { signal });
+  // Awaited below, or not needed once the document's read has failed.
+  asked.catch(() => {});
+  try {
+    return { doc: await read(draft), access: await asked };
+  } catch (err) {
+    if (!draft || !(err instanceof ApiError && err.status === 404)) throw err;
+    // A 404 here too when neither copy is the caller's to read.
+    const access = await asked;
+    if (access.update === true) throw err;
+    return { doc: await read(false), access, published: true };
+  }
 }
 
 /** Saves `form` (D15): a new document is posted and the screen moves to its id, an existing

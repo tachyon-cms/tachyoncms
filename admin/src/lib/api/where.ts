@@ -27,6 +27,8 @@ export type Query = {
   /** The two versions a diff compares. */
   from?: string;
   to?: string;
+  /** The documents an access report answers for. */
+  ids?: string[];
 };
 
 /** `q` in the bracket syntax the server parses: `where[or][0][title][like]=x`. */
