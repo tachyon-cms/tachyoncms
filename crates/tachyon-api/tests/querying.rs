@@ -148,11 +148,23 @@ async fn a_cursor_pages_past_a_string_in_a_number_field(pool: PgPool) {
         (format!("\"1 OR 1\", \"{id}\", \"price\""), 400),
         (format!("\"12345678901234567890.123\", \"{id}\""), 400),
         (format!("2, \"{id}\""), 200),
+        // More fraction digits than Postgres's numeric takes: never bound. (Too many before
+        // the point makes a token longer than a URI may be.)
+        (
+            format!("\"1.{}\", \"{id}\", \"price\"", "5".repeat(16_384)),
+            400,
+        ),
     ] {
         let cursor = hex(&format!("[{parts}]"));
         let uri = format!("/api/items?sort=price&after={cursor}");
         let res = send(&app, "GET", &uri, None).await;
-        assert_eq!(res.status, status, "{parts}: {}", res.json);
+        assert_eq!(
+            res.status,
+            status,
+            "{}: {}",
+            &parts[..40.min(parts.len())],
+            res.json
+        );
     }
 }
 

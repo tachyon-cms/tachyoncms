@@ -1308,6 +1308,9 @@ impl Cursor {
             return None;
         };
         let (value, id, sort) = match parts.as_slice() {
+            // Issued before cursors recorded their sort (v0.6.0 and earlier). A cursor only
+            // lives while a client pages through one list, so this can go in v0.8.0, a
+            // whole release after the first one that writes the sort.
             [value, id] => (value, id, None),
             [value, id, Value::String(sort)] => (value, id, Some(sort.clone())),
             _ => return None,
@@ -1363,12 +1366,16 @@ impl Cursor {
 }
 
 /// Plain decimal text, as Postgres writes a `numeric`: how a number cursor carries its value
-/// exactly, past what an f64 holds.
+/// exactly, past what an f64 holds. Within what `numeric` takes (131072 digits before the
+/// point, 16383 after), so binding it can't overflow. `decode`'s length cap keeps tokens far
+/// shorter today; this holds if that cap ever grows.
 fn is_decimal(s: &str) -> bool {
     let s = s.strip_prefix('-').unwrap_or(s);
     let (int, frac) = s.split_once('.').unwrap_or((s, "0"));
-    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-    digits(int) && digits(frac)
+    let digits = |p: &str, most: usize| {
+        !p.is_empty() && p.len() <= most && p.bytes().all(|b| b.is_ascii_digit())
+    };
+    digits(int, 131_072) && digits(frac, 16_383)
 }
 
 #[cfg(test)]
@@ -1831,6 +1838,11 @@ mod tests {
             let old = Cursor { sort: None, ..c };
             assert!(!old.fits(Some(&price)), "{value}");
         }
+        // Past what Postgres's numeric takes, refused before it's bound.
+        assert!(is_decimal(&format!("1.{}", "5".repeat(16_383))));
+        assert!(!is_decimal(&format!("1.{}", "5".repeat(16_384))));
+        assert!(is_decimal(&"9".repeat(131_072)));
+        assert!(!is_decimal(&"9".repeat(131_073)));
         let encoded = [
             hex("[1]"),
             hex("[1, \"nope\"]"),

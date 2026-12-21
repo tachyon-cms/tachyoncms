@@ -1674,8 +1674,10 @@ mod mistyped {
                                 ids(&pool, c, &lq(&s, read, limit, after.as_ref())).await;
                             walked.extend(page);
                             assert!(walked.len() <= all.len(), "{dir}{name} by {limit}");
-                            match next {
-                                Some(next) => after = Some(next),
+                            // As a client sends it back: through the token, and checked.
+                            after = next.map(|n| Cursor::decode(&n.encode()).unwrap());
+                            match &after {
+                                Some(c) => assert!(c.fits(Some(&s)), "{dir}{name}: {c:?}"),
                                 None => break,
                             }
                         }
