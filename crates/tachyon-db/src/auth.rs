@@ -480,6 +480,7 @@ pub async fn count_attempt(
     .await?;
     if let Some(row) = found.iter().find(|r| r.locked && r.user_id.is_nil()) {
         let wait = row.wait.unwrap_or(1).max(1);
+        tx.rollback().await?;
         return Ok(Attempt::ClientLocked(wait as u64));
     }
     // The account locked for everyone doesn't hold back a client the owner is signed in
@@ -1297,6 +1298,7 @@ pub async fn create_share_link(
     .fetch_optional(&mut *tx)
     .await?;
     if locked.is_none() {
+        tx.rollback().await?;
         return Ok(Minted::Stale);
     }
     if let Some(key) = key {
@@ -1308,6 +1310,7 @@ pub async fn create_share_link(
         .fetch_optional(&mut *tx)
         .await?;
         if locked.is_none() {
+            tx.rollback().await?;
             return Ok(Minted::Stale);
         }
     }
@@ -1321,6 +1324,7 @@ pub async fn create_share_link(
     .fetch_optional(&mut *tx)
     .await?;
     if collection.is_none() {
+        tx.rollback().await?;
         return Ok(Minted::Gone);
     }
     let live = sqlx::query_scalar!(
@@ -1344,6 +1348,7 @@ pub async fn create_share_link(
     .fetch_one(&mut *tx)
     .await?;
     if !live {
+        tx.rollback().await?;
         return Ok(Minted::Stale);
     }
     let id = Uuid::now_v7();

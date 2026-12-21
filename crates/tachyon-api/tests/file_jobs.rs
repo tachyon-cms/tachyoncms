@@ -843,6 +843,42 @@ async fn a_pending_file_taken_before_its_cleanup_is_kept(pool: PgPool) {
     }
 }
 
+/// A key still in use is skipped with the file's lock let go there and then. Left to the
+/// connection's trip back to the pool, the rollback waits for that trip, and a size write
+/// waits on the file until it lands.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_in_use_lets_its_files_lock_go_at_once(pool: PgPool) {
+    let (storage, _root) = storage(0);
+    let c = seed(&pool).await;
+    let b = stored(&pool, &c, &storage, "b.png").await;
+    holding(&pool, &c, b.id).await;
+    let size = sibling(&b.key, &b.names[1]);
+    // Every connection takes 3 s to go back, as on a busy server.
+    let slow = PgPoolOptions::new()
+        .max_connections(20)
+        .after_release(|_, _| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok(true)
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let job = queue_cleanup(&pool, json!({"keys": [size], "storage": "default"}), None).await;
+    let _app = serve(&slow, storage).await;
+    until("the cleanup is done", async || {
+        job_state(&pool, job).await.0 == "done"
+    })
+    .await;
+    let lock = sqlx::query("SELECT 1 FROM files WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(b.id)
+        .execute(&pool)
+        .await;
+    slow.close().await;
+    assert!(lock.is_ok(), "the file is still locked: {lock:?}");
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn keys_cleanups_delete_only_the_named_keys(pool: PgPool) {
     let (default, root) = storage(0);

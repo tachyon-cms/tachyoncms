@@ -256,7 +256,7 @@ pub async fn update(
                     filtered_links(&mut tx, &state, &access, &c, current, sent, access.linked())
                         .await?;
                 }
-                drop(tx);
+                tx.rollback().await.map_err(DbError::from)?;
                 let doc = documents::get(&state.pool, c.id, c.id, copy).await?;
                 return respond(&state, &access, c.clone(), &doc, copy, 1).await;
             }
@@ -264,7 +264,7 @@ pub async fn update(
             Err(ApiError::NotFound) => {}
             Err(e) => return Err(access.hide(&c, unique_error(&c, e), None)),
         }
-        drop(tx);
+        tx.rollback().await.map_err(DbError::from)?;
         let (next, own) = apply(None)?;
         let own = own.as_ref().unwrap_or(&next);
         vouched_links(&access, &c, own, &Held::new(), &vouched)?;
@@ -288,7 +288,10 @@ pub async fn update(
                 tx.commit().await.map_err(DbError::from)?;
                 return respond(&state, &access, c.clone(), &doc, copy, 1).await;
             }
-            Err(DbError::UniqueViolation(ref name)) if name == "documents_pkey" => continue,
+            Err(DbError::UniqueViolation(ref name)) if name == "documents_pkey" => {
+                tx.rollback().await.map_err(DbError::from)?;
+                continue;
+            }
             Err(e) => return Err(access.hide(&c, unique_error(&c, e.into()), None)),
         }
     }

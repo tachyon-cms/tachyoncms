@@ -477,6 +477,7 @@ pub(crate) async fn run(state: &AppState, job: &Job) -> Result<(), JobError> {
     // After the document's lock, which every write takes first, and before the work: from
     // here no other worker can take the job over.
     if !jobs::complete_in(&mut tx, job).await.map_err(db)? {
+        tx.rollback().await.map_err(DbError::from).map_err(db)?;
         return Ok(());
     }
     if let Some(p) = &publish {

@@ -109,6 +109,7 @@ pub(crate) async fn run_regenerate(state: &AppState, job: &Job) -> Result<(), Jo
     .await
     .map_err(retry)?;
     if !jobs::complete_in(&mut tx, job).await.map_err(retry)? {
+        tx.rollback().await.map_err(retry)?;
         return Ok(());
     }
     // Its own key, now this one's done: a newer walk then replaces it too.
@@ -291,7 +292,7 @@ pub(crate) async fn run_hashes(state: &AppState, job: &Job) -> Result<(), JobErr
             }
             SizeLock::Released => tx.commit().await.map_err(retry)?,
             // A user's write holds it: rolled back, so it goes on; a later walk hashes it.
-            SizeLock::Busy | SizeLock::Moved => drop(tx),
+            SizeLock::Busy | SizeLock::Moved => tx.rollback().await.map_err(retry)?,
         }
     }
     if !missing.is_empty() && missing.len() == batch.len() && job.attempts < HASH_TRIES {
@@ -485,8 +486,9 @@ pub(crate) async fn run_sizes(state: &AppState, job: &Job) -> Result<(), JobErro
         let mut tx = state.pool.begin().await.map_err(retry)?;
         let file = locked(&mut tx, &c, id).await?;
         forget_stale(&mut tx, storage, &file.key, id, &u.image_sizes).await?;
-        if jobs::complete_in(&mut tx, job).await.map_err(retry)? {
-            tx.commit().await.map_err(retry)?;
+        match jobs::complete_in(&mut tx, job).await.map_err(retry)? {
+            true => tx.commit().await.map_err(retry)?,
+            false => tx.rollback().await.map_err(retry)?,
         }
         return Ok(());
     }
@@ -775,6 +777,8 @@ impl Write<'_> {
             // Renamed by a restore since: stored again under the new names.
             if file.filename != self.filename {
                 self.filename = file.filename;
+                // Now, not on drop: the next round locks the file again.
+                tx.rollback().await.map_err(retry)?;
                 continue;
             }
             // The numbering lock after the rows, in the order `files` sets out, only tried: a
@@ -783,6 +787,7 @@ impl Write<'_> {
                 .await
                 .map_err(retry)?
             {
+                tx.rollback().await.map_err(retry)?;
                 return Err(JobError::Defer(
                     "a restore was numbering its files as a size was written".into(),
                 ));
@@ -793,6 +798,7 @@ impl Write<'_> {
                 .map_err(retry)?
                 .is_empty()
             {
+                tx.rollback().await.map_err(retry)?;
                 continue;
             }
             files::fill_size_in(&mut tx, id, name, &entry, &names)
@@ -804,6 +810,7 @@ impl Write<'_> {
                 }
                 drop(self.lease.take());
                 if !jobs::complete_in(&mut tx, self.job).await.map_err(retry)? {
+                    tx.rollback().await.map_err(retry)?;
                     return Ok(false);
                 }
                 // A `{"keys"}` cleanup that decided before this commit may yet take an
@@ -830,6 +837,7 @@ impl Write<'_> {
                         .await
                         .map_err(retry)?
                     {
+                        tx.rollback().await.map_err(retry)?;
                         return Err(JobError::Defer(
                             "the file's verify run was running as its last size was written".into(),
                         ));
@@ -932,7 +940,7 @@ impl Write<'_> {
                 .await
                 .map_err(retry)?,
         };
-        drop(tx);
+        tx.rollback().await.map_err(retry)?;
         if n == 0 {
             return Ok((entry, objects));
         }
@@ -1190,6 +1198,9 @@ pub(crate) async fn run_cleanup(state: &AppState, job: &Job) -> Result<(), JobEr
                 .await
                 .map_err(retry)?
             {
+                // Now, not on drop: a dropped transaction's rollback waits for the
+                // connection's next use, and the file stays locked till then.
+                tx.rollback().await.map_err(retry)?;
                 continue;
             }
             // A claim under way reads what the client put, then deletes it itself; the row
@@ -1200,6 +1211,7 @@ pub(crate) async fn run_cleanup(state: &AppState, job: &Job) -> Result<(), JobEr
                     .await
                     .map_err(retry)?
             {
+                tx.rollback().await.map_err(retry)?;
                 return Err(JobError::Defer(format!("`{key}` is being claimed")));
             }
             // Bounded, so a stalled store can't hold the file's row from the writes that
@@ -1272,8 +1284,9 @@ async fn complete(state: &AppState, job: &Job, forget: Option<Uuid>) -> Result<(
             }
         }
     }
-    if jobs::complete_in(&mut tx, job).await.map_err(retry)? {
-        tx.commit().await.map_err(retry)?;
+    match jobs::complete_in(&mut tx, job).await.map_err(retry)? {
+        true => tx.commit().await.map_err(retry)?,
+        false => tx.rollback().await.map_err(retry)?,
     }
     Ok(())
 }

@@ -185,6 +185,37 @@ async fn the_account_and_client_ceilings_lock_across_the_other(pool: PgPool) {
     assert_eq!(client, 100);
 }
 
+/// A client turned away lets its count's row go before it's told, not when its connection
+/// is next used: the attempts queued on that row would wait till then.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_client_turned_away_lets_its_row_go_at_once(pool: PgPool) {
+    let got = auth::count_attempt(&pool, None, "192.0.2.1", &limits()).await;
+    assert!(matches!(got.unwrap(), auth::Attempt::Counted(_)));
+    sqlx::query("UPDATE login_failures SET locked_until = now() + interval '15 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Every connection takes 3 s to go back, as on a busy server.
+    let slow = sqlx::postgres::PgPoolOptions::new()
+        .after_release(|_, _| {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                Ok(true)
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let got = auth::count_attempt(&slow, None, "192.0.2.1", &limits()).await;
+    assert!(matches!(got.unwrap(), auth::Attempt::ClientLocked(_)));
+    let lock =
+        sqlx::query("SELECT 1 FROM login_failures WHERE client = '192.0.2.1' FOR UPDATE NOWAIT")
+            .execute(&pool)
+            .await;
+    slow.close().await;
+    assert!(lock.is_ok(), "the row is still locked: {lock:?}");
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_right_password_takes_back_nothing_from_a_later_window(pool: PgPool) {
     let id = account(&pool, "a@b.co", "editor").await;
