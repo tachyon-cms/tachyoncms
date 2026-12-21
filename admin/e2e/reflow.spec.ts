@@ -57,6 +57,8 @@ async function everyControlReachable(page: import("@playwright/test").Page, scop
       const r = el.getBoundingClientRect();
       if (r.left < -0.5 || r.right > window.innerWidth + 0.5) w.outside.push(`<${el.tagName.toLowerCase()}> "${el.getAttribute("aria-label") ?? el.textContent?.trim().slice(0, 40) ?? ""}" at x ${Math.round(r.left)} to ${Math.round(r.right)}`);
     });
+  // An empty scope would pass with nothing tabbed: the caller waits for what it checks first.
+  expect(await missing(), "no controls to Tab to yet").not.toEqual([]);
   for (let i = 0; i < 400 && (i % 10 || (await missing()).length); i++) {
     await tab(page);
     await stop();
@@ -250,6 +252,8 @@ test.describe("320 px reflow", { tag: "@cross" }, () => {
     await signIn(page, "admin");
     await page.goto("/admin/content-types/new/?kind=collection");
     await expect(page.getByRole("heading", { name: "Add new", level: 1 })).toBeVisible();
+    // The heading comes first; the form waits on its own code and the list of types.
+    await expect(page.getByRole("textbox", { name: "Plural name" })).toBeVisible();
     await noSidewaysScroll(page);
     await everyControlReachable(page, "main");
   });
