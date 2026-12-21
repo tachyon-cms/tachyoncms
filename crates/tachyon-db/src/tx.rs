@@ -1,9 +1,13 @@
-//! Transactions that always end where the code says, never on drop.
+//! Transactions that end where the code says, not when they're dropped.
 //!
 //! sqlx only queues a dropped transaction's ROLLBACK for the connection's next use, usually
 //! when the pool takes the connection back on a task of its own. Until then the transaction
 //! keeps its locks, though the code that dropped it has moved on. `in_tx` awaits the commit
-//! or the rollback on every way out.
+//! or the rollback on every way out the work returns by.
+//!
+//! Not when the work never returns: a caller's future cancelled mid-way (a request's time
+//! limit, a client gone) or a panic still drops the transaction, which only queues its
+//! rollback. Only `schema_change::run`'s write, on a task of its own, can't be cut short.
 
 use sqlx::PgConnection;
 
@@ -18,7 +22,8 @@ pub enum End<T> {
 /// Runs `work` in a transaction on `pool` and ends it before returning: committed or rolled
 /// back as `work` says, rolled back when it fails. A failed commit is the error. A failed
 /// rollback is only logged: the outcome is already decided, and the pool closes a connection
-/// that can't roll back, which ends the transaction anyway.
+/// that can't roll back, which ends the transaction anyway. Cancelled, or should `work`
+/// panic, the transaction is dropped as before (see the module's note).
 pub async fn in_tx<T, E>(
     pool: &PgPool,
     work: impl AsyncFnOnce(&mut PgConnection) -> Result<End<T>, E>,

@@ -82,3 +82,60 @@ async fn an_error_rolls_back_lets_the_lock_go_and_is_returned(pool: PgPool) {
     assert!(free, "still locked");
     assert_eq!(n(&pool).await, 0);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_failed_commit_is_the_error_and_keeps_nothing(pool: PgPool) {
+    table(&pool).await;
+    // Checked only at commit, so the work itself goes through.
+    sqlx::query("CREATE TABLE u (k int, CONSTRAINT u_k UNIQUE (k) DEFERRABLE INITIALLY DEFERRED)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (out, free) = free_after(&pool, async |c| {
+        bump(c).await?;
+        sqlx::query("INSERT INTO u VALUES (1), (1)")
+            .execute(&mut *c)
+            .await?;
+        Ok(End::Commit(()))
+    })
+    .await;
+    assert!(out.is_err(), "the commit went through");
+    assert!(free, "still locked");
+    assert_eq!(n(&pool).await, 0);
+}
+
+/// A panic in the work never gets back to `in_tx`: the transaction is dropped, its rollback
+/// queued, and the row stays locked until the connection goes back to the pool. Nothing is
+/// committed.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_panic_drops_the_transaction_and_keeps_nothing(pool: PgPool) {
+    table(&pool).await;
+    let slow = common::slow::slow_pool(&pool).await;
+    let run = {
+        let slow = slow.clone();
+        tokio::spawn(async move {
+            in_tx(&slow, async |c| -> Result<End<()>, DbError> {
+                bump(c).await?;
+                panic!("the work failed");
+            })
+            .await
+        })
+    };
+    assert!(run.await.unwrap_err().is_panic());
+    let locked = sqlx::query("SELECT 1 FROM t WHERE id = 1 FOR UPDATE NOWAIT")
+        .execute(&pool)
+        .await
+        .is_err();
+    assert_eq!(n(&pool).await, 0);
+    slow.close().await;
+    assert!(
+        locked,
+        "the rollback was sent before the connection went back"
+    );
+    let free = sqlx::query("SELECT 1 FROM t WHERE id = 1 FOR UPDATE NOWAIT")
+        .execute(&pool)
+        .await
+        .is_ok();
+    assert!(free, "still locked once the connection went back");
+    assert_eq!(n(&pool).await, 0);
+}
