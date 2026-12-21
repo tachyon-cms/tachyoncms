@@ -223,6 +223,35 @@ mod tests {
         assert!(h.verify("correct horse battery", &a).await.unwrap());
     }
 
+    /// Everything in a PHC string that sets what checking against it costs: the variant, the
+    /// version, m/t/p, and the salt and output lengths. Not the salt or hash themselves.
+    fn cost(phc: &str) -> (String, Option<u32>, String, Option<usize>, Option<usize>) {
+        let p = PasswordHash::new(phc).unwrap();
+        (
+            p.algorithm.to_string(),
+            p.version,
+            p.params.to_string(),
+            p.salt.map(|s| s.len()),
+            p.hash.map(|h| h.len()),
+        )
+    }
+
+    /// The timing test can't see a dummy a little cheaper than a real check; this can. The
+    /// memory cost is read once at startup, so the dummy is made with it in `Hasher::new`.
+    #[tokio::test]
+    async fn the_dummy_hash_costs_what_a_real_one_does() {
+        for memory_kib in [1024, 19_456, 65_536] {
+            let h = Hasher::new(memory_kib).unwrap();
+            let real = h.hash("correct horse battery").await.unwrap();
+            assert_eq!(cost(&h.dummy), cost(&real), "at {memory_kib} KiB");
+            assert!(
+                h.dummy.contains(&format!("m={memory_kib},t=2,p=1")),
+                "{}",
+                h.dummy
+            );
+        }
+    }
+
     #[tokio::test]
     async fn the_dummy_check_takes_as_long_as_a_real_one() {
         let h = Hasher::new(19_456).unwrap();
