@@ -1182,11 +1182,12 @@ fn push_references(
 }
 
 /// A read-only transaction whose every query sees one snapshot, so what an earlier query
-/// found still holds for a later one.
+/// found still holds for a later one. End it with `roll_back` once read: while it's open, a
+/// concurrent index build waits for it.
 pub async fn snapshot(pool: &PgPool) -> Result<sqlx::Transaction<'static, Postgres>, DbError> {
     #[expect(
         clippy::disallowed_methods,
-        reason = "handed to the caller, read-only: it takes no row locks"
+        reason = "hands its caller a snapshot, which the caller ends with `roll_back`"
     )]
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")

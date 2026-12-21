@@ -1141,7 +1141,9 @@ pub async fn references(
         false => Some(&judge),
     };
     let mut tx = query::snapshot(&state.pool).await?;
-    let (docs, more) = visible_references(&mut tx, id, &read, judge, limit, offset).await?;
+    let read = visible_references(&mut tx, id, &read, judge, limit, offset).await;
+    // Ended now: an open snapshot holds up any index build until it's gone.
+    let (docs, more) = tachyon_db::roll_back(tx, read).await?;
     Ok(Json(json!({
         "docs": docs,
         "limit": limit,
