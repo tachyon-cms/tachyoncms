@@ -353,7 +353,10 @@ fn hash_walk(payload: Value) -> NewJob<'static> {
 /// otherwise. Whether it queued one. Run at start and then on `keep_requeuing_hashes`'s tick.
 pub async fn requeue_hashes(pool: &PgPool) -> Result<bool, DbError> {
     // Two replicas racing between these checks and the add is benign: the unique index decides.
-    if !files::any_unhashed(pool).await? || jobs::pending_key(pool, HASH_FILES).await?.is_some() {
+    // Pending first: a walk that ends between the checks leaves the files check fresh. The
+    // other way round, files a walk hashed just before ending still read as left, and a walk
+    // is queued for nothing.
+    if jobs::pending_key(pool, HASH_FILES).await?.is_some() || !files::any_unhashed(pool).await? {
         return Ok(false);
     }
     jobs::add_once(
