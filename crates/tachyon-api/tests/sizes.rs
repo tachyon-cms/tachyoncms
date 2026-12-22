@@ -1446,6 +1446,78 @@ async fn a_restored_files_sizes_keep_clear_of_other_files(pool: PgPool) {
     assert_eq!((status, body), (StatusCode::OK, small));
 }
 
+/// A size write that finds its file taken by another document as it locked it defers with
+/// what it locked let go at once: the collection, the holder documents and the file, which
+/// writes to them would otherwise wait on until the connection's trip back to the pool.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_deferred_size_write_lets_its_locks_go_at_once(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d, 0).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 50}]}),
+        json!({}),
+    )
+    .await;
+    let image = png(fixtures::gradient(200, 100));
+    let id = post(&app, "/api/images", &image, "a.png", None).await.json["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = post(&app, "/api/images", &image, "b.png", None).await.json["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let file = held(&pool, &id).await;
+    // Only the first upload's job runs.
+    sqlx::query(
+        "UPDATE jobs SET state = 'cancelled' WHERE kind = 'image_sizes' AND payload->>'file' <> $1",
+    )
+    .bind(file.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The job is held on the holder it read, and the other document takes the file meanwhile.
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM documents WHERE id = $1::uuid FOR UPDATE")
+        .bind(&id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let slow = common::slow::slow_pool(&pool).await;
+    let _worker = tachyon_api::router_with(slow.clone(), options(&d, 1, Duration::from_secs(600)))
+        .await
+        .unwrap();
+    until("the job waits", async || {
+        common::holder_lock_waiters(&pool).await >= 1
+    })
+    .await;
+    sqlx::query("UPDATE documents SET published_file = $2 WHERE id = $1::uuid")
+        .bind(&other)
+        .bind(file)
+        .execute(&pool)
+        .await
+        .unwrap();
+    hold.commit().await.unwrap();
+    until("the job defers", async || {
+        let why: Option<String> = sqlx::query_scalar(
+            "SELECT last_error FROM jobs WHERE kind = 'image_sizes' AND state <> 'cancelled'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        why.is_some_and(|w| w.contains("took the file"))
+    })
+    .await;
+    let lock = sqlx::query("SELECT 1 FROM documents WHERE id = $1::uuid FOR UPDATE NOWAIT")
+        .bind(&id)
+        .execute(&pool)
+        .await;
+    slow.close().await;
+    assert!(lock.is_ok(), "the document is still locked: {lock:?}");
+}
+
 /// Sessions of this test's database waiting on a lock.
 async fn lock_waiters(pool: &PgPool) -> i64 {
     sqlx::query_scalar(
