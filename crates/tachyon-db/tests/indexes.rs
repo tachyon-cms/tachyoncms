@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tachyon_core::CollectionSchema;
-use tachyon_core::query::{DocCopy, ValueKind, parse_filter, parse_query};
+use tachyon_core::query::{Cursor, DocCopy, Scalar, ValueKind, parse_filter, parse_query};
 use tachyon_db::documents::{self, Prepared};
 use tachyon_db::indexes::{IndexKind, index_name, reconcile_indexes};
 use tachyon_db::query::{self, ListQuery, Readable};
@@ -526,4 +526,51 @@ async fn a_mixed_list_limits_each_copy_through_its_index(pool: PgPool) {
         lines.iter().any(|l| l.contains(&name)) && limits(&lines) == 3,
         "{lines:#?}"
     );
+
+    // A cursor page, resuming from a number or from the rows with none, reads the same
+    // indexes as the first page, read as published, as drafts, or each in its own copy.
+    let used = |lines: &[String]| -> std::collections::BTreeSet<String> {
+        (lines.iter())
+            .filter_map(|l| l.split("using ").nth(1))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .map(str::to_owned)
+            .collect()
+    };
+    let published = Readable::published(None);
+    let drafts = Readable {
+        copy: DocCopy::Draft,
+        ..Readable::published(None)
+    };
+    for (read, copies) in [(&published, 1), (&drafts, 1), (&read, 3)] {
+        let first = ListQuery { read, ..by_price };
+        let plain = query::explain_list(&mut conn, c.id, &first).await.unwrap();
+        assert!(!used(&plain).is_empty(), "{:?}: {plain:#?}", read.copy);
+        if read.otherwise.is_none() && read.copy == DocCopy::Published {
+            // The index hands rows over in order: no sort.
+            assert!(
+                plain.iter().any(|l| l.contains(&name)) && !plain.iter().any(is_sort),
+                "{plain:#?}"
+            );
+        }
+        for value in [Some(Scalar::Text("2".into())), None] {
+            let after = Cursor {
+                value,
+                id: uuid::Uuid::from_u128(9),
+                sort: Some(desc.key()),
+            };
+            let next = ListQuery {
+                after: Some(&after),
+                ..first
+            };
+            let lines = query::explain_list(&mut conn, c.id, &next).await.unwrap();
+            assert_eq!(used(&lines), used(&plain), "{:?}: {lines:#?}", read.copy);
+            assert_eq!(
+                lines.iter().any(is_sort),
+                plain.iter().any(is_sort),
+                "{:?}: {lines:#?}",
+                read.copy
+            );
+            assert_eq!(limits(&lines), copies, "{:?}: {lines:#?}", read.copy);
+        }
+    }
 }

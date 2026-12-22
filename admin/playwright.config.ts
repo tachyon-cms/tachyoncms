@@ -1,4 +1,5 @@
 import { defineConfig, devices } from "@playwright/test";
+import { BASE } from "./e2e/server.ts";
 
 // Every browser goes through the TLS proxy (e2e/tls-proxy.ts), as production would.
 export default defineConfig({
@@ -8,7 +9,7 @@ export default defineConfig({
   forbidOnly: !!process.env.CI,
   reporter: process.env.CI ? "github" : "list",
   // A trace of each failure lands in test-results/, which CI keeps.
-  use: { baseURL: "https://localhost:3443", ignoreHTTPSErrors: true, trace: "retain-on-failure" },
+  use: { baseURL: BASE, ignoreHTTPSErrors: true, trace: "retain-on-failure" },
   projects: [
     // Against the empty install, so it runs before anything else makes an account.
     { name: "setup", testMatch: "setup.spec.ts", use: { ...devices["Desktop Chrome"] } },

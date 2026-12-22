@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde_json::{Value, json};
+use serde_json::json;
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 pub use tachyon_core::query::Readable;
@@ -52,6 +52,8 @@ struct Listed {
     #[sqlx(flatten)]
     doc: Document,
     copy: String,
+    /// The sorted field's value as the sort reads it, as text: what a cursor resumes from.
+    sort_key: Option<String>,
 }
 
 fn assert_identifier(segment: &str) {
@@ -255,6 +257,16 @@ fn bind(qb: &mut QueryBuilder<Postgres>, target: &Target, value: &Scalar) {
         // Bound as text, which Postgres reads exactly; float8→numeric would keep 15 digits.
         (_, Scalar::Number(n)) => {
             qb.push_bind(n.to_string()).push("::numeric");
+        }
+        // A number cursor's exact decimal text (`Cursor::fits` checked it).
+        (
+            Target::Field {
+                kind: ValueKind::Number,
+                ..
+            },
+            Scalar::Text(s),
+        ) => {
+            qb.push_bind(s.clone()).push("::numeric");
         }
         (_, Scalar::Bool(b)) => {
             qb.push_bind(*b);
@@ -747,6 +759,7 @@ async fn list_from(
     if has_more {
         rows.truncate(usize::try_from(q.limit).unwrap_or(rows.len()));
     }
+    let last_key = rows.last().and_then(|r| r.sort_key.clone());
     // Only the rows sent: the extra one says only whether another page follows.
     let fallback = (rows.iter())
         .filter(|r| r.copy != q.read.copy.as_str())
@@ -764,8 +777,9 @@ async fn list_from(
 
     let next = if has_more && !near {
         docs.last().map(|last| Cursor {
-            value: sort_value(q.sort, last),
+            value: sort_value(q.sort, last, last_key),
             id: last.id,
+            sort: Some(q.sort.map(Sort::key).unwrap_or_default()),
         })
     } else {
         None
@@ -821,9 +835,15 @@ fn list_select<'q>(
             format!("'{}'::text", q.read.copy.as_str()),
         ),
     };
+    // A field's cursor value is read by the sort's own expression, so a value the sort
+    // reads as NULL (a string in a number field) resumes as NULL, not as a mismatched type.
+    let sort_key = match q.sort.map(|s| &s.target) {
+        Some(Target::Field { .. }) => format!("({sort_expr})::text"),
+        _ => "NULL::text".to_owned(),
+    };
     let mut qb = QueryBuilder::<Postgres>::new(format!(
         "{prefix}SELECT id, {} AS status, created_at, {updated}, {PUBLISHED_AT}, deleted_at, \
-         {data} AS data, {copy} AS copy",
+         {data} AS data, {copy} AS copy, {sort_key} AS sort_key",
         status_expr("")
     ));
     // One extra row says whether another page follows, without a separate count.
@@ -1484,24 +1504,22 @@ fn push_after(
     }
 }
 
-fn sort_value(sort: Option<&Sort>, doc: &Document) -> Option<Scalar> {
+/// Where `doc` sits in `sort`'s order; for a field, from `key`, its value read the way the
+/// sort reads it.
+fn sort_value(sort: Option<&Sort>, doc: &Document, key: Option<String>) -> Option<Scalar> {
     match &sort?.target {
         Target::Via { .. } | Target::Row { .. } => None,
         Target::Id => Some(Scalar::Text(doc.id.to_string())),
         Target::Status => Some(Scalar::Text(doc.status.clone())),
         Target::CreatedAt => doc.created_at.format(&Rfc3339).ok().map(Scalar::Text),
         Target::UpdatedAt => doc.updated_at.format(&Rfc3339).ok().map(Scalar::Text),
-        Target::Field { path, kind } => {
-            let mut v = Value::Object(doc.data.0.clone());
-            for segment in path {
-                v = v.get(segment)?.clone();
-            }
-            match (kind, &v) {
-                (ValueKind::Number, Value::Number(n)) => Some(Scalar::Number(n.clone())),
-                (ValueKind::Boolean, Value::Bool(b)) => Some(Scalar::Bool(*b)),
-                (_, Value::String(s)) => Some(Scalar::Text(s.clone())),
-                _ => None,
-            }
+        Target::Field { kind, .. } => {
+            let key = key?;
+            // A number stays Postgres's own numeric text, exact where an f64 would round.
+            Some(match kind {
+                ValueKind::Boolean => Scalar::Bool(key == "true"),
+                _ => Scalar::Text(key),
+            })
         }
     }
 }
