@@ -901,7 +901,8 @@ async fn restore_version(
         .map_err(|e| access.hide(c, unique_error(c, e), None))?;
         let renamed = files::renumber_in(&mut tx, d.id).await?;
         if !copied.covers(&renamed) {
-            drop(tx);
+            // Now, not on drop, so nothing is locked while they're copied.
+            tx.rollback().await.map_err(DbError::from)?;
             copied.copy(state, &renamed).await?;
             continue;
         }
