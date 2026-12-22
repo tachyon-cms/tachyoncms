@@ -11,6 +11,13 @@ const BIN = join(ROOT, "target/debug/tachyon");
 /** The Postgres server the databases are made on: CI's service, or `DATABASE_URL`. */
 const POSTGRES = process.env.DATABASE_URL ?? "postgres://tachyon:tachyon@localhost:5432/tachyon";
 
+/** The shared install's ports: the server, and the https proxy the browsers use. Set these to
+ * run two copies of the suite at once. */
+export const API_PORT = Number(process.env.TACHYON_E2E_API_PORT ?? 3100);
+export const HTTPS_PORT = Number(process.env.TACHYON_E2E_HTTPS_PORT ?? 3443);
+/** Where the shared install is opened, and the `public_url` it's told it has. */
+export const BASE = `https://localhost:${HTTPS_PORT}`;
+
 /** A port nothing listens on right now. */
 export function freePort(): Promise<number> {
   return new Promise((done, fail) => {
@@ -44,7 +51,7 @@ export async function startServer(
     ...process.env,
     TACHYON_DATABASE_URL: db,
     TACHYON_LISTEN: `127.0.0.1:${port}`,
-    TACHYON_PUBLIC_URL: opts.publicUrl ?? "https://localhost:3443",
+    TACHYON_PUBLIC_URL: opts.publicUrl ?? BASE,
     ...(opts.lockoutAttempts !== null && { TACHYON_AUTH__LOCKOUT_ATTEMPTS: String(opts.lockoutAttempts ?? 1000) }),
     // No calls to the breach service from a test run, and fast hashing.
     TACHYON_AUTH__BREACH_CHECK: "false",

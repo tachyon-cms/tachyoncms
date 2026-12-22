@@ -1,12 +1,11 @@
 import AxeBuilder from "@axe-core/playwright";
 import { test as base, expect, request as newRequest } from "@playwright/test";
 import type { APIRequestContext, BrowserContext, BrowserContextOptions, Page } from "@playwright/test";
-import { freePort, startServer } from "./server.ts";
+import { BASE, freePort, startServer } from "./server.ts";
 import { startProxy } from "./tls-proxy.ts";
 
-export { expect };
+export { BASE, expect };
 
-export const BASE = "https://localhost:3443";
 /** Every account the suite makes has this password. */
 export const PASSWORD = "e2e-correct-horse-battery";
 export const ADMIN = { email: "admin@e2e.test", name: "Ada Admin" };
