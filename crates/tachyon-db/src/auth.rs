@@ -480,7 +480,7 @@ pub async fn count_attempt(
     .await?;
     if let Some(row) = found.iter().find(|r| r.locked && r.user_id.is_nil()) {
         let wait = row.wait.unwrap_or(1).max(1);
-        return Ok(Attempt::ClientLocked(wait as u64));
+        return Ok(crate::roll_back(tx, Attempt::ClientLocked(wait as u64)).await);
     }
     // The account locked for everyone doesn't hold back a client the owner is signed in
     // from: that's how ten addresses would otherwise lock the owner out everywhere. Its
@@ -1297,7 +1297,7 @@ pub async fn create_share_link(
     .fetch_optional(&mut *tx)
     .await?;
     if locked.is_none() {
-        return Ok(Minted::Stale);
+        return Ok(crate::roll_back(tx, Minted::Stale).await);
     }
     if let Some(key) = key {
         let locked = sqlx::query_scalar!(
@@ -1308,7 +1308,7 @@ pub async fn create_share_link(
         .fetch_optional(&mut *tx)
         .await?;
         if locked.is_none() {
-            return Ok(Minted::Stale);
+            return Ok(crate::roll_back(tx, Minted::Stale).await);
         }
     }
     // The collection's row before its document, the order every write and a collection's
@@ -1321,7 +1321,7 @@ pub async fn create_share_link(
     .fetch_optional(&mut *tx)
     .await?;
     if collection.is_none() {
-        return Ok(Minted::Gone);
+        return Ok(crate::roll_back(tx, Minted::Gone).await);
     }
     let live = sqlx::query_scalar!(
         r#"SELECT EXISTS (SELECT 1 FROM accounts
@@ -1344,7 +1344,7 @@ pub async fn create_share_link(
     .fetch_one(&mut *tx)
     .await?;
     if !live {
-        return Ok(Minted::Stale);
+        return Ok(crate::roll_back(tx, Minted::Stale).await);
     }
     let id = Uuid::now_v7();
     // shortcut: concurrent mints by one user can overrun MAX_SHARES by their concurrency; take a per-user advisory lock if that ever matters.
