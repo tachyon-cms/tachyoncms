@@ -177,7 +177,8 @@ pub async fn restore(
             crate::folders::check_place(&mut tx, id).await?;
         }
         if !copied.covers(&renamed) {
-            drop(tx);
+            // Now, not on drop, so nothing is locked while they're copied.
+            tx.rollback().await.map_err(DbError::from)?;
             let names: Vec<(Uuid, String)> = renamed
                 .iter()
                 .map(|r| (r.file, r.filename.clone()))

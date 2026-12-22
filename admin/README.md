@@ -63,6 +63,15 @@ DATABASE_URL=postgres://tachyon:tachyon@localhost:5432/tachyon \
   npm --prefix admin run e2e -- --project=chromium --project=firefox
 ```
 
+The shared server listens on port 3100 and the proxy on 3443. To run the
+suite from two checkouts at once, give one of them other ports:
+
+```sh
+TACHYON_E2E_API_PORT=3101 TACHYON_E2E_HTTPS_PORT=3444 npm --prefix admin run e2e
+```
+
+Tests that need an install of their own already pick free ports.
+
 `build:e2e` is the same app with a handle on its API client left on
 `window`, for saves no screen makes yet; `npm run build` leaves it out.
 `build:e2e` also leaves `build/.e2e-build`, and a release build of the
