@@ -15,6 +15,16 @@ pub use documents::DocCopy;
 pub use sqlx::PgPool;
 use uuid::Uuid;
 
+/// Rolls `tx` back now and hands back `outcome`, already decided. Dropping `tx` would only
+/// queue the rollback for the connection's next use, its locks held till then. A failed
+/// rollback is logged, not returned: the pool closes that connection, which ends it.
+pub async fn roll_back<T>(tx: sqlx::Transaction<'_, sqlx::Postgres>, outcome: T) -> T {
+    if let Err(error) = tx.rollback().await {
+        tracing::warn!(%error, "couldn't roll back a transaction");
+    }
+    outcome
+}
+
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
 
 /// How long a serving connection's transaction may sit idle before Postgres ends it: past
