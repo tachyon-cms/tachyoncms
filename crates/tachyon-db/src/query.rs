@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde_json::{Value, json};
+use serde_json::json;
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 pub use tachyon_core::query::Readable;
@@ -52,6 +52,8 @@ struct Listed {
     #[sqlx(flatten)]
     doc: Document,
     copy: String,
+    /// The sorted field's value as the sort reads it, as text: what a cursor resumes from.
+    sort_key: Option<String>,
 }
 
 fn assert_identifier(segment: &str) {
@@ -255,6 +257,16 @@ fn bind(qb: &mut QueryBuilder<Postgres>, target: &Target, value: &Scalar) {
         // Bound as text, which Postgres reads exactly; float8→numeric would keep 15 digits.
         (_, Scalar::Number(n)) => {
             qb.push_bind(n.to_string()).push("::numeric");
+        }
+        // A number cursor's exact decimal text (`Cursor::fits` checked it).
+        (
+            Target::Field {
+                kind: ValueKind::Number,
+                ..
+            },
+            Scalar::Text(s),
+        ) => {
+            qb.push_bind(s.clone()).push("::numeric");
         }
         (_, Scalar::Bool(b)) => {
             qb.push_bind(*b);
@@ -747,6 +759,7 @@ async fn list_from(
     if has_more {
         rows.truncate(usize::try_from(q.limit).unwrap_or(rows.len()));
     }
+    let last_key = rows.last().and_then(|r| r.sort_key.clone());
     // Only the rows sent: the extra one says only whether another page follows.
     let fallback = (rows.iter())
         .filter(|r| r.copy != q.read.copy.as_str())
@@ -764,8 +777,9 @@ async fn list_from(
 
     let next = if has_more && !near {
         docs.last().map(|last| Cursor {
-            value: sort_value(q.sort, last),
+            value: sort_value(q.sort, last, last_key),
             id: last.id,
+            sort: Some(q.sort.map(Sort::key).unwrap_or_default()),
         })
     } else {
         None
@@ -821,13 +835,27 @@ fn list_select<'q>(
             format!("'{}'::text", q.read.copy.as_str()),
         ),
     };
+    // A field's cursor value is read by the sort's own expression, so a value the sort
+    // reads as NULL (a string in a number field) resumes as NULL, not as a mismatched type.
+    let sort_key = match q.sort.map(|s| &s.target) {
+        Some(Target::Field { .. }) => format!("({sort_expr})::text"),
+        _ => "NULL::text".to_owned(),
+    };
     let mut qb = QueryBuilder::<Postgres>::new(format!(
         "{prefix}SELECT id, {} AS status, created_at, {updated}, {PUBLISHED_AT}, deleted_at, \
-         {data} AS data, {copy} AS copy",
+         {data} AS data, {copy} AS copy, {sort_key} AS sort_key",
         status_expr("")
     ));
     // One extra row says whether another page follows, without a separate count.
     let rows = q.limit.saturating_add(1);
+    let piece = Piece {
+        base: &base,
+        q,
+        sort_expr: &sort_expr,
+        descending,
+        near,
+        trash,
+    };
     if scope.mixed() {
         // Each copy sorted and limited on its own, so each can walk its index and stop
         // at the page. No document is in both, so merging them keeps the same order.
@@ -836,20 +864,27 @@ fn list_select<'q>(
             if i > 0 {
                 qb.push(" UNION ALL ");
             }
-            qb.push("(SELECT * FROM (");
-            push_way(&mut qb, collection_id, way, unless);
-            qb.push(") AS documents WHERE TRUE");
-            if let Some(f) = q.filter {
-                qb.push(" AND ");
-                push_filter_in(&mut qb, f, &base);
-            }
-            if let Some(cursor) = q.after {
-                qb.push(" AND ");
-                push_after(&mut qb, q.sort, &sort_expr, descending, cursor);
-            }
-            push_order(&mut qb, &base, q.sort, near, trash);
-            qb.push_bind(rows.saturating_add(q.offset)).push(")");
+            qb.push("(");
+            let from = |qb: &mut QueryBuilder<Postgres>| {
+                qb.push(" FROM (");
+                push_way(qb, collection_id, way, unless);
+                qb.push(") AS documents WHERE TRUE");
+                if let Some(f) = q.filter {
+                    qb.push(" AND ");
+                    push_filter_in(qb, f, &base);
+                }
+            };
+            piece.push(&mut qb, &from, rows.saturating_add(q.offset), way.copy);
+            qb.push(")");
         }
+        qb.push(") AS documents");
+    } else if q
+        .after
+        .is_some_and(|c| null_tail(q.sort, &sort_expr, c).is_some())
+    {
+        qb.push(" FROM (");
+        let limit = rows.saturating_add(q.offset);
+        piece.push(&mut qb, &|qb| push_from(qb, &scope), limit, q.read.copy);
         qb.push(") AS documents");
     } else {
         push_from(&mut qb, &scope);
@@ -861,6 +896,115 @@ fn list_select<'q>(
     push_order(&mut qb, &base, q.sort, near, trash);
     qb.push_bind(rows).push(" OFFSET ").push_bind(q.offset);
     Ok((qb, scope, near.is_some()))
+}
+
+/// What one part of a list's query reads: `SELECT *` from where it's given, after the
+/// cursor, in the list's order, limited.
+struct Piece<'a, 'q> {
+    base: &'a Base,
+    q: &'a ListQuery<'q>,
+    sort_expr: &'a str,
+    descending: bool,
+    near: Option<(&'q [String], f64, f64)>,
+    trash: Option<bool>,
+}
+
+/// One scan of a cursor page: the rows after the cursor (`push_after`), or, split so
+/// each seeks on its index, the rest of the cursor's tie run and the values after it,
+/// then the rows with no value.
+enum Part {
+    After,
+    Ties,
+    Values,
+    Tail(String),
+}
+
+impl Piece<'_, '_> {
+    /// `SELECT *` `from` (` FROM … WHERE …`) after the cursor, ordered, `rows` at most,
+    /// reading `copy`. Split into parts, each part is its own limited scan, started only
+    /// when the ones before it don't fill the page: one OR over them can't seek.
+    fn push(
+        &self,
+        qb: &mut QueryBuilder<Postgres>,
+        from: &dyn Fn(&mut QueryBuilder<Postgres>),
+        rows: i64,
+        copy: DocCopy,
+    ) {
+        let q = self.q;
+        let ordered = |qb: &mut QueryBuilder<Postgres>| {
+            push_order(qb, self.base, q.sort, self.near, self.trash);
+            qb.push_bind(rows);
+        };
+        let Some(cursor) = q.after else {
+            qb.push("SELECT *");
+            from(qb);
+            ordered(qb);
+            return;
+        };
+        let mut parts = Vec::new();
+        // Ascending, the newest-first tie-break runs against the value, so one condition
+        // would filter the cursor's ties. Split where an index serves both parts; with
+        // none, each part would be another scan of the collection.
+        let split = !self.descending
+            && copy == DocCopy::Published
+            && cursor.value.is_some()
+            && q.sort.is_some_and(|s| s.indexed);
+        match split {
+            true => parts.extend([Part::Ties, Part::Values]),
+            false => parts.push(Part::After),
+        }
+        parts.extend(null_tail(q.sort, self.sort_expr, cursor).map(Part::Tail));
+        let push_part = |qb: &mut QueryBuilder<Postgres>, part: &Part| {
+            qb.push("SELECT *");
+            from(qb);
+            qb.push(" AND ");
+            let e = self.sort_expr;
+            match (part, q.sort, &cursor.value) {
+                (Part::Ties, Some(s), Some(v)) => {
+                    qb.push("(").push(e).push(" = ");
+                    bind(qb, &s.target, v);
+                    qb.push(" AND id < ").push_bind(cursor.id).push(")");
+                }
+                (Part::Values, Some(s), Some(v)) => {
+                    qb.push(e).push(" > ");
+                    bind(qb, &s.target, v);
+                }
+                (Part::Tail(tail), ..) => {
+                    qb.push(tail.as_str());
+                }
+                _ => {
+                    push_after(qb, q.sort, e, self.descending, cursor);
+                }
+            }
+            ordered(qb);
+        };
+        if let [only] = parts.as_slice() {
+            push_part(qb, only);
+            return;
+        }
+        qb.push("WITH ");
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                qb.push(", ");
+            }
+            qb.push(format!("p{i} AS MATERIALIZED (SELECT * FROM ("));
+            push_part(qb, part);
+            qb.push(") AS part");
+            if i > 0 {
+                // Outside the limited scan, so Postgres checks it before starting that scan.
+                let before: Vec<String> = (0..i)
+                    .map(|j| format!("(SELECT count(*) FROM p{j})"))
+                    .collect();
+                qb.push(format!(" WHERE {} < ", before.join(" + ")))
+                    .push_bind(rows);
+            }
+            qb.push(")");
+        }
+        qb.push(" SELECT * FROM p0");
+        for i in 1..parts.len() {
+            qb.push(format!(" UNION ALL SELECT * FROM p{i}"));
+        }
+    }
 }
 
 /// ` ORDER BY … LIMIT `: a list's order, nearest first with `near` and no sort, the
@@ -1451,7 +1595,11 @@ fn push_trash_where(
     }
 }
 
-/// Rows after `cursor` in `ORDER BY sort_expr <dir> NULLS LAST, id DESC` order.
+/// Rows after `cursor` in `ORDER BY e <dir> [NULLS LAST], id DESC` order, written so an
+/// index in that order can start at the cursor. Descending, the tie-break runs the same
+/// way, so a row comparison seeks straight there; ascending it doesn't, so the index seeks
+/// to the value and only the ties before the cursor are filtered. Rows without a value
+/// follow only from a cursor among them: otherwise `null_tail` reads them.
 fn push_after(
     qb: &mut QueryBuilder<Postgres>,
     sort: Option<&Sort>,
@@ -1463,45 +1611,56 @@ fn push_after(
         qb.push("id < ").push_bind(cursor.id);
         return;
     };
-    match &cursor.value {
-        Some(v) => {
-            qb.push("(")
-                .push(e)
-                .push(if descending { " < " } else { " > " });
-            bind(qb, &sort.target, v);
-            qb.push(" OR (").push(e).push(" = ");
-            bind(qb, &sort.target, v);
-            qb.push(" AND id < ").push_bind(cursor.id);
-            qb.push(") OR ").push(e).push(" IS NULL)");
-        }
-        None => {
-            qb.push("(")
-                .push(e)
-                .push(" IS NULL AND id < ")
-                .push_bind(cursor.id)
-                .push(")");
-        }
+    let Some(v) = &cursor.value else {
+        qb.push("(")
+            .push(e)
+            .push(" IS NULL AND id < ")
+            .push_bind(cursor.id)
+            .push(")");
+        return;
+    };
+    if sort.target == Target::Id {
+        // `ORDER BY id <dir>`: the value is the id.
+        qb.push(if descending { "id < " } else { "id > " });
+        bind(qb, &sort.target, v);
+    } else if descending {
+        qb.push("(").push(e).push(", id) < (");
+        bind(qb, &sort.target, v);
+        qb.push(", ").push_bind(cursor.id).push(")");
+    } else {
+        qb.push("(").push(e).push(" >= ");
+        bind(qb, &sort.target, v);
+        qb.push(" AND (").push(e).push(" > ");
+        bind(qb, &sort.target, v);
+        qb.push(" OR id < ").push_bind(cursor.id).push("))");
     }
 }
 
-fn sort_value(sort: Option<&Sort>, doc: &Document) -> Option<Scalar> {
+/// The rows without a value, which follow every row with one (NULLS LAST): after a cursor
+/// with a value on a field, the condition that reads them. Built-in columns are never NULL.
+fn null_tail(sort: Option<&Sort>, e: &str, cursor: &Cursor) -> Option<String> {
+    match (&sort?.target, &cursor.value) {
+        (Target::Field { .. }, Some(_)) => Some(format!("{e} IS NULL")),
+        _ => None,
+    }
+}
+
+/// Where `doc` sits in `sort`'s order; for a field, from `key`, its value read the way the
+/// sort reads it.
+fn sort_value(sort: Option<&Sort>, doc: &Document, key: Option<String>) -> Option<Scalar> {
     match &sort?.target {
         Target::Via { .. } | Target::Row { .. } => None,
         Target::Id => Some(Scalar::Text(doc.id.to_string())),
         Target::Status => Some(Scalar::Text(doc.status.clone())),
         Target::CreatedAt => doc.created_at.format(&Rfc3339).ok().map(Scalar::Text),
         Target::UpdatedAt => doc.updated_at.format(&Rfc3339).ok().map(Scalar::Text),
-        Target::Field { path, kind } => {
-            let mut v = Value::Object(doc.data.0.clone());
-            for segment in path {
-                v = v.get(segment)?.clone();
-            }
-            match (kind, &v) {
-                (ValueKind::Number, Value::Number(n)) => Some(Scalar::Number(n.clone())),
-                (ValueKind::Boolean, Value::Bool(b)) => Some(Scalar::Bool(*b)),
-                (_, Value::String(s)) => Some(Scalar::Text(s.clone())),
-                _ => None,
-            }
+        Target::Field { kind, .. } => {
+            let key = key?;
+            // A number stays Postgres's own numeric text, exact where an f64 would round.
+            Some(match kind {
+                ValueKind::Boolean => Scalar::Bool(key == "true"),
+                _ => Scalar::Text(key),
+            })
         }
     }
 }
@@ -1565,6 +1724,7 @@ mod tests {
         let created = Sort {
             target: Target::CreatedAt,
             descending: false,
+            indexed: false,
         };
         assert_eq!(
             order_by_in(&Base::top(DocCopy::Published), Some(&created)),
@@ -1576,6 +1736,7 @@ mod tests {
                 kind: ValueKind::Number,
             },
             descending: true,
+            indexed: true,
         };
         assert_eq!(
             order_by_in(&Base::top(DocCopy::Published), Some(&price)),

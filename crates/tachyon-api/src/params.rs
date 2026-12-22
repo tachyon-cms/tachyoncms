@@ -609,11 +609,7 @@ fn list_params_of(
         if page.is_some() {
             return Err(bad("use either page or after, not both"));
         }
-        let fits = match &sort {
-            Some(s) => cursor.fits(&s.target),
-            None => cursor.value.is_none(),
-        };
-        if !fits {
+        if !cursor.fits(sort.as_ref()) {
             return Err(bad("after doesn't match this sort; start again without it"));
         }
     }

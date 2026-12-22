@@ -1,5 +1,6 @@
 import { chromium } from "@playwright/test";
-import { ADMIN, PASSWORD, expect, signOut, test } from "./fixtures.ts";
+import { ADMIN, BASE, PASSWORD, expect, signOut, test } from "./fixtures.ts";
+import { API_PORT, HTTPS_PORT } from "./server.ts";
 
 test("off https and localhost, sign-in says why it can't work", async ({ browserName }) => {
   test.skip(browserName !== "chromium", "needs Chromium's --host-resolver-rules");
@@ -8,9 +9,9 @@ test("off https and localhost, sign-in says why it can't work", async ({ browser
   const browser = await chromium.launch({ args: ["--host-resolver-rules=MAP lan.test 127.0.0.1"] });
   try {
     const page = await browser.newPage();
-    await page.goto("http://lan.test:3100/admin/");
-    await expect(page).toHaveURL("http://lan.test:3100/admin/sign-in/?next=%2Fadmin%2F");
-    await expect(page.getByText("Signing in needs https or localhost.")).toContainText("http://lan.test:3100");
+    await page.goto(`http://lan.test:${API_PORT}/admin/`);
+    await expect(page).toHaveURL(`http://lan.test:${API_PORT}/admin/sign-in/?next=%2Fadmin%2F`);
+    await expect(page.getByText("Signing in needs https or localhost.")).toContainText(`http://lan.test:${API_PORT}`);
     await expect(page.getByLabel("Email")).toHaveCount(0);
     await page.getByRole("button", { name: "Try anyway" }).click();
     await expect(page.getByLabel("Email")).toBeVisible();
@@ -21,7 +22,7 @@ test("off https and localhost, sign-in says why it can't work", async ({ browser
 
 // A secure context, so the cookie is kept, but not the address the server was told it's at.
 test("at an address other than public_url, a refused write names both", async ({ page }) => {
-  const base = "https://127.0.0.1:3443";
+  const base = `https://127.0.0.1:${HTTPS_PORT}`;
   await page.goto(`${base}/admin/sign-in/`);
   await page.getByLabel("Email").fill(ADMIN.email);
   await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
@@ -30,7 +31,7 @@ test("at an address other than public_url, a refused write names both", async ({
   await signOut(page);
   // The words around `public_url` and `[auth] allowed_origins`, which show as code.
   await expect(page.getByRole("alert")).toContainText(
-    `The server expects to be used at https://localhost:3443, but this page is at ${base}. Open the admin there, or add this address to public_url or [auth] allowed_origins.`,
+    `The server expects to be used at ${BASE}, but this page is at ${base}. Open the admin there, or add this address to public_url or [auth] allowed_origins.`,
   );
   await expect(page).toHaveURL(`${base}/admin/`);
 });

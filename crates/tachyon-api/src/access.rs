@@ -1213,7 +1213,8 @@ impl Access {
     }
 
     /// Whether the caller may read account `id`'s profile, as `GET /api/users/{id}` lets
-    /// them: their own always, anyone's when they manage users and the read rule allows.
+    /// them: their own always when signed in or using a key with the `admin` scope, anyone's
+    /// when they manage users and the read rule allows. Other keys and preview links see none.
     pub(crate) async fn sees_account(
         &self,
         pool: &PgPool,
@@ -2038,7 +2039,8 @@ async fn document_answers(
         .settle_many(state, c, &seen, access.answers(c))
         .await?
     {
-        // `GET /api/users/{id}` reads your own profile whatever a key's scopes say.
+        // `GET /api/users/{id}` reads your own profile whatever the read rule says, when
+        // signed in or using a key with the `admin` scope; other keys can't read accounts.
         if users && access.is_own_account(id) {
             a["read"] = true.into();
         }

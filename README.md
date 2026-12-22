@@ -17,7 +17,7 @@
 A headless CMS written in Rust. One binary, one Postgres database, and an API generated from the content types you define.
 
 > [!WARNING]
-> TachyonCMS is pre-alpha. The core content API, sign-in, access rules, drafts, publishing, uploads, live preview's server side and content as files work today. Since v0.5.0, so does the admin, though not all of it yet: there's no screen yet for users, your own account, the trash, version history or the live preview pane. GraphQL doesn't exist yet. Don't put it on a public network. Watch the repo to follow along, or jump in.
+> TachyonCMS is pre-alpha. The core content API, sign-in, access rules, drafts, publishing, uploads, live preview's server side and content as files work today. Since v0.5.0, so does the admin, and since v0.6.0 you build content types in it too, though not all of it yet: there's no screen yet for users, your own account, the trash, version history or the live preview pane. GraphQL doesn't exist yet. Don't put it on a public network. Watch the repo to follow along, or jump in.
 
 The full documentation, with a step-by-step tutorial and a complete API reference, is at **[docs.tachyoncms.com](https://docs.tachyoncms.com)**.
 
@@ -33,10 +33,10 @@ We think you can have both. Here's what we're building toward:
 
 ## What works today
 
-- Open `/admin/` and you get an editing screen shaped like WordPress: a menu down the left, lists with status tabs, search and bulk actions, and an edit screen with a publish box on the right and the permalink under the title. Drafts, scheduling, autosave, a rich text editor and a media library with focal point and crop come with it, and so does a warning when someone else saved while you were typing. A fresh install's setup wizard makes your Admin account and can hand you a Blog to start from. It's built into the binary, it works from the keyboard, and every button follows what the server would let you do. Users, your own account, the trash and version history are still API-only for now, you define content types over the API, and the live preview pane comes later.
-- Define collections and their fields over the API: text (one value or a list), textarea, number (one or a list), checkbox, date, email, URL, select and radio (with labels), slug, relationship (to one collection or several), code, map points you can search by distance (`near` returns the nearest first and pages with `page`), JSON, groups and repeatable arrays, arranged in rows, collapsible sections and tabs that shape the editing screen without changing your data. Every field can carry admin hints such as a description, a placeholder, a sidebar position or a condition for when it shows.
+- Open `/admin/` and you get an editing screen shaped like WordPress: a menu down the left, lists with status tabs, search and bulk actions, and an edit screen with a publish box on the right and the permalink under the title. Drafts, scheduling, autosave, a rich text editor and a media library with focal point and crop come with it, and so does a warning when someone else saved while you were typing. A fresh install's setup wizard makes your Admin account and can hand you a Blog to start from. It's built into the binary, it works from the keyboard, and every button follows what the server would let you do. Since v0.6.0 you build content types there as well: add and arrange fields, see the edit screen your writers will get, and read what a change does to stored content, with counts, before it's saved. Start from a Blog, Business or Docs template if you like. Users, your own account, the trash and version history are still API-only for now, and the live preview pane comes later.
+- Define collections and their fields in the admin or over the API: text (one value or a list), textarea, number (one or a list), checkbox, date, email, URL, select and radio (with labels), slug, relationship (to one collection or several), code, map points you can search by distance (`near` returns the nearest first and pages with `page`), JSON, groups and repeatable arrays, arranged in rows, collapsible sections and tabs that shape the editing screen without changing your data. Every field can carry admin hints such as a description, a placeholder, a sidebar position or a condition for when it shows.
 - Sign in with a session cookie or a bearer token, or use scoped API keys. Four roles (Admin, Editor, Author, Viewer) decide who can change what, and you can add your own.
-- Access rules in the schema narrow that per collection, global and field: published posts for everyone, drafts for their authors, a salary field for HR. `GET /api/access` tells each caller what they may do, and `GET /api/{collection}/{id}/access` or `GET /api/globals/{slug}/access` answers for one document, with every `"conditional"` settled.
+- Access rules in the schema narrow that per collection, global and field: published posts for everyone, drafts for their authors, a salary field for HR. `GET /api/access` tells each caller what they may do, and `GET /api/{collection}/{id}/access` or `GET /api/globals/{slug}/access` answers for one document, with every `"conditional"` settled. `GET /api/{collection}/access?ids=` answers a page of them in one request.
 - Create, read, update and delete documents, with validation errors that tell you exactly which field is wrong (`seo.title`, `links.0.url`).
 - Send only what changed. An update to `seo.title` leaves the rest of `seo` alone, lists are replaced whole, and `null` clears a field wherever it sits (inside a `json` field it's just a value). Worried about overwriting someone? Send the `updatedAt` you last read as `Tachyon-If-Updated-At`, and if the document changed since, you get a `409` with `code: "stale"` and nothing is written.
 - Date fields are stored in UTC to the millisecond, and `createdAt` and `updatedAt` to the microsecond, so what you filter on is exactly what was saved. Copy a timestamp out of a read, filter on it, and you get that document back.
@@ -68,7 +68,7 @@ docker run -d --name tachyon-db --network tachyon \
 docker run --rm --network tachyon -p 127.0.0.1:3000:3000 \
   -e TACHYON_DATABASE_URL=postgres://tachyon:tachyon@tachyon-db:5432/tachyon \
   -e TACHYON_PUBLIC_URL=http://localhost:3000 \
-  ghcr.io/tachyon-cms/tachyoncms:v0.5.0
+  ghcr.io/tachyon-cms/tachyoncms:v0.6.0
 ```
 
 ### From a release
@@ -76,8 +76,8 @@ docker run --rm --network tachyon -p 127.0.0.1:3000:3000 \
 Download the archive for your platform from the [latest release](https://github.com/tachyon-cms/tachyoncms/releases). There are Linux builds (x86_64 and arm64, static) and macOS builds (Intel and Apple silicon). Then point it at a Postgres database:
 
 ```bash
-tar xzf tachyon_0.5.0_*.tar.gz
-TACHYON_DATABASE_URL=postgres://user:pass@localhost:5432/tachyon ./tachyon_0.5.0_*/tachyon serve
+tar xzf tachyon_0.6.0_*.tar.gz
+TACHYON_DATABASE_URL=postgres://user:pass@localhost:5432/tachyon ./tachyon_0.6.0_*/tachyon serve
 ```
 
 The release notes show how to check a download's signature with cosign.
@@ -106,7 +106,7 @@ The server listens on `127.0.0.1:3000`. Until someone runs setup it logs `setup 
 
 ### First run
 
-Open [localhost:3000/admin/](http://localhost:3000/admin/). The setup wizard makes your Admin account, then offers to start you with a Blog: posts, pages, categories, media and site settings. Or start with nothing and define your own content types over the API, as below.
+Open [localhost:3000/admin/](http://localhost:3000/admin/). The setup wizard makes your Admin account, then offers to start you with a Blog, a Business site or Docs. Or start with nothing and build your own content types under Content types, or over the API, as below.
 
 Setting up from a script? Over the API, create the first Admin. This works once; after that, setup refuses.
 
@@ -658,6 +658,10 @@ subscribe({
 
 Each change goes through `POST .../live-preview` with the populate token, so what you get back is what reading the draft would give you if it were saved: links populated, read rules applied. Nothing is written and no hooks run, and a value a save would refuse is just left out. Messages count only when they come from `serverURL`'s origin, and from the window that frames or opened your page. `serverURL` is that origin and nothing more; a path prefix for the API goes in `apiRoute`. The token lives in memory, never in a URL or storage. A change that lands before the token waits for it, and an expired token waits for the next one. Once there's a token, typing is debounced, and a newer change cancels the request still out. If your site reads drafts on its own server instead, `RefreshRouteOnSave` (React) calls your `refresh` after each create, save, autosave, publish or delete.
 
+#### Also changed since v0.5.0
+
+A schema `422` says where in the schema you sent the problem is: `errors[].path` reads `fields.3.fields.1.maxLength` where it used to be empty, and link-target refusals moved from `fields.<name>.…` to `fields.<index>.…`. `DELETE /api/admin/collections/{slug}` on a collection or global now deletes it once confirmed, where it used to be refused. A new collection's `schemaVersion` can start above 1, since versions are never reused after a delete. Schema files exported before v0.6.0 lost upload fields' `displayPreview: false`; put it back before applying one. A required field hidden by its `admin.condition` no longer blocks a save, and a group left out of a create has its required fields checked. In a `draft=true` list, a row you got as the published copy because its draft is hidden from you now carries `"_draftHidden": true`; no other row has the key. `PATCH` and `DELETE` on `/api/{collection}/access` and `/api/users/access` answer `405` where they used to answer `404`. The [v0.6.0 release notes](https://github.com/tachyon-cms/tachyoncms/releases/tag/v0.6.0) have the rest.
+
 #### Also changed since v0.4.0
 
 `GET /` and `GET /admin` now redirect to `/admin/`, which belongs to the admin. A `409` with `code: "stale"` says "This document changed since you read it." where it used to talk about the draft, which is why you match on `code` and never the text. The cross-site `403`, a cookie-signed write from an origin that isn't `public_url` or in `allowed_origins`, carries `code: "origin"`, and no other `403` does. Doing it by hand now beats the schedule: publishing a document cancels its pending scheduled publish in the same step, even when `skipUnchanged` finds nothing to write, and unpublishing cancels both sides. `PUT …/schedule` refuses an unpublish due at or before the publish with a `422`, and an unpublish job that finds nothing live finishes as `done` instead of failing. Email addresses with two dots in a row, a dot at the start or end of either part, or a local part over 64 bytes are refused in `email` fields, setup, creating a user and changing a user's email. Sign-in doesn't check, so nobody is locked out, but a document already holding one is refused on its next save until you fix it. And the first save of rich text from the admin can change its stored JSON without changing what a reader sees: runs with the same marks merge, marks can change order, and attributes such as a numbered list's `start` appear. Compare stored rich text byte for byte, or cache HTML by its exact string, and you'll see one change per document. The [v0.5.0 release notes](https://github.com/tachyon-cms/tachyoncms/releases/tag/v0.5.0) have the rest.
@@ -723,7 +727,7 @@ server {
 
 If your file server can't send those headers, leave `public_url` off the local storage, and the CMS serves the files itself with them.
 
-A few honest limits. A signed upload URL can't carry a size, so the size is checked when the document is created; set a size limit and lifecycle rules on the bucket, one for `_staging/` (older versions too, if versioning's on) and one to abort incomplete multipart uploads. Someone who can upload can tell that a filename they guess is taken, though not what holds it. Hiding `filename` with a field rule doesn't hide a file whose `sizes` they can still read. A file that isn't re-encoded keeps whatever its own format can hide inside its data, so set `formatOptions` when you need every image rewritten. Collections can't be deleted yet, so there's no file cleanup for that. Vercel Blob and Uploadthing will come as plugins. The [uploads](https://docs.tachyoncms.com/uploads) and [storage](https://docs.tachyoncms.com/storage) docs cover the rest, every option included.
+A few honest limits. A signed upload URL can't carry a size, so the size is checked when the document is created; set a size limit and lifecycle rules on the bucket, one for `_staging/` (older versions too, if versioning's on) and one to abort incomplete multipart uploads. Someone who can upload can tell that a filename they guess is taken, though not what holds it. Hiding `filename` with a field rule doesn't hide a file whose `sizes` they can still read. A file that isn't re-encoded keeps whatever its own format can hide inside its data, so set `formatOptions` when you need every image rewritten. Delete a collection that holds uploads and its files go too: the job workers clear them out of storage afterwards. Vercel Blob and Uploadthing will come as plugins. The [uploads](https://docs.tachyoncms.com/uploads) and [storage](https://docs.tachyoncms.com/storage) docs cover the rest, every option included.
 
 ### Putting it online
 
@@ -745,9 +749,15 @@ curl -X PUT localhost:3000/api/admin/collections/posts \
 
 Renamed fields keep their data. Anything that would delete or retype data comes back first as a preview (what changes, how many documents it touches, which ones won't validate) and only goes through when you send it again with `"confirm": true`. `POST .../posts/preview` shows the same report without changing anything.
 
-A request gets 30 seconds. Carrying tens of thousands of documents across can take longer, so past 2,000 rows (documents, trashed ones too, and their versions) a change or a preview goes to a job worker instead. So does a change that builds an index, such as a field turning unique or filterable, once the database holds more than 100,000 documents across every collection: the build reads all of them, however small the collection it's for. Creating a collection with a unique or filterable field works the same way past that size: it answers `202` with a `schema_create` job, and the job's `result` is the `201` body once the collection exists. You get `202 Accepted` straight away, with the job in the body and a `Location` header pointing at `GET /api/admin/jobs/{id}`. Poll it. Once `state` reads `done` or `failed`, `result` holds what the request would have said: the same body as the 200, or the `status` and `problem` it would have sent back. While a change runs, writes to that collection's documents wait for it to finish.
+In the admin, the builder does all of this for you: `Edit fields` on any list, then `Review and save`, which shows the preview as sentences ("Excerpt is removed. 3 of 12 posts have one; it's deleted from them.") before it saves.
+
+Send the `schemaVersion` you read with a change, and if someone saved the schema since, you get a `409` with `code: "stale"` instead of overwriting their work. Refusals a script acts on carry a `code` (`confirm`, `queued`, `taken`, `drafts`, `duplicates`, `referenced`, `stale`), and a preview's `holding` counts, per changed field, the documents that lose something.
+
+A request gets 30 seconds. Carrying tens of thousands of documents across can take longer, so past 2,000 rows (set with `schema_inline_rows` under `[jobs]`; that's documents, trashed ones too, and their versions) a change or a preview goes to a job worker instead. So does a change that builds an index, such as a field turning unique or filterable, once the database holds more than 100,000 documents across every collection: the build reads all of them, however small the collection it's for. Creating a collection with a unique or filterable field works the same way past that size: it answers `202` with a `schema_create` job, and the job's `result` is the `201` body once the collection exists. You get `202 Accepted` straight away, with the job in the body and a `Location` header pointing at `GET /api/admin/jobs/{id}`. Poll it. Once `state` reads `done` or `failed`, `result` holds what the request would have said: the same body as the 200, or the `status` and `problem` it would have sent back. While a change runs, writes to that collection's documents wait for it to finish.
 
 Nothing is taken on trust from when you asked. The job checks everything again against the data as it is by then, and refuses what the request would have refused: a change that loses data without `"confirm": true` fails with the 409 and a fresh preview, so you can look before you send it again. One change per schema waits at a time. Send another, large or small, and you'll get a 409 naming the job ahead of it. Somebody has to run that job, too. At least one server needs `workers` above 0 under `[jobs]`, or you can use `schema apply` from the command line, which has no time limit.
+
+Done with a collection or global? `POST /api/admin/collections/{slug}/delete-preview` says what deleting it would take, and `DELETE /api/admin/collections/{slug}?confirm=true` deletes it with its documents, versions and files. It's refused while another content type links to it or reads it. There's no undo, so export first if you might want it back.
 
 Prefer files under version control? Export every content type, edit the JSON, and apply it:
 
@@ -815,7 +825,7 @@ Give push a key that can read everything it writes. If yours reads a collection,
 
 ### Pulling it back out
 
-`tachyon content pull site` goes the other way: one JSON file per document, in the shape push reads. Pull a folder, push it straight back, and nothing on the server changes. Drafts come with their published copy as `_published`, so pushing them back publishes nothing by accident. Globals come with `--globals` or by name, and users only by name.
+`tachyon content pull site` goes the other way: one JSON file per document, in the shape push reads. Pull a folder, push it straight back, and nothing on the server changes. Drafts come with their published copy as `_published`, so pushing them back publishes nothing by accident. A document whose draft your key can't read is skipped and named in a `!` line, so you never get its published copy dressed up as the working one. Globals come with `--globals` or by name, and users only by name.
 
 ```bash
 tachyon content pull site --markdown --files
@@ -829,7 +839,7 @@ The [content as files](https://docs.tachyoncms.com/content-files) docs walk thro
 
 ## Roadmap
 
-Done: content types, validation and REST CRUD; filters, sorting, relationships and globals; sign-in, sessions, API keys and access rules; rich text and blocks; drafts, versions, scheduled publishing and the trash; uploads, image sizes and the media library; live preview's server side, share links and the packages for your site; pushing and pulling content as Markdown and files; and the admin, from the setup wizard to the publish box, with lists, drafts, scheduling, rich text and the media library. v0.5.0 ships all of it as signed binaries and a Docker image.
+Done: content types, validation and REST CRUD; filters, sorting, relationships and globals; sign-in, sessions, API keys and access rules; rich text and blocks; drafts, versions, scheduled publishing and the trash; uploads, image sizes and the media library; live preview's server side, share links and the packages for your site; pushing and pulling content as Markdown and files; and the admin, from the setup wizard to the publish box, with lists, drafts, scheduling, rich text, the media library and a content types builder. v0.6.0 ships all of it as signed binaries and a Docker image.
 
 Next, in this order, with no dates:
 
