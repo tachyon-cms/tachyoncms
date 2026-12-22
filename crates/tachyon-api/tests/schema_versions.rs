@@ -352,3 +352,21 @@ async fn deleting_a_collection_says_why_before_its_version(pool: PgPool) {
         "users is built in and can't be deleted."
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn blank_labels_name_a_stale_schema_by_its_slug(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let notes = json!({"slug": "notes", "labels": {"singular": "", "plural": " "}, "fields": []});
+    create(&app, "/api/admin/collections", notes.clone()).await;
+    let res = call(
+        &app,
+        "PUT",
+        "/api/admin/collections/notes",
+        json!({"schema": notes, "schemaVersion": 0}),
+    )
+    .await;
+    assert_stale(
+        &res,
+        "Notes changed since you opened it. Reload it and try again.",
+    );
+}
