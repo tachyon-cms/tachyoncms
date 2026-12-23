@@ -15,6 +15,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::PgConnection;
 use tachyon_core::access;
 use tachyon_core::auth::Action;
 use tachyon_core::diff::Renames;
@@ -22,11 +23,11 @@ use tachyon_core::{
     CollectionKind, CollectionSchema, Field, FieldError, SchemaError, built_in_fields_json,
     check_status_referrers, check_upload_referrers, explain_parse_error,
 };
-use tachyon_db::DbError;
 use tachyon_db::collections::{self, Collection, DeleteError};
 use tachyon_db::indexes::reconcile_indexes;
 use tachyon_db::jobs::{self, Job, NewJob};
 use tachyon_db::schema_change::{self, ChangeError, Prebuilt, Save};
+use tachyon_db::{DbError, End, in_tx};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -1124,56 +1125,62 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
     };
     let mut committing = false;
     let committed = async {
-        let (mut tx, result, changed) = if job.kind == SCHEMA_PREVIEW {
-            let p = schema_change::preview(
-                &state.pool,
-                slug,
-                &schema,
-                &req.renames,
-                req.schema_version,
-            )
-            .await
-            .map_err(change)?;
-            if leased.lost() {
-                return Ok(None);
-            }
-            let tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
-            (tx, json!(p), None)
-        } else if creating {
-            let mut tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
-            let c = schema_change::create_in(&mut tx, &schema, &built)
+        let preview = match job.kind == SCHEMA_PREVIEW {
+            false => None,
+            true => {
+                let p = schema_change::preview(
+                    &state.pool,
+                    slug,
+                    &schema,
+                    &req.renames,
+                    req.schema_version,
+                )
                 .await
                 .map_err(change)?;
-            (tx, to_json(&c), Some(c.id))
-        } else {
-            let mut tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
-            let (c, p) = schema_change::apply_in(
-                &mut tx,
-                slug,
-                &schema,
-                &req.renames,
-                req.confirm,
-                req.schema_version,
-            )
-            .await
-            .map_err(change)?;
-            let result = json!({ "collection": to_json(&c), "preview": p });
-            (tx, result, Some(c.id))
+                if leased.lost() {
+                    return Ok(None);
+                }
+                Some(json!(p))
+            }
         };
-        drop(leased);
-        if !jobs::complete_with(&mut tx, job, Some(&result))
-            .await
-            .map_err(db)?
-        {
-            // Another worker took the job over, and its run is the one that counts. Rolled
-            // back now, not when the connection is next used, so the takeover's wait on
-            // these locks ends here.
-            tx.rollback().await.map_err(|e| db(e.into()))?;
-            return Ok(None);
-        }
-        committing = true;
-        tx.commit().await.map_err(|e| db(e.into()))?;
-        Ok(Some(changed))
+        in_tx(&state.pool, async |tx: &mut PgConnection| {
+            let (result, changed) = if let Some(p) = preview {
+                (p, None)
+            } else if creating {
+                let c = schema_change::create_in(tx, &schema, &built)
+                    .await
+                    .map_err(change)?;
+                (to_json(&c), Some(c.id))
+            } else {
+                let (c, p) = schema_change::apply_in(
+                    tx,
+                    slug,
+                    &schema,
+                    &req.renames,
+                    req.confirm,
+                    req.schema_version,
+                )
+                .await
+                .map_err(change)?;
+                let result = json!({ "collection": to_json(&c), "preview": p });
+                (result, Some(c.id))
+            };
+            drop(leased);
+            if !jobs::complete_with(tx, job, Some(&result))
+                .await
+                .map_err(db)?
+            {
+                // Another worker took the job over, and its run is the one that counts. Rolled
+                // back now, not when the connection is next used, so the takeover's wait on
+                // these locks ends here.
+                return Ok(End::Rollback(None));
+            }
+            // From here only the commit can fail, and it may have committed all the same.
+            committing = true;
+            Ok(End::Commit(Some(changed)))
+        })
+        .await
+        .map_err(|e: TxError| e.or(db))
     }
     .await;
     let changed = match committed {
@@ -1208,6 +1215,34 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         }
     }
     Ok(())
+}
+
+/// A run's own error, or the database's as its transaction began or ended, which the run
+/// maps as it maps its other database errors.
+enum TxError {
+    Job(JobError),
+    Db(DbError),
+}
+
+impl From<JobError> for TxError {
+    fn from(e: JobError) -> Self {
+        Self::Job(e)
+    }
+}
+
+impl From<DbError> for TxError {
+    fn from(e: DbError) -> Self {
+        Self::Db(e)
+    }
+}
+
+impl TxError {
+    fn or(self, db: impl FnOnce(DbError) -> JobError) -> JobError {
+        match self {
+            Self::Job(e) => e,
+            Self::Db(e) => db(e),
+        }
+    }
 }
 
 /// Fails `job` unless whoever queued it may still change schemas.
@@ -1251,21 +1286,26 @@ async fn run_delete(state: &AppState, job: &Job) -> Result<(), JobError> {
         let retry = fault(&e);
         failed(job, e, retry)
     };
-    let db = |e: sqlx::Error| failed(job, DbError::from(e).into(), true);
-    let mut tx = state.pool.begin().await.map_err(db)?;
-    collections::delete_collection_in(&mut tx, slug, params.schema_version, params.confirm)
-        .await
-        .map_err(refused)?;
-    drop(leased);
-    if !jobs::complete_in(&mut tx, job)
-        .await
-        .map_err(|e| failed(job, e.into(), true))?
-    {
-        // Taken over: that run is the one that counts.
-        tx.rollback().await.map_err(db)?;
+    let db = |e: DbError| failed(job, e.into(), true);
+    let done = in_tx(&state.pool, async |tx: &mut PgConnection| {
+        collections::delete_collection_in(tx, slug, params.schema_version, params.confirm)
+            .await
+            .map_err(refused)?;
+        drop(leased);
+        if !jobs::complete_in(tx, job)
+            .await
+            .map_err(|e| failed(job, e.into(), true))?
+        {
+            // Taken over: that run is the one that counts.
+            return Ok(End::Rollback(false));
+        }
+        Ok(End::Commit(true))
+    })
+    .await
+    .map_err(|e: TxError| e.or(db))?;
+    if !done {
         return Ok(());
     }
-    tx.commit().await.map_err(db)?;
     tidy_after_delete(state, slug).await;
     if let Err(error) = state.schemas.reload(&state.pool).await {
         tracing::warn!(
@@ -1278,6 +1318,10 @@ async fn run_delete(state: &AppState, job: &Job) -> Result<(), JobError> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
 mod tests {
     use std::time::Duration;
 

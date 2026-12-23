@@ -390,6 +390,10 @@ impl IntoResponse for ApiError {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
 mod tests {
     use super::*;
     use sqlx::PgPool;

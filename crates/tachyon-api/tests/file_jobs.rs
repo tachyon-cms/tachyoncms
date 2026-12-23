@@ -1,5 +1,9 @@
 //! The jobs that delete stored files, run by a real worker against local storage, and
 //! those that make every file's sizes again when its collection's schema changes.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
 
 mod common;
 
@@ -303,6 +307,30 @@ async fn seed_with(pool: &PgPool, extra: serde_json::Value) -> Collection {
         .extend(extra.as_object().unwrap().clone());
     let schema: CollectionSchema = serde_json::from_value(schema).unwrap();
     collections::create(pool, &schema).await.unwrap()
+}
+
+/// The API with one job worker, files going to `storage`, its runs noted in `running`.
+async fn serve_noted(
+    pool: &PgPool,
+    storage: Arc<Storage>,
+    running: &tachyon_api::RunningJobs,
+) -> axum::Router {
+    let options = Options {
+        jobs: JobsConfig {
+            workers: 1,
+            running: running.clone(),
+        },
+        uploads: UploadsConfig {
+            storages: Arc::new(Storages(
+                [(storage.name().to_owned(), storage)].into_iter().collect(),
+            )),
+            ..UploadsConfig::default()
+        },
+        ..Options::default()
+    };
+    tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap()
 }
 
 /// A pending file named `name`, with its original and one size put to `storage`.
@@ -2480,6 +2508,151 @@ async fn a_walk_that_cant_be_requeued_doesnt_stop_the_cleanups(pool: PgPool) {
 }
 
 // Hashing the files stored before they had hashes (`hash_files`).
+/// Another worker takes a released file's cleanup over as it deletes the file's row: the
+/// delete rolls back with its completion, and the job is left as the taker has it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_cleanup_taken_over_as_it_completes_keeps_the_files_row(pool: PgPool) {
+    let (storage, _root) = storage(0);
+    let c = seed(&pool).await;
+    let a = stored(&pool, &c, &storage, "a.png").await;
+    let b = stored(&pool, &c, &storage, "b.png").await;
+    let doc = holding(&pool, &c, a.id).await;
+    set_file(&pool, &c, doc, b.id).await;
+    let (job, _, _) = cleanup(&pool, a.id).await;
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM files WHERE id = $1 FOR KEY SHARE")
+        .bind(a.id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let running = tachyon_api::RunningJobs::default();
+    let _app = serve_noted(&pool, storage, &running).await;
+    common::until_lock_wait(&pool, "DELETE FROM files f%").await;
+    let attempt = common::take_over(&pool, job).await;
+    hold.commit().await.unwrap();
+    common::until_runs_end(&running).await;
+    assert_eq!(
+        common::job_row(&pool, job).await,
+        ("running".to_owned(), attempt, None)
+    );
+    assert!(row_exists(&pool, a.id).await, "the taker deletes it");
+}
+
+/// Another worker takes a walk's batch over while it waits on its collection: the size
+/// jobs it queued roll back with its completion, and no next batch is queued.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_walk_batch_taken_over_queues_nothing(pool: PgPool) {
+    let c = seed_with(
+        &pool,
+        json!({"upload": {"imageSizes": [{"name": "thumb", "width": 10}]}}),
+    )
+    .await;
+    many(&pool, &c, 1).await;
+    let sizes = "SELECT count(*) FROM jobs WHERE kind = 'image_sizes'";
+    let before = count(&pool, sizes).await;
+    let job = jobs::add(
+        &mut pool.acquire().await.unwrap(),
+        &files::regenerate_job(c.id, None),
+    )
+    .await
+    .unwrap();
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM collections WHERE id = $1 FOR UPDATE")
+        .bind(c.id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let (store, _root) = storage(0);
+    let running = tachyon_api::RunningJobs::default();
+    let _app = serve_noted(&pool, store, &running).await;
+    due_now(&pool, job).await;
+    common::until_lock_wait(
+        &pool,
+        "SELECT id FROM collections WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE",
+    )
+    .await;
+    let attempt = common::take_over(&pool, job).await;
+    hold.commit().await.unwrap();
+    common::until_runs_end(&running).await;
+    assert_eq!(
+        common::job_row(&pool, job).await,
+        ("running".to_owned(), attempt, None)
+    );
+    assert_eq!(count(&pool, sizes).await, before, "no size job is queued");
+    assert_eq!(walks(&pool, &c).await.len(), 1, "nor a next batch");
+}
+
+/// A sweep run that finds its job taken over (here by a trigger, as the claim commits, so
+/// the run's first statement is the one that finds it) queues no next run and requeues
+/// nothing: the taker's run does both.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_sweep_taken_over_queues_no_next_run(pool: PgPool) {
+    let (storage, _root) = storage(0);
+    let failed = queue_cleanup(
+        &pool,
+        json!({"keys": ["images/x/a.png"], "storage": "default"}),
+        None,
+    )
+    .await;
+    fail_for_good(&pool, failed).await;
+    // Run right after the sweep by the one worker, so its end says the sweep's run ended.
+    let marker = queue_cleanup(&pool, json!({ "file": Uuid::now_v7() }), None).await;
+    sqlx::query("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE id = $1")
+        .bind(marker)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE FUNCTION take_over_sweep() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             UPDATE jobs SET attempts = attempts + 1, locked_until = now() + interval '1 hour'
+             WHERE id = NEW.id;
+             RETURN NULL;
+         END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER take_over_sweep AFTER UPDATE ON jobs FOR EACH ROW
+         WHEN (OLD.state = 'queued' AND NEW.state = 'running'
+               AND NEW.kind = 'file_cleanup_sweep')
+         EXECUTE FUNCTION take_over_sweep()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let _app = serve(&pool, storage).await;
+    let sweep = queued_sweep(&pool).await;
+    sqlx::query(
+        "UPDATE jobs SET run_at = CASE WHEN id = $1 THEN now() - interval '1 minute' ELSE now() END
+         WHERE id IN ($1, $2)",
+    )
+    .bind(sweep)
+    .bind(marker)
+    .execute(&pool)
+    .await
+    .unwrap();
+    until("the marker is done", async || {
+        job_state(&pool, marker).await.0 == "done"
+    })
+    .await;
+    assert_eq!(
+        common::job_row(&pool, sweep).await,
+        ("running".to_owned(), 2, None)
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM jobs WHERE kind = 'file_cleanup_sweep'"
+        )
+        .await,
+        1,
+        "no next run is queued"
+    );
+    assert_eq!(job_state(&pool, failed).await.0, "failed");
+}
+
 mod hash_walk {
     use super::*;
     use tachyon_media::sha256_hex as sha;
@@ -3189,6 +3362,65 @@ mod hash_walk {
         hold.commit().await.unwrap();
         walk_now(&pool).await;
         hashed_everywhere(&pool, file, &stored_hash(&pool, &d, file).await).await;
+    }
+
+    /// Another worker takes the walk over while it waits to write a file's hashes: that
+    /// file's own write still commits, but the batch's completion rolls back, and no next
+    /// batch is queued. The worker runs on a slow pool, so a transaction left open would
+    /// keep its locks: the hashed file's rows are free as soon as the run ends.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_walk_taken_over_mid_batch_leaves_the_job_to_the_taker(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (id, file) = posted(&app, &pool, "a.png", 3, true).await;
+        unhash(&pool, file).await;
+        // A full batch and one more, so a run that completed would queue the next batch.
+        for i in 0..50 {
+            let (_, more) = posted(&app, &pool, &format!("b{i}.png"), 3, false).await;
+            unhash(&pool, more).await;
+        }
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM documents WHERE id = $1::uuid FOR UPDATE")
+            .bind(&id)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let running = tachyon_api::RunningJobs::default();
+        let mut o = api_options(&d, 1, None);
+        o.jobs.running = running.clone();
+        let slow = common::slow::slow_pool(&pool).await;
+        let _ = tachyon_api::router_with(slow.clone(), o).await.unwrap();
+        let job = walk(&pool).await;
+        until("the walk waits", async || {
+            common::holder_lock_waiters(&pool).await >= 1
+        })
+        .await;
+        let attempt = common::take_over_and_finish(&pool, job).await;
+        hold.commit().await.unwrap();
+        common::until_runs_end(&running).await;
+        let mut check = pool.begin().await.unwrap();
+        for sql in [
+            "SELECT id FROM documents WHERE id = $1::uuid FOR UPDATE NOWAIT",
+            "SELECT id FROM files WHERE id = (SELECT draft_file FROM documents WHERE id = $1::uuid)
+             FOR UPDATE NOWAIT",
+        ] {
+            sqlx::query(sql)
+                .bind(&id)
+                .execute(&mut *check)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        check.rollback().await.unwrap();
+        assert_eq!(
+            common::job_row(&pool, job).await,
+            ("done".to_owned(), attempt, None)
+        );
+        // A next batch starts after the last file it walked; a walk from the start (the
+        // server's requeue, once the taker's done) isn't one.
+        let next =
+            "SELECT count(*) FROM jobs WHERE kind = 'hash_files' AND payload->>'after' IS NOT NULL";
+        assert_eq!(count(&pool, next).await, 0, "the next batch was queued");
+        slow.close().await;
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

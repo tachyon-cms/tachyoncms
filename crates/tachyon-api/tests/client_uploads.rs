@@ -3,6 +3,10 @@
 //!
 //! The bucket is a local store with a fake signer: a "signed" URL names the method, the key
 //! and what it was signed with, and a client's `PUT` to it is a write into the store's root.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
 
 mod common;
 

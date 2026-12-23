@@ -23,7 +23,7 @@ use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, FileChange, Prepared};
 use tachyon_db::jobs::{self, Job, NewJob};
 use tachyon_db::versions::{self, record_version};
-use tachyon_db::{DbError, DocCopy};
+use tachyon_db::{DbError, DocCopy, End, in_tx};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -215,41 +215,43 @@ async fn put_schedule(
     let guard = access.publish_guard(&state.pool, c, d.id).await?;
     let (publish, unpublish) = sides(&json_body(body)?)?;
     let targets = link_targets(state, c).await?;
-    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    // Locked as a publish locks it, so the rights are judged on the draft snapshotted, and
-    // a trash waits for this to commit, then cancels what it queued.
-    let draft = documents::lock_in(
-        &mut tx,
-        c.id,
-        c.schema_version,
-        d.id,
-        DocCopy::Draft,
-        guard.filter.as_ref(),
-        guard.owner,
-    )
+    in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+        // Locked as a publish locks it, so the rights are judged on the draft snapshotted, and
+        // a trash waits for this to commit, then cancels what it queued.
+        let draft = documents::lock_in(
+            tx,
+            c.id,
+            c.schema_version,
+            d.id,
+            DocCopy::Draft,
+            guard.filter.as_ref(),
+            guard.owner,
+        )
+        .await?;
+        in_order(tx, d.id, (publish, unpublish)).await?;
+        if let Some(at) = publish {
+            let job = match at {
+                None => None,
+                Some(at) => {
+                    access
+                        .validate(c, Mode::Full, &json!({}), Some(&draft))
+                        .map_err(ApiError::Validation)
+                        .and_then(|data| prepare(&targets, c, data, Some(&draft)))
+                        .map_err(|e| access.hide(c, e, Some(&draft)))?;
+                    let version =
+                        record_version(tx, d.id, c, DocCopy::Draft, &draft, access.user_id())
+                            .await?;
+                    Some((at, json!({ "version": version })))
+                }
+            };
+            set(tx, access, &d, PUBLISH, job).await?;
+        }
+        if let Some(at) = unpublish {
+            set(tx, access, &d, UNPUBLISH, at.map(|at| (at, json!({})))).await?;
+        }
+        Ok(End::Commit(()))
+    })
     .await?;
-    in_order(&mut tx, d.id, (publish, unpublish)).await?;
-    if let Some(at) = publish {
-        let job = match at {
-            None => None,
-            Some(at) => {
-                access
-                    .validate(c, Mode::Full, &json!({}), Some(&draft))
-                    .map_err(ApiError::Validation)
-                    .and_then(|data| prepare(&targets, c, data, Some(&draft)))
-                    .map_err(|e| access.hide(c, e, Some(&draft)))?;
-                let version =
-                    record_version(&mut tx, d.id, c, DocCopy::Draft, &draft, access.user_id())
-                        .await?;
-                Some((at, json!({ "version": version })))
-            }
-        };
-        set(&mut tx, access, &d, PUBLISH, job).await?;
-    }
-    if let Some(at) = unpublish {
-        set(&mut tx, access, &d, UNPUBLISH, at.map(|at| (at, json!({})))).await?;
-    }
-    tx.commit().await.map_err(DbError::from)?;
     respond(state, access, &d).await
 }
 
@@ -299,21 +301,23 @@ async fn delete_schedule(
     }
     no_params(raw.as_deref())?;
     let guard = access.publish_guard(&state.pool, c, d.id).await?;
-    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    documents::lock_in(
-        &mut tx,
-        c.id,
-        c.schema_version,
-        d.id,
-        DocCopy::Draft,
-        guard.filter.as_ref(),
-        guard.owner,
-    )
+    in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+        documents::lock_in(
+            tx,
+            c.id,
+            c.schema_version,
+            d.id,
+            DocCopy::Draft,
+            guard.filter.as_ref(),
+            guard.owner,
+        )
+        .await?;
+        for kind in [PUBLISH, UNPUBLISH] {
+            set(tx, access, &d, kind, None).await?;
+        }
+        Ok(End::Commit(()))
+    })
     .await?;
-    for kind in [PUBLISH, UNPUBLISH] {
-        set(&mut tx, access, &d, kind, None).await?;
-    }
-    tx.commit().await.map_err(DbError::from)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -451,56 +455,51 @@ pub(crate) async fn run(state: &AppState, job: &Job) -> Result<(), JobError> {
         false => None,
     };
     paused("scheduled", id).await;
-    let mut tx = state
-        .pool
-        .begin()
+    in_tx(&state.pool, async |tx: &mut PgConnection| {
+        documents::lock_in(
+            tx,
+            c.id,
+            c.schema_version,
+            id,
+            DocCopy::Draft,
+            guard.filter.as_ref(),
+            guard.owner,
+        )
         .await
-        .map_err(DbError::from)
-        .map_err(db)?;
-    documents::lock_in(
-        &mut tx,
-        c.id,
-        c.schema_version,
-        id,
-        DocCopy::Draft,
-        guard.filter.as_ref(),
-        guard.owner,
-    )
+        .map_err(|e| match e {
+            DbError::NotFound => gone(),
+            DbError::Forbidden => JobError::Permanent(
+                "whoever scheduled it can't publish it now: an access rule refuses it".into(),
+            ),
+            e => db(e),
+        })?;
+        // After the document's lock, which every write takes first, and before the work: from
+        // here no other worker can take the job over.
+        if !jobs::complete_in(tx, job).await.map_err(db)? {
+            return Ok(End::Rollback(()));
+        }
+        if let Some(p) = &publish {
+            published_links(tx, state, &access, &c, p)
+                .await
+                .map_err(|e| match e {
+                    ApiError::Conflict(d) if d == crate::error::TRY_AGAIN => JobError::Retry(d),
+                    e => why(e),
+                })?;
+        }
+        match &publish {
+            Some(p) => documents::publish_in(tx, &c, id, Some(p), Some(user))
+                .await
+                .map(drop)
+                .map_err(|e| published(&c, e))?,
+            // Nothing live is what it's for, so it's done; the refusal comes before any write.
+            None => match documents::unpublish_in(tx, &c, id, Some(user)).await {
+                Ok(_) | Err(DbError::Refused(_)) => {}
+                Err(e) => return Err(db(e)),
+            },
+        }
+        Ok(End::Commit(()))
+    })
     .await
-    .map_err(|e| match e {
-        DbError::NotFound => gone(),
-        DbError::Forbidden => JobError::Permanent(
-            "whoever scheduled it can't publish it now: an access rule refuses it".into(),
-        ),
-        e => db(e),
-    })?;
-    // After the document's lock, which every write takes first, and before the work: from
-    // here no other worker can take the job over.
-    if !jobs::complete_in(&mut tx, job).await.map_err(db)? {
-        tachyon_db::roll_back(tx, ()).await;
-        return Ok(());
-    }
-    if let Some(p) = &publish {
-        published_links(&mut tx, state, &access, &c, p)
-            .await
-            .map_err(|e| match e {
-                ApiError::Conflict(d) if d == crate::error::TRY_AGAIN => JobError::Retry(d),
-                e => why(e),
-            })?;
-    }
-    match &publish {
-        Some(p) => documents::publish_in(&mut tx, &c, id, Some(p), Some(user))
-            .await
-            .map(drop)
-            .map_err(|e| published(&c, e))?,
-        // Nothing live is what it's for, so it's done; the refusal comes before any write.
-        None => match documents::unpublish_in(&mut tx, &c, id, Some(user)).await {
-            Ok(_) | Err(DbError::Refused(_)) => {}
-            Err(e) => return Err(db(e)),
-        },
-    }
-    tx.commit().await.map_err(DbError::from).map_err(db)?;
-    Ok(())
 }
 
 /// Pauses the next scheduled publish or unpublish of document `id` once its job is claimed
