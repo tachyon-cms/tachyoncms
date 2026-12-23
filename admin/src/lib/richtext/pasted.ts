@@ -5,6 +5,7 @@ import type { JSONContent } from "@tiptap/core";
 import { adminOf, optionsOf } from "#lib/fields/props.ts";
 import { targetsOf, UUID } from "#lib/fields/relationship.ts";
 import { sendable } from "#lib/form/patch.ts";
+import { withoutLocked } from "#lib/form/locks.ts";
 import { defaults } from "#lib/form/values.ts";
 import { resolveBlocks } from "#lib/schema/blocks.ts";
 import { dataFields } from "#lib/schema/data-fields.ts";
@@ -123,7 +124,7 @@ function fieldsOf(defs: Field[], sent: Obj, prefix: string, c: Ctx): Obj | typeo
     if (!name || !sendable(f)) continue;
     const path = `${prefix}.${name}`;
     if (adminOf(f).readOnly || adminOf(f).hidden || !c.may(path)) {
-      const seed = defaults([f], c.schemas)[name];
+      const seed = withoutLocked([f], defaults([f], c.schemas), prefix, c.locked, c.schemas)[name];
       if (seed !== undefined) out[name] = seed;
       continue;
     }

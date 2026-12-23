@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { nameAt } from "#lib/form/conditions.ts";
+  import { withoutLocked } from "#lib/form/locks.ts";
   import { t } from "#lib/i18n/t.ts";
   import { blockLabel, copyRow, newRow, resolveBlocks } from "#lib/schema/blocks.ts";
   import { dataFields } from "#lib/schema/data-fields.ts";
@@ -101,7 +102,7 @@
               type="button"
               onclick={() => {
                 close(false);
-                insert(newRow(b.fields, form.schemas, b.slug));
+                insert(withoutLocked(b.fields, newRow(b.fields, form.schemas, b.slug), path, (p) => lockedAt(form, field, p), form.schemas));
               }}>{blockLabel(b)}</button
             >
           </li>

@@ -4,6 +4,7 @@
   import { targetsOf, linkTitle, schemaOf } from "#lib/fields/relationship.ts";
   import { formContext, listsHere, lockedAt } from "#lib/fields/props.ts";
   import { nameAt } from "#lib/form/conditions.ts";
+  import { withoutLocked } from "#lib/form/locks.ts";
   import { defaults } from "#lib/form/values.ts";
   import { t } from "#lib/i18n/t.ts";
   import LibraryDialog from "#lib/media/LibraryDialog.svelte";
@@ -202,9 +203,11 @@
     const sel = editor.state.selection as { node?: unknown; to: number };
     (sel.node ? chain().insertContentAt(sel.to, content) : chain().insertContent(content)).run();
   }
+  /** A new node's fields: their defaults, without what the field can't gain. */
+  const seeded = (fields: Field[]) => withoutLocked(fields, defaults(fields, form.schemas), path, (p) => lockedAt(form, field, p), form.schemas);
   function insertBlock(slug: string, fields: Field[]) {
     closeMenu(false);
-    const f = defaults(fields, form.schemas);
+    const f = seeded(fields);
     insert({ type: EDITOR_BLOCK, attrs: { blockType: slug, ...(Object.keys(f).length && { fields: f }) } });
   }
   function nodeFields(slug: string): Field[] {
@@ -393,7 +396,7 @@
     onpick={(d) => {
       const title = typeof d.filename === "string" ? d.filename : d.id;
       form.links.set(`${slug}:${d.id}`, typeof d.thumbnailURL === "string" ? { title, thumbnail: d.thumbnailURL } : { title });
-      const f = defaults(nodeFields(slug), form.schemas);
+      const f = seeded(nodeFields(slug));
       insert({ type: "upload", attrs: { relationTo: slug, value: d.id, ...(Object.keys(f).length && { fields: f }) } });
     }}
     onclose={() => (dialog = null)}

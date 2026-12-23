@@ -923,7 +923,13 @@ pub fn conditional_updates(fields: &[Field], caller: &Caller) -> Vec<(String, Lo
                 .filter(|(_, ok)| *ok)
                 .filter_map(|(fields, _)| fields.iter().find(|f| f.name == name))
                 .collect();
-            if peers.is_empty() || !peers.iter().all(|f| open(std::slice::from_ref(*f), caller)) {
+            // A group sent as an object is written key by key, so only its own rule counts
+            // here; a list (or anything inside one) is replaced whole.
+            let here = |f: &Field| match f.kind {
+                FieldKind::Group { .. } => field_allows(f, Action::Update, caller) && writes(f),
+                _ => open(std::slice::from_ref(f), caller),
+            };
+            if peers.is_empty() || !peers.iter().all(|f| here(f)) {
                 continue;
             }
             let path = if prefix.is_empty() {
@@ -949,6 +955,8 @@ pub fn conditional_updates(fields: &[Field], caller: &Caller) -> Vec<(String, Lo
                                     ),
                                     false => (&mut locked.blocks, key.into_owned()),
                                 };
+                                // Paths name no block type, so a type locked under one
+                                // peer is locked under all: never fewer than the server.
                                 if !list.contains(&key) {
                                     list.push(key);
                                 }
@@ -2449,14 +2457,22 @@ mod tests {
                 ]}
             ]},
             {"name": "locked", "type": "array", "fields": [{"name": "x", "type": "text", "access": ed}]},
-            {"name": "seo", "type": "group", "fields": [{"name": "x", "type": "text", "access": ed}]}
+            {"name": "seo", "type": "group", "fields": [{"name": "x", "type": "text", "access": ed}]},
+            {"name": "meta", "type": "group", "fields": [
+                {"name": "x", "type": "text", "access": ed},
+                {"name": "layout", "type": "blocks", "blocks": [
+                    {"slug": "p", "fields": [{"name": "t", "type": "text"}]},
+                    {"slug": "q", "fields": [{"name": "t", "type": "text", "access": ed}]}
+                ]}
+            ]}
         ]}));
         assert_eq!(check(&s), Ok(()));
         let viewer = signed_in("viewer");
         let got = conditional_updates(s.data(), &viewer);
         let paths: Vec<&str> = got.iter().map(|(p, _)| p.as_str()).collect();
-        // Arrays and groups are checked whole: one locked field locks them. Inside a locked
-        // type nothing is writable, since a row of it can't be sent.
+        // An array is checked whole: one locked field locks it. A group is written key by
+        // key, so a locked sibling leaves its list alone. A name a locked type shares counts
+        // only for the open types, whose rows can be there.
         assert_eq!(
             paths,
             [
@@ -2465,7 +2481,11 @@ mod tests {
                 "body.note",
                 "rows",
                 "rows.layout",
-                "rows.layout.t"
+                "rows.layout.t",
+                "seo",
+                "meta",
+                "meta.layout",
+                "meta.layout.t"
             ]
         );
         let locks = |path: &str| got.iter().find(|(p, _)| p == path).unwrap().1.clone();
@@ -2516,6 +2536,9 @@ mod tests {
         let rows = |t: &str| json!({"rows": [{"layout": [{"blockType": t, "t": "x"}]}]});
         assert!(refused(rows("plain"), json!({})).is_empty());
         assert!(!refused(rows("raw"), json!({})).is_empty());
+        let meta = |t: &str| json!({"meta": {"layout": [{"blockType": t, "t": "x"}]}});
+        assert!(refused(meta("p"), json!({})).is_empty());
+        assert!(!refused(meta("q"), json!({})).is_empty());
     }
 
     #[test]
