@@ -9,10 +9,12 @@ pub mod indexes;
 pub mod jobs;
 pub mod query;
 pub mod schema_change;
+pub mod tx;
 pub mod versions;
 
 pub use documents::DocCopy;
 pub use sqlx::PgPool;
+pub use tx::{End, in_tx, roll_back};
 use uuid::Uuid;
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();

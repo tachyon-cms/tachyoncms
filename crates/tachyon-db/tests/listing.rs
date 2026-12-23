@@ -16,9 +16,10 @@ static PUBLISHED: Readable = Readable {
 };
 
 fn schema() -> CollectionSchema {
+    // A filterable price, so ascending cursor pages split its ties from the values after.
     serde_json::from_value(json!({"slug": "items", "fields": [
         {"name": "title", "type": "text"},
-        {"name": "price", "type": "number"},
+        {"name": "price", "type": "number", "filterable": true},
         {"name": "live", "type": "boolean"},
         {"name": "at", "type": "date"},
         {"name": "tags", "type": "select", "options": ["a", "b"], "multiple": true},
@@ -1571,11 +1572,12 @@ mod mistyped {
 
     fn items() -> CollectionSchema {
         serde_json::from_value(
+            // Filterable, so ascending pages split the cursor's ties from the values after.
             json!({"slug": "items", "versions": {"drafts": true}, "fields": [
-                {"name": "title", "type": "text"},
-                {"name": "price", "type": "number"},
-                {"name": "live", "type": "boolean"},
-                {"name": "at", "type": "date"},
+                {"name": "title", "type": "text", "filterable": true},
+                {"name": "price", "type": "number", "filterable": true},
+                {"name": "live", "type": "boolean", "filterable": true},
+                {"name": "at", "type": "date", "filterable": true},
                 {"name": "seo", "type": "group", "fields": [{"name": "title", "type": "text"}]}
             ]}),
         )
@@ -1597,7 +1599,8 @@ mod mistyped {
         format!("{{{}}}", parts.join(", "))
     }
 
-    /// 64 documents, a third A's, with a published copy and a draft that differ.
+    /// 64 documents, a third A's, with a published copy and a draft that differ. Their
+    /// times come in runs of a dozen or more ties.
     async fn seed(pool: &PgPool) -> Uuid {
         let c = collections::create(pool, &items()).await.unwrap().id;
         for i in 0..64 {
@@ -1607,7 +1610,7 @@ mod mistyped {
                  VALUES (gen_random_uuid(), $1, $2, 'published', $3::jsonb, $4::jsonb, $5,
                      '2026-01-01'::timestamptz + $6 * interval '1 min',
                      '2026-01-01'::timestamptz + $6 * interval '1 min',
-                     '2026-01-01'::timestamptz + $6 * interval '1 min')",
+                     '2026-01-01'::timestamptz + $7 * interval '1 min')",
             )
             .bind(tachyon_db::DEFAULT_TENANT)
             .bind(c)
@@ -1615,6 +1618,8 @@ mod mistyped {
             .bind(copy(i, 5))
             .bind(if i % 3 == 0 { A } else { B })
             .bind((i % 5) as f64)
+            // The published copy's time runs in other ties: the two copies' orders differ.
+            .bind(((i + 1) % 3) as f64)
             .execute(pool)
             .await
             .unwrap();
@@ -1647,6 +1652,27 @@ mod mistyped {
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn cursor_pages_join_up_to_the_full_order(pool: PgPool) {
         let c = seed(&pool).await;
+        join_up(&pool, c).await;
+        // Again on the field and time indexes, sequential scans off, so each part of a split
+        // cursor page seeks on its index.
+        tachyon_db::indexes::reconcile_indexes(&pool, c)
+            .await
+            .unwrap();
+        tachyon_db::indexes::ensure_time_indexes(&pool)
+            .await
+            .unwrap();
+        let options = (*pool.connect_options()).clone();
+        let indexed = sqlx::postgres::PgPoolOptions::new()
+            .connect_with(options.options([("enable_seqscan", "off")]))
+            .await
+            .unwrap();
+        join_up(&indexed, c).await;
+    }
+
+    /// Every sort, both ways, read as published, as drafts and by an Author: pages walked
+    /// by cursor join up to the one-page order, with and without a filter. From a cursor,
+    /// an offset skips into what follows and the API's largest page reads to the end.
+    async fn join_up(pool: &PgPool, c: Uuid) {
         let fields = items().fields;
         let draft = Readable {
             copy: DocCopy::Draft,
@@ -1658,30 +1684,62 @@ mod mistyped {
             owner: Some(A),
             otherwise: Some(Box::new(PUBLISHED.clone())),
         };
+        let raw = parse_query("where[live][not_equals]=true").unwrap();
+        let not_live = parse_filter(&fields, &raw["where"]).unwrap();
         let mut names: Vec<String> = FIELDS.iter().map(|f| (*f).to_owned()).collect();
         names.extend(["seo.title", "createdAt", "updatedAt", "id"].map(String::from));
         for read in [&PUBLISHED, &draft, &authors] {
             for name in &names {
                 for dir in ["", "-"] {
                     let s = parse_sort(&fields, &format!("{dir}{name}")).unwrap();
-                    let (all, _) = ids(&pool, c, &lq(&s, read, 1000, None)).await;
-                    assert_eq!(all.len(), 64);
-                    for limit in [1, 2, 3, 7] {
-                        let mut walked = Vec::new();
-                        let mut after: Option<Cursor> = None;
-                        loop {
-                            let (page, next) =
-                                ids(&pool, c, &lq(&s, read, limit, after.as_ref())).await;
-                            walked.extend(page);
-                            assert!(walked.len() <= all.len(), "{dir}{name} by {limit}");
-                            // As a client sends it back: through the token, and checked.
-                            after = next.map(|n| Cursor::decode(&n.encode()).unwrap());
-                            match &after {
-                                Some(c) => assert!(c.fits(Some(&s)), "{dir}{name}: {c:?}"),
-                                None => break,
+                    for filter in [None, Some(&not_live)] {
+                        let q = |limit, after| ListQuery {
+                            filter,
+                            ..lq(&s, read, limit, after)
+                        };
+                        let what = format!("{dir}{name}, {:?}, {}", read.copy, filter.is_some());
+                        let (all, _) = ids(pool, c, &q(1000, None)).await;
+                        let limits: &[i64] = match filter {
+                            None => {
+                                assert_eq!(all.len(), 64);
+                                &[1, 2, 3, 7]
                             }
+                            Some(_) => {
+                                assert!(all.len() > 10, "{what}");
+                                &[3]
+                            }
+                        };
+                        for &limit in limits {
+                            let mut walked = Vec::new();
+                            let mut after: Option<Cursor> = None;
+                            loop {
+                                let page = ListQuery {
+                                    filter,
+                                    ..lq(&s, read, limit, after.as_ref())
+                                };
+                                let (page, next) = ids(pool, c, &page).await;
+                                walked.extend(page);
+                                assert!(walked.len() <= all.len(), "{what} by {limit}");
+                                // As a client sends it back: through the token, and checked.
+                                after = next.map(|n| Cursor::decode(&n.encode()).unwrap());
+                                match &after {
+                                    Some(c) => assert!(c.fits(Some(&s)), "{what}: {c:?}"),
+                                    None => break,
+                                }
+                            }
+                            assert_eq!(walked, all, "{what} by {limit}");
                         }
-                        assert_eq!(walked, all, "{dir}{name} by {limit}, {:?}", read.copy);
+                        let (_, next) = ids(pool, c, &q(2, None)).await;
+                        let after = next.unwrap();
+                        let (rest, next) = ids(pool, c, &q(100, Some(&after))).await;
+                        assert_eq!(rest, all[2..], "{what}, by 100");
+                        assert!(next.is_none(), "{what}, by 100");
+                        let skipped = ListQuery {
+                            offset: 3,
+                            ..q(4, Some(&after))
+                        };
+                        let (page, _) = ids(pool, c, &skipped).await;
+                        assert_eq!(page, all[5..9], "{what}, offset 3");
                     }
                 }
             }

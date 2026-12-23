@@ -675,3 +675,80 @@ async fn a_save_while_its_reconcile_waits_is_built_too(pool: PgPool) {
         "the reconcile went round again for the later save"
     );
 }
+
+/// Turning drafts on through a schema change builds a filterable field's draft sort
+/// indexes, and turning them off drops them; the preview lists both before they happen.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn drafts_on_and_off_build_and_drop_the_draft_sort_indexes(pool: PgPool) {
+    let (app, _) = app(pool.clone()).await;
+    let posts = tachyon_db::collections::get_by_slug(&pool, "posts")
+        .await
+        .unwrap();
+    let name = |kind| {
+        tachyon_db::indexes::index_name(
+            posts.id,
+            "rank",
+            kind,
+            tachyon_core::query::ValueKind::Number,
+        )
+    };
+    use tachyon_db::indexes::IndexKind::{Filter, FilterDesc, FilterDraft, FilterDraftDesc};
+    let exists = |name: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = $1)",
+            )
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let body = |drafts: bool| {
+        let fields = json!([
+            {"name": "title", "type": "text"}, {"name": "summary", "type": "textarea"},
+            {"name": "rank", "type": "number", "filterable": true}
+        ]);
+        json!({"schema": {"slug": "posts", "versions": {"drafts": drafts}, "fields": fields}})
+            .to_string()
+    };
+    let draft_labels = json!(["rank (filter draft)", "rank (filter desc draft)"]);
+
+    let res = send(
+        &app,
+        "PUT",
+        "/api/admin/collections/posts",
+        Some(&body(false)),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert!(exists(name(Filter)).await && exists(name(FilterDesc)).await);
+    assert!(!exists(name(FilterDraft)).await && !exists(name(FilterDraftDesc)).await);
+
+    for drafts in [true, false] {
+        let preview = "/api/admin/collections/posts/preview";
+        let res = send(&app, "POST", preview, Some(&body(drafts))).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        let (listed, empty) = match drafts {
+            true => ("create", "drop"),
+            false => ("drop", "create"),
+        };
+        let indexes = &res.json["indexes"];
+        assert_eq!(indexes[listed], draft_labels, "{drafts}: {indexes}");
+        assert_eq!(indexes[empty], json!([]), "{drafts}: {indexes}");
+
+        let res = send(
+            &app,
+            "PUT",
+            "/api/admin/collections/posts",
+            Some(&body(drafts)),
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        for kind in [FilterDraft, FilterDraftDesc] {
+            assert_eq!(exists(name(kind)).await, drafts, "{drafts} {kind:?}");
+        }
+        assert!(exists(name(Filter)).await && exists(name(FilterDesc)).await);
+    }
+}

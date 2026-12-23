@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
-use tachyon_core::query::{check_status, parse_filter_with};
+use tachyon_core::auth::Action;
+use tachyon_core::query::{Filter, check_status, parse_filter_with};
 use tachyon_core::richtext::{self, Reads, RenderCtx};
 use tachyon_core::select::{Select, parse_select, project};
 use tachyon_core::validate::{Errors, has_markdown, markdown_inputs, stored_paths, value_at};
@@ -498,28 +499,13 @@ pub(crate) async fn filtered_links_with(
             docs.into_iter().map(|(_, d)| d.id).collect()
         };
         let readable = found(query::get_many_matching(&mut *conn, &ids, &one, None).await?);
-        // Checked at save against the target's fields; one that no longer parses matches nothing.
-        let filter = state.schemas.get_by_id(g.collection).and_then(|t| {
-            let lookup = |slug: &str| state.schemas.lookup(slug);
-            parse_filter_with(t.schema.data(), &Value::Object(g.filter), &lookup)
-                .ok()
-                .filter(|f| match check_status(f, &t.schema) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        let field = g.links.first().map_or("", |(at, _)| at.as_str());
-                        tracing::warn!(
-                            "{}.{field}'s filterOptions matches nothing: {e}",
-                            c.schema.slug
-                        );
-                        false
-                    }
-                })
-        });
+        let field = g.links.first().map_or("", |(at, _)| at.as_str());
+        let filter = state
+            .schemas
+            .get_by_id(g.collection)
+            .and_then(|t| link_filter(state, access, c, field, &t, &g.filter));
         let matched = match filter {
-            Some(f) => {
-                let f = access.guard(f);
-                found(query::get_many_matching(&mut *conn, &ids, &one, Some(&f)).await?)
-            }
+            Some(f) => found(query::get_many_matching(&mut *conn, &ids, &one, Some(&f)).await?),
             None => HashSet::new(),
         };
         errors.extend(
@@ -534,6 +520,150 @@ pub(crate) async fn filtered_links_with(
     } else {
         Err(ApiError::Validation(errors.finish()))
     }
+}
+
+/// The filter a document of `target` must match to be linked from `c`'s `field` (named
+/// for the log), whose `filterOptions` is `filter`: parsed against every field of `target`,
+/// whether the caller reads it or not, and guarded as any filter through links is. `None`
+/// when it matches nothing: one that no longer parses, or tests `_status` where there are
+/// no drafts. A save's check and `?linkedFrom=` both use it, so they can't disagree.
+pub(crate) fn link_filter(
+    state: &AppState,
+    access: &Access,
+    c: &Collection,
+    field: &str,
+    target: &Collection,
+    filter: &Map<String, Value>,
+) -> Option<Filter> {
+    let lookup = |slug: &str| state.schemas.lookup(slug);
+    let f = parse_filter_with(
+        target.schema.data(),
+        &Value::Object(filter.clone()),
+        &lookup,
+    )
+    .ok()?;
+    if let Err(e) = check_status(&f, &target.schema) {
+        tracing::warn!(
+            "{}.{field}'s filterOptions matches nothing: {e}",
+            c.schema.slug
+        );
+        return None;
+    }
+    Some(access.guard(f))
+}
+
+/// What `GET /api/{target}?linkedFrom={source}.{field}` ANDs into the list: the
+/// `filterOptions` of `source`'s relationship or upload field at the data path `field`
+/// (`rows.author`, `layout.gallery.file`), as `link_filter` resolves it for a save. `None`
+/// when the field has none. Where it matches nothing, the list is empty, as every link
+/// would be refused.
+///
+/// Only for a caller who could save a link there: one who may create or update in `source`
+/// (update a global), and whose field rules let them write the field and everything holding
+/// it. The field must also be in the schema they're shown, linking to `target`. Anything
+/// else is a 400 that says the same whether the collection or field doesn't exist or is
+/// kept from them. On either miss the schemas are caught up first (`Schemas::catch_up`),
+/// whichever it is, so a field another server just added is found, and a hidden one takes
+/// as long as a missing one.
+pub(crate) async fn linked_from(
+    state: &AppState,
+    access: &Access,
+    target: &Collection,
+    linked_from: &str,
+) -> Result<Option<Filter>, ApiError> {
+    let (slug, path) = linked_from.split_once('.').ok_or_else(|| {
+        ApiError::BadRequest(
+            "`linkedFrom` must be `collection.field`, such as `posts.author`".into(),
+        )
+    })?;
+    if let Ok(found) = resolve_linked_from(state, access, target, slug, path) {
+        return Ok(found);
+    }
+    state.schemas.catch_up(&state.pool).await?;
+    // The target as caught up too, so a filter naming a field it just gained parses.
+    let target = state.schemas.get_by_id(target.id);
+    let target = target.as_deref().ok_or(ApiError::NotFound)?;
+    resolve_linked_from(state, access, target, slug, path).map_err(ApiError::BadRequest)
+}
+
+/// `linked_from` against the schemas held now: the 400's message when it misses.
+fn resolve_linked_from(
+    state: &AppState,
+    access: &Access,
+    target: &Collection,
+    slug: &str,
+    path: &str,
+) -> Result<Option<Filter>, String> {
+    let caller = access.caller();
+    let source = state
+        .schemas
+        .get(slug)
+        .filter(|s| {
+            matches!(
+                s.schema.kind,
+                CollectionKind::Collection | CollectionKind::Global
+            )
+        })
+        .filter(|s| access.permits_any(Action::Read, s))
+        .ok_or_else(|| format!("`linkedFrom`: there's no collection or global `{slug}`"))?;
+    // What a save of the link would be: a create or an update, or a global's update.
+    let actions: &[Action] = match source.schema.kind {
+        CollectionKind::Global => &[Action::UpdateGlobal],
+        _ => &[Action::Create, Action::Update],
+    };
+    let writes = |a: Action| match slug {
+        // Profiles are written through the users routes, which decide for themselves.
+        tachyon_db::auth::USERS => access.writes_users(a),
+        _ => access.scope(a, slug).is_ok() && access.permits_any(a, &source),
+    };
+    if !actions.iter().any(|a| writes(*a)) {
+        return Err(format!(
+            "`linkedFrom`: there's no collection or global `{slug}`"
+        ));
+    }
+    let to = &target.schema.slug;
+    let links_here =
+        |f: &tachyon_core::Field| f.kind.link().is_some_and(|l| l.relation_to.allows(to));
+    let lookup = |s: &str| access.lookup(s);
+    let shown = tachyon_core::access::shown_schema(&source.schema, &caller, &lookup);
+    let shown_here = shown
+        .link_field(path)
+        .is_some_and(|chain| chain.last().is_some_and(|f| links_here(f)));
+    let field = source
+        .schema
+        .link_field(path)
+        .filter(|chain| {
+            actions.iter().any(|a| {
+                // An update replaces a list whole, so it takes every field in the
+                // outermost one, as the save's `unwritable` counts them.
+                let whole = match a {
+                    Action::Create => true,
+                    _ => chain
+                        .iter()
+                        .find(|f| tachyon_core::access::replaced_whole(f))
+                        .is_none_or(|list| tachyon_core::access::replaceable(list, &caller)),
+                };
+                writes(*a)
+                    && whole
+                    && chain
+                        .iter()
+                        .all(|f| tachyon_core::access::field_allows(f, *a, &caller))
+            })
+        })
+        .and_then(|chain| chain.last().copied())
+        .filter(|f| shown_here && links_here(f))
+        .ok_or_else(|| {
+            format!(
+                "`linkedFrom`: `{slug}` has no relationship or upload field `{path}` that links to `{to}`"
+            )
+        })?;
+    let Some(filter) = field.kind.link().and_then(|l| l.filter_options) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        link_filter(state, access, &source, path, target, filter)
+            .unwrap_or_else(|| Filter::Any(Vec::new())),
+    ))
 }
 
 /// Refuses every link in `next`, about to be published in `conn`'s transaction, to a

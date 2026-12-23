@@ -6,7 +6,7 @@ use tachyon_core::{CollectionKind, CollectionSchema};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{DEFAULT_TENANT, DbError};
+use crate::{DEFAULT_TENANT, DbError, End, in_tx};
 
 #[derive(Debug, Clone)]
 pub struct Collection {
@@ -38,62 +38,63 @@ pub(crate) async fn create_as(
     schema: &CollectionSchema,
     builtin: bool,
 ) -> Result<Collection, DbError> {
-    let mut tx = pool.begin().await?;
-    // R42's lock, held to commit like every schema save, so a shared block this one names
-    // can't change or go before it's stored.
-    crate::auth::lock_rule_roles(&mut tx).await?;
-    crate::auth::check_rule_roles(&mut tx, schema).await?;
-    // Those name others in turn, but each of those was checked when it was saved, and
-    // can't go while named.
-    let refs = schema.block_refs();
-    let found = sqlx::query_scalar!(
+    in_tx(pool, async |tx| {
+        // R42's lock, held to commit like every schema save, so a shared block this one names
+        // can't change or go before it's stored.
+        crate::auth::lock_rule_roles(tx).await?;
+        crate::auth::check_rule_roles(tx, schema).await?;
+        // Those name others in turn, but each of those was checked when it was saved, and
+        // can't go while named.
+        let refs = schema.block_refs();
+        let found = sqlx::query_scalar!(
         "SELECT slug FROM collections WHERE tenant_id = $1 AND kind = 'block' AND slug = ANY($2)",
         DEFAULT_TENANT,
         &refs,
     )
     .fetch_all(&mut *tx)
     .await?;
-    if let Some(missing) = refs.iter().find(|r| !found.contains(r)) {
-        return Err(DbError::Refused(format!(
-            "blockRef `{missing}` doesn't match a shared block"
-        )));
-    }
-    // Its links were checked against a cache before the lock: a collection deleted since
-    // must refuse it, or it'd be stored naming one that's gone. Only that's checked here;
-    // what kind each target may be is its callers' to check.
-    let kept = sqlx::query_scalar!(
-        "SELECT slug FROM collections WHERE tenant_id = $1 AND kind <> 'block'",
-        DEFAULT_TENANT,
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    let own = |t: &str| t == schema.slug && schema.kind != CollectionKind::Block;
-    if let Some(t) = schema
-        .relation_targets()
-        .into_iter()
-        .find(|t| !own(t) && !kept.iter().any(|k| k == t))
-    {
-        return Err(DbError::Refused(format!(
-            "relationTo `{t}` doesn't match an existing collection"
-        )));
-    }
-    if let Some(j) = schema
-        .join_fields()
-        .into_iter()
-        .find(|j| j.collection != schema.slug && !kept.contains(&j.collection))
-    {
-        return Err(DbError::Refused(format!(
-            "field `{}`: collection `{}` doesn't exist",
-            j.name, j.collection
-        )));
-    }
-    let created = insert(&mut tx, Uuid::now_v7(), schema, builtin).await?;
-    // Delivered to every listening server when the transaction commits.
-    sqlx::query!("SELECT pg_notify('tachyon_schema', $1)", schema.slug)
-        .execute(&mut *tx)
+        if let Some(missing) = refs.iter().find(|r| !found.contains(r)) {
+            return Err(DbError::Refused(format!(
+                "blockRef `{missing}` doesn't match a shared block"
+            )));
+        }
+        // Its links were checked against a cache before the lock: a collection deleted since
+        // must refuse it, or it'd be stored naming one that's gone. Only that's checked here;
+        // what kind each target may be is its callers' to check.
+        let kept = sqlx::query_scalar!(
+            "SELECT slug FROM collections WHERE tenant_id = $1 AND kind <> 'block'",
+            DEFAULT_TENANT,
+        )
+        .fetch_all(&mut *tx)
         .await?;
-    tx.commit().await?;
-    Ok(created)
+        let own = |t: &str| t == schema.slug && schema.kind != CollectionKind::Block;
+        if let Some(t) = schema
+            .relation_targets()
+            .into_iter()
+            .find(|t| !own(t) && !kept.iter().any(|k| k == t))
+        {
+            return Err(DbError::Refused(format!(
+                "relationTo `{t}` doesn't match an existing collection"
+            )));
+        }
+        if let Some(j) = schema
+            .join_fields()
+            .into_iter()
+            .find(|j| j.collection != schema.slug && !kept.contains(&j.collection))
+        {
+            return Err(DbError::Refused(format!(
+                "field `{}`: collection `{}` doesn't exist",
+                j.name, j.collection
+            )));
+        }
+        let created = insert(tx, Uuid::now_v7(), schema, builtin).await?;
+        // Delivered to every listening server when the transaction commits.
+        sqlx::query!("SELECT pg_notify('tachyon_schema', $1)", schema.slug)
+            .execute(&mut *tx)
+            .await?;
+        Ok(End::Commit(created))
+    })
+    .await
 }
 
 /// Stores a new schema as `id`. Its checks are the caller's.
@@ -163,51 +164,52 @@ pub async fn list(pool: &PgPool) -> Result<Vec<Collection>, DbError> {
 /// `version`, when given, must be the stored one: a block changed since its caller read it
 /// is refused as stale.
 pub async fn delete_block(pool: &PgPool, slug: &str, version: Option<i32>) -> Result<(), DbError> {
-    let mut tx = pool.begin().await?;
-    // Under R42's lock, no schema naming it can be saved in between.
-    crate::auth::lock_rule_roles(&mut tx).await?;
-    let rows = sqlx::query!(
-        r#"SELECT schema AS "schema: Json<CollectionSchema>", schema_version FROM collections
+    in_tx(pool, async |tx| {
+        // Under R42's lock, no schema naming it can be saved in between.
+        crate::auth::lock_rule_roles(tx).await?;
+        let rows = sqlx::query!(
+            r#"SELECT schema AS "schema: Json<CollectionSchema>", schema_version FROM collections
            WHERE tenant_id = $1 ORDER BY slug"#,
-        DEFAULT_TENANT,
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    let (block, stored) = rows
-        .iter()
-        .find(|r| r.schema.slug == slug)
-        .map(|r| (&r.schema.0, r.schema_version))
-        .ok_or(DbError::NotFound)?;
-    if block.kind != CollectionKind::Block {
-        return Err(DbError::Refused(format!("`{slug}` isn't a shared block")));
-    }
-    if version.is_some_and(|v| v != stored) {
-        return Err(DbError::Stale {
-            label: crate::schema_change::label_of(block),
-        });
-    }
-    if let Some(user) = rows
-        .iter()
-        .map(|r| &r.schema.0)
-        .find(|s| s.block_refs().iter().any(|r| r == slug))
-    {
-        return Err(DbError::SchemaInUse(format!(
-            "{} uses the shared block `{slug}`; remove it there first",
-            user.slug
-        )));
-    }
-    sqlx::query!(
-        "DELETE FROM collections WHERE tenant_id = $1 AND slug = $2",
-        DEFAULT_TENANT,
-        slug
-    )
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query!("SELECT pg_notify('tachyon_schema', $1)", slug)
+            DEFAULT_TENANT,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let (block, stored) = rows
+            .iter()
+            .find(|r| r.schema.slug == slug)
+            .map(|r| (&r.schema.0, r.schema_version))
+            .ok_or(DbError::NotFound)?;
+        if block.kind != CollectionKind::Block {
+            return Err(DbError::Refused(format!("`{slug}` isn't a shared block")));
+        }
+        if version.is_some_and(|v| v != stored) {
+            return Err(DbError::Stale {
+                label: crate::schema_change::label_of(block),
+            });
+        }
+        if let Some(user) = rows
+            .iter()
+            .map(|r| &r.schema.0)
+            .find(|s| s.block_refs().iter().any(|r| r == slug))
+        {
+            return Err(DbError::SchemaInUse(format!(
+                "{} uses the shared block `{slug}`; remove it there first",
+                user.slug
+            )));
+        }
+        sqlx::query!(
+            "DELETE FROM collections WHERE tenant_id = $1 AND slug = $2",
+            DEFAULT_TENANT,
+            slug
+        )
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
-    Ok(())
+        sqlx::query!("SELECT pg_notify('tachyon_schema', $1)", slug)
+            .execute(&mut *tx)
+            .await?;
+        Ok(End::Commit(()))
+    })
+    .await
 }
 
 /// What deleting a collection or global would remove: its documents, those in its trash,
@@ -331,10 +333,11 @@ pub async fn delete_collection(
     version: Option<i32>,
     confirm: bool,
 ) -> Result<(), DeleteError> {
-    let mut tx = pool.begin().await?;
-    delete_collection_in(&mut tx, slug, version, confirm).await?;
-    tx.commit().await?;
-    Ok(())
+    in_tx(pool, async |tx| {
+        delete_collection_in(tx, slug, version, confirm).await?;
+        Ok(End::Commit(()))
+    })
+    .await
 }
 
 /// `delete_collection`'s checks alone, without the lock, so a delete too big for its

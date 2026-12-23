@@ -42,6 +42,9 @@ export type FormContext = {
    * `session.schemas`; the builder's editor view, the stored list with its draft in (D10). */
   schemas: SchemaEntry[];
   invalid: Map<string, { message: string; owner: object }>;
+  /** The collection or global the form saves to, by slug, so a link picker can ask the server
+   * for what its field takes (`linkedFrom`). Unset where nothing is saved. */
+  source?: string;
   /** What the field at data path `path` gets inside a group, tab, row or collapsible; without
    * it, everything is writable and error-free. */
   fieldState?: (f: Field, path: string) => FieldState;

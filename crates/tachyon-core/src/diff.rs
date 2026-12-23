@@ -7,7 +7,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::schema::{
-    BLOCK_ROW_KEYS, CollectionSchema, Field, FieldKind, RelationTo, SchemaError, data_fields,
+    BLOCK_ROW_KEYS, BlockDef, CollectionSchema, Field, FieldKind, RelationTo, SchemaError,
+    data_fields,
 };
 use crate::uploads::Upload;
 
@@ -161,7 +162,8 @@ pub fn diff(
         &mut changes,
         &mut links,
     )?;
-    if changes.is_empty() && old.fields != new.fields {
+    // Block types' labels compared as named, as the schema's own are below.
+    if changes.is_empty() && old.canonical().fields != new.canonical().fields {
         changes.push(Change::LayoutChanged);
     }
     let upload = upload_change(old.uploads(), new.uploads());
@@ -169,7 +171,9 @@ pub fn diff(
     changes.extend(upload);
     if old.default_populate != new.default_populate
         || old.access != new.access
-        || old.labels != new.labels
+        // Compared as named, so labels written equal to the ones the slug makes are no change
+        // either way, whichever form a schema was stored in.
+        || old.labels_or_default() != new.labels_or_default()
         || old.folders != new.folders
         || upload_options
     {
@@ -339,7 +343,8 @@ fn compare(
                         });
                         continue;
                     };
-                    let labels = |kind: &FieldKind| kind.block(key).map(|b| b.labels.clone());
+                    let labels =
+                        |kind: &FieldKind| kind.block(key).map(BlockDef::labels_or_default);
                     if labels(&o.kind) != labels(&n.kind) {
                         out.push(Change::OptionsChanged {
                             path: new_type_path.clone(),

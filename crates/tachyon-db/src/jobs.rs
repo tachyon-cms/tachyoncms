@@ -26,7 +26,7 @@ use sqlx::{PgConnection, PgExecutor, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{DEFAULT_TENANT, DbError, map_unique};
+use crate::{DEFAULT_TENANT, DbError, map_unique, roll_back};
 
 /// How long a finished job (done, cancelled or failed) is kept, so its outcome can be looked
 /// into, before `claim` sweeps it away (Ruling F-3). A finished job holds no version.
@@ -79,6 +79,10 @@ pub async fn enqueue(conn: &mut PgConnection, job: &NewJob<'_>) -> Result<Uuid, 
     loop {
         tried += 1;
         // A savepoint (or a transaction, outside one), so a clash leaves the caller's open.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a savepoint in the caller's transaction, or one of its own"
+        )]
         let mut tx = sqlx::Connection::begin(&mut *conn).await?;
         match enqueue_once(&mut tx, job).await {
             Err(DbError::UniqueViolation(c)) if c == "jobs_one_pending" && tried < TRIES => {
@@ -88,7 +92,7 @@ pub async fn enqueue(conn: &mut PgConnection, job: &NewJob<'_>) -> Result<Uuid, 
                 tx.commit().await?;
                 return Ok(id);
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(roll_back(tx, e).await),
         }
     }
 }
@@ -130,6 +134,10 @@ pub async fn add(conn: &mut PgConnection, job: &NewJob<'_>) -> Result<Uuid, DbEr
 /// `add`, unless a job with its `dedupe_key` is pending: then nothing is added, and it's
 /// false. In a savepoint (or a transaction, outside one), so that leaves the caller's open.
 pub async fn add_once(conn: &mut PgConnection, job: &NewJob<'_>) -> Result<bool, DbError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a savepoint in the caller's transaction, or one of its own"
+    )]
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     match add(&mut tx, job).await {
         Ok(_) => {
@@ -140,7 +148,7 @@ pub async fn add_once(conn: &mut PgConnection, job: &NewJob<'_>) -> Result<bool,
             tx.rollback().await?;
             Ok(false)
         }
-        Err(e) => Err(e),
+        Err(e) => Err(roll_back(tx, e).await),
     }
 }
 
@@ -233,15 +241,22 @@ pub async fn cancel_queued(conn: &mut PgConnection, dedupe_key: &str) -> Result<
 /// then nothing is added, and it's false.
 pub async fn replace_queued(conn: &mut PgConnection, job: &NewJob<'_>) -> Result<bool, DbError> {
     // A savepoint (or a transaction, outside one), so a clash leaves the caller's open.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a savepoint in the caller's transaction, or one of its own"
+    )]
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    sqlx::query!(
+    let cancelled = sqlx::query!(
         r#"UPDATE jobs SET state = 'cancelled', locked_until = NULL, finished_at = clock_timestamp()
            WHERE tenant_id = $1 AND dedupe_key = $2 AND state = 'queued'"#,
         DEFAULT_TENANT,
         job.dedupe_key,
     )
     .execute(&mut *tx)
-    .await?;
+    .await;
+    if let Err(e) = cancelled {
+        return Err(roll_back(tx, e.into()).await);
+    }
     match add(&mut tx, job).await {
         Ok(_) => {
             tx.commit().await?;
@@ -251,7 +266,7 @@ pub async fn replace_queued(conn: &mut PgConnection, job: &NewJob<'_>) -> Result
             tx.rollback().await?;
             Ok(false)
         }
-        Err(e) => Err(e),
+        Err(e) => Err(roll_back(tx, e).await),
     }
 }
 

@@ -294,6 +294,122 @@ async fn a_reader_doesnt_see_hidden_names_in_admin_keys(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_schema_without_labels_is_named_from_its_slug(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let notes = json!({"slug": "notes", "fields": [{"name": "title", "type": "text"}]});
+    ok(&app, "POST", "/api/admin/collections", notes.clone()).await;
+    let read = entry(&app, "notes").await;
+    assert_eq!(
+        read["schema"]["labels"],
+        json!({"singular": "Note", "plural": "Notes"})
+    );
+    // Sent back as read, it's no change, and the labels it was given aren't stored.
+    let res = ok(
+        &app,
+        "PUT",
+        "/api/admin/collections/notes",
+        json!({"schema": read["schema"]}),
+    )
+    .await;
+    assert_eq!(res["collection"]["schemaVersion"], 1, "{res}");
+    let stored = tachyon_db::collections::get_by_slug(&pool, "notes")
+        .await
+        .unwrap();
+    assert_eq!(stored.schema.labels, None);
+    // Labels of its own are kept.
+    let named = json!({"slug": "notes", "labels": {"singular": "Memo", "plural": "Memos"},
+        "fields": [{"name": "title", "type": "text"}]});
+    ok(
+        &app,
+        "PUT",
+        "/api/admin/collections/notes",
+        json!({"schema": named}),
+    )
+    .await;
+    assert_eq!(
+        entry(&app, "notes").await["schema"]["labels"],
+        named["labels"]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn block_types_without_labels_are_named_from_their_slug(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let cta = json!({"slug": "cta", "kind": "block", "fields": []});
+    ok(&app, "POST", "/api/admin/collections", cta).await;
+    let pages = json!({"slug": "pages", "labels": {"singular": "Page", "plural": "Pages"},
+    "fields": [{"name": "layout", "type": "blocks", "blocks": [
+        {"slug": "hero", "fields": [{"name": "title", "type": "text"}]},
+        {"blockRef": "cta"}
+    ]}]});
+    ok(&app, "POST", "/api/admin/collections", pages.clone()).await;
+    assert_eq!(
+        entry(&app, "cta").await["schema"]["labels"],
+        json!({"singular": "Cta", "plural": "Ctas"})
+    );
+    let read = entry(&app, "pages").await;
+    let blocks = &read["schema"]["fields"][0]["blocks"];
+    assert_eq!(
+        blocks[0]["labels"],
+        json!({"singular": "Hero", "plural": "Heroes"})
+    );
+    assert_eq!(blocks[1], json!({"blockRef": "cta"}));
+    // Sent back as read, it's no change, and the labels it was given aren't stored.
+    let res = ok(
+        &app,
+        "PUT",
+        "/api/admin/collections/pages",
+        json!({"schema": read["schema"]}),
+    )
+    .await;
+    assert_eq!(res["collection"]["schemaVersion"], 1, "{res}");
+    let stored = tachyon_db::collections::get_by_slug(&pool, "pages")
+        .await
+        .unwrap();
+    assert_eq!(stored.schema.to_compact_json()["fields"], pages["fields"]);
+    // Its own labels, the same as the slug makes, aren't stored either.
+    assert_eq!(stored.schema.labels, None);
+}
+
+/// Each starter as a release before missing labels were made stored it: its labels written
+/// out, every one of them what the slug would make or not.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_starter_stored_with_its_labels_saves_back_as_no_change(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    for starter in ["blog", "docs"] {
+        let path = format!(
+            "{}/../../admin/src/lib/setup/{starter}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for schema in file["collections"].as_array().unwrap() {
+            let slug = schema["slug"].as_str().unwrap();
+            if tachyon_db::collections::get_by_slug(&pool, slug)
+                .await
+                .is_ok()
+            {
+                continue;
+            }
+            let schema: tachyon_core::CollectionSchema =
+                serde_json::from_value(schema.clone()).unwrap();
+            tachyon_db::collections::create(&pool, &schema)
+                .await
+                .unwrap();
+            let read = entry(&app, slug).await;
+            let base = format!("/api/admin/collections/{slug}");
+            let body = json!({"schema": read["schema"]});
+            let res = ok(&app, "POST", &format!("{base}/preview"), body.clone()).await;
+            assert_eq!(res["diff"]["changes"], json!([]), "{slug}: {res}");
+            let res = ok(&app, "PUT", &base, body).await;
+            assert_eq!(
+                res["collection"]["schemaVersion"], read["schemaVersion"],
+                "{slug}: {res}"
+            );
+        }
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn builtin_marks_users_and_folders_only(pool: PgPool) {
     let app = common::admin_app(pool).await;
     ok(

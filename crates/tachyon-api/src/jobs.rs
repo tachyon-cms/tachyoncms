@@ -82,6 +82,13 @@ pub(crate) enum JobError {
     Defer(String),
 }
 
+/// A database error is worth another try, as `media_jobs::retry` has it.
+impl From<tachyon_db::DbError> for JobError {
+    fn from(e: tachyon_db::DbError) -> Self {
+        Self::Retry(e.to_string())
+    }
+}
+
 /// How long a deferred job waits before it's run again.
 const DEFER: Duration = Duration::from_secs(2);
 
