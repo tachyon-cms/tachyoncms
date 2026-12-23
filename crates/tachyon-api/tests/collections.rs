@@ -195,7 +195,8 @@ async fn schemas_come_back_without_default_options(pool: PgPool) {
     .await;
     assert_eq!(
         res.json["schema"],
-        json!({"slug": "posts", "kind": "collection", "fields": [
+        json!({"slug": "posts", "kind": "collection",
+            "labels": {"singular": "Post", "plural": "Posts"}, "fields": [
             {"type": "row", "fields": [{"name": "title", "type": "text", "required": true}]}
         ]})
     );
@@ -549,7 +550,8 @@ async fn a_shown_schema_names_nothing_the_caller_cant_read(pool: PgPool) {
     let p = shown("posts").await;
     assert_eq!(
         p,
-        json!({"slug": "posts", "kind": "collection", "url": "/blog/{slug}", "fields": [
+        json!({"slug": "posts", "kind": "collection", "url": "/blog/{slug}",
+            "labels": {"singular": "Post", "plural": "Posts"}, "fields": [
             {"type": "row", "fields": [{"name": "title", "type": "text"}]},
             {"name": "slug", "type": "slug"},
             {"name": "author", "type": "relationship", "relationTo": "authors"},

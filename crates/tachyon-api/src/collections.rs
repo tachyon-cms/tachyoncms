@@ -55,16 +55,21 @@ pub(crate) const SCHEMA_DELETE: &str = "schema_delete";
 
 /// A schema as the routes answer it, beside what's worked out on read and never stored or
 /// taken back: `builtin`, for the system's own collections, and `dataOnly`, the fields only
-/// stored data has (see `CollectionSchema::data_only`).
+/// stored data has (see `CollectionSchema::data_only`). Its `labels`, and its block types',
+/// are always there, made from the slug where the schema has none, so every client names
+/// them alike.
 fn to_json(c: &Collection) -> Value {
     entry_json(c, &c.schema.data_only())
 }
 
 fn entry_json(c: &Collection, data_only: &[Field]) -> Value {
+    let mut schema = c.schema.clone();
+    schema.fill_labels();
+    let schema = schema.to_compact_json();
     json!({
         "id": c.id,
         "schemaVersion": c.schema_version,
-        "schema": c.schema.to_compact_json(),
+        "schema": schema,
         "builtin": c.is_folders() || c.schema.slug == tachyon_db::auth::USERS,
         "dataOnly": built_in_fields_json(data_only),
     })
@@ -119,9 +124,12 @@ fn schema_error(e: SchemaError) -> ApiError {
 /// in place.
 fn parse_schema(value: &Value) -> Result<CollectionSchema, ApiError> {
     CollectionSchema::check_option_types(value).map_err(schema_error)?;
-    let schema = CollectionSchema::deserialize(value)
+    let mut schema = CollectionSchema::deserialize(value)
         .map_err(|e| ApiError::BadRequest(explain_parse_error(value, &e)))?;
     schema.reject_unknown_options(value).map_err(schema_error)?;
+    // Labels the slug makes anyway, as every answer fills them in, aren't stored: a schema
+    // sent back as read is no change, and an export keeps what its author wrote.
+    schema.drop_derived_labels();
     Ok(schema)
 }
 

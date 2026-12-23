@@ -11,8 +11,9 @@ export function humanise(name: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-/** A collection's or global's names: its `labels`, else its slug as words (D8). The slug isn't
- * made singular: guessing English plurals reads "news" as "New". */
+/** A collection's or global's names: its `labels`, else its slug as words (D8). The server fills
+ * in missing labels, a collection's singular made from its slug (`notes` reads "Note"), so the
+ * slug is only a stand-in where no server answer is to hand: a template, an unreadable target. */
 export function labelOf(schema: Pick<Schema, "slug" | "labels">): { singular: string; plural: string } {
   const { singular, plural } = schema.labels ?? {};
   return { singular: singular ?? plural ?? humanise(schema.slug), plural: plural ?? singular ?? humanise(schema.slug) };
