@@ -1,12 +1,39 @@
-# `cargo deny check advisories` runs in CI. A vulnerability always fails the build; the
-# entries below are "unmaintained" notices with no fix and no known flaw, each reached
-# only through a dependency we can't swap today. Review them when those crates move.
+# `cargo deny check` runs in CI: advisories, bans, licenses and sources. A vulnerability
+# always fails the build; the entries below are "unmaintained" notices with no fix and no
+# known flaw, each reached only through a dependency we can't swap today. Review them when
+# those crates move.
 [advisories]
 ignore = [
     # chrono, through object_store's storage clients.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained, no vulnerability; only via object_store" },
-    # humantime wraps chrono, also through object_store.
-    { id = "RUSTSEC-2026-0542", reason = "unmaintained, no vulnerability; only via object_store" },
     # paste, a build-time macro crate inside rav1d, the AVIF decoder.
     { id = "RUSTSEC-2024-0436", reason = "unmaintained proc-macro, no vulnerability; only via rav1d" },
+]
+
+# Permissive licenses only. Copyleft never goes on this list; a crate under one fails
+# the build until someone decides. One-off licenses are allowed per crate below.
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+exceptions = [
+    # Weak copyleft, file-level: we ship avif-parse unmodified from crates.io, and MPL-2.0
+    # only asks that changes to its own files stay open. The AVIF parser, via avif-decode.
+    { allow = ["MPL-2.0"], crate = "avif-parse" },
+    # The Independent JPEG Group license: permissive, asks for credit in documentation.
+    { allow = ["IJG"], crate = "jpeg-encoder" },
+    # NCSA, the LLVM project's old BSD-style license, for the bundled libFuzzer sources.
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+    # CDLA-Permissive-2.0 covers the Mozilla root certificate data these crates bundle.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
 ]
