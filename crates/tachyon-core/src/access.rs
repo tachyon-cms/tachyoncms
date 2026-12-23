@@ -2471,6 +2471,81 @@ mod tests {
     }
 
     #[test]
+    fn rich_text_nodes_in_rows_answer_by_paths_without_indices() {
+        let ed = json!({"read": {"role": "editor"}, "create": {"role": "editor"}, "update": {"role": "editor"}});
+        let body = json!({"name": "body", "type": "richText", "relationTo": ["media"],
+        "blocks": [{"slug": "note", "fields": [{"name": "label", "type": "text"}, {"name": "tone", "type": "text", "access": ed}]}],
+        "upload": {"collections": {"media": {"fields": [
+            {"name": "caption", "type": "text"}, {"name": "credit", "type": "text", "access": ed}
+        ]}}}});
+        let s = schema(json!({"slug": "pages", "fields": [
+            {"name": "items", "type": "array", "fields": [body]},
+            {"name": "layout", "type": "blocks", "blocks": [{"slug": "text", "fields": [body]}]}
+        ]}));
+        assert_eq!(check(&s), Ok(()));
+        let viewer = signed_in("viewer");
+
+        // What the admin reads to filter a patch: a node's fields named after the rich text
+        // field in the row, and a list updatable only when all of it is.
+        let answers = field_answers(s.data(), &viewer);
+        for list in ["items", "layout"] {
+            for (field, want) in [
+                ("", [true, true, false]),
+                (".body", [true, true, false]),
+                (".body.label", [true, true, false]),
+                (".body.caption", [true, true, false]),
+                (".body.tone", [false; 3]),
+                (".body.credit", [false; 3]),
+            ] {
+                let path = format!("{list}{field}");
+                assert!(answers.contains(&(path.clone(), want)), "{path}");
+            }
+        }
+
+        let text = |note: Value, media: Value| {
+            json!({"type": "doc", "content": [
+                {"type": "block", "attrs": {"blockType": "note", "fields": note}},
+                {"type": "upload", "attrs": {"relationTo": "media",
+                    "value": "0199d5c4-0000-7000-8000-0000000000c1", "fields": media}}
+            ]})
+        };
+        let input = |note: Value, media: Value| {
+            json!({"items": [{"body": text(note.clone(), media.clone())}],
+                "layout": [{"blockType": "text", "body": text(note, media)}]})
+        };
+        let refused = |input: Value, action: Action| {
+            unwritable(&s.fields, input.as_object().unwrap(), action, &viewer, None)
+        };
+        // A create refuses each node field sent that the caller can't write, and nothing
+        // else: leaving those out is what makes it go.
+        let all = input(
+            json!({"label": "l", "tone": "t"}),
+            json!({"caption": "c", "credit": "x"}),
+        );
+        assert_eq!(
+            refused(all.clone(), Action::Create),
+            [
+                "items.body.tone",
+                "items.body.credit",
+                "layout.body.tone",
+                "layout.body.credit"
+            ]
+        );
+        let allowed = input(json!({"label": "l"}), json!({"caption": "c"}));
+        assert!(refused(allowed.clone(), Action::Create).is_empty());
+        // An update replaces each list whole, so it's refused however little is sent.
+        assert_eq!(
+            refused(allowed, Action::Update),
+            [
+                "items.body.tone",
+                "items.body.credit",
+                "layout.body.tone",
+                "layout.body.credit"
+            ]
+        );
+    }
+
+    #[test]
     fn a_block_type_starting_with_at_is_no_upload_node() {
         let ed = json!({"read": {"role": "editor"}, "create": {"role": "editor"}, "update": {"role": "editor"}});
         let s = schema(
