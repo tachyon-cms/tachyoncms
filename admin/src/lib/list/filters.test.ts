@@ -3,7 +3,7 @@ import { expect, test } from "vitest";
 import { encodeQuery, type Where } from "#lib/api/where.ts";
 import type { LinkCache } from "#lib/form/values.ts";
 import type { Schema } from "#lib/session.svelte.ts";
-import { describe as describeRow, editorField, filterableFields, forServer, fromEditor, fromWhere, operatorsFor, problem, afterRefusal, toEditor, toWhere, type Row } from "./filters.ts";
+import { describe as describeRow, editorField, hasImagesOnly, IMAGES_ONLY, isFileSize, toggleImagesOnly, filterableFields, forServer, fromEditor, fromWhere, operatorsFor, problem, afterRefusal, toEditor, toWhere, type Row } from "./filters.ts";
 
 const T1 = "0193a5b2-7c1d-7000-8000-000000000001";
 const T2 = "0193a5b2-7c1d-7000-8000-000000000002";
@@ -291,4 +291,41 @@ test("after a day that starts later than midnight (a DST jump) still means the n
 test("is one of takes any number of picks itself; the cap is across rows", () => {
   const ids = Array.from({ length: 101 }, (_, i) => `0193a5b2-7c1d-7000-8000-${String(i).padStart(12, "0")}`);
   expect(problem({ field: "topic", op: "in", value: ids }, f("topic"))).toBeNull();
+});
+
+const media: Schema = { slug: "media", upload: { mimeTypes: [] }, fields: [{ name: "alt", type: "text" }] };
+const files = filterableFields(media, () => true);
+const m = (name: string) => files.find((x) => x.name === name)!;
+
+test("an upload collection filters by file type and size, which the server stores", () => {
+  expect(files.map((x) => x.name)).toEqual(["alt", "mimeType", "filesize", "createdAt", "updatedAt"]);
+  expect(fields.some((x) => x.name === "mimeType" || x.name === "filesize")).toBe(false);
+  expect(operatorsFor(m("mimeType"))).toEqual(["like", "equals", "not_equals"]);
+  expect(operatorsFor(m("filesize"))).toEqual(["lt", "gt"]);
+});
+
+test("a file size is typed in MB and sent in whole bytes", () => {
+  const size = m("filesize");
+  expect(isFileSize(size)).toBe(true);
+  expect(isFileSize(f("views"))).toBe(false);
+  expect(fromEditor(size, "lt", 1.1)).toBe(1_100_000);
+  expect(fromEditor(size, "lt", 0.0000015)).toBe(2);
+  expect(fromEditor(size, "lt", undefined)).toBeUndefined();
+  expect(toEditor(size, "lt", 2_500_000, new SvelteMap())).toBe(2.5);
+  // Every whole byte count comes back as itself.
+  for (const b of [1, 999, 1_234_567, 987_654_321_123]) expect(fromEditor(size, "lt", toEditor(size, "lt", b, new SvelteMap()))).toBe(b);
+  expect(describeRow({ field: "filesize", op: "lt", value: 2_500_000 }, size, new SvelteMap())).toBe("Size is less than 2.5 MB");
+  expect(describeRow({ field: "mimeType", op: "like", value: "image/" }, m("mimeType"), new SvelteMap())).toBe("Type contains “image/”");
+});
+
+test("images only is one filter on the file type, toggled on and off", () => {
+  const other: Row = { field: "alt", op: "like", value: "cat" };
+  expect(hasImagesOnly([other])).toBe(false);
+  const on = toggleImagesOnly([other]);
+  expect(on).toEqual([other, IMAGES_ONLY]);
+  expect(hasImagesOnly(on)).toBe(true);
+  expect(toggleImagesOnly(on)).toEqual([other]);
+  expect(toWhere([IMAGES_ONLY])).toEqual({ and: [{ mimeType: { like: "image/" } }] });
+  // As the address brings it back.
+  expect(fromWhere({ mimeType: { like: "image/" } }, files).rows).toEqual([IMAGES_ONLY]);
 });

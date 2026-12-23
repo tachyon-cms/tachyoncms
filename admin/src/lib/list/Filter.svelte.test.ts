@@ -176,3 +176,36 @@ test("is one of takes 100 picks across every filter, and says so", async () => {
   expect(within(screen.getByRole("group", { name: "Filter 1" })).queryByText(/100 picks/)).toBeNull();
   await waitFor(() => expect(document.activeElement).toBe(within(second).getByRole("combobox", { name: "Value" })));
 });
+
+test("an upload's size is typed in MB, shows the unit, and is applied in bytes", async () => {
+  const media = filterableFields({ slug: "media", upload: {}, fields: [] }, () => true);
+  const onapply = vi.fn(async () => {});
+  render(Filter, { props: { fields: media, rows: [], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply } });
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  const row = screen.getByRole("group", { name: "Filter 1" });
+  const field = within(row).getByLabelText("Field") as HTMLSelectElement;
+  expect([...field.options].map((o) => o.textContent)).toEqual(["Type", "Size", "Created", "Updated"]);
+  expect((within(row).getByLabelText("Condition") as HTMLSelectElement).value).toBe("like");
+  await fireEvent.change(field, { target: { value: "filesize" } });
+  expect(row.querySelector(".unit")?.textContent).toBe("MB");
+  await fireEvent.input(within(row).getByLabelText("Value in MB"), { target: { value: "2.5" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+  expect(onapply).toHaveBeenCalledWith([{ field: "filesize", op: "lt", value: 2_500_000 }]);
+});
+
+test("images only is a pressed-or-not button on an upload collection alone", async () => {
+  const media = filterableFields({ slug: "media", upload: {}, fields: [] }, () => true);
+  const onapply = vi.fn(async () => {});
+  const r = render(Filter, { props: { fields: media, rows: [], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply } });
+  const button = screen.getByRole("button", { name: "Images only" });
+  expect(button.getAttribute("aria-pressed")).toBe("false");
+  await fireEvent.click(button);
+  expect(onapply).toHaveBeenCalledWith([{ field: "mimeType", op: "like", value: "image/" }]);
+  await r.rerender({ fields: media, rows: [{ field: "mimeType", op: "like", value: "image/" }], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply });
+  expect(button.getAttribute("aria-pressed")).toBe("true");
+  await fireEvent.click(button);
+  expect(onapply).toHaveBeenLastCalledWith([]);
+  cleanup();
+  show([]);
+  expect(screen.queryByRole("button", { name: "Images only" })).toBeNull();
+});

@@ -11,7 +11,7 @@
   import { titleOf } from "#lib/schema/title.ts";
   import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
-  import { describe, editorField, fromEditor, MAX_FILTERS, MAX_PICKS, operatorLabel, operatorsFor, overPicks, problem, toEditor, type Operator, type Row } from "./filters.ts";
+  import { describe, editorField, fromEditor, hasImagesOnly, IMAGES_ONLY, isFileSize, toggleImagesOnly, MAX_FILTERS, MAX_PICKS, operatorLabel, operatorsFor, overPicks, problem, toEditor, type Operator, type Row } from "./filters.ts";
 
   // The Filter button, the applied filters as chips, and the builder it opens (D11): one row
   // per condition, all of them ANDed, each value in the field's own editor.
@@ -58,6 +58,8 @@
   let chips = $state<HTMLElement>();
 
   const fieldOf = (name: string) => fields.find((f) => f.name === name);
+  // A one-press "Images only" where the files' type can be filtered: an upload collection.
+  const images = $derived(fields.some((f) => f.builtin && f.name === IMAGES_ONLY.field));
   const path = (d: Draft) => `filter-${d.key}`;
   const shape = (op: Operator) => (op === "set" || op === "unset" ? "none" : op === "in" ? "many" : "one");
   const plain = (d: Row): Row => (shape(d.op) === "none" ? { field: d.field, op: d.op } : { field: d.field, op: d.op, value: d.value });
@@ -199,6 +201,14 @@
       {#if rows.length}<span class="badge" aria-hidden="true">{rows.length}</span>{/if}
       <Icon name="chevron" />
     </button>
+    {#if images}
+      <button
+        type="button"
+        aria-pressed={hasImagesOnly(rows)}
+        disabled={!hasImagesOnly(rows) && rows.length >= MAX_FILTERS}
+        onclick={() => onapply(toggleImagesOnly(rows))}>{t("filters.imagesOnly")}</button
+      >
+    {/if}
     {#if rows.length}
       <ul class="chips" aria-label={t("filters.applied")} bind:this={chips}>
         {#each rows as r, i (i)}
@@ -258,7 +268,7 @@
               {/if}
             </select>
           </span>
-          <span class="cell value">
+          <span class="cell value" class:sized={f && isFileSize(f)}>
             {#if f && shape(d.op) !== "none"}
               {@const ef = editorField(f, d.op)}
               {@const Editor = editorFor(ef)}
@@ -278,6 +288,8 @@
                   />
                 {/if}
               {/key}
+              <!-- The editor's label says the unit to a screen reader. -->
+              {#if isFileSize(f)}<span class="unit" aria-hidden="true">{t("filters.unitMB")}</span>{/if}
             {/if}
           </span>
           <button type="button" class="remove" aria-label={t("filters.remove", { n: i + 1 })} onclick={() => remove(i)}>
@@ -316,6 +328,11 @@
     display: inline-flex;
     gap: 0.375rem;
     align-items: center;
+  }
+  button[aria-pressed="true"] {
+    background: var(--c-text);
+    border-color: var(--c-text);
+    color: var(--c-surface);
   }
   .toggle[aria-expanded="true"] :global(svg) {
     transform: rotate(180deg);
@@ -405,6 +422,20 @@
   }
   .cell {
     min-width: 0;
+  }
+  .sized {
+    display: flex;
+    gap: 0.5rem;
+    align-items: start;
+  }
+  .sized > :global(:first-child) {
+    flex: 1;
+    min-width: 0;
+  }
+  .unit {
+    padding-top: 0.5rem;
+    color: var(--c-muted);
+    font-size: 0.875rem;
   }
   .row label {
     margin: 0;

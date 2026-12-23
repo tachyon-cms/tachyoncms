@@ -3,6 +3,7 @@ import type { LinkCache } from "#lib/form/values.ts";
 import { optionsOf } from "#lib/fields/props.ts";
 import { linkTitle, targetsOf } from "#lib/fields/relationship.ts";
 import { t } from "#lib/i18n/t.ts";
+import { fileSize } from "#lib/media/upload.ts";
 import { fieldLabel } from "#lib/schema/labels.ts";
 import { topLevel } from "#lib/schema/title.ts";
 import type { Field, Schema } from "#lib/session.svelte.ts";
@@ -24,25 +25,49 @@ const KINDS = [...TEXT, "number", "date", "boolean", "checkbox", "select", "radi
 const LINK = ["relationship", "upload"];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BUILT_IN = ["createdAt", "updatedAt"];
+/** An upload's own type and size, which the server stores and filters like any field. */
+const FILE = ["mimeType", "filesize"];
+/** Decimal, as `fileSize` says sizes and the server's config takes them. */
+const MB = 1_000_000;
 
 const isLink = (f: Field) => LINK.includes(f.type);
 const isList = (f: Field) => !!(f.hasMany || f.multiple);
 const isBuiltIn = (f: Field) => f.builtin === true && BUILT_IN.includes(f.name ?? "");
+const isFile = (f: Field, name: string) => f.builtin === true && f.name === name;
+/** Whether `field` is an upload's size: bytes on the server, MB in the value editor. */
+export const isFileSize = (f: Field) => isFile(f, "filesize");
+
+/** The "Images only" filter: any type under `image/`. */
+export const IMAGES_ONLY: Row = { field: "mimeType", op: "like", value: "image/" };
+const isImagesOnly = (r: Row) => r.field === IMAGES_ONLY.field && r.op === IMAGES_ONLY.op && r.value === IMAGES_ONLY.value;
+/** Whether `rows` hold the "Images only" filter. */
+export const hasImagesOnly = (rows: Row[]) => rows.some(isImagesOnly);
+/** `rows` with the "Images only" filter added, or taken out when it's there. */
+export const toggleImagesOnly = (rows: Row[]) => (hasImagesOnly(rows) ? rows.filter((r) => !isImagesOnly(r)) : [...rows, IMAGES_ONLY]);
 
 /** The fields a list can be filtered by (D11): top-level ones the caller reads, of a kind the
- * server compares, that the admin shows and the server stores; then Created and Updated. */
+ * server compares, that the admin shows and the server stores; on an upload collection, the
+ * file's type and size; then Created and Updated. */
 export function filterableFields(schema: Schema, readable: (name: string) => boolean): Field[] {
   const own = topLevel(schema.fields).filter(
     (f) => !!f.name && KINDS.includes(f.type) && !f.computed && !(f.admin as { hidden?: boolean } | undefined)?.hidden && readable(f.name),
   );
   const named: Record<string, string> = { createdAt: t("list.column.createdAt"), updatedAt: t("list.column.updatedAt") };
   const builtIns = BUILT_IN.map((name) => ({ name, type: "date", label: named[name], builtin: true }));
-  return [...own, ...builtIns];
+  const file = schema.upload
+    ? [
+        { name: FILE[0], type: "text", label: t("media.type"), builtin: true },
+        { name: FILE[1], type: "number", label: t("media.size"), builtin: true },
+      ]
+    : [];
+  return [...own, ...file, ...builtIns];
 }
 
 /** What the server takes on `field` (`Op::allowed`), as the builder offers it. */
 export function operatorsFor(field: Field): Operator[] {
-  if (isBuiltIn(field)) return ["lt", "gt"];
+  if (isBuiltIn(field) || isFileSize(field)) return ["lt", "gt"];
+  // "Contains" first: a type is mostly asked for by its family, `image/`.
+  if (isFile(field, "mimeType")) return ["like", "equals", "not_equals"];
   if (isList(field)) return ["contains", "set", "unset"];
   if (field.type === "number") return ["equals", "not_equals", "lt", "gt", "set", "unset"];
   // A date and time is never exactly a moment someone types.
@@ -194,7 +219,7 @@ export function editorField(field: Field, op: Operator): Field {
   const many = op === "in";
   const base: Field = {
     ...field,
-    label: t("filters.value"),
+    label: isFileSize(field) ? t("filters.valueMB") : t("filters.value"),
     required: false,
     admin: {},
     access: undefined,
@@ -217,6 +242,7 @@ const targetOf = (field: Field, id: string, links: LinkCache) => targetsOf(field
 
 /** `value` as the value editor holds it. */
 export function toEditor(field: Field, op: Operator, value: unknown, links: LinkCache): unknown {
+  if (isFileSize(field)) return typeof value === "number" ? value / MB : null;
   if (field.type === "boolean" || field.type === "checkbox") return typeof value === "boolean" ? String(value) : null;
   if (!isLink(field)) return value ?? null;
   const ids = (Array.isArray(value) ? value : value == null ? [] : [value]).filter((v): v is string => typeof v === "string");
@@ -228,6 +254,8 @@ export function toEditor(field: Field, op: Operator, value: unknown, links: Link
 /** What the value editor holds, as the row's value: a polymorphic link by its id alone, as
  * the server filters it. */
 export function fromEditor(field: Field, op: Operator, value: unknown): unknown {
+  // A file is a whole number of bytes, so a size typed finer than a byte rounds to one.
+  if (isFileSize(field)) return typeof value === "number" ? Math.round(value * MB) : undefined;
   if (field.type === "boolean" || field.type === "checkbox") return value === "true" ? true : value === "false" ? false : undefined;
   if (!isLink(field)) return value ?? undefined;
   const id = (v: unknown) => (v && typeof v === "object" ? (v as { value?: unknown }).value : v);
@@ -242,6 +270,7 @@ const numbers = new Intl.NumberFormat("en");
 /** One value as a chip says it. */
 function say(field: Field, v: unknown, links: LinkCache): string {
   if (isLink(field)) return linkTitle(links, { relationTo: targetOf(field, String(v), links), id: String(v) });
+  if (isFileSize(field)) return fileSize(v as number);
   switch (field.type) {
     case "number":
       return numbers.format(v as number);
