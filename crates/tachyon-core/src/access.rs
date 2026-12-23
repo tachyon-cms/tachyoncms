@@ -3790,17 +3790,16 @@ mod tests {
     #[test]
     fn a_body_of_millions_of_hidden_errors_is_checked_in_linear_time() {
         use std::sync::mpsc::RecvTimeoutError;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         // Up to about 5 MiB of bad rows, all on fields the viewer can't read, so nothing they
         // see stops the check early. A list they can't see stops at its first error; one they
         // can, whose rows hold a field they can't, asks once a row and once for the list.
-        // The paths asked about are the exact growth check. Time is the other: one body of
-        // 8n rows against eight bodies of n, back to back, so both runs are as long as each
-        // other and a busy machine interrupts them alike (a short run can slip between two
-        // interruptions; a long one can't). Linear work takes about as long either way, and
-        // may take at most 3 times as long; quadratic work takes 8 times as long. The runs
-        // take turns and the fastest of each is kept. A generous bound on the whole makes
-        // quadratic work fail rather than hang.
+        // The paths asked about are the exact growth check. CPU time is the other: one body
+        // of 8n rows against eight bodies of n, back to back, so both runs do as much work as
+        // each other. Linear work takes about as long either way, and may take at most 3
+        // times as long; quadratic work takes 8 times as long. The runs take turns and the
+        // fastest of each is kept. A generous bound on the whole makes quadratic work fail
+        // rather than hang: a hang guard, not the measure.
         type Case = (fn(usize) -> Value, usize, fn(usize) -> usize);
         let cases: [Case; 2] = [
             (|n| json!({"hidden": vec![json!(1); n]}), 2_500_000, |_| 2),
@@ -3814,13 +3813,13 @@ mod tests {
             // How long checking `bodies` bodies of `n` rows each takes, back to back.
             let time = move |bodies: usize, n: usize| {
                 let inputs: Vec<Value> = (0..bodies).map(|_| input(n)).collect();
-                let start = Instant::now();
+                let start = crate::cpu_time();
                 for input in inputs {
                     let (got, asked) = seen_by_viewer(input);
                     assert!(asked <= most(n), "{asked} paths asked about");
                     assert_eq!(got, [hidden_notice()]);
                 }
-                start.elapsed()
+                crate::cpu_time() - start
             };
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {

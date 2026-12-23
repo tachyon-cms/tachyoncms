@@ -1,11 +1,11 @@
 //! Scaling guard (W1-R46): every render and parse path, on the worst shapes known, at the
-//! node limit. Each run stays inside a generous debug bound, and the loops that once went
-//! quadratic count their steps. Steps, not timing ratios, are the growth check: a ratio
-//! flakes on a loaded machine (W1-R47).
+//! node limit. Each run stays inside a generous debug bound of CPU time, and the loops that
+//! once went quadratic count their steps. Steps, not timing ratios, are the growth check: a
+//! ratio flakes on a loaded machine (W1-R47).
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -17,11 +17,11 @@ use crate::schema::{Field, FieldKind};
 
 thread_local!(pub(super) static STEPS: Cell<usize> = const { Cell::new(0) });
 
-/// The most one run may take, in a debug build: a guard against a hang, loose enough for a
-/// machine busy with other builds. It's no growth check: the step counts are, and they
-/// only see loops that call `step()` or `steps()` (W1-R47). A new loop over nodes, marks,
-/// lines or text must call one, or this bound is all that stands between it and quadratic
-/// work. The slowest path takes about 2s on an idle laptop.
+/// The most CPU time one run may take, in a debug build: a guard against a hang, which
+/// other work on the machine doesn't add to. It's no growth check: the step counts are, and
+/// they only see loops that call `step()` or `steps()` (W1-R47). A new loop over nodes,
+/// marks, lines or text must call one, or this bound is all that stands between it and
+/// quadratic work. The slowest path takes about 2s on an idle laptop.
 const BOUND: Duration = Duration::from_secs(60);
 
 /// A field that turns every feature on, links to posts, offers a `cta` block and holds
@@ -188,14 +188,14 @@ fn render<T>(f: impl FnOnce(&RenderCtx) -> T) -> T {
     })
 }
 
-/// How long `op` takes on `input`, the best of `runs`, and the steps it counts a run.
+/// The CPU time `op` takes on `input`, the best of `runs`, and the steps it counts a run.
 fn measure<T>(input: &T, op: &impl Fn(&T), runs: usize) -> (Duration, usize) {
     STEPS.with(|s| s.set(0));
     let mut best = Duration::MAX;
     for _ in 0..runs {
-        let start = Instant::now();
+        let start = crate::cpu_time();
         op(input);
-        best = best.min(start.elapsed());
+        best = best.min(crate::cpu_time() - start);
     }
     (best, STEPS.with(Cell::get) / runs)
 }
