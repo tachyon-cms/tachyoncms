@@ -46,8 +46,11 @@ button.primary {
   font-weight: 600;
 }
 
+/* Faded so a button that can't be pressed yet doesn't read as one that can; the text stays
+   readable (about 3.5:1 on a plain button). Icon-only buttons fade further in their own styles. */
 button:disabled {
-  cursor: progress;
+  cursor: not-allowed;
+  opacity: 0.55;
 }
 
 .hint,
@@ -99,7 +102,6 @@ a {
   gap: 0.25rem;
   align-items: center;
 }
-.off button:disabled,
 .sample :disabled {
   cursor: not-allowed;
   opacity: 0.55;

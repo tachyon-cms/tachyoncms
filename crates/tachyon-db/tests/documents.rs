@@ -1,3 +1,8 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
+
 mod common;
 
 use serde_json::{Map, Value, json};

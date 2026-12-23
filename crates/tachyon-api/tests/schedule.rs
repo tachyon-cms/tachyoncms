@@ -1437,3 +1437,46 @@ async fn a_scheduled_draft_reads_as_scheduled_through_joins_and_links(pool: PgPo
     let read = ok(&admin, "GET", &uri, None).await;
     assert_eq!(read["author"]["status"], "scheduled", "{read}");
 }
+
+/// Another worker takes a scheduled publish over after this run claimed it and before it
+/// locks the document: the run publishes nothing, and leaves the job as the taker has it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_scheduled_publish_taken_over_leaves_the_job_to_the_taker(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let id = post(&admin, "Taken").await;
+    let one = format!("/api/posts/{id}");
+    ok(
+        &admin,
+        "PUT",
+        &format!("{one}/schedule"),
+        Some(json!({"publishAt": at(1)})),
+    )
+    .await;
+    let pause = tachyon_api::pause_next_scheduled(id.parse().unwrap());
+    let job: Uuid =
+        sqlx::query_scalar("UPDATE jobs SET run_at = now() WHERE kind = 'publish' RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let running = tachyon_api::RunningJobs::default();
+    let options = tachyon_api::Options {
+        jobs: tachyon_api::JobsConfig {
+            workers: 1,
+            running: running.clone(),
+        },
+        ..Default::default()
+    };
+    let _worker = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    pause.reached().await;
+    let attempt = common::take_over(&pool, job).await;
+    pause.resume();
+    common::until_runs_end(&running).await;
+    assert_eq!(
+        common::job_row(&pool, job).await,
+        ("running".to_owned(), attempt, None)
+    );
+    assert_problem(&call(&anon, "GET", &one, None).await, 404);
+}

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -1558,7 +1563,7 @@ async fn a_save_committed_while_one_waits_for_the_lock_makes_it_stale(pool: PgPo
     other.commit().await.unwrap();
     let err = waiting.await.unwrap().unwrap_err();
     assert!(
-        matches!(&err, ChangeError::Stale { label } if label == "posts"),
+        matches!(&err, ChangeError::Stale { label } if label == "Posts"),
         "{err:?}"
     );
     let stored = collections::get_by_slug(&pool, "posts").await.unwrap();

@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { tick } from "svelte";
+import { SvelteMap } from "svelte/reactivity";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { type Access, session, type Schema } from "#lib/session.svelte.ts";
+import { FORM, type FormContext } from "#lib/fields/props.ts";
 import Uploads from "./Uploads.svelte";
 import { sendFile } from "./upload.ts";
 
@@ -120,4 +122,37 @@ test("the details form takes focus as it opens, and gives it back to the file in
 test("inside a folder the caller can't file into, the zone says where files go", () => {
   render(Uploads, { schema: pics(), onuploaded: vi.fn(), note: "Files go to All pictures, not this folder." });
   expect(screen.getByText("Files go to All pictures, not this folder.")).toBeTruthy();
+});
+
+test("a file's own link field searches as the file's, not as the form the library opened from", async () => {
+  const urls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      urls.push(decodeURIComponent(url));
+      return new Response(JSON.stringify({ docs: [], hasNextPage: false }), { status: 200, headers: { "content-type": "application/json" } });
+    }),
+  );
+  const category = { name: "category", type: "relationship", relationTo: "tags", required: true };
+  const schema = pics({ fields: [category] });
+  const entry = (s: Schema) => ({ id: s.slug, schemaVersion: 1, schema: s, builtin: false, dataOnly: [] });
+  session.schemas = [entry(schema), entry({ slug: "posts", fields: [category] }), entry({ slug: "tags", fields: [{ name: "name", type: "text" }], admin: { useAsTitle: "name" } })];
+  session.access = {
+    collections: { pics: { create: true, fields: { category: { create: true } } }, tags: { read: true, fields: { name: { read: true } } } },
+    globals: {},
+    schemas: false,
+    users: false,
+  } as unknown as Access;
+  // A post's form, whose own field has the same name.
+  const outer: FormContext = { mode: "edit", links: new SvelteMap(), fields: [category], schemas: session.schemas, invalid: new SvelteMap(), source: "posts", doc: () => ({}) };
+  try {
+    render(Uploads, { props: { schema, onuploaded: vi.fn() }, context: new Map([[FORM, outer]]) });
+    await pick(png("cat.png"));
+    await fireEvent.input(await screen.findByRole("combobox", { name: /^Category/ }), { target: { value: "ne" } });
+    await vi.waitFor(() => expect(urls.some((u) => u.startsWith("/api/tags"))).toBe(true));
+    expect(urls.find((u) => u.startsWith("/api/tags"))).toContain("linkedFrom=pics.category");
+  } finally {
+    vi.unstubAllGlobals();
+    session.schemas = [];
+  }
 });

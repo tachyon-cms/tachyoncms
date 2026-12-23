@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::collections::{self, Collection};
-use crate::{DEFAULT_TENANT, DbError};
+use crate::{DEFAULT_TENANT, DbError, End, in_tx};
 
 /// The slug of the system collection admin users live in.
 pub const USERS: &str = "users";
@@ -263,10 +263,11 @@ pub async fn create_account_with(
     setup: bool,
     actor: Option<Uuid>,
 ) -> Result<Uuid, DbError> {
-    let mut tx = pool.begin().await?;
-    let id = create_account_in(&mut tx, users, new, profile, setup, actor, None).await?;
-    tx.commit().await?;
-    Ok(id)
+    in_tx(pool, async |tx| {
+        let id = create_account_in(tx, users, new, profile, setup, actor, None).await?;
+        Ok(End::Commit(id))
+    })
+    .await
 }
 
 /// `create_account_with` in the caller's transaction, which it leaves open, so the caller
@@ -450,12 +451,12 @@ pub async fn count_attempt(
     let users: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
     let clients: Vec<String> = rows.iter().map(|r| r.1.clone()).collect();
     let ceilings: Vec<i32> = rows.iter().map(|r| r.2).collect();
-    let mut tx = pool.begin().await?;
-    // Takes each row in order, made if it's new, so concurrent attempts queue on them and
-    // each sees the last's counts. An attempt the client is locked out of rolls back, so
-    // it isn't counted anywhere.
-    let found = sqlx::query!(
-        r#"INSERT INTO login_failures AS f (user_id, client)
+    in_tx(pool, async |tx| {
+        // Takes each row in order, made if it's new, so concurrent attempts queue on them and
+        // each sees the last's counts. An attempt the client is locked out of rolls back, so
+        // it isn't counted anywhere.
+        let found = sqlx::query!(
+            r#"INSERT INTO login_failures AS f (user_id, client)
            SELECT user_id, client FROM unnest($1::uuid[], $2::text[])
                   WITH ORDINALITY AS t(user_id, client, n)
            ORDER BY n
@@ -471,37 +472,37 @@ pub async fn count_attempt(
                          AND s.expires_at > now()
                          AND s.last_seen_at > now() - make_interval(secs => $4)
                          AND s.ip <<= $3::text::cidr), false) AS "signed_in!""#,
-        &users,
-        &clients,
-        client,
-        secs(limits.idle),
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    if let Some(row) = found.iter().find(|r| r.locked && r.user_id.is_nil()) {
-        let wait = row.wait.unwrap_or(1).max(1);
-        return Ok(Attempt::ClientLocked(wait as u64));
-    }
-    // The account locked for everyone doesn't hold back a client the owner is signed in
-    // from: that's how ten addresses would otherwise lock the owner out everywhere. Its
-    // own failures still lock it, and it isn't counted on the locked total.
-    let passed = |user: Uuid, client: &str| {
-        found
+            &users,
+            &clients,
+            client,
+            secs(limits.idle),
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        if let Some(row) = found.iter().find(|r| r.locked && r.user_id.is_nil()) {
+            let wait = row.wait.unwrap_or(1).max(1);
+            return Ok(End::Rollback(Attempt::ClientLocked(wait as u64)));
+        }
+        // The account locked for everyone doesn't hold back a client the owner is signed in
+        // from: that's how ten addresses would otherwise lock the owner out everywhere. Its
+        // own failures still lock it, and it isn't counted on the locked total.
+        let passed = |user: Uuid, client: &str| {
+            found
+                .iter()
+                .any(|r| r.user_id == user && r.client == client && r.locked && r.signed_in)
+        };
+        let locked = found
             .iter()
-            .any(|r| r.user_id == user && r.client == client && r.locked && r.signed_in)
-    };
-    let locked = found
-        .iter()
-        .any(|r| r.locked && !passed(r.user_id, &r.client));
-    // Locked for the account: only the client's row, the first, is counted.
-    let keep: Vec<usize> = (0..rows.len())
-        .filter(|&i| i == 0 || (!locked && !passed(users[i], &clients[i])))
-        .collect();
-    let users: Vec<Uuid> = keep.iter().map(|&i| users[i]).collect();
-    let ceilings: Vec<i32> = keep.iter().map(|&i| ceilings[i]).collect();
-    let clients: Vec<String> = keep.iter().map(|&i| clients[i].clone()).collect();
-    let counted = sqlx::query!(
-        r#"UPDATE login_failures AS f SET
+            .any(|r| r.locked && !passed(r.user_id, &r.client));
+        // Locked for the account: only the client's row, the first, is counted.
+        let keep: Vec<usize> = (0..rows.len())
+            .filter(|&i| i == 0 || (!locked && !passed(users[i], &clients[i])))
+            .collect();
+        let users: Vec<Uuid> = keep.iter().map(|&i| users[i]).collect();
+        let ceilings: Vec<i32> = keep.iter().map(|&i| ceilings[i]).collect();
+        let clients: Vec<String> = keep.iter().map(|&i| clients[i].clone()).collect();
+        let counted = sqlx::query!(
+            r#"UPDATE login_failures AS f SET
              failures = CASE WHEN f.first_failure_at > now() - make_interval(secs => $4)
                              THEN f.failures + 1 ELSE 1 END,
              first_failure_at = CASE WHEN f.first_failure_at > now() - make_interval(secs => $4)
@@ -512,28 +513,29 @@ pub async fn count_attempt(
            FROM unnest($1::uuid[], $2::text[], $3::int[]) AS t(user_id, client, ceiling)
            WHERE f.user_id = t.user_id AND f.client = t.client
            RETURNING f.user_id, f.client, f.first_failure_at"#,
-        &users,
-        &clients,
-        &ceilings,
-        secs(limits.window),
-        secs(limits.lockout),
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    if locked {
-        return Ok(Attempt::Locked);
-    }
-    let since = |user: Uuid, client: &str| {
-        counted
-            .iter()
-            .find(|r| r.user_id == user && r.client == client)
-            .map(|r| r.first_failure_at)
-    };
-    Ok(Attempt::Counted(Counted {
-        client_since: since(Uuid::nil(), client).expect("the client's row is counted"),
-        account_since: user_id.and_then(|id| since(id, "")),
-    }))
+            &users,
+            &clients,
+            &ceilings,
+            secs(limits.window),
+            secs(limits.lockout),
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        if locked {
+            return Ok(End::Commit(Attempt::Locked));
+        }
+        let since = |user: Uuid, client: &str| {
+            counted
+                .iter()
+                .find(|r| r.user_id == user && r.client == client)
+                .map(|r| r.first_failure_at)
+        };
+        Ok(End::Commit(Attempt::Counted(Counted {
+            client_since: since(Uuid::nil(), client).expect("the client's row is counted"),
+            account_since: user_id.and_then(|id| since(id, "")),
+        })))
+    })
+    .await
 }
 
 /// Deletes failure counts whose window and lock have both passed, `DEAD_SESSIONS_PER_RUN`
@@ -1032,47 +1034,48 @@ pub async fn rules_naming(
 
 /// Removes a custom role nobody has and no access rule names.
 pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
-    let mut tx = pool.begin().await?;
-    lock_rule_roles(&mut tx).await?;
-    let builtin = sqlx::query_scalar!(
-        "SELECT builtin FROM roles WHERE tenant_id = $1 AND slug = $2 FOR UPDATE",
-        DEFAULT_TENANT,
-        slug,
-    )
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(DbError::NotFound)?;
-    if builtin {
-        return Err(DbError::Refused(format!(
-            "`{slug}` is a built-in role and can't be changed or removed."
-        )));
-    }
-    let used = sqlx::query_scalar!(
+    in_tx(pool, async |tx| {
+        lock_rule_roles(tx).await?;
+        let builtin = sqlx::query_scalar!(
+            "SELECT builtin FROM roles WHERE tenant_id = $1 AND slug = $2 FOR UPDATE",
+            DEFAULT_TENANT,
+            slug,
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DbError::NotFound)?;
+        if builtin {
+            return Err(DbError::Refused(format!(
+                "`{slug}` is a built-in role and can't be changed or removed."
+            )));
+        }
+        let used = sqlx::query_scalar!(
         r#"SELECT EXISTS (SELECT 1 FROM accounts WHERE tenant_id = $1 AND role = $2) AS "used!""#,
         DEFAULT_TENANT,
         slug,
     )
     .fetch_one(&mut *tx)
     .await?;
-    if used {
-        return Err(DbError::Refused(format!(
-            "Some users have the role `{slug}`. Give them another role first."
-        )));
-    }
-    if let Some(s) = rules_naming(&mut *tx, slug).await? {
-        return Err(DbError::Refused(format!(
-            "access rules in {s} name the role `{slug}`; change them first"
-        )));
-    }
-    sqlx::query!(
-        "DELETE FROM roles WHERE tenant_id = $1 AND slug = $2",
-        DEFAULT_TENANT,
-        slug
-    )
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
+        if used {
+            return Err(DbError::Refused(format!(
+                "Some users have the role `{slug}`. Give them another role first."
+            )));
+        }
+        if let Some(s) = rules_naming(&mut *tx, slug).await? {
+            return Err(DbError::Refused(format!(
+                "access rules in {s} name the role `{slug}`; change them first"
+            )));
+        }
+        sqlx::query!(
+            "DELETE FROM roles WHERE tenant_id = $1 AND slug = $2",
+            DEFAULT_TENANT,
+            slug
+        )
+        .execute(&mut *tx)
+        .await?;
+        Ok(End::Commit(()))
+    })
+    .await
 }
 
 pub async fn role_abilities(pool: &PgPool, slug: &str) -> Result<Option<Abilities>, DbError> {
@@ -1288,43 +1291,43 @@ pub async fn create_share_link(
         ShareVia::Session(s) => (Some(s), None),
         ShareVia::Key(k) => (None, Some(k)),
     };
-    let mut tx = pool.begin().await?;
-    let locked = sqlx::query_scalar!(
-        r#"SELECT 1 AS "one!" FROM accounts WHERE tenant_id = $1 AND user_id = $2 FOR SHARE"#,
-        DEFAULT_TENANT,
-        new.user_id,
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
-    if locked.is_none() {
-        return Ok(Minted::Stale);
-    }
-    if let Some(key) = key {
+    in_tx(pool, async |tx| {
         let locked = sqlx::query_scalar!(
-            r#"SELECT 1 AS "one!" FROM api_keys WHERE id = $1 AND user_id = $2 FOR SHARE"#,
-            key,
+            r#"SELECT 1 AS "one!" FROM accounts WHERE tenant_id = $1 AND user_id = $2 FOR SHARE"#,
+            DEFAULT_TENANT,
             new.user_id,
         )
         .fetch_optional(&mut *tx)
         .await?;
         if locked.is_none() {
-            return Ok(Minted::Stale);
+            return Ok(End::Rollback(Minted::Stale));
         }
-    }
-    // The collection's row before its document, the order every write and a collection's
-    // delete take them; a collection deleted meanwhile leaves no document to share.
-    let collection = sqlx::query_scalar!(
-        r#"SELECT 1 AS "one!" FROM collections WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE"#,
-        DEFAULT_TENANT,
-        new.collection_id,
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
-    if collection.is_none() {
-        return Ok(Minted::Gone);
-    }
-    let live = sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM accounts
+        if let Some(key) = key {
+            let locked = sqlx::query_scalar!(
+                r#"SELECT 1 AS "one!" FROM api_keys WHERE id = $1 AND user_id = $2 FOR SHARE"#,
+                key,
+                new.user_id,
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            if locked.is_none() {
+                return Ok(End::Rollback(Minted::Stale));
+            }
+        }
+        // The collection's row before its document, the order every write and a collection's
+        // delete take them; a collection deleted meanwhile leaves no document to share.
+        let collection = sqlx::query_scalar!(
+            r#"SELECT 1 AS "one!" FROM collections WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE"#,
+            DEFAULT_TENANT,
+            new.collection_id,
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if collection.is_none() {
+            return Ok(End::Rollback(Minted::Gone));
+        }
+        let live = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM accounts
                           WHERE tenant_id = $1 AND user_id = $2 AND role = $3)
               AND (EXISTS (SELECT 1 FROM sessions
                            WHERE id = $4 AND user_id = $2 AND tenant_id = $1
@@ -1334,24 +1337,24 @@ pub async fn create_share_link(
                               WHERE id = $5 AND user_id = $2 AND tenant_id = $1
                                 AND revoked_at IS NULL
                                 AND (expires_at IS NULL OR expires_at > now()))) AS "live!""#,
-        DEFAULT_TENANT,
-        new.user_id,
-        new.role,
-        session,
-        key,
-        secs(limits.idle),
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    if !live {
-        return Ok(Minted::Stale);
-    }
-    let id = Uuid::now_v7();
-    // shortcut: concurrent mints by one user can overrun MAX_SHARES by their concurrency; take a per-user advisory lock if that ever matters.
-    // The collection's row is held above, so the document's lock and the insert's foreign
-    // key check below come after it, in every write's order.
-    let row = sqlx::query!(
-        r#"WITH doc AS (
+            DEFAULT_TENANT,
+            new.user_id,
+            new.role,
+            session,
+            key,
+            secs(limits.idle),
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !live {
+            return Ok(End::Rollback(Minted::Stale));
+        }
+        let id = Uuid::now_v7();
+        // shortcut: concurrent mints by one user can overrun MAX_SHARES by their concurrency; take a per-user advisory lock if that ever matters.
+        // The collection's row is held above, so the document's lock and the insert's foreign
+        // key check below come after it, in every write's order.
+        let row = sqlx::query!(
+            r#"WITH doc AS (
              SELECT d.id FROM documents d
              WHERE d.tenant_id = $2 AND d.collection_id = $5 AND d.id = $6
                AND d.deleted_at IS NULL
@@ -1370,28 +1373,29 @@ pub async fn create_share_link(
              RETURNING expires_at)
            SELECT EXISTS (SELECT 1 FROM doc) AS "doc!",
                   (SELECT expires_at FROM made) AS "expires_at?""#,
-        id,
-        DEFAULT_TENANT,
-        new.user_id,
-        key,
-        new.collection_id,
-        new.document_id,
-        new.prefix,
-        new.token_hash,
-        new.note,
-        secs(new.expires_in),
-        MAX_SHARES,
-    )
-    .fetch_one(&mut *tx)
+            id,
+            DEFAULT_TENANT,
+            new.user_id,
+            key,
+            new.collection_id,
+            new.document_id,
+            new.prefix,
+            new.token_hash,
+            new.note,
+            secs(new.expires_in),
+            MAX_SHARES,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(crate::map_unique)?;
+        let minted = match (row.doc, row.expires_at) {
+            (_, Some(expires_at)) => Minted::Made { id, expires_at },
+            (false, None) => Minted::Gone,
+            (true, None) => Minted::Full,
+        };
+        Ok(End::Commit(minted))
+    })
     .await
-    .map_err(crate::map_unique)?;
-    let minted = match (row.doc, row.expires_at) {
-        (_, Some(expires_at)) => Minted::Made { id, expires_at },
-        (false, None) => Minted::Gone,
-        (true, None) => Minted::Full,
-    };
-    tx.commit().await?;
-    Ok(minted)
 }
 
 /// A live preview token by its prefix: unexpired, and its session live as
@@ -1524,10 +1528,11 @@ pub async fn touch_api_key(pool: &PgPool, id: Uuid) -> Result<(), DbError> {
 /// Revokes key `id` of `user_id` and deletes the share links minted through it. `false`
 /// when it isn't theirs or is already revoked.
 pub async fn revoke_api_key(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<bool, DbError> {
-    let mut tx = pool.begin().await?;
-    let done = revoke_api_key_in(&mut tx, user_id, id).await?;
-    tx.commit().await?;
-    Ok(done)
+    in_tx(pool, async |tx| {
+        let done = revoke_api_key_in(tx, user_id, id).await?;
+        Ok(End::Commit(done))
+    })
+    .await
 }
 
 /// `revoke_api_key` inside the caller's transaction.
@@ -1784,39 +1789,40 @@ pub async fn rotate_api_key(
     prefix: &str,
     secret_hash: &[u8],
 ) -> Result<Option<ApiKeyInfo>, DbError> {
-    let mut tx = pool.begin().await?;
-    let Some(old) = sqlx::query!(
-        r#"UPDATE api_keys SET revoked_at = now()
+    in_tx(pool, async |tx| {
+        let Some(old) = sqlx::query!(
+            r#"UPDATE api_keys SET revoked_at = now()
            WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
            RETURNING name, scopes, expires_at"#,
-        id,
-        user_id,
-    )
-    .fetch_optional(&mut *tx)
-    .await?
-    else {
-        return Ok(None);
-    };
-    delete_key_shares(&mut tx, id).await?;
-    let new = sqlx::query_as!(
-        ApiKeyInfo,
-        r#"INSERT INTO api_keys (id, tenant_id, user_id, name, prefix, secret_hash, scopes, expires_at)
+            id,
+            user_id,
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(End::Rollback(None));
+        };
+        delete_key_shares(tx, id).await?;
+        let new = sqlx::query_as!(
+            ApiKeyInfo,
+            r#"INSERT INTO api_keys (id, tenant_id, user_id, name, prefix, secret_hash, scopes, expires_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
            RETURNING id, name, prefix, scopes, expires_at, last_used_at, created_at"#,
-        Uuid::now_v7(),
-        DEFAULT_TENANT,
-        user_id,
-        old.name,
-        prefix,
-        secret_hash,
-        &old.scopes,
-        old.expires_at,
-    )
-    .fetch_one(&mut *tx)
+            Uuid::now_v7(),
+            DEFAULT_TENANT,
+            user_id,
+            old.name,
+            prefix,
+            secret_hash,
+            &old.scopes,
+            old.expires_at,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(crate::map_unique)?;
+        Ok(End::Commit(Some(new)))
+    })
     .await
-    .map_err(crate::map_unique)?;
-    tx.commit().await?;
-    Ok(Some(new))
 }
 
 #[cfg(test)]

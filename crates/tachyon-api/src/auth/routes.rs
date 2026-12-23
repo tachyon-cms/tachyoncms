@@ -13,10 +13,10 @@ use serde_json::{Value, json};
 use tachyon_core::access::{Caller, strip_unreadable};
 use tachyon_core::auth::check_password;
 use tachyon_core::{FieldError, is_email};
-use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::auth::{self, Attempt, NewAccount};
 use tachyon_db::documents;
+use tachyon_db::{DbError, End, in_tx};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -414,11 +414,13 @@ async fn change_password(
     check_new_password(&state, "new", &req.new, &account.email).await?;
     let hash = state.auth.hasher.hash(&req.new).await?;
     // Together, so a new password never stands with the old sessions or keys still live.
-    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    auth::set_password(&mut *tx, identity.user_id, &hash).await?;
-    auth::revoke_other_sessions(&mut *tx, identity.user_id, Some(*session)).await?;
-    auth::revoke_api_keys(&mut *tx, identity.user_id).await?;
-    tx.commit().await.map_err(DbError::from)?;
+    in_tx::<_, ApiError>(&state.pool, async |tx| {
+        auth::set_password(&mut *tx, identity.user_id, &hash).await?;
+        auth::revoke_other_sessions(&mut *tx, identity.user_id, Some(*session)).await?;
+        auth::revoke_api_keys(&mut *tx, identity.user_id).await?;
+        Ok(End::Commit(()))
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

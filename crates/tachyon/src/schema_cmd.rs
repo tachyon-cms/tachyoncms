@@ -18,7 +18,15 @@ use tachyon_db::{collections, indexes};
 /// Every collection's schema as a pretty JSON bundle.
 pub async fn export(pool: &PgPool) -> anyhow::Result<String> {
     let all = collections::list(pool).await?;
-    let schemas: Vec<Value> = all.iter().map(|c| c.schema.to_compact_json()).collect();
+    // Labels equal to the ones the slug makes are left out, however the row was stored.
+    let schemas: Vec<Value> = all
+        .iter()
+        .map(|c| {
+            let mut s = c.schema.0.clone();
+            s.drop_derived_labels();
+            s.to_compact_json()
+        })
+        .collect();
     Ok(serde_json::to_string_pretty(&json!({ "collections": schemas }))? + "\n")
 }
 
@@ -72,6 +80,8 @@ fn parse_bundle(
             if let Some(r) = renames.get(slug) {
                 schema.rename_admin_names(r);
             }
+            // Stored as the API stores it, so the admin saving it back is no change.
+            schema.drop_derived_labels();
             // One naming shared blocks is checked once they're in place, in `run`, and the
             // folders once it's known whether they're the system's.
             if schema.block_refs().is_empty() && schema.slug != FOLDERS {
@@ -424,10 +434,74 @@ mod tests {
         assert!(out.contains("= posts unchanged"), "{out}");
     }
 
+    /// Labels written the same as the slug makes them are left out on every path, so a file,
+    /// a row stored by an older release and an admin save all agree.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn labels_the_slug_makes_are_no_change_either_way(pool: PgPool) {
+        let labelled = json!({"slug": "pages",
+        "labels": {"singular": "Page", "plural": "Pages"},
+        "fields": [{"name": "layout", "type": "blocks", "blocks": [
+            {"slug": "callout", "labels": {"singular": "Callout", "plural": "Callouts"},
+             "fields": []}
+        ]}]});
+        let mut bare = labelled.clone();
+        bare.as_object_mut().unwrap().remove("labels");
+        bare["fields"][0]["blocks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("labels");
+        // Applied, they're not stored, and the export leaves them out.
+        let file = |s: &Value| json!({"collections": [s]}).to_string();
+        run(
+            &pool,
+            &limits(),
+            &file(&labelled),
+            &BTreeMap::new(),
+            Some(false),
+        )
+        .await
+        .unwrap();
+        let stored = collections::get_by_slug(&pool, "pages").await.unwrap();
+        assert_eq!(stored.schema.to_compact_json()["fields"], bare["fields"]);
+        assert_eq!(stored.schema.labels, None);
+        let exported: Value = serde_json::from_str(&export(&pool).await.unwrap()).unwrap();
+        assert_eq!(
+            exported["collections"][0]["labels"],
+            Value::Null,
+            "{exported}"
+        );
+        // With them or without, the file is no change.
+        for s in [&labelled, &bare] {
+            let out = run(&pool, &limits(), &file(s), &BTreeMap::new(), Some(false))
+                .await
+                .unwrap();
+            assert!(out.contains("= pages unchanged"), "{out}");
+        }
+    }
+
+    /// A row an older release stored with the labels written out.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_row_stored_with_labels_the_slug_makes_is_no_change(pool: PgPool) {
+        let labelled: CollectionSchema = serde_json::from_value(json!({"slug": "pages",
+        "labels": {"singular": "Page", "plural": "Pages"},
+        "fields": [{"name": "layout", "type": "blocks", "blocks": [
+            {"slug": "callout", "labels": {"singular": "Callout", "plural": "Callouts"},
+             "fields": []}
+        ]}]}))
+        .unwrap();
+        collections::create(&pool, &labelled).await.unwrap();
+        let file = export(&pool).await.unwrap();
+        assert!(!file.contains("labels"), "{file}");
+        let out = run(&pool, &limits(), &file, &BTreeMap::new(), Some(false))
+            .await
+            .unwrap();
+        assert!(out.contains("= pages unchanged"), "{out}");
+    }
+
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn admin_options_round_trip_through_the_cli(pool: PgPool) {
         let posts = json!({"slug": "posts", "kind": "collection",
-            "labels": {"singular": "Post", "plural": "Posts"},
+            "labels": {"singular": "Article", "plural": "Articles"},
             "admin": {
                 "useAsTitle": "title", "defaultColumns": ["title", "updatedAt"],
                 "listSearchableFields": ["title"], "group": "Content",

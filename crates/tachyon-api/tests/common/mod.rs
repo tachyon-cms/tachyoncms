@@ -1,6 +1,8 @@
 #![allow(dead_code)] // each test binary uses a different subset of these helpers
 
 pub mod fixtures;
+#[path = "../../../tachyon-db/tests/common/slow.rs"]
+pub mod slow;
 
 use axum::Router;
 use axum::body::Body;
@@ -260,4 +262,89 @@ pub fn png(w: u32, h: u32) -> Vec<u8> {
     chunk(&mut out, b"IDAT", &z);
     chunk(&mut out, b"IEND", &[]);
     out
+}
+
+/// Sessions waiting to lock a file's holder documents, as a size write or the hash walk
+/// does first (`lock_for_size_in`). Only those: another wait, such as an index build at a
+/// worker's start waiting out an open transaction, says nothing about where the job is.
+pub async fn holder_lock_waiters(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'
+           AND query LIKE '%(published_file = $2 OR draft_file = $2)%FOR NO KEY UPDATE%'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Takes job `id` over as another worker's claim does once a lease runs out: its next
+/// attempt, leased for an hour so nothing claims it again. A run still on the attempt
+/// before then finds the job isn't its own (`jobs::complete_in`). The taker's attempt.
+pub async fn take_over(pool: &PgPool, id: Uuid) -> i32 {
+    sqlx::query_scalar(
+        "UPDATE jobs SET state = 'running', attempts = attempts + 1,
+             locked_until = now() + interval '1 hour'
+         WHERE id = $1 RETURNING attempts",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// `take_over`, then the taker's run done too, so the job's dedupe key is free again: a run
+/// that lost the job and still went on could then queue its next batch under that key.
+pub async fn take_over_and_finish(pool: &PgPool, id: Uuid) -> i32 {
+    sqlx::query_scalar(
+        "UPDATE jobs SET state = 'done', attempts = attempts + 1, locked_until = NULL,
+             finished_at = clock_timestamp()
+         WHERE id = $1 RETURNING attempts",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Job `id`'s state, attempts and result, as a run that lost it must leave them.
+pub async fn job_row(pool: &PgPool, id: Uuid) -> (String, i32, Option<Value>) {
+    sqlx::query_as("SELECT state, attempts, result FROM jobs WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Waits until a session of this test's database waits on a lock in a statement whose
+/// text is `like` (a `LIKE` pattern). Only that statement: an index build at a worker's
+/// start can wait on a test's open transaction too.
+pub async fn until_lock_wait(pool: &PgPool, like: &str) {
+    for _ in 0..600 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND query LIKE $1)",
+        )
+        .bind(like)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("nothing waited on a lock in `{like}`");
+}
+
+/// Waits until `running` lists no job: every run its workers started has ended.
+pub async fn until_runs_end(running: &tachyon_api::RunningJobs) {
+    for _ in 0..600 {
+        if running.ids().is_empty() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("a run never ended: {:?}", running.ids());
 }

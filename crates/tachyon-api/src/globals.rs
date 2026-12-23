@@ -13,11 +13,11 @@ use serde_json::{Map, Value};
 use tachyon_core::auth::Action;
 use tachyon_core::validate::adopt_ids;
 use tachyon_core::{CollectionKind, defaults, merged};
-use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Document};
 use tachyon_db::query::get_many_readable;
+use tachyon_db::{DbError, End, in_tx};
 
 use crate::access::Access;
 use crate::documents::{json_body, mode_for, read_back, record, shaped, stale_in, unique_error};
@@ -194,102 +194,104 @@ pub async fn update(
     let (dry, own) = apply(stored.as_ref())?;
     let own = own.as_ref().unwrap_or(&dry);
     let vouched = check_links(&state, &access, &c, own, &before(stored.as_ref())).await?;
+    // How an update round ended: what's left after its transaction decides the answer.
+    enum Round {
+        Saved(Document),
+        Unchanged,
+        Missing,
+    }
     // Two first saves can race; the loser's insert hits the primary key and retries as an update.
     for _ in 0..2 {
-        let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-        // The locked copy, when the write would change nothing.
-        let mut unchanged = None;
-        let stale = match stale_in(&mut tx, &c, c.id, copy, seen).await {
-            // Never saved: no time the client saw can match, and the guard judges as below.
-            Err(ApiError::NotFound) if guard.is_none() => return Err(ApiError::Stale),
-            Err(ApiError::NotFound) => false,
-            stale => stale?,
-        };
-        let updated = documents::update_in(
-            &mut tx,
-            c.id,
-            c.schema_version,
-            c.id,
-            copy,
-            who,
-            guard.as_ref(),
-            |current| {
-                // Told only once the write's own checks pass, as for a collection.
-                if stale {
-                    return Err(ApiError::Stale);
-                }
-                let (next, own) = apply(Some(current))?;
-                let own = own.as_ref().unwrap_or(&next);
-                vouched_links(&access, &c, own, &before(Some(current)), &vouched)?;
-                // Judged under the lock, on what would be stored. A global never saved
-                // isn't here: its first save always writes.
-                if skip && next.data == *current {
-                    unchanged = Some(next.data);
-                    return Err(ApiError::Unchanged);
-                }
-                Ok(next)
-            },
-        )
-        .await;
-        match updated {
-            Ok(doc) => {
-                let sent = Sent::Keys(&patch);
-                filtered_links(
-                    &mut tx,
-                    &state,
-                    &access,
-                    &c,
-                    &doc.data.0,
-                    sent,
-                    access.linked(),
-                )
-                .await?;
-                record(&mut tx, &c, &doc, copy, by, autosave).await?;
-                tx.commit().await.map_err(DbError::from)?;
-                return respond(&state, &access, c.clone(), &doc, copy, 1).await;
-            }
-            // Nothing was written: answer with a fresh read of the stored copy, once the
-            // links a write would check pass, so the body is valid or not either way.
-            Err(ApiError::Unchanged) => {
-                if let Some(current) = &unchanged {
+        let round = in_tx(&state.pool, async |tx| {
+            // The locked copy, when the write would change nothing.
+            let mut unchanged = None;
+            let stale = match stale_in(tx, &c, c.id, copy, seen).await {
+                // Never saved: no time the client saw can match, and the guard judges as below.
+                Err(ApiError::NotFound) if guard.is_none() => return Err(ApiError::Stale),
+                Err(ApiError::NotFound) => false,
+                stale => stale?,
+            };
+            let updated = documents::update_in(
+                tx,
+                c.id,
+                c.schema_version,
+                c.id,
+                copy,
+                who,
+                guard.as_ref(),
+                |current| {
+                    // Told only once the write's own checks pass, as for a collection.
+                    if stale {
+                        return Err(ApiError::Stale);
+                    }
+                    let (next, own) = apply(Some(current))?;
+                    let own = own.as_ref().unwrap_or(&next);
+                    vouched_links(&access, &c, own, &before(Some(current)), &vouched)?;
+                    // Judged under the lock, on what would be stored. A global never saved
+                    // isn't here: its first save always writes.
+                    if skip && next.data == *current {
+                        unchanged = Some(next.data);
+                        return Err(ApiError::Unchanged);
+                    }
+                    Ok(next)
+                },
+            )
+            .await;
+            match updated {
+                Ok(doc) => {
                     let sent = Sent::Keys(&patch);
-                    filtered_links(&mut tx, &state, &access, &c, current, sent, access.linked())
+                    filtered_links(tx, &state, &access, &c, &doc.data.0, sent, access.linked())
                         .await?;
+                    record(tx, &c, &doc, copy, by, autosave).await?;
+                    Ok(End::Commit(Round::Saved(doc)))
                 }
-                drop(tx);
+                // Nothing was written: answer with a fresh read of the stored copy, once the
+                // links a write would check pass, so the body is valid or not either way.
+                Err(ApiError::Unchanged) => {
+                    if let Some(current) = &unchanged {
+                        let sent = Sent::Keys(&patch);
+                        filtered_links(tx, &state, &access, &c, current, sent, access.linked())
+                            .await?;
+                    }
+                    Ok(End::Rollback(Round::Unchanged))
+                }
+                Err(ApiError::NotFound) if guard.is_some() => Err(DbError::Forbidden.into()),
+                Err(ApiError::NotFound) => Ok(End::Rollback(Round::Missing)),
+                Err(e) => Err(access.hide(&c, unique_error(&c, e), None)),
+            }
+        })
+        .await?;
+        match round {
+            Round::Saved(doc) => return respond(&state, &access, c.clone(), &doc, copy, 1).await,
+            Round::Unchanged => {
                 let doc = documents::get(&state.pool, c.id, c.id, copy).await?;
                 return respond(&state, &access, c.clone(), &doc, copy, 1).await;
             }
-            Err(ApiError::NotFound) if guard.is_some() => return Err(DbError::Forbidden.into()),
-            Err(ApiError::NotFound) => {}
-            Err(e) => return Err(access.hide(&c, unique_error(&c, e), None)),
+            Round::Missing => {}
         }
-        drop(tx);
         let (next, own) = apply(None)?;
         let own = own.as_ref().unwrap_or(&next);
         vouched_links(&access, &c, own, &Held::new(), &vouched)?;
-        let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-        match documents::insert_in(&mut tx, c.id, c.schema_version, Some(c.id), copy, &next, by)
-            .await
-        {
-            Ok(doc) => {
-                let sent = Sent::Keys(&patch);
-                filtered_links(
-                    &mut tx,
-                    &state,
-                    &access,
-                    &c,
-                    &doc.data.0,
-                    sent,
-                    access.linked(),
-                )
-                .await?;
-                record(&mut tx, &c, &doc, copy, by, autosave).await?;
-                tx.commit().await.map_err(DbError::from)?;
-                return respond(&state, &access, c.clone(), &doc, copy, 1).await;
+        let inserted = in_tx(&state.pool, async |tx| {
+            match documents::insert_in(tx, c.id, c.schema_version, Some(c.id), copy, &next, by)
+                .await
+            {
+                Ok(doc) => {
+                    let sent = Sent::Keys(&patch);
+                    filtered_links(tx, &state, &access, &c, &doc.data.0, sent, access.linked())
+                        .await?;
+                    record(tx, &c, &doc, copy, by, autosave).await?;
+                    Ok(End::Commit(Some(doc)))
+                }
+                Err(DbError::UniqueViolation(ref name)) if name == "documents_pkey" => {
+                    Ok(End::Rollback(None))
+                }
+                Err(e) => Err(access.hide(&c, unique_error(&c, e.into()), None)),
             }
-            Err(DbError::UniqueViolation(ref name)) if name == "documents_pkey" => continue,
-            Err(e) => return Err(access.hide(&c, unique_error(&c, e.into()), None)),
+        })
+        .await?;
+        if let Some(doc) = inserted {
+            return respond(&state, &access, c.clone(), &doc, copy, 1).await;
         }
     }
     Err(ApiError::Internal(
