@@ -170,26 +170,23 @@ impl Wanted {
 /// Only touches indexes it names itself. A per-collection advisory lock stops two servers
 /// reconciling at once, and the schema is read inside that lock so the newest one wins.
 pub async fn reconcile_indexes(pool: &PgPool, collection_id: Uuid) -> Result<(), DbError> {
-    let mut conn = locked(pool, collection_id).await?;
-    reconcile_locked(&mut conn, collection_id).await
+    reconcile_indexes_by(pool, collection_id, None).await
+}
+
+/// `reconcile_indexes`, giving up with `BUSY` if it's still waiting for a lock at `until`.
+/// What it built or dropped before then stays; the next reconcile does the rest.
+pub async fn reconcile_indexes_by(
+    pool: &PgPool,
+    collection_id: Uuid,
+    until: Option<tokio::time::Instant>,
+) -> Result<(), DbError> {
+    let mut conn = session(pool).await?;
+    take_lock(&mut conn, collection_id, until).await?;
+    reconcile_locked(&mut conn, collection_id, until).await
 }
 
 fn lock_key(collection_id: Uuid) -> i64 {
     i64::from_le_bytes(collection_id.as_bytes()[..8].try_into().expect("8 bytes"))
-}
-
-/// A connection of its own holding `collection_id`'s index lock, which a reconcile and a
-/// schema change's builds (`schema_change::prebuild`) take. The lock is the session's, so
-/// the connection ends when dropped, never going back to the pool still holding it, and its
-/// statements may run as long as an index build takes: CREATE INDEX CONCURRENTLY runs
-/// outside a transaction, so the limit is lifted for the session, which ends with it.
-pub(crate) async fn locked(
-    pool: &PgPool,
-    collection_id: Uuid,
-) -> Result<PoolConnection<Postgres>, DbError> {
-    let mut conn = session(pool).await?;
-    take_lock(&mut conn, collection_id, None).await?;
-    Ok(conn)
 }
 
 /// A connection of its own for index work: ended when dropped, so the advisory locks it
@@ -372,7 +369,11 @@ async fn ensure_time_index(
     Ok(())
 }
 
-async fn reconcile_locked(conn: &mut PgConnection, collection_id: Uuid) -> Result<(), DbError> {
+async fn reconcile_locked(
+    conn: &mut PgConnection,
+    collection_id: Uuid,
+    until: Option<tokio::time::Instant>,
+) -> Result<(), DbError> {
     let schema = sqlx::query_scalar!(
         r#"SELECT schema AS "schema: Json<CollectionSchema>" FROM collections WHERE id = $1"#,
         collection_id,
@@ -390,7 +391,7 @@ async fn reconcile_locked(conn: &mut PgConnection, collection_id: Uuid) -> Resul
             concurrently(
                 &mut *conn,
                 format!("DROP INDEX CONCURRENTLY IF EXISTS \"{quoted}\""),
-                None,
+                until,
             )
             .await?;
         }
@@ -404,7 +405,7 @@ async fn reconcile_locked(conn: &mut PgConnection, collection_id: Uuid) -> Resul
                     "CREATE {unique}INDEX CONCURRENTLY {} {}",
                     w.name, w.definition
                 ),
-                None,
+                until,
             )
             .await?;
         }
