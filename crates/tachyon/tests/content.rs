@@ -9519,3 +9519,102 @@ mod image {
         }
     }
 }
+
+/// `pull --files` against a server whose uploads live in a real S3-compatible bucket.
+mod bucket {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+    use pull_files::upload;
+    use tachyon_media::fixtures;
+    use tachyon_media::storage::{Adapter, SignedDownloads, StorageConfig, Storages};
+
+    /// The file route answers with a 302 to a signed bucket link, and pull follows it to
+    /// the bytes that were uploaded. CI's storage job runs RustFS for it:
+    /// `TACHYON_TEST_S3_ENDPOINT=http://127.0.0.1:9000`, a bucket named by
+    /// `TACHYON_TEST_S3_BUCKET` (default `tachyon`), credentials in
+    /// `TACHYON_STORAGE__S3TEST__ACCESS_KEY_ID` and `..._SECRET_ACCESS_KEY`.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    #[ignore = "needs TACHYON_TEST_S3_ENDPOINT (an S3-compatible store)"]
+    async fn pull_files_follows_a_signed_bucket_link(pool: PgPool) {
+        let endpoint = std::env::var("TACHYON_TEST_S3_ENDPOINT").expect("TACHYON_TEST_S3_ENDPOINT");
+        let config = StorageConfig {
+            adapter: Adapter::S3 {
+                bucket: std::env::var("TACHYON_TEST_S3_BUCKET")
+                    .unwrap_or_else(|_| "tachyon".into()),
+                endpoint: Some(endpoint),
+                region: Some("us-east-1".into()),
+            },
+            // Its own corner of the bucket, so runs never meet.
+            prefix: Some(format!("pull-{}", uuid::Uuid::now_v7())),
+            signed_downloads: SignedDownloads::On {
+                mime_types: Vec::new(),
+                expires_in: Duration::from_secs(300),
+            },
+            ..StorageConfig::local("unused")
+        };
+        let storages = Storages::open(&BTreeMap::from([("s3test".to_owned(), config)])).unwrap();
+        let options = tachyon_api::Options {
+            uploads: tachyon_api::UploadsConfig {
+                storages: Arc::new(storages),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (port, admin) = support::serve_with(pool.clone(), options).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "media", "upload": {"storage": "s3test"},
+                "fields": [{"name": "alt", "type": "text"}]}),
+        )
+        .await;
+        let key = support::key(&admin, &["*:write"]).await;
+        let png = fixtures::encoded(&fixtures::gradient(16, 8), ::image::ImageFormat::Png);
+        let doc = upload(
+            port,
+            &key,
+            Method::POST,
+            "/api/media",
+            "a.png",
+            &png,
+            json!({"alt": "A"}),
+        )
+        .await;
+        let filename = doc["filename"].as_str().unwrap().to_owned();
+
+        // The server answers with the bucket's link, not the bytes.
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let res = http
+            .get(format!("http://127.0.0.1:{port}/api/media/file/{filename}"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 302, "{res:?}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(port, &key, dir.path(), &["--files"]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        let pulled = std::fs::read(dir.path().join("media").join(&filename)).unwrap();
+        // What pull wrote is what the bucket holds, fetched through the same link.
+        let follows = reqwest::Client::builder().no_proxy().build().unwrap();
+        let held = follows
+            .get(format!("http://127.0.0.1:{port}/api/media/file/{filename}"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert!(!held.is_empty(), "{run:?}");
+        assert_eq!(pulled, held.to_vec(), "{run:?}");
+        admin.close().await;
+    }
+}
