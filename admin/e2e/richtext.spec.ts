@@ -173,6 +173,36 @@ test.describe("rich text", { tag: "@cross" }, () => {
     );
   });
 
+  test("a table grows and shrinks from the Table menu, and saves as the server takes it", async ({ page, admin }) => {
+    const story = await newStory(admin);
+    await signIn(page, "editor");
+    await page.goto(story.href);
+    const body = editorOf(page, "Body");
+    const bar = toolbarOf(page, "Body");
+    await body.click();
+    await bar.getByRole("button", { name: "Table", exact: true }).click();
+    await page.keyboard.type("Head");
+    const menu = bar.getByRole("button", { name: "Table", exact: true });
+    await expect(menu).toHaveAttribute("aria-expanded", "false");
+    const pick = async (name: string) => {
+      await menu.click();
+      await bar.getByRole("button", { name, exact: true }).click();
+    };
+    await pick("Add row below");
+    await pick("Add column right");
+    await pick("Add column left");
+    await pick("Delete column");
+    const shape = async () => {
+      const text = (await read(admin, story.id)).body as Node;
+      const table = text?.content?.find((n) => n.type === "table");
+      return table && table.content!.map((row) => row.content!.length);
+    };
+    await expect.poll(shape, { timeout: 3 * INTERVAL + 5000 }).toEqual([4, 4, 4, 4]);
+    await pick("Delete table");
+    await expect.poll(shape, { timeout: 3 * INTERVAL + 5000 }).toBeUndefined();
+    await expect(bar.getByRole("button", { name: "Table", exact: true })).not.toHaveAttribute("aria-expanded");
+  });
+
   test("internal link, relationship, upload and block nodes", async ({ page, admin }) => {
     const target = await admin.post("/api/articles", { data: { title: uniqueTitle("Target") } });
     const article = (await target.json()) as { id: string; title: string };
