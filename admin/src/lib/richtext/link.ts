@@ -1,6 +1,6 @@
 import Link from "@tiptap/extension-link";
 import { isAllowedUri } from "./href.ts";
-import type { Accept } from "./pasted.ts";
+import type { Check } from "./pasted.ts";
 
 export { isAllowedUri };
 
@@ -40,7 +40,7 @@ export const docId = (v: unknown) => (typeof v === "object" && v !== null && "id
  * followed in the editor; typed web addresses become links only when `autolink` is on. A copy
  * of a document link carries it in `data-doc`, read back on a paste only as far as `accept`
  * lets it in; one it refuses leaves its text unlinked. */
-export function linkMark(autolink: boolean, accept: Accept = () => null) {
+export function linkMark(autolink: boolean, accept: Check = () => null) {
   // Ours never has an `href` as well, so one that does is someone else's.
   const docOf = (el: HTMLElement) => (el.hasAttribute("href") ? null : accept("doc", readData(el, "data-doc")));
   return Link.extend({

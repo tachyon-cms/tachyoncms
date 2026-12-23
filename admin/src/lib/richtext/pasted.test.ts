@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import type { Editor, JSONContent } from "@tiptap/core";
-import { afterEach, expect, test } from "vitest";
+import type { Schema } from "@tiptap/pm/model";
+import { afterEach, beforeAll, expect, test } from "vitest";
 import type { Field } from "#lib/session.svelte.ts";
-import { createEditor } from "./editor.ts";
+import { createEditor, nestedDoc } from "./editor.ts";
 import { readData } from "./link.ts";
 import { gatePasted } from "./paste.ts";
 import field from "./field.json";
@@ -14,7 +15,10 @@ const body = field as Field;
 const A = "0199d5c4-0000-7000-8000-0000000000b1";
 const M = "0199d5c4-0000-7000-8000-0000000000d1";
 const B = "0199d5c4-0000-7000-8000-0000000000c1";
-const ctx: PasteContext = { field: body, schemas: [], path: "body" };
+// The editor's schema, for what checks rich text nested in a node's fields.
+let schema: Schema;
+const nested = (doc: unknown) => nestedDoc(schema, doc);
+const ctx: PasteContext = { field: body, schemas: [], path: "body", nested };
 
 // jsdom lays nothing out; ProseMirror measures ranges when focus scrolls the caret into view.
 Range.prototype.getClientRects ??= () => [] as unknown as DOMRectList;
@@ -23,6 +27,11 @@ globalThis.ClipboardEvent ??= class extends Event {} as unknown as typeof Clipbo
 
 const editors: Editor[] = [];
 afterEach(() => editors.splice(0).forEach((e) => e.destroy()));
+beforeAll(async () => {
+  const editor = await createEditor(document.createElement("div"), { value: null, onUserChange: () => {}, onContentError: () => {} });
+  schema = editor.schema;
+  editor.destroy();
+});
 
 async function open(value: unknown, f: Field = body, features?: string[]) {
   const el = document.createElement("div");
@@ -32,7 +41,7 @@ async function open(value: unknown, f: Field = body, features?: string[]) {
     features,
     onUserChange: () => {},
     onContentError: () => {},
-    pasted: (type, a) => pastedAttrs(type, a, { ...ctx, field: f }),
+    pasted: (type, a, check) => pastedAttrs(type, a, { ...ctx, field: f, nested: check }),
   });
   editors.push(editor);
   return editor;
@@ -94,10 +103,22 @@ test("a node's field the user may not write is left out", () => {
   expect(pastedAttrs("upload", { relationTo: "media", value: M, fields: { caption: "Hi", credit: A } }, { ...ctx, may })).toEqual({ relationTo: "media", value: M, fields: { credit: A } });
 });
 
-test("a block whose field the client would refuse is dropped", () => {
-  const strict = { ...body, blocks: [{ slug: "cta", fields: [{ name: "label", type: "text", maxLength: 3 }] }] } as Field;
-  expect(pastedAttrs("block", { blockType: "cta", fields: { label: "Far too long" } }, { ...ctx, field: strict })).toBeNull();
-  expect(pastedAttrs("block", { blockType: "cta", fields: { label: "Go" } }, { ...ctx, field: strict })).toEqual({ blockType: "cta", fields: { label: "Go" } });
+test("a value that breaks only a constraint is kept, for the form to show as it would one typed", () => {
+  const strict = {
+    ...body,
+    blocks: [
+      {
+        slug: "cta",
+        fields: [
+          { name: "label", type: "text", maxLength: 3 },
+          { name: "mail", type: "email" },
+          { name: "rows", type: "array", minRows: 2, fields: [{ name: "x", type: "text" }] },
+        ],
+      },
+    ],
+  } as Field;
+  const fields = { label: "Far too long", mail: "", rows: [{ x: "a" }] };
+  expect(pastedAttrs("block", { blockType: "cta", fields }, { ...ctx, field: strict })).toEqual({ blockType: "cta", fields });
 });
 
 test("a block type the field's features turn off is dropped", async () => {
@@ -149,15 +170,16 @@ const deep = {
         { name: "rows", type: "array", fields: [{ name: "x", type: "text" }] },
         { name: "inner", type: "blocks", blocks: [leaf] },
         { name: "copy", type: "richText", relationTo: ["authors"], blocks: [leaf] },
-        { name: "locked", type: "text", admin: { readOnly: true } },
-        { name: "secret", type: "text", admin: { hidden: true } },
+        { name: "locked", type: "text", default: "L", admin: { readOnly: true } },
+        { name: "secret", type: "text", default: "S", admin: { hidden: true } },
+        { name: "mine", type: "text", default: "M" },
         { name: "worked", type: "text", computed: true },
         { name: "shown", type: "text", virtual: "author.name" },
       ],
     },
   ],
 } as unknown as Field;
-const dctx: PasteContext = { field: deep, schemas: [], path: "body" };
+const dctx: PasteContext = { ...ctx, field: deep };
 const cta = (fields: Record<string, unknown>) => pastedAttrs("block", { blockType: "cta", fields }, dctx);
 const inner = (...content: JSONContent[]): JSONContent => ({ type: "doc", content });
 const leafNode = (id?: string): JSONContent => ({ type: "block", attrs: { blockType: "leaf", ...(id && { id }), fields: { t: "x" } } });
@@ -165,13 +187,13 @@ const leafNode = (id?: string): JSONContent => ({ type: "block", attrs: { blockT
 test("block ids inside a block, in its rows and in its rich text, are dropped too", () => {
   expect(cta({ rows: [{ id: B, x: "a" }], inner: [{ id: B, blockType: "leaf", t: "b" }], copy: inner(leafNode(B)) })).toEqual({
     blockType: "cta",
-    fields: { rows: [{ x: "a" }], inner: [{ blockType: "leaf", t: "b" }], copy: inner(leafNode()) },
+    fields: { rows: [{ x: "a" }], inner: [{ blockType: "leaf", t: "b" }], copy: inner(leafNode()), locked: "L", secret: "S" },
   });
 });
 
 test("values of each kind that fit are kept, links as IDs", () => {
   const fields = { label: "a", n: 2, on: true, tone: "calm", meta: { a: [1] }, author: { id: A, name: "Ann" }, any: [{ relationTo: "posts", value: { id: M } }] };
-  expect(cta(fields)).toEqual({ blockType: "cta", fields: { ...fields, author: A, any: [{ relationTo: "posts", value: M }] } });
+  expect(cta(fields)?.fields).toMatchObject({ ...fields, author: A, any: [{ relationTo: "posts", value: M }] });
 });
 
 test.each([
@@ -208,13 +230,17 @@ test.each([
 
 test("rich text inside a block that fits is kept as its own field would store it", () => {
   const copy = inner({ type: "paragraph", content: [{ type: "text", text: "t", marks: [{ type: "link", attrs: { doc: { relationTo: "authors", value: { id: A } } } }] }] }, { type: "relationship", attrs: { relationTo: "authors", value: A } });
-  expect(cta({ copy })?.fields).toEqual({
+  expect(cta({ copy })?.fields).toMatchObject({
     copy: inner({ type: "paragraph", content: [{ type: "text", text: "t", marks: [{ type: "link", attrs: { doc: { relationTo: "authors", value: A } } }] }] }, { type: "relationship", attrs: { relationTo: "authors", value: A } }),
   });
 });
 
-test("values the form wouldn't send are left out: read-only, hidden, computed, virtual", () => {
-  expect(cta({ label: "a", locked: "l", secret: "s", worked: "w", shown: "v" })).toEqual({ blockType: "cta", fields: { label: "a" } });
+test("what the form wouldn't send isn't taken: read-only, hidden and unwritable fields get their defaults, as from Insert", () => {
+  const seeded = { locked: "L", secret: "S" };
+  expect(cta({ label: "a", locked: "l", secret: "s", worked: "w", shown: "v" })).toEqual({ blockType: "cta", fields: { label: "a", ...seeded } });
+  expect(cta({})).toEqual({ blockType: "cta", fields: seeded });
+  const may = (p: string) => p !== "body.mine";
+  expect(pastedAttrs("block", { blockType: "cta", fields: { mine: "x" } }, { ...dctx, may })).toEqual({ blockType: "cta", fields: { mine: "M", ...seeded } });
 });
 
 test("data nested too deep or too long is dropped before it's read, so the editor's JSON stays readable", async () => {
@@ -241,11 +267,11 @@ test("a copy carries a populated document by its ID and no block id", async () =
   const data = [...dom.querySelectorAll(".rt-embed")].map((el) => JSON.parse(el.getAttribute("data-attrs")!));
   expect(data[0]).toEqual({ relationTo: "authors", value: A });
   expect(data[1].value).toBe(M);
-  expect(data[3]).toEqual({ blockType: "cta", fields: { label: "Go", author: { id: "0199d5c4-0000-7000-8000-0000000000b2", name: "Bo" } } });
+  expect(data[3]).toEqual({ blockType: "cta", fields: { label: "Go", author: "0199d5c4-0000-7000-8000-0000000000b2" } });
   expect(JSON.parse(dom.querySelector("a")!.getAttribute("data-doc")!)).toEqual({ relationTo: "authors", value: A });
 });
 
-const nestedDoc: JSONContent = {
+const inside: JSONContent = {
   type: "doc",
   content: [
     { type: "blockquote", content: [{ type: "relationship", attrs: { relationTo: "authors", value: A } }] },
@@ -258,14 +284,14 @@ const nestedDoc: JSONContent = {
 };
 
 test("embeds inside a quote, a list and a table survive a copy and paste", async () => {
-  const source = await open(nestedDoc);
-  const want = structuredClone(nestedDoc);
+  const source = await open(inside);
+  const want = structuredClone(inside);
   delete want.content![2].content![0].content![0].content![0].attrs!.id;
   expect(await pasteInto(copied(source))).toEqual(want);
 });
 
 test("a copy from inside a list item, its open ends in data-pm-slice, keeps the embed", async () => {
-  const source = await open(nestedDoc);
+  const source = await open(inside);
   let from = 0;
   let to = 0;
   source.state.doc.descendants((n, pos) => {
@@ -278,13 +304,19 @@ test("a copy from inside a list item, its open ends in data-pm-slice, keeps the 
   expect(JSON.stringify(got)).toContain(JSON.stringify({ type: "upload", attrs: { relationTo: "media", value: M } }));
 });
 
-test("a paste or a copied drag drops block ids at every depth; only a move keeps them", async () => {
-  const withIds: JSONContent = { type: "doc", content: [{ type: "block", attrs: { blockType: "cta", id: B, fields: { inner: [{ id: B, blockType: "leaf", t: "b" }], copy: inner(leafNode(B)) } } }] };
+test("a paste or a copied drag drops block ids at every depth, and an id in a json value stays; only a move keeps them", async () => {
+  const meta = { blockType: "x", id: 5, keep: 1 };
+  const withIds: JSONContent = { type: "doc", content: [{ type: "block", attrs: { blockType: "cta", id: B, fields: { meta, inner: [{ id: B, blockType: "leaf", t: "b" }], copy: inner(leafNode(B)) } } }] };
   const editor = await open(withIds, deep);
   const slice = editor.state.doc.slice(0, editor.state.doc.content.size);
   const attrs = (s: typeof slice) => s.content.firstChild!.attrs;
-  expect(attrs(gatePasted(slice, () => true))).toEqual({ blockType: "cta", id: null, fields: { inner: [{ blockType: "leaf", t: "b" }], copy: inner(leafNode()) } });
-  expect(attrs(gatePasted(slice, () => true, true))).toEqual(withIds.content![0].attrs);
+  const check = (type: Parameters<typeof pastedAttrs>[0], a: unknown) => pastedAttrs(type, a, dctx);
+  expect(attrs(gatePasted(slice, () => true, check))).toEqual({
+    blockType: "cta",
+    id: null,
+    fields: { meta, inner: [{ blockType: "leaf", t: "b" }], copy: inner(leafNode()), locked: "L", secret: "S" },
+  });
+  expect(attrs(gatePasted(slice, () => true))).toEqual(withIds.content![0].attrs);
 
   // The editor's own drag: what the drop says decides, as ProseMirror reads it.
   const view = editor.view as typeof editor.view & { dragging: unknown };
@@ -299,4 +331,37 @@ test("a paste or a copied drag drops block ids at every depth; only a move keeps
   };
   expect(dropWith(false).id).toBe(B);
   expect(dropWith(true).id).toBeNull();
+});
+
+const cell = (attrs: Record<string, unknown>, text = "c"): JSONContent => ({ type: "tableCell", attrs, content: [{ type: "paragraph", content: [{ type: "text", text }] }] });
+const table = (...rows: JSONContent[][]): JSONContent => ({ type: "table", content: rows.map((content) => ({ type: "tableRow", content })) });
+const para = (text: string): JSONContent => ({ type: "paragraph", content: [{ type: "text", text }] });
+
+test.each([
+  ["a cell's spans and widths", table([cell({ colspan: 100_000_000, rowspan: -4, colwidth: "zz" })]), table([cell({})])],
+  ["a cell spanning four million columns", table([cell({ colspan: 4_000_000 })]), table([cell({})])],
+  ["a heading's level", inner({ type: "heading", attrs: { level: 99 }, content: [{ type: "text", text: "h" }] }), inner({ type: "heading", attrs: { level: 1 }, content: [{ type: "text", text: "h" }] })],
+  ["a heading's level as an object", inner({ type: "heading", attrs: { level: { a: 1 } }, content: [{ type: "text", text: "h" }] }), inner({ type: "heading", attrs: { level: 1 }, content: [{ type: "text", text: "h" }] })],
+  ["a list's start", inner({ type: "orderedList", attrs: { start: "x" }, content: [{ type: "listItem", content: [para("i")] }] }), inner({ type: "orderedList", content: [{ type: "listItem", content: [para("i")] }] })],
+  ["a task's checked", inner({ type: "taskList", content: [{ type: "taskItem", attrs: { checked: "yes" }, content: [para("t")] }] }), inner({ type: "taskList", content: [{ type: "taskItem", content: [para("t")] }] })],
+])("nested rich text has %s put back to what the server takes, as a paste's would be", (_, given, want) => {
+  const doc = given.type === "doc" ? given : inner(given);
+  const started = performance.now();
+  const got = canonical((cta({ copy: doc })!.fields as { copy: JSONContent }).copy);
+  expect(performance.now() - started).toBeLessThan(1000);
+  expect(got).toEqual(canonical(want.type === "doc" ? want : inner(want)));
+});
+
+test.each([
+  ["text right under the document", inner({ type: "text", text: "t" })],
+  ["a paragraph in a paragraph", inner({ type: "paragraph", content: [para("p")] })],
+  ["empty text", inner({ type: "paragraph", content: [{ type: "text", text: "" }] })],
+  ["a list item outside a list", inner({ type: "listItem", content: [para("i")] })],
+  ["a table row with no cells", inner({ type: "table", content: [{ type: "tableRow", content: [] }] })],
+  ["rows of different widths", inner(table([cell({}), cell({})], [cell({})]))],
+  ["a cell reaching past the last row", inner(table([cell({ rowspan: 2 })]))],
+  ["a table wider than the editor should pad out", inner(table(Array.from({ length: 60 }, () => cell({ colspan: 1000 }))))],
+  ["marks in a code block", inner({ type: "codeBlock", content: [{ type: "text", text: "x", marks: [{ type: "bold" }] }] })],
+])("a block whose rich text holds %s is dropped", (_, copy) => {
+  expect(cta({ copy })).toBeNull();
 });

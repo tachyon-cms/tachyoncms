@@ -186,7 +186,7 @@
           onContentError: () => (phase = "broken"),
           views,
           onFiles,
-          pasted: (type, a) => pastedAttrs(type, a, { field, schemas: form.schemas, path, may }),
+          pasted: (type, a, nested) => pastedAttrs(type, a, { field, schemas: form.schemas, path, may, nested }),
         });
         mine = e;
         if (gone || phase === "broken") return e.destroy();

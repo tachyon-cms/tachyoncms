@@ -1,17 +1,18 @@
 // The rich text editor (D17). Imported only by `import()`, so TipTap loads with the first rich
 // text field, never with sign-in.
 import "./editor.css";
-import { Editor, Extension, type JSONContent, Node, type NodeViewRenderer } from "@tiptap/core";
+import { Editor, Extension, getSchema, type JSONContent, Node, type NodeViewRenderer } from "@tiptap/core";
 import { ListItem, TaskItem, TaskList } from "@tiptap/extension-list";
 import Subscript from "@tiptap/extension-subscript";
 import Superscript from "@tiptap/extension-superscript";
 import { TableKit } from "@tiptap/extension-table";
+import { type Node as PMNode, type Schema, Slice } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 import { t } from "#lib/i18n/t.ts";
-import { docId, linkMark, readData } from "./link.ts";
+import { linkMark, readData } from "./link.ts";
 import { EDITOR_BLOCK, forEditor } from "./normalise.ts";
 import { gatePasted } from "./paste.ts";
-import type { Accept, Pasted } from "./pasted.ts";
+import type { Accept, Check, Pasted } from "./pasted.ts";
 
 export type { Editor };
 
@@ -54,15 +55,11 @@ export function load(editor: Editor, value: unknown) {
   editor.commands.setContent(toEditor(value), { emitUpdate: false });
 }
 
-/** What a copy of an embed carries: a populated document by its ID, and no block id, which no
- * paste keeps. */
-const copyOf = (a: Record<string, unknown>) =>
-  Object.fromEntries(Object.entries(a).flatMap(([k, v]) => (k === "id" || v == null ? [] : [[k, k === "value" ? docId(v) : v]])));
-
 /** One of the server's atom nodes: its node view where one is given, else a labelled box.
- * A copy carries its attributes as JSON in `data-attrs`, read back on a paste only as far as
- * `accept` lets them in; never as attributes of their own, which TipTap would read unchecked. */
-const embed = (name: string, type: Pasted, attrs: string[], label: (a: Record<string, unknown>) => string, accept: Accept, view?: NodeViewRenderer) =>
+ * A copy carries its attributes as JSON in `data-attrs`, only what `accept` would let back in
+ * (no block ids, documents by ID), and a paste reads them back only through `accept`; never as
+ * attributes of their own, which TipTap would read unchecked. */
+const embed = (name: string, type: Pasted, attrs: string[], label: (a: Record<string, unknown>) => string, accept: Check, view?: NodeViewRenderer) =>
   Node.create({
     name,
     group: "block",
@@ -75,20 +72,66 @@ const embed = (name: string, type: Pasted, attrs: string[], label: (a: Record<st
       // One this field can't hold goes whole: its label isn't text anyone wrote.
       { tag: `div.rt-embed[data-type="${type}"]`, ignore: true },
     ],
-    renderHTML: ({ node }) => ["div", { class: "rt-embed", "data-type": type, "data-attrs": JSON.stringify(copyOf(node.attrs)) }, label(node.attrs)],
+    renderHTML: ({ node }) => ["div", { class: "rt-embed", "data-type": type, "data-attrs": JSON.stringify(accept(type, node.attrs) ?? {}) }, label(node.attrs)],
     ...(view && { addNodeView: () => view }),
   });
 
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 
-const embeds = (accept: Accept, views: EditorOptions["views"] = {}) => [
+const embeds = (accept: Check, views: EditorOptions["views"] = {}) => [
   embed("relationship", "relationship", ["relationTo", "value"], (a) => t("richtext.embed.relationship", { collection: str(a.relationTo) }), accept, views.relationship),
   embed("upload", "upload", ["relationTo", "value", "fields"], (a) => t("richtext.embed.upload", { collection: str(a.relationTo) }), accept, views.upload),
   embed(EDITOR_BLOCK, "block", ["blockType", "id", "fields"], (a) => t("richtext.embed.block", { type: str(a.blockType) }), accept, views.block),
 ];
 
-/** The key that makes a drag a copy, as ProseMirror reads it. */
-const COPY_KEY = typeof navigator !== "undefined" && /Mac/.test(navigator.platform) ? "altKey" : "ctrlKey";
+/** The key that makes a drag a copy, as ProseMirror reads it (`dragCopyModifier`): Alt on a Mac,
+ * an iPhone or an iPad, Ctrl elsewhere. */
+const nav = typeof navigator !== "undefined" ? navigator : undefined;
+const ios = !!nav && /Apple Computer/.test(nav.vendor) && (/Mobile\/\w+/.test(nav.userAgent) || nav.maxTouchPoints > 2);
+const COPY_KEY = ios || (!!nav && /Mac/.test(nav.platform)) ? "altKey" : "ctrlKey";
+
+/** The most grid cells a table in pasted rich text may cover: the server's node limit. A wider
+ * one would have the editor pad every row out to it. */
+const MAX_GRID = 50_000;
+
+/** Whether `table` is one the server takes (`table` in `richtext/mod.rs`): every row holds a
+ * cell and spans as many columns, counting cells reaching down from above, none past the last. */
+function square(table: PMNode): boolean {
+  const rows = table.childCount;
+  const carried = new Array<number>(rows).fill(0);
+  let first = -1;
+  for (let r = 0; r < rows; r++) {
+    const row = table.child(r);
+    let width = carried[r];
+    if (!row.childCount) return false;
+    for (const cell of row.children) {
+      const { colspan, rowspan } = cell.attrs as { colspan: number; rowspan: number };
+      if (rowspan > rows - r) return false;
+      width += colspan;
+      for (let k = r + 1; k < r + rowspan; k++) carried[k] += colspan;
+    }
+    if (first < 0) first = width;
+    else if (width !== first) return false;
+  }
+  return first * rows <= MAX_GRID;
+}
+
+/** Rich text from inside a pasted embed's fields, as `schema` holds it: its content model
+ * checked, attributes the server refuses put back to their defaults as a paste's are
+ * (`gatePasted`), and tables the server takes. `null` when it doesn't fit. */
+export function nestedDoc(schema: Schema, doc: unknown): JSONContent | null {
+  try {
+    const node = schema.nodeFromJSON(toEditor(doc));
+    const out = schema.topNodeType.create(null, gatePasted(new Slice(node.content, 0, 0), () => true).content);
+    out.check();
+    let ok = true;
+    out.descendants((n) => (ok &&= n.type.name !== "table" || square(n)));
+    return ok ? out.toJSON() : null;
+  } catch {
+    return null;
+  }
+}
+
 
 /** Editors whose transactions are the user's from now on (see `createEditor`). */
 const armed = new WeakSet<Editor>();
@@ -150,8 +193,36 @@ export function stripStyles(html: string): string {
 export async function createEditor(el: HTMLElement, o: EditorOptions): Promise<Editor> {
   const allowed = (f: string) => !o.features || o.features.includes(f);
   const accept: Accept = o.pasted ?? (() => null);
+  // Called only once `schema` below is made: on a paste, a copy or the first render.
+  const check: Check = (type, attrs) => accept(type, attrs, (doc) => nestedDoc(schema, doc));
   let dropped: DragEvent | undefined;
   const rules = o.features ? [...o.features, ...(allowed("taskList") ? ["taskItem"] : [])] : true;
+  const extensions = [
+    StarterKit.configure({ link: false, listItem: false }).extend({
+      // The server takes inline code with other marks; TipTap's own code mark excludes them all.
+      // Not exitable: on ArrowRight at the end of a textblock it would type a space.
+      addExtensions() {
+        return (this.parent?.() ?? []).map((e) =>
+          e.name === "code"
+            ? e.extend({ excludes: "", exitable: false })
+            : // Its level is the tag's: a `level` attribute on pasted markup would be read first.
+              e.name === "heading"
+              ? e.extend({ addAttributes: () => ({ level: { default: 1, rendered: false, parseHTML: (el: HTMLElement) => Number(el.tagName.slice(1)) } }) })
+              : e,
+        );
+      },
+    }),
+    ListItem.extend({ content: "block+" }),
+    TaskList,
+    TaskItem.extend({ content: "block+" }).configure({ nested: true }),
+    TableKit,
+    Subscript,
+    Superscript,
+    linkMark(allowed("link"), check),
+    ...embeds(check, o.views),
+    blockShortcuts(allowed),
+  ];
+  const schema = getSchema(extensions);
   const editor = new Editor({
     element: el,
     injectCSS: false,
@@ -165,9 +236,9 @@ export async function createEditor(el: HTMLElement, o: EditorOptions): Promise<E
       // `<style>` is a violation even though nothing would apply it; none has a node to become.
       // Whole pairs first, then a lone opening tag, so no text outside them is ever lost.
       transformPastedHTML: stripStyles,
-      // A drag inside this editor brings its own slice: a move keeps its block ids, a copy
-      // (Alt on a Mac, Ctrl elsewhere, as ProseMirror reads the drop) doesn't.
-      transformPasted: (slice, view) => gatePasted(slice, allowed, view.dragging?.slice === slice && !!dropped && !dropped[COPY_KEY]),
+      // A drag inside this editor brings its own slice: a move keeps its nodes as they are; a
+      // copy, as ProseMirror reads the drop, and anything pasted go through `check`.
+      transformPasted: (slice, view) => gatePasted(slice, allowed, view.dragging?.slice === slice && !!dropped && !dropped[COPY_KEY] ? undefined : check),
       handlePaste: (view, event) => {
         const files = filesOf(event.clipboardData);
         return files.length > 0 && !!o.onFiles?.(files, view.state.selection.from);
@@ -178,31 +249,7 @@ export async function createEditor(el: HTMLElement, o: EditorOptions): Promise<E
         return files.length > 0 && !!o.onFiles?.(files, pos);
       },
     },
-    extensions: [
-      StarterKit.configure({ link: false, listItem: false }).extend({
-        // The server takes inline code with other marks; TipTap's own code mark excludes them all.
-        // Not exitable: on ArrowRight at the end of a textblock it would type a space.
-        addExtensions() {
-          return (this.parent?.() ?? []).map((e) =>
-            e.name === "code"
-              ? e.extend({ excludes: "", exitable: false })
-              : // Its level is the tag's: a `level` attribute on pasted markup would be read first.
-                e.name === "heading"
-                ? e.extend({ addAttributes: () => ({ level: { default: 1, rendered: false, parseHTML: (el: HTMLElement) => Number(el.tagName.slice(1)) } }) })
-                : e,
-          );
-        },
-      }),
-      ListItem.extend({ content: "block+" }),
-      TaskList,
-      TaskItem.extend({ content: "block+" }).configure({ nested: true }),
-      TableKit,
-      Subscript,
-      Superscript,
-      linkMark(allowed("link"), accept),
-      ...embeds(accept, o.views),
-      blockShortcuts(allowed),
-    ],
+    extensions,
     content: toEditor(o.value),
     onContentError: ({ error }) => o.onContentError(error),
     // Only the transaction itself counts: one a plugin appended to a focus isn't the user's.

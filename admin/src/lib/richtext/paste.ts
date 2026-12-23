@@ -3,6 +3,8 @@
 // field's `features` don't allow, and values the server would refuse.
 import { Fragment, type Node, Slice } from "@tiptap/pm/model";
 import { EDITOR_BLOCK, FEATURES } from "./normalise.ts";
+import type { Check, Pasted } from "./pasted.ts";
+
 
 /** The server's limits (`richtext/mod.rs`): a cell's span, and an ordered list's start. */
 const MAX_SPAN = 1000;
@@ -24,6 +26,8 @@ function fixAttrs(node: Node): Record<string, unknown> | null {
       return a.language != null && !(typeof a.language === "string" && LANGUAGE.test(a.language)) ? { ...a, language: null } : null;
     case "heading":
       return whole(a.level, 1, 6) ? null : { ...a, level: 1 };
+    case "taskItem":
+      return typeof a.checked === "boolean" ? null : { ...a, checked: false };
     case "orderedList":
       return whole(a.start, 0, MAX_START) ? null : { ...a, start: 1 };
     case "tableCell":
@@ -39,30 +43,21 @@ function fixAttrs(node: Node): Record<string, unknown> | null {
   return null;
 }
 
-/** `v` with the `id` of every block row and block node in it dropped, at any depth: each copy
- * gets a new one from the server, since two may not share one. */
-export function dropBlockIds(v: unknown): unknown {
-  if (Array.isArray(v)) return v.map(dropBlockIds);
-  if (typeof v !== "object" || v === null) return v;
-  return Object.fromEntries(Object.entries(v).flatMap(([k, x]) => (k === "id" && "blockType" in v ? [] : [[k, dropBlockIds(x)]])));
-}
+const EMBEDS: Record<string, Pasted> = { relationship: "relationship", upload: "upload", [EDITOR_BLOCK]: "block" };
 
-/** An embed's attributes with its block ids dropped, or `null` when it holds none. */
-function unblocked(node: Node): Record<string, unknown> | null {
-  const a = node.attrs;
-  if (node.type.name !== EDITOR_BLOCK && node.type.name !== "upload") return null;
-  const next = { ...a, ...(node.type.name === EDITOR_BLOCK && { id: null }), fields: dropBlockIds(a.fields) };
-  return JSON.stringify(next) === JSON.stringify(a) ? null : next;
-}
-
-function gate(nodes: readonly Node[], allowed: (f: string) => boolean, keepIds: boolean): Node[] {
+function gate(nodes: readonly Node[], allowed: (f: string) => boolean, embed?: Check): Node[] {
   return nodes.flatMap((n): Node[] => {
     const schema = n.type.schema;
     if (n.isText) return [n.mark(n.marks.filter((m) => !FEATURES.includes(m.type.name) || allowed(m.type.name)))];
     const name = n.type.name === EDITOR_BLOCK ? "block" : n.type.name;
-    const kids = gate(n.children, allowed, keepIds);
+    const kids = gate(n.children, allowed, embed);
     if (!FEATURES.includes(name) || allowed(name)) {
-      const attrs = fixAttrs(n) ?? (keepIds ? null : unblocked(n));
+      const type = EMBEDS[n.type.name];
+      if (embed && type) {
+        const a = embed(type, n.attrs);
+        return a ? [n.type.create(a)] : [];
+      }
+      const attrs = fixAttrs(n);
       return [attrs ? n.type.create(attrs, kids, n.marks) : n.copy(Fragment.from(kids))];
     }
     if (name === "hardBreak") return [schema.text(" ")];
@@ -74,10 +69,11 @@ function gate(nodes: readonly Node[], allowed: (f: string) => boolean, keepIds: 
   });
 }
 
-/** `slice` with only what `allowed` lets in and what the server takes. Block ids go unless
- * `keepIds`: only a move keeps them, since anything else makes a copy. */
-export function gatePasted(slice: Slice, allowed: (f: string) => boolean, keepIds = false): Slice {
-  const nodes = gate(slice.content.content, allowed, keepIds);
+/** `slice` with only what `allowed` lets in and what the server takes. With `embed`, each embed
+ * is held to it too: a drag that copies within the editor brings its own nodes, block ids and
+ * all, never through the clipboard's checks. */
+export function gatePasted(slice: Slice, allowed: (f: string) => boolean, embed?: Check): Slice {
+  const nodes = gate(slice.content.content, allowed, embed);
   const same = nodes.length === slice.content.childCount && nodes.every((n, i) => n.type === slice.content.child(i).type);
   const content = Fragment.from(nodes);
   // Unwrapped, the slice's open depths no longer fit; open it as far as it now goes.

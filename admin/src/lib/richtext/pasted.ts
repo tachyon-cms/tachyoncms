@@ -4,8 +4,8 @@
 import type { JSONContent } from "@tiptap/core";
 import { adminOf, optionsOf } from "#lib/fields/props.ts";
 import { targetsOf, UUID } from "#lib/fields/relationship.ts";
-import { clientCheck } from "#lib/form/checks.ts";
 import { sendable } from "#lib/form/patch.ts";
+import { defaults } from "#lib/form/values.ts";
 import { resolveBlocks } from "#lib/schema/blocks.ts";
 import { dataFields } from "#lib/schema/data-fields.ts";
 import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
@@ -16,8 +16,12 @@ type Obj = Record<string, unknown>;
 
 /** What a paste can bring in that names more than text. */
 export type Pasted = "relationship" | "upload" | "block" | "doc";
-/** `pastedAttrs` with the field's context given. */
-export type Accept = (type: Pasted, attrs: unknown) => Obj | null;
+/** Rich text from inside a pasted node as the editor's schema holds it (`nestedDoc`), or `null`. */
+export type NestedCheck = (doc: unknown) => JSONContent | null;
+/** `pastedAttrs` with the field's context given, but for the editor's own check of nested rich text. */
+export type Accept = (type: Pasted, attrs: unknown, nested: NestedCheck) => Obj | null;
+/** `Accept` with that check given too. */
+export type Check = (type: Pasted, attrs: unknown) => Obj | null;
 
 export type PasteContext = {
   field: Field;
@@ -26,6 +30,7 @@ export type PasteContext = {
   path: string;
   /** Whether the user may write the field at a data path; without it, every one. */
   may?: (path: string) => boolean;
+  nested: NestedCheck;
 };
 type Ctx = Required<PasteContext>;
 
@@ -104,30 +109,40 @@ function value(f: Field, v: unknown, path: string, c: Ctx): unknown {
 }
 
 /** `sent`'s values for `defs`, each as `value` takes it, or `BAD`. Only what the form would send
- * and the user could type is kept: nothing read-only, hidden, worked out or theirs to refuse.
- * Fields are named without row indices, as access answers name them. */
+ * and the user could type is taken: a read-only, hidden or unwritable field gets its default
+ * instead, as a block from Insert does, and a worked-out one nothing. A value that breaks only
+ * a constraint (a length, a range, too few rows) is kept for the form to show, as one typed
+ * would be. Fields are named without row indices, as access answers name them. */
 function fieldsOf(defs: Field[], sent: Obj, prefix: string, c: Ctx): Obj | typeof BAD {
   const out: Obj = {};
   for (const f of dataFields(defs)) {
     const name = f.name;
-    if (!name || !Object.hasOwn(sent, name)) continue;
+    if (!name || !sendable(f)) continue;
     const path = `${prefix}.${name}`;
-    if (!sendable(f) || adminOf(f).readOnly || adminOf(f).hidden || !c.may(path)) continue;
+    if (adminOf(f).readOnly || adminOf(f).hidden || !c.may(path)) {
+      const seed = defaults([f], c.schemas)[name];
+      if (seed !== undefined) out[name] = seed;
+      continue;
+    }
+    if (!Object.hasOwn(sent, name)) continue;
     const v = value(f, sent[name], path, c);
-    if (v === BAD || clientCheck(f, v, { draft: true })) return BAD;
+    if (v === BAD) return BAD;
     out[name] = v;
   }
   return out;
 }
 
-/** Rich text inside a node's fields as its own field takes it, every node and link in it held
- * to the same checks, or `null`. */
+/** Rich text inside a node's fields as its own field takes it, or `null`: its shape as the
+ * editor's schema and the server take it (`nested`), only the features it allows, and every
+ * embed and link in it held to the same checks. */
 function pastedDoc(doc: unknown, c: Ctx): JSONContent | null {
   if (!isObj(doc) || doc.type !== "doc") return null;
+  const checked = c.nested(doc);
+  if (!checked) return null;
   let out: JSONContent;
   try {
-    // Throws on a node type, key or mark the server doesn't know; drops attributes it doesn't take.
-    out = normalise(doc, c.schemas, c.field);
+    // Throws on a key the server doesn't know; drops attributes it doesn't take.
+    out = normalise(checked, c.schemas, c.field);
   } catch {
     return null;
   }
