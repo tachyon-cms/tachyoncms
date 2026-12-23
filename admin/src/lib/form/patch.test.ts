@@ -223,3 +223,30 @@ test("a field in a rich text node the caller may not write is left out of each n
     ),
   });
 });
+
+test("a field in a rich text node inside a row the caller may not write is left out, as the server names it", () => {
+  const body: Field = {
+    name: "body",
+    type: "richText",
+    blocks: [{ slug: "note", fields: [{ name: "label", type: "text" }, { name: "tone", type: "text" }] }],
+    upload: { collections: { media: { fields: [{ name: "caption", type: "text" }, { name: "credit", type: "text" }] } } },
+  };
+  const fields: Field[] = [
+    { name: "items", type: "array", fields: [body] },
+    { name: "layout", type: "blocks", blocks: [{ slug: "text", fields: [body] }] },
+  ];
+  const doc = (...content: unknown[]) => ({ type: "doc", content });
+  const nodes = (note: object, media: object) =>
+    doc({ type: "block", attrs: { blockType: "note", fields: note } }, { type: "upload", attrs: { relationTo: "media", value: "m1", fields: media } });
+  // Access answers name a node's fields after the rich text field, without row indices.
+  const refused = ["items.body.tone", "items.body.credit", "layout.body.tone", "layout.body.credit"];
+  const may = (p: string) => !refused.includes(p);
+  const now = {
+    items: [{ body: nodes({ label: "Hi", tone: "calm" }, { caption: "c", credit: "x" }) }],
+    layout: [{ id: "k", blockType: "text", body: nodes({ label: "Hi", tone: "calm" }, { caption: "c", credit: "x" }) }],
+  };
+  expect(buildPatch(fields, {}, now, session.schemas, may)).toStrictEqual({
+    items: [{ body: nodes({ label: "Hi" }, { caption: "c" }) }],
+    layout: [{ id: "k", blockType: "text", body: nodes({ label: "Hi" }, { caption: "c" }) }],
+  });
+});
