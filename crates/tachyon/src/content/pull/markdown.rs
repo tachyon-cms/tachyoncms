@@ -49,19 +49,25 @@ pub struct Known {
     dir: PathBuf,
 }
 
-/// The one top-level rich text field of `schema`, which a body holds; `None` with none or
-/// several.
-fn body_field(schema: &CollectionSchema) -> Option<&Field> {
-    let mut rich = (schema.data().iter()).filter(|f| matches!(f.kind, FieldKind::RichText { .. }));
-    match (rich.next(), rich.next()) {
-        (Some(f), None) => Some(f),
-        _ => None,
-    }
+/// The top-level rich text field of `schema` whose value `draft`'s body holds, and whether
+/// it has others, so the file must name it with `_body`: its only one, or the first that
+/// holds something. `None` with none.
+fn body_field<'s>(
+    schema: &'s CollectionSchema,
+    draft: &Map<String, Value>,
+) -> Option<(&'s Field, bool)> {
+    let rich: Vec<&Field> = (schema.data().iter())
+        .filter(|f| matches!(f.kind, FieldKind::RichText { .. }))
+        .collect();
+    let held = |f: &&&Field| draft.get(&f.name).is_some_and(Value::is_object);
+    let body = rich.iter().find(held).or(rich.first())?;
+    Some((body, rich.len() > 1))
 }
 
-/// Whether documents of `schema` may be written as Markdown at all.
+/// Whether documents of `schema` may be written as Markdown at all: it has a rich text
+/// field for a body.
 pub fn takes_markdown(schema: &CollectionSchema) -> bool {
-    body_field(schema).is_some()
+    (schema.data().iter()).any(|f| matches!(f.kind, FieldKind::RichText { .. }))
 }
 
 /// `f(field, value, path)` on every value in `v` that isn't a group or rows, at any depth,
@@ -384,8 +390,9 @@ impl Known {
 
 /// Document `id` (its working copy `draft`, its published copy `published`) as the `.md`
 /// file `rel` of `collection` (`globals` for a global), or why it can't be one: `None`
-/// when `schema` has no one rich text field for a body, which isn't a loss. Front matter
-/// holds `id`, `_status`, then the fields in schema order: links by slug where `known`
+/// when `schema` has no rich text field for a body, which isn't a loss. Front matter
+/// holds `id`, `_status`, `_body` where the collection has several rich text fields, then
+/// the fields in schema order: links by slug where `known`
 /// has one (`ann`, `authors/ann`), else by id; uploads by path where this run pulled them
 /// (`../media/card.png`), else as `media:<collection>/<id>`; other rich text as Markdown.
 /// Then the whole-file check (M13): the text, read back by push's reader with its slugs
@@ -401,7 +408,7 @@ pub fn to_markdown_file(
     id: Uuid,
     known: &Known,
 ) -> Option<Result<String, String>> {
-    let body = body_field(schema)?;
+    let (body, several) = body_field(schema, draft)?;
     let stored = input(schema, draft);
     if published.is_some_and(|p| published_copy(schema, &stored, p).is_some()) {
         return Some(Err(
@@ -425,7 +432,7 @@ pub fn to_markdown_file(
     Some(write_and_check(
         (site, collection, rel),
         schema,
-        &body.name,
+        (&body.name, several),
         stored,
         published.is_some(),
         id,
@@ -437,7 +444,7 @@ pub fn to_markdown_file(
 fn write_and_check(
     (site, collection, rel): (&Site, &str, &Path),
     schema: &CollectionSchema,
-    body: &str,
+    (body, several): (&str, bool),
     stored: Vec<(&str, Value)>,
     published: bool,
     id: Uuid,
@@ -555,6 +562,11 @@ fn write_and_check(
     let mut top: Vec<(&str, &Value, Option<&FieldKind>)> = vec![("id", &id_value, None)];
     if let Some(s) = &status_value {
         top.push(("_status", s, None));
+    }
+    // Push needs it to know where a body goes only when there's a choice and a body.
+    let body_value = Value::String(body.to_owned());
+    if several && !text.is_empty() {
+        top.push(("_body", &body_value, None));
     }
     // In schema order, nested keys too: a map is in key order.
     let fields =
@@ -829,6 +841,62 @@ mod tests {
         )
     }
 
+    /// `notes`, with two rich text fields, as a `.md`.
+    fn notes(draft: Value) -> Result<String, String> {
+        let schema = json!({"slug": "notes", "fields": [
+            {"name": "intro", "type": "richText"},
+            {"name": "body", "type": "richText"},
+        ]});
+        let schema = CollectionSchema::deserialize(schema).unwrap();
+        let remote = Remote {
+            schema: schema.clone(),
+            drafts: false,
+            access: json!({"read": true}),
+        };
+        let site = Site {
+            collections: BTreeMap::from([("notes".to_owned(), remote)]),
+            globals: BTreeMap::new(),
+            allow_id_on_create: false,
+        };
+        let Value::Object(draft) = draft else {
+            unreachable!()
+        };
+        let rel = Path::new("notes/n.md");
+        to_markdown_file(
+            &site,
+            "notes",
+            rel,
+            &schema,
+            &draft,
+            None,
+            ANN,
+            &Known::default(),
+        )
+        .expect("two rich text fields take Markdown")
+    }
+
+    #[test]
+    fn several_rich_text_fields_name_the_body_and_keep_the_rest_in_front_matter() {
+        let schema = CollectionSchema::deserialize(json!({"slug": "x", "fields": [
+            {"name": "t", "type": "richText"}
+        ]}))
+        .unwrap();
+        let kind = schema.data()[0].kind.clone();
+        let text = |md: &str| richtext::from_markdown(md, &kind).unwrap();
+        // The first that holds something is the body; the other is Markdown in front matter.
+        let md =
+            notes(json!({"intro": text("Hello *there*."), "body": text("Long text.")})).unwrap();
+        assert!(md.contains("\n_body: intro\n"), "{md}");
+        assert!(md.contains("\nbody: "), "{md}");
+        assert!(md.ends_with("Hello *there*.\n"), "{md}");
+        let md = notes(json!({"body": text("Only this.")})).unwrap();
+        assert!(md.contains("\n_body: body\n"), "{md}");
+        assert!(md.ends_with("Only this.\n"), "{md}");
+        // No body to place: nothing to name.
+        let md = notes(json!({})).unwrap();
+        assert!(!md.contains("_body"), "{md}");
+    }
+
     /// `shots`, an upload field and a body taking `media`, as a `.md` with `known`.
     fn shot(known: &Known) -> Result<String, String> {
         shot_with(known, &format!("![](media:media/{ANN})"))
@@ -859,7 +927,7 @@ mod tests {
             globals: BTreeMap::new(),
             allow_id_on_create: false,
         };
-        let kind = &body_field(&schema).unwrap().kind;
+        let kind = &body_field(&schema, &Map::new()).unwrap().0.kind;
         let body = richtext::from_markdown(md, kind).unwrap();
         let body: Value =
             serde_json::from_str(&(body.to_string()).replace("https://a.example/", "./")).unwrap();
