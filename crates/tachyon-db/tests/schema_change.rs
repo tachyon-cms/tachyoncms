@@ -1189,6 +1189,10 @@ async fn a_change_whose_index_is_dropped_before_it_commits_is_refused(pool: PgPo
 /// limit however big the tables are.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn deciding_where_a_change_runs_counts_by_index(pool: PgPool) {
+    // As a server has them once it's started.
+    tachyon_db::indexes::ensure_time_indexes(&pool)
+        .await
+        .unwrap();
     let mut conn = pool.acquire().await.unwrap();
     sqlx::query("SET enable_seqscan = off")
         .execute(&mut *conn)
@@ -1211,9 +1215,14 @@ async fn deciding_where_a_change_runs_counts_by_index(pool: PgPool) {
     .await
     .unwrap();
     let plan = plan.join("\n");
-    for index in ["documents_live", "documents_trash", "versions_collection"] {
+    for index in ["documents_trash", "versions_collection"] {
         assert!(plan.contains(index), "{plan}");
     }
+    // Live documents: any index led by the tenant and collection will do.
+    let mut live = ["documents_live"]
+        .into_iter()
+        .chain(tachyon_db::indexes::TIME_INDEXES.map(|(name, _)| name));
+    assert!(live.any(|i| plan.contains(i)), "{plan}");
 }
 
 /// Renaming a target's field and the filter naming it, in one change of two schemas: the
