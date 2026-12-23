@@ -443,10 +443,6 @@
   .bar .primary {
     margin-bottom: 0.5rem;
   }
-  .bar .primary:disabled {
-    cursor: not-allowed;
-    opacity: 0.55;
-  }
   nav {
     display: flex;
   }

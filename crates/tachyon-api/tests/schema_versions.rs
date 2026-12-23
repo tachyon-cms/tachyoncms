@@ -106,7 +106,7 @@ async fn a_stale_version_is_refused_on_delete(pool: PgPool) {
     .await;
     assert_stale(
         &res,
-        "cta changed since you opened it. Reload it and try again.",
+        "Cta changed since you opened it. Reload it and try again.",
     );
     assert_eq!(version(&app, "cta").await, 1);
 
@@ -211,7 +211,7 @@ async fn a_shared_block_change_makes_reaching_schemas_stale(pool: PgPool) {
     let res = call(&app, "PUT", "/api/admin/collections/pages", body).await;
     assert_stale(
         &res,
-        "pages changed since you opened it. Reload it and try again.",
+        "Pages changed since you opened it. Reload it and try again.",
     );
 }
 
@@ -305,12 +305,12 @@ async fn a_version_read_before_a_delete_is_stale_after_a_recreate(pool: PgPool) 
     let res = call(&app, "PUT", "/api/admin/collections/cta", body).await;
     assert_stale(
         &res,
-        "cta changed since you opened it. Reload it and try again.",
+        "Cta changed since you opened it. Reload it and try again.",
     );
     let uri = format!("/api/admin/collections/cta?schemaVersion={old}");
     assert_stale(
         &send(&app, "DELETE", &uri, None).await,
-        "cta changed since you opened it. Reload it and try again.",
+        "Cta changed since you opened it. Reload it and try again.",
     );
 }
 
@@ -350,5 +350,23 @@ async fn deleting_a_collection_says_why_before_its_version(pool: PgPool) {
     assert_eq!(
         res.json["detail"],
         "users is built in and can't be deleted."
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn blank_labels_name_a_stale_schema_by_its_slug(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let notes = json!({"slug": "notes", "labels": {"singular": "", "plural": " "}, "fields": []});
+    create(&app, "/api/admin/collections", notes.clone()).await;
+    let res = call(
+        &app,
+        "PUT",
+        "/api/admin/collections/notes",
+        json!({"schema": notes, "schemaVersion": 0}),
+    )
+    .await;
+    assert_stale(
+        &res,
+        "Notes changed since you opened it. Reload it and try again.",
     );
 }

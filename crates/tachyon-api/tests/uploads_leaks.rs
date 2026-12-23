@@ -1,6 +1,10 @@
 //! Hostile and awkward files, and what's stored and served for each; and the PROBES test for
 //! uploads: whatever a caller without the right to a file reads, asks or filters by, nothing
 //! of that file comes back.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
 
 mod common;
 

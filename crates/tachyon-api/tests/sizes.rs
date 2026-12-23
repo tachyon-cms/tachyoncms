@@ -1,5 +1,9 @@
 //! An upload's `imageSizes`, made on the jobs worker and written wherever the file is
 //! described: its row, both copies of the document and its versions.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
 
 mod common;
 
@@ -599,6 +603,8 @@ struct Gated {
     disposition: std::sync::Mutex<HashMap<String, Option<String>>>,
     hold: std::sync::Mutex<Option<String>>,
     fail: std::sync::Mutex<Option<String>>,
+    /// The runs of the API's workers.
+    running: tachyon_api::RunningJobs,
 }
 
 impl fmt::Display for Gated {
@@ -727,9 +733,11 @@ async fn gated_as(
         disposition: Default::default(),
         hold: Default::default(),
         fail: Default::default(),
+        running: Default::default(),
     });
     let storage = Storage::with_store("default", gate.clone(), None, config);
     let mut o = options(d, workers, Duration::from_secs(600));
+    o.jobs.running = gate.running.clone();
     o.uploads.storages = Arc::new(Storages(HashMap::from([(
         "default".to_owned(),
         Arc::new(storage),
@@ -2042,4 +2050,201 @@ async fn a_version_restore_gets_sizes_written_while_it_waited(pool: PgPool) {
     assert_eq!(doc["filename"], "a.png", "{doc}");
     assert_eq!(doc["sizes"]["thumb"]["filename"], "a-50x25.png", "{doc}");
     serves(&app, &doc["sizes"]["thumb"]).await;
+}
+
+/// The size job of `file`.
+async fn size_job_of(pool: &PgPool, file: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM jobs WHERE kind = 'image_sizes' AND payload->>'file' = $1")
+        .bind(file.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Another worker takes a size job over while it stores its last size: the size's write
+/// rolls back with the job's completion and its verify run, and the job is left as the
+/// taker has it. The API runs on a slow pool, so a transaction left open would keep its
+/// locks: the file's rows are free as soon as the run ends.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_size_job_taken_over_at_its_last_size_writes_nothing(pool: PgPool) {
+    let d = dirs();
+    let slow = common::slow::slow_pool(&pool).await;
+    let (gate, app) = gated_as(&slow, &d, StorageConfig::local(&d.root), 1).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 50}]}),
+        json!({}),
+    )
+    .await;
+    let res = post(
+        &app,
+        "/api/images",
+        &png(fixtures::gradient(200, 100)),
+        "a.png",
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let id = res.json["id"].as_str().unwrap().to_owned();
+    let file = held(&pool, &id).await;
+    until_waiting(&gate, 1).await;
+    let job = size_job_of(&pool, file).await;
+    let attempt = common::take_over(&pool, job).await;
+    gate.open.send_replace(true);
+    common::until_runs_end(&gate.running).await;
+    let mut check = pool.begin().await.unwrap();
+    for sql in [
+        "SELECT id FROM documents WHERE id = $1 FOR UPDATE NOWAIT",
+        "SELECT id FROM files WHERE id = $2 FOR UPDATE NOWAIT",
+    ] {
+        sqlx::query(sql)
+            .bind(id.parse::<Uuid>().unwrap())
+            .bind(file)
+            .execute(&mut *check)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    check.rollback().await.unwrap();
+    assert_eq!(
+        common::job_row(&pool, job).await,
+        ("running".to_owned(), attempt, None)
+    );
+    let sizes = files::get(&pool, file).await.unwrap().sizes.0;
+    assert!(sizes.get("thumb").is_none_or(Value::is_null), "{sizes:?}");
+    let verify: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE dedupe_key LIKE 'image_sizes_verify:%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(verify, 0, "no verify run is queued");
+    slow.close().await;
+}
+
+/// Another worker takes over a size job remaking a file's sizes after its collection
+/// dropped them all, while it waits on the file's document: the sizes it dropped are back
+/// with the job's completion rolled back, and no cleanup of their objects is queued.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_regenerate_taken_over_with_nothing_to_make_drops_nothing(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d, 0).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 50}]}),
+        json!({}),
+    )
+    .await;
+    let res = post(
+        &app,
+        "/api/images",
+        &png(fixtures::gradient(200, 100)),
+        "a.png",
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let id = res.json["id"].as_str().unwrap().to_owned();
+    let file = held(&pool, &id).await;
+    // Its sizes made by a worker of its own, stopped once they're done.
+    let first = sqlx::postgres::PgPoolOptions::new()
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let _ = tachyon_api::router_with(first.clone(), options(&d, 1, Duration::from_secs(600)))
+        .await
+        .unwrap();
+    until("the size job is done", async || {
+        jobs_in(&pool, "done").await == 1
+    })
+    .await;
+    first.close().await;
+    let made = files::get(&pool, file).await.unwrap().sizes.0;
+    assert!(made["thumb"].is_object(), "{made:?}");
+    // Its verify run, an hour off or not, would wait on the document as the job below does.
+    sqlx::query("DELETE FROM jobs WHERE kind = 'image_sizes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let schema = json!({"schema": {"slug": "images", "upload": {"imageSizes": []},
+                                   "fields": [{"name": "alt", "type": "text"}]},
+                     "confirm": true});
+    ok(&app, "PUT", "/api/admin/collections/images", Some(schema)).await;
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM documents WHERE id = $1 FOR UPDATE")
+        .bind(id.parse::<Uuid>().unwrap())
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let running = tachyon_api::RunningJobs::default();
+    let mut o = options(&d, 1, Duration::from_secs(600));
+    o.jobs.running = running.clone();
+    let _worker = tachyon_api::router_with(pool.clone(), o).await.unwrap();
+    until("the size job waits", async || {
+        common::holder_lock_waiters(&pool).await >= 1
+    })
+    .await;
+    let job = size_job_of(&pool, file).await;
+    let attempt = common::take_over(&pool, job).await;
+    hold.commit().await.unwrap();
+    common::until_runs_end(&running).await;
+    assert_eq!(
+        common::job_row(&pool, job).await,
+        ("running".to_owned(), attempt, None)
+    );
+    assert_eq!(files::get(&pool, file).await.unwrap().sizes.0, made);
+    let cleanups: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = 'file_cleanup' AND payload ? 'keys'
+           AND run_at <= now()",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cleanups, 0, "no object of a dropped size is to be deleted");
+}
+
+/// Another worker takes the walk that stores files again over while it stores one: the
+/// run's completion rolls back, and the job is left as the taker has it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_attributes_walk_taken_over_leaves_the_job_to_the_taker(pool: PgPool) {
+    let d = dirs();
+    let (gate, app) = gated_as(&pool, &d, bucket(&d), 1).await;
+    collection(&app, "media", json!({}), json!({})).await;
+    let page = post(&app, "/api/media", b"<x:html>hi</x:html>", "a.xml", None).await;
+    assert_eq!(page.status, 201, "{}", page.json);
+    // A full batch and one more, so a run that completed would queue the next batch.
+    for i in 0..50 {
+        let more = post(
+            &app,
+            "/api/media",
+            b"<x:html>hi</x:html>",
+            &format!("b{i}.xml"),
+            None,
+        )
+        .await;
+        assert_eq!(more.status, 201, "{}", more.json);
+    }
+    *gate.hold.lock().unwrap() = Some(key_of(&pool, &page).await);
+    walk_attributes(&pool).await;
+    until_waiting(&gate, 1).await;
+    let job: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE kind = 'file_attributes'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let attempt = common::take_over_and_finish(&pool, job).await;
+    gate.open.send_replace(true);
+    common::until_runs_end(&gate.running).await;
+    assert_eq!(
+        common::job_row(&pool, job).await,
+        ("done".to_owned(), attempt, None)
+    );
+    // A next batch starts after the last file it walked.
+    let next: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = 'file_attributes' AND payload->>'after' IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(next, 0, "the next batch was queued");
 }

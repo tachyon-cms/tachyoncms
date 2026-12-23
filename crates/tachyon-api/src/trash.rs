@@ -6,6 +6,8 @@
 //! document they can't reach is a 404. Globals have no trash, and neither has `users` yet:
 //! restoring an account must bring back what deleting it ended (M3b-2).
 
+use std::ops::ControlFlow;
+
 use axum::Json;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, State};
@@ -18,7 +20,7 @@ use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Prepared, copy_errors};
 use tachyon_db::query::{self, ListQuery};
 use tachyon_db::versions::record_version;
-use tachyon_db::{DbError, DocCopy};
+use tachyon_db::{DbError, DocCopy, End, in_tx};
 use uuid::Uuid;
 
 use crate::access::Access;
@@ -130,80 +132,78 @@ pub async fn restore(
     // meanwhile, is progress: it's bounded on its own, by `SIZE_ROUNDS`.
     let (mut tries, mut size_rounds, mut last_names) = (0, 0, None);
     while tries < crate::media_jobs::RESTORE_TRIES && size_rounds < crate::media_jobs::SIZE_ROUNDS {
-        let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-        // A folder comes back where it was, which must still fit: those above may have
-        // moved down meanwhile. The tree lock comes before any row's.
-        let folder = c.is_folders();
-        if folder {
-            crate::folders::lock(&mut tx).await?;
-        }
-        let locked = stored_in(&mut tx, &access, &c, &read, &targets, id, true).await?;
-        for (copy, p, _) in &locked {
-            if let Err(e) = vouched_links(&access, &c, p, &Held::new(), &vouched) {
-                errors.add(&c, *copy, e)?;
-            } else if let Err(e) = filtered_links(
-                &mut tx,
-                &state,
-                &access,
-                &c,
-                &p.data,
-                Sent::All,
-                access.linked(),
-            )
-            .await
-            {
-                errors.add(&c, *copy, e)?;
+        let round = in_tx::<_, ApiError>(&state.pool, async |tx| {
+            // A folder comes back where it was, which must still fit: those above may have
+            // moved down meanwhile. The tree lock comes before any row's.
+            let folder = c.is_folders();
+            if folder {
+                crate::folders::lock(tx).await?;
             }
-        }
-        errors.check()?;
-        let by = access.user_id();
-        let copies: Vec<_> = locked.iter().map(|(c, p, _)| (*c, p.clone())).collect();
-        let (doc, renamed) = documents::restore_in(&mut tx, &c, id, &copies, by)
-            .await
-            .map_err(|e| {
-                let e = match e {
-                    // Only published copies are unique.
-                    DbError::UniqueViolation(_) => match unique_error(&c, e.into()) {
-                        ApiError::Validation(v) => {
-                            ApiError::Validation(copy_errors(&c, DocCopy::Published, v))
-                        }
-                        e => e,
-                    },
-                    e => e.into(),
-                };
-                access.hide(&c, e, None)
-            })?;
-        if folder {
-            crate::folders::check_place(&mut tx, id).await?;
-        }
-        if !copied.covers(&renamed) {
-            // Now, not on drop, so nothing is locked while they're copied.
-            tx.rollback().await.map_err(DbError::from)?;
-            let names: Vec<(Uuid, String)> = renamed
-                .iter()
-                .map(|r| (r.file, r.filename.clone()))
-                .collect();
-            if last_names.as_ref() == Some(&names) {
-                size_rounds += 1;
-            } else {
-                tries += 1;
-            }
-            last_names = Some(names);
-            copied.copy(&state, &renamed).await?;
-            continue;
-        }
-        if c.schema.versioned() {
-            for (copy, p, changed) in &locked {
-                if *changed {
-                    record_version(&mut tx, id, &c, *copy, &p.data, by).await?;
+            let locked = stored_in(tx, &access, &c, &read, &targets, id, true).await?;
+            for (copy, p, _) in &locked {
+                if let Err(e) = vouched_links(&access, &c, p, &Held::new(), &vouched) {
+                    errors.add(&c, *copy, e)?;
+                } else if let Err(e) =
+                    filtered_links(tx, &state, &access, &c, &p.data, Sent::All, access.linked())
+                        .await
+                {
+                    errors.add(&c, *copy, e)?;
                 }
             }
+            errors.check()?;
+            let by = access.user_id();
+            let copies: Vec<_> = locked.iter().map(|(c, p, _)| (*c, p.clone())).collect();
+            let (doc, renamed) = documents::restore_in(tx, &c, id, &copies, by)
+                .await
+                .map_err(|e| {
+                    let e = match e {
+                        // Only published copies are unique.
+                        DbError::UniqueViolation(_) => match unique_error(&c, e.into()) {
+                            ApiError::Validation(v) => {
+                                ApiError::Validation(copy_errors(&c, DocCopy::Published, v))
+                            }
+                            e => e,
+                        },
+                        e => e.into(),
+                    };
+                    access.hide(&c, e, None)
+                })?;
+            if folder {
+                crate::folders::check_place(tx, id).await?;
+            }
+            if !copied.covers(&renamed) {
+                return Ok(End::Rollback(ControlFlow::Continue(renamed)));
+            }
+            if c.schema.versioned() {
+                for (copy, p, changed) in &locked {
+                    if *changed {
+                        record_version(tx, id, &c, *copy, &p.data, by).await?;
+                    }
+                }
+            }
+            // The old names' objects go once the new names are seen.
+            crate::media_jobs::forget_old_in(tx, &renamed).await?;
+            // A failed commit leaves the copies to the cleanup queued before they were made.
+            Ok(End::Commit(ControlFlow::Break(doc)))
+        })
+        .await?;
+        let renamed = match round {
+            ControlFlow::Break(doc) => {
+                return respond(&state, &access, c, &doc, read.copy, 1).await;
+            }
+            ControlFlow::Continue(renamed) => renamed,
+        };
+        let names: Vec<(Uuid, String)> = renamed
+            .iter()
+            .map(|r| (r.file, r.filename.clone()))
+            .collect();
+        if last_names.as_ref() == Some(&names) {
+            size_rounds += 1;
+        } else {
+            tries += 1;
         }
-        // The old names' objects go once the new names are seen.
-        crate::media_jobs::forget_old_in(&mut tx, &renamed).await?;
-        // A failed commit leaves the copies to the cleanup queued before they were made.
-        tx.commit().await.map_err(DbError::from)?;
-        return respond(&state, &access, c, &doc, read.copy, 1).await;
+        last_names = Some(names);
+        copied.copy(&state, &renamed).await?;
     }
     Err(ApiError::Conflict(
         "its files were renamed while it was being restored; try again".into(),
@@ -326,14 +326,15 @@ async fn purge_where(
     read: &Readable,
     id: Option<Uuid>,
 ) -> Result<u64, ApiError> {
-    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    let ids = query::lock_trash_in(&mut tx, c.id, c.schema_version, read, id).await?;
-    let deleted = documents::purge_in(&mut tx, c.id, &ids).await?;
-    if let Some(id) = id {
-        crate::documents::paused("purge", id).await;
-    }
-    tx.commit().await.map_err(DbError::from)?;
-    Ok(deleted)
+    in_tx(&state.pool, async |tx| {
+        let ids = query::lock_trash_in(tx, c.id, c.schema_version, read, id).await?;
+        let deleted = documents::purge_in(tx, c.id, &ids).await?;
+        if let Some(id) = id {
+            crate::documents::paused("purge", id).await;
+        }
+        Ok(End::Commit(deleted))
+    })
+    .await
 }
 
 /// Holds the next purge of document `id` open after its delete, before it commits, as

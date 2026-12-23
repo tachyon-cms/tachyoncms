@@ -1,5 +1,9 @@
 //! `POST /api/publish-batch`: drafts published together or not at all, so drafts that link
 //! each other can go live.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
 
 mod common;
 

@@ -16,6 +16,7 @@ export default defineConfig({
     { name: "seed", testMatch: "seed.setup.ts", dependencies: ["setup"] },
     { name: "chromium", testIgnore: "setup.spec.ts", use: { ...devices["Desktop Chrome"] }, dependencies: ["seed"] },
     // Per pull request, Firefox runs only the tests tagged @cross; the weekly run takes the rest.
+    // WebKit runs every test on each pull request.
     // These run setup.spec.ts too, each on an empty install of its own.
     { name: "firefox", grep: /@cross/, use: { ...devices["Desktop Firefox"] }, dependencies: ["seed"] },
     { name: "firefox-full", use: { ...devices["Desktop Firefox"] }, dependencies: ["seed"] },

@@ -31,6 +31,10 @@ export default defineConfig({
     assetsInlineLimit: 0,
     // What the client bundle contains, for scripts/notices.mjs. It stays out of build/.
     license: { fileName: ".vite/license.json" },
+    // TipTap's packages create every extension at module level, and the bundler can't tell
+    // `Extension.create()` has no side effects, so unused ones (CharacterCount, Placeholder,
+    // Focus, Selection, ListKit) shipped anyway. Marked pure, they drop when nothing uses them.
+    rolldownOptions: { treeshake: { manualPureFunctions: ["Extension.create", "Node.create", "Mark.create"] } },
   },
   server: { proxy: { "/api": "http://localhost:3000" } },
   // e2e/ is Playwright's, against a real server.

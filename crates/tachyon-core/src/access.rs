@@ -814,18 +814,31 @@ fn is_list(f: &Field) -> bool {
     )
 }
 
+/// Whether the caller may update every field in `level`, at any depth.
+fn updatable(level: &[&[Field]], caller: &Caller) -> bool {
+    level
+        .iter()
+        .flat_map(|fields| fields.iter())
+        .all(|f| field_allows(f, Action::Update, caller) && updatable(&inside(f), caller))
+}
+
+/// Whether an update may replace `f` whole, as it replaces a list (an array, blocks or rich
+/// text): the caller may update `f` and every field inside it, of every type, at any depth.
+pub fn replaceable(f: &Field, caller: &Caller) -> bool {
+    field_allows(f, Action::Update, caller) && updatable(&inside(f), caller)
+}
+
+/// Whether `f` holds rows or nodes, which an update replaces whole.
+pub fn replaced_whole(f: &Field) -> bool {
+    is_list(f)
+}
+
 /// What the caller may do with each of `fields` (data fields), at any depth, by dotted path
 /// (a list's fields without a row index): `[read, create, update]`. A field inside one the
 /// caller can't read, create or update can't be either. An update replaces a list whole
 /// (as `unwritable` counts it), so a list and everything in it can be updated only when all
 /// of it can. Join and virtual fields are filled on read, so they're never written.
 pub fn field_answers(fields: &[Field], caller: &Caller) -> Vec<(String, [bool; 3])> {
-    fn updatable(level: &[&[Field]], caller: &Caller) -> bool {
-        level
-            .iter()
-            .flat_map(|fields| fields.iter())
-            .all(|f| field_allows(f, Action::Update, caller) && updatable(&inside(f), caller))
-    }
     fn walk(
         level: &[&[Field]],
         prefix: &str,
@@ -2455,6 +2468,81 @@ mod tests {
         assert_eq!(created(json!({"caption": "c"})), ["body.caption"]);
         assert_eq!(created(json!({"meta": {"x": "x"}})), ["body.meta.x"]);
         assert!(created(json!({"credit": "c"})).is_empty());
+    }
+
+    #[test]
+    fn rich_text_nodes_in_rows_answer_by_paths_without_indices() {
+        let ed = json!({"read": {"role": "editor"}, "create": {"role": "editor"}, "update": {"role": "editor"}});
+        let body = json!({"name": "body", "type": "richText", "relationTo": ["media"],
+        "blocks": [{"slug": "note", "fields": [{"name": "label", "type": "text"}, {"name": "tone", "type": "text", "access": ed}]}],
+        "upload": {"collections": {"media": {"fields": [
+            {"name": "caption", "type": "text"}, {"name": "credit", "type": "text", "access": ed}
+        ]}}}});
+        let s = schema(json!({"slug": "pages", "fields": [
+            {"name": "items", "type": "array", "fields": [body]},
+            {"name": "layout", "type": "blocks", "blocks": [{"slug": "text", "fields": [body]}]}
+        ]}));
+        assert_eq!(check(&s), Ok(()));
+        let viewer = signed_in("viewer");
+
+        // What the admin reads to filter a patch: a node's fields named after the rich text
+        // field in the row, and a list updatable only when all of it is.
+        let answers = field_answers(s.data(), &viewer);
+        for list in ["items", "layout"] {
+            for (field, want) in [
+                ("", [true, true, false]),
+                (".body", [true, true, false]),
+                (".body.label", [true, true, false]),
+                (".body.caption", [true, true, false]),
+                (".body.tone", [false; 3]),
+                (".body.credit", [false; 3]),
+            ] {
+                let path = format!("{list}{field}");
+                assert!(answers.contains(&(path.clone(), want)), "{path}");
+            }
+        }
+
+        let text = |note: Value, media: Value| {
+            json!({"type": "doc", "content": [
+                {"type": "block", "attrs": {"blockType": "note", "fields": note}},
+                {"type": "upload", "attrs": {"relationTo": "media",
+                    "value": "0199d5c4-0000-7000-8000-0000000000c1", "fields": media}}
+            ]})
+        };
+        let input = |note: Value, media: Value| {
+            json!({"items": [{"body": text(note.clone(), media.clone())}],
+                "layout": [{"blockType": "text", "body": text(note, media)}]})
+        };
+        let refused = |input: Value, action: Action| {
+            unwritable(&s.fields, input.as_object().unwrap(), action, &viewer, None)
+        };
+        // A create refuses each node field sent that the caller can't write, and nothing
+        // else: leaving those out is what makes it go.
+        let all = input(
+            json!({"label": "l", "tone": "t"}),
+            json!({"caption": "c", "credit": "x"}),
+        );
+        assert_eq!(
+            refused(all.clone(), Action::Create),
+            [
+                "items.body.tone",
+                "items.body.credit",
+                "layout.body.tone",
+                "layout.body.credit"
+            ]
+        );
+        let allowed = input(json!({"label": "l"}), json!({"caption": "c"}));
+        assert!(refused(allowed.clone(), Action::Create).is_empty());
+        // An update replaces each list whole, so it's refused however little is sent.
+        assert_eq!(
+            refused(allowed, Action::Update),
+            [
+                "items.body.tone",
+                "items.body.credit",
+                "layout.body.tone",
+                "layout.body.credit"
+            ]
+        );
     }
 
     #[test]

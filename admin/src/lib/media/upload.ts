@@ -34,9 +34,14 @@ const numbers = new Intl.NumberFormat("en", { maximumFractionDigits: 1 });
 export function fileSize(bytes: number): string {
   // Exact while the units would round two near sizes alike (1,001 and 1,000 both "1 KB").
   if (bytes < 10_000) return t("media.bytes", { count: bytes, n: numbers.format(bytes) });
-  const [n, unit] = bytes < 1e6 ? [bytes / 1e3, "KB"] : bytes < 1e9 ? [bytes / 1e6, "MB"] : [bytes / 1e9, "GB"];
-  return `${numbers.format(n)} ${unit}`;
+  if (bytes < 1e6) return t("media.kb", { n: numbers.format(bytes / 1e3) });
+  return bytes < 1e9 ? t("media.mb", { n: numbers.format(bytes / 1e6) }) : t("media.gb", { n: numbers.format(bytes / 1e9) });
 }
+
+const megabytes = new Intl.NumberFormat("en", { maximumFractionDigits: 6 });
+
+/** Bytes in MB to the byte, as a size filter is typed. */
+export const inMB = (bytes: number): string => t("media.mb", { n: megabytes.format(bytes / 1e6) });
 
 // As the server reads a type: without parameters, in lower case.
 const essence = (mime: string) => mime.split(";")[0].trim().toLowerCase();

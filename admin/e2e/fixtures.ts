@@ -102,18 +102,41 @@ export async function expectAccessible(page: Page): Promise<void> {
   expect(violations).toEqual([]);
 }
 
-/** Moves focus back one stop. macOS WebKit skips links on a plain Tab unless Safari's "Press
- * Tab to highlight each item" is on; Alt (Option) with Tab reaches them either way. */
+/** Turns autosave off on this page, for a test about a save by hand. Save draft is disabled
+ * while the form is clean, so a step that stalls past the interval (a slow runner) lets the
+ * autosave save first, and the click then waits on a button with nothing left to do. Call it
+ * before the page loads the schemas: `drafts: true` keeps drafts without the autosave. */
+export async function withoutAutosave(page: Page): Promise<void> {
+  await page.route("**/api/admin/collections", async (route) => {
+    const response = await route.fetch();
+    const json = (await response.json()) as { docs: { schema: { versions?: { drafts?: unknown } } }[] };
+    let changed = 0;
+    for (const { schema } of json?.docs ?? []) {
+      const versions = schema?.versions;
+      const drafts = versions?.drafts as { autosave?: unknown } | null | undefined;
+      if (!versions || typeof drafts !== "object" || !drafts?.autosave) continue;
+      versions.drafts = true;
+      changed++;
+    }
+    // Otherwise the test would run with autosave on and pass or flake as before, unnoticed.
+    if (!changed) throw new Error("withoutAutosave: no autosaving collection in GET /api/admin/collections, so autosave is still on. Did the response shape change?");
+    await route.fulfill({ response, json });
+  });
+}
+
+/** Moves focus back one stop. macOS WebKit skips links and buttons on a plain Tab unless Safari's
+ * "Press Tab to highlight each item" is on; Alt (Option) with Tab reaches them either way. Linux
+ * WebKit stops on every control, as Chromium and Firefox do, so it gets the plain key. */
 export async function shiftTab(page: Page): Promise<void> {
-  const webkit = page.context().browser()?.browserType().name() === "webkit";
-  await page.keyboard.press(webkit ? "Alt+Shift+Tab" : "Shift+Tab");
+  await page.keyboard.press(macWebKit(page) ? "Alt+Shift+Tab" : "Shift+Tab");
 }
 
 /** Moves focus on one stop, reaching every control on macOS WebKit too (see `shiftTab`). */
 export async function tab(page: Page): Promise<void> {
-  const webkit = page.context().browser()?.browserType().name() === "webkit";
-  await page.keyboard.press(webkit ? "Alt+Tab" : "Tab");
+  await page.keyboard.press(macWebKit(page) ? "Alt+Tab" : "Tab");
 }
+
+const macWebKit = (page: Page) => process.platform === "darwin" && page.context().browser()?.browserType().name() === "webkit";
 
 /** The top bar's account menu button, "Name (Role)", there whenever someone is signed in. */
 export const accountMenu = (page: Page) => page.getByRole("banner").getByRole("button", { name: /\(\w+\)$/ });

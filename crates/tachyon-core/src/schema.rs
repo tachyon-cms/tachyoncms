@@ -989,6 +989,151 @@ pub struct Labels {
     pub plural: String,
 }
 
+impl BlockDef {
+    /// What editors call one row of it and several: `labels`, else made from the slug, as
+    /// is a blank one.
+    pub fn labels_or_default(&self) -> Labels {
+        or_made(self.labels.as_ref(), || labels_from(&self.slug))
+    }
+}
+
+/// The labels written, with a missing or blank one (empty, or only spaces) swapped for the
+/// one `made` gives.
+fn or_made(written: Option<&Labels>, made: impl FnOnce() -> Labels) -> Labels {
+    let blank = |w: &String| w.trim().is_empty();
+    match written {
+        Some(w) if !blank(&w.singular) && !blank(&w.plural) => w.clone(),
+        Some(w) => {
+            let m = made();
+            Labels {
+                singular: if blank(&w.singular) {
+                    m.singular
+                } else {
+                    w.singular.clone()
+                },
+                plural: if blank(&w.plural) {
+                    m.plural
+                } else {
+                    w.plural.clone()
+                },
+            }
+        }
+        None => made(),
+    }
+}
+
+/// Labels made from a block type's slug, which names one row: the slug as words, and that
+/// made plural (`hero` reads "Hero" and "Heroes", `features` stays "Features").
+fn labels_from(slug: &str) -> Labels {
+    Labels {
+        singular: humanise(slug),
+        plural: inflect(slug, Number::Plural),
+    }
+}
+
+/// Words that inflecting gets wrong, kept as they are either way.
+const KEEP: &[&str] = &[
+    "analytics",
+    "aws",
+    "basis",
+    "chaos",
+    "cms",
+    "css",
+    "data",
+    "devops",
+    "dns",
+    "electronics",
+    "feedback",
+    "gps",
+    "info",
+    "ios",
+    "is",
+    "its",
+    "js",
+    "logistics",
+    "mathematics",
+    "metadata",
+    "ops",
+    "os",
+    "physics",
+    "pos",
+    "rss",
+    "sms",
+    "species",
+    "this",
+    "us",
+];
+
+/// Words that inflecting gets wrong, as (singular, plural): spelling alone can't tell
+/// `caches` from `beaches`, whose singular drops the "e".
+const PAIRS: &[(&str, &str)] = &[
+    ("axis", "axes"),
+    ("bias", "biases"),
+    ("cache", "caches"),
+    ("domino", "dominoes"),
+    ("excuse", "excuses"),
+    ("headache", "headaches"),
+    ("lens", "lenses"),
+    ("niche", "niches"),
+    ("oasis", "oases"),
+    ("selfie", "selfies"),
+    ("virus", "viruses"),
+    ("zero", "zeroes"),
+];
+
+#[derive(Clone, Copy)]
+enum Number {
+    Singular,
+    Plural,
+}
+
+/// A slug as words with its last word made singular or plural: `blog_posts` reads "Blog
+/// post", `site_news` stays "Site news". A trailing number is left as it is, so `hero_2`
+/// reads "Heroes 2". A word inflected to nothing stays as it is.
+fn inflect(slug: &str, to: Number) -> String {
+    let mut words = slug_words(slug);
+    let last = words
+        .iter_mut()
+        .rev()
+        .find(|w| !w.bytes().all(|b| b.is_ascii_digit()));
+    if let Some(last) = last.filter(|w| !KEEP.contains(&w.as_str())) {
+        let pair = PAIRS
+            .iter()
+            .find(|(one, many)| [*one, *many].contains(&last.as_str()));
+        let made = match (to, pair) {
+            (Number::Singular, Some((one, _))) => (*one).to_owned(),
+            (Number::Plural, Some((_, many))) => (*many).to_owned(),
+            (Number::Singular, None) => pluralizer::pluralize(last, 1, false),
+            (Number::Plural, None) => pluralizer::pluralize(last, 2, false),
+        };
+        if !made.is_empty() {
+            *last = made;
+        }
+    }
+    capitalise(&words.join(" "))
+}
+
+/// A slug's words, lowercase: `blog__posts_` has "blog" and "posts".
+fn slug_words(slug: &str) -> Vec<String> {
+    slug.split('_')
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// A slug as words, as the admin shows it: `blog_posts` reads "Blog posts".
+fn humanise(slug: &str) -> String {
+    capitalise(&slug_words(slug).join(" "))
+}
+
+fn capitalise(words: &str) -> String {
+    let mut chars = words.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 /// A block type offered by a `blocks` field: defined in place, or a shared block named by
 /// slug (`{"blockRef": "cta"}`). The API's schema cache swaps each reference for its
 /// definition (`expand`), so code past it sees only definitions.
@@ -2135,6 +2280,76 @@ fn check_caller_default(f: &Field, top_level: bool) -> Result<(), String> {
 }
 
 impl CollectionSchema {
+    /// What editors call one document and several: `labels`, else made from the slug. A
+    /// collection's slug names many, so it's the plural as words, and the singular is that
+    /// made singular (`notes` reads "Note", `news` stays "News"). A global names one thing,
+    /// so its slug as words is both. A shared block is named as a block type in a field is.
+    /// A blank label counts as missing. Labels written equal to these are dropped on save,
+    /// so they follow any later change to how labels are made.
+    pub fn labels_or_default(&self) -> Labels {
+        or_made(self.labels.as_ref(), || self.made_labels())
+    }
+
+    /// The labels the slug makes, whatever `labels` says.
+    fn made_labels(&self) -> Labels {
+        let words = humanise(&self.slug);
+        match self.kind {
+            CollectionKind::Collection => Labels {
+                singular: inflect(&self.slug, Number::Singular),
+                plural: words,
+            },
+            CollectionKind::Global => Labels {
+                singular: words.clone(),
+                plural: words,
+            },
+            CollectionKind::Block => labels_from(&self.slug),
+        }
+    }
+
+    /// Every missing label filled in, this schema's and its block types': what the API
+    /// answers, so each client names things alike.
+    pub fn fill_labels(&mut self) {
+        self.labels = Some(self.labels_or_default());
+        self.each_block_def(&mut |b| b.labels = Some(b.labels_or_default()));
+    }
+
+    /// Every label left out that only says what `fill_labels` would: what's stored, so a
+    /// schema sent back as read is no change.
+    pub fn drop_derived_labels(&mut self) {
+        fn drop(written: &mut Option<Labels>, made: Labels) {
+            if or_made(written.as_ref(), || made.clone()) == made {
+                *written = None;
+            }
+        }
+        let made = self.made_labels();
+        drop(&mut self.labels, made);
+        self.each_block_def(&mut |b| drop(&mut b.labels, labels_from(&b.slug)));
+    }
+
+    /// The schema with `drop_derived_labels` applied: two that name everything alike are
+    /// equal in this form, however their labels were written.
+    pub fn canonical(&self) -> Self {
+        let mut s = self.clone();
+        s.drop_derived_labels();
+        s
+    }
+
+    /// Calls `f` on every block type defined in place, at any depth.
+    fn each_block_def(&mut self, f: &mut dyn FnMut(&mut BlockDef)) {
+        visit_fields(&mut self.fields, "", "", "fields", &mut |field, _, _, _| {
+            if let FieldKind::Blocks { blocks, .. } | FieldKind::RichText { blocks, .. } =
+                &mut field.kind
+            {
+                blocks
+                    .iter_mut()
+                    .filter_map(BlockSource::def_mut)
+                    .for_each(&mut *f);
+            }
+            Ok(())
+        })
+        .expect("the visit never fails");
+    }
+
     /// Documents keep a draft apart from their published copy.
     pub fn drafts(&self) -> bool {
         self.versions.as_ref().is_some_and(|v| v.drafts.is_some())
@@ -2536,6 +2751,27 @@ impl CollectionSchema {
             .into_iter()
             .filter_map(|(path, f)| Some((path, f.kind.link()?.filter_options?)))
             .collect()
+    }
+
+    /// The relationship or upload field at the data path `path`, as `link_filters` names
+    /// it (`rows.author`, `layout.gallery.file`), after the fields holding it, outermost
+    /// first: the field is last.
+    pub fn link_field(&self, path: &str) -> Option<Vec<&Field>> {
+        let all = self.fields_where(&|_| true);
+        let field = all
+            .iter()
+            .find(|(p, f)| p == path && f.kind.link().is_some())?
+            .1;
+        let mut chain: Vec<&Field> = all
+            .iter()
+            .filter(|(p, _)| {
+                path.strip_prefix(p.as_str())
+                    .is_some_and(|r| r.starts_with('.'))
+            })
+            .map(|(_, f)| *f)
+            .collect();
+        chain.push(field);
+        Some(chain)
     }
 
     /// Every field `keep` takes, with its data path, walked as `upload_links` walks.
@@ -7439,6 +7675,213 @@ mod tests {
             assert_eq!(s.check(), Ok(()));
             assert_eq!(s.to_compact_json()["labels"], labels);
         }
+    }
+
+    #[test]
+    fn block_types_without_labels_are_named_from_the_slug() {
+        let written = json!({"slug": "pages", "fields": [
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "hero", "fields": [
+                    {"name": "inner", "type": "blocks", "blocks": [{"slug": "quote", "fields": []}]}
+                ]},
+                {"slug": "cta", "labels": {"singular": "Call", "plural": "Calls"}, "fields": []},
+                {"blockRef": "shared"}
+            ]},
+            {"name": "body", "type": "richText", "blocks": [{"slug": "aside", "fields": []}]}
+        ]});
+        let mut s = schema(written.clone());
+        s.fill_labels();
+        let v = s.to_compact_json();
+        let labels = |b: &Value| b["labels"].clone();
+        let layout = &v["fields"][0]["blocks"];
+        assert_eq!(v["labels"], json!({"singular": "Page", "plural": "Pages"}));
+        assert_eq!(
+            labels(&layout[0]),
+            json!({"singular": "Hero", "plural": "Heroes"})
+        );
+        assert_eq!(
+            labels(&layout[0]["fields"][0]["blocks"][0]),
+            json!({"singular": "Quote", "plural": "Quotes"})
+        );
+        assert_eq!(
+            labels(&layout[1]),
+            json!({"singular": "Call", "plural": "Calls"})
+        );
+        assert_eq!(layout[2], json!({"blockRef": "shared"}));
+        assert_eq!(
+            labels(&v["fields"][1]["blocks"][0]),
+            json!({"singular": "Aside", "plural": "Asides"})
+        );
+        // Dropped again, only the labels written are left.
+        let mut back = schema(v);
+        back.drop_derived_labels();
+        assert_eq!(back, schema(written));
+    }
+
+    /// Every label the slug makes, pinned: a change to the rules, or to `pluralizer`, shows
+    /// up here first, and has to be meant.
+    #[test]
+    fn missing_labels_come_from_the_slug() {
+        let golden = [
+            // (slug, kind, singular, plural)
+            ("notes", "collection", "Note", "Notes"),
+            ("blog_posts", "collection", "Blog post", "Blog posts"),
+            ("categories", "collection", "Category", "Categories"),
+            ("people", "collection", "Person", "People"),
+            ("news", "collection", "News", "News"),
+            ("status", "collection", "Status", "Status"),
+            ("site_news", "collection", "Site news", "Site news"),
+            (
+                "product_series",
+                "collection",
+                "Product series",
+                "Product series",
+            ),
+            ("data", "collection", "Data", "Data"),
+            ("metadata", "collection", "Metadata", "Metadata"),
+            ("sms", "collection", "Sms", "Sms"),
+            ("lens", "collection", "Lens", "Lens"),
+            ("species", "collection", "Species", "Species"),
+            ("ios", "collection", "Ios", "Ios"),
+            ("os", "collection", "Os", "Os"),
+            ("axes", "collection", "Axis", "Axes"),
+            ("s", "collection", "S", "S"),
+            ("a", "collection", "A", "A"),
+            ("h1", "collection", "H1", "H1"),
+            ("blog__posts", "collection", "Blog post", "Blog posts"),
+            ("notes_", "collection", "Note", "Notes"),
+            ("site_settings", "global", "Site settings", "Site settings"),
+            ("hero", "block", "Hero", "Heroes"),
+            ("features", "block", "Features", "Features"),
+            ("stats", "block", "Stats", "Stats"),
+            ("columns", "block", "Columns", "Columns"),
+            ("related_posts", "block", "Related posts", "Related posts"),
+            ("faq", "block", "Faq", "Faqs"),
+            ("cta", "block", "Cta", "Ctas"),
+            ("x", "block", "X", "Xes"),
+            ("h1", "block", "H1", "H1s"),
+            ("data", "block", "Data", "Data"),
+            ("axis", "block", "Axis", "Axes"),
+            ("caches", "collection", "Cache", "Caches"),
+            ("niches", "collection", "Niche", "Niches"),
+            ("headaches", "collection", "Headache", "Headaches"),
+            ("excuses", "collection", "Excuse", "Excuses"),
+            ("lenses", "collection", "Lens", "Lenses"),
+            ("biases", "collection", "Bias", "Biases"),
+            ("bias", "collection", "Bias", "Bias"),
+            ("chaos", "collection", "Chaos", "Chaos"),
+            ("oases", "collection", "Oasis", "Oases"),
+            ("oasis", "collection", "Oasis", "Oasis"),
+            ("js", "collection", "Js", "Js"),
+            ("cms", "collection", "Cms", "Cms"),
+            ("aws", "collection", "Aws", "Aws"),
+            ("dns", "collection", "Dns", "Dns"),
+            ("gps", "collection", "Gps", "Gps"),
+            ("pos", "collection", "Pos", "Pos"),
+            ("ops", "collection", "Ops", "Ops"),
+            ("devops", "collection", "Devops", "Devops"),
+            ("about_us", "collection", "About us", "About us"),
+            ("logistics", "collection", "Logistics", "Logistics"),
+            ("electronics", "collection", "Electronics", "Electronics"),
+            ("mathematics", "collection", "Mathematics", "Mathematics"),
+            ("selfies", "collection", "Selfie", "Selfies"),
+            ("zeroes", "collection", "Zero", "Zeroes"),
+            ("zeros", "collection", "Zero", "Zeros"),
+            ("dominoes", "collection", "Domino", "Dominoes"),
+            ("viruses", "collection", "Virus", "Viruses"),
+            ("css", "collection", "Css", "Css"),
+            ("rss", "collection", "Rss", "Rss"),
+            ("posts_2", "collection", "Post 2", "Posts 2"),
+            ("2", "collection", "2", "2"),
+            ("cache", "block", "Cache", "Caches"),
+            ("niche", "block", "Niche", "Niches"),
+            ("headache", "block", "Headache", "Headaches"),
+            ("excuse", "block", "Excuse", "Excuses"),
+            ("lens", "block", "Lens", "Lenses"),
+            ("bias", "block", "Bias", "Biases"),
+            ("chaos", "block", "Chaos", "Chaos"),
+            ("oasis", "block", "Oasis", "Oases"),
+            ("js", "block", "Js", "Js"),
+            ("cms", "block", "Cms", "Cms"),
+            ("us", "block", "Us", "Us"),
+            ("logistics", "block", "Logistics", "Logistics"),
+            ("selfie", "block", "Selfie", "Selfies"),
+            ("zero", "block", "Zero", "Zeroes"),
+            ("domino", "block", "Domino", "Dominoes"),
+            ("virus", "block", "Virus", "Viruses"),
+            ("this", "block", "This", "This"),
+            ("is", "block", "Is", "Is"),
+            ("its", "block", "Its", "Its"),
+            ("css", "block", "Css", "Css"),
+            ("rss", "block", "Rss", "Rss"),
+            ("hero_2", "block", "Hero 2", "Heroes 2"),
+            ("2", "block", "2", "2"),
+        ];
+        for (slug, kind, singular, plural) in golden {
+            let l = schema(json!({"slug": slug, "kind": kind, "fields": []})).labels_or_default();
+            assert_eq!(
+                (l.singular.as_str(), l.plural.as_str()),
+                (singular, plural),
+                "{kind} {slug}"
+            );
+        }
+        // Labels written in the schema win, and stay all the compact JSON holds.
+        let s = schema(
+            json!({"slug": "library", "labels": {"singular": "File", "plural": "Library"}, "fields": []}),
+        );
+        assert_eq!(
+            s.labels_or_default(),
+            Labels {
+                singular: "File".into(),
+                plural: "Library".into()
+            }
+        );
+        assert!(
+            schema(json!({"slug": "notes", "fields": []}))
+                .to_compact_json()
+                .get("labels")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn blank_labels_count_as_missing() {
+        let blank = json!({"singular": " ", "plural": ""});
+        let notes = schema(json!({"slug": "notes", "labels": blank, "fields": []}));
+        assert_eq!(
+            notes.labels_or_default(),
+            Labels {
+                singular: "Note".into(),
+                plural: "Notes".into()
+            }
+        );
+        // Stored blank, it's no change from the schema as read.
+        assert_eq!(
+            notes.canonical(),
+            schema(json!({"slug": "notes", "fields": []}))
+        );
+        // One blank: the other, written, stays.
+        let half = schema(json!({
+            "slug": "notes", "labels": {"singular": "Memo", "plural": ""}, "fields": [],
+        }));
+        assert_eq!(
+            half.labels_or_default(),
+            Labels {
+                singular: "Memo".into(),
+                plural: "Notes".into()
+            }
+        );
+        let block: BlockDef = serde_json::from_value(
+            json!({"slug": "hero", "labels": {"singular": "", "plural": "\t"}, "fields": []}),
+        )
+        .unwrap();
+        assert_eq!(
+            block.labels_or_default(),
+            Labels {
+                singular: "Hero".into(),
+                plural: "Heroes".into()
+            }
+        );
     }
 
     #[test]

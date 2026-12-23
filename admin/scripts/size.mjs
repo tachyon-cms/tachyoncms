@@ -20,7 +20,8 @@ export const CEILINGS = {
  * admin step 2's limits: raised on 2026-12-08 (builder 45 to 50, total 380 to 400, CSS 20
  * to 22) when the builder's settings tab filled them with half the step to go, and kept at its
  * end (builder 49.6, total 397.5, CSS 21.4): more room now needs a saving or a ruling, not a
- * re-measure. Sign-in is unaffected: only an Admin loads the builder. */
+ * re-measure. Sign-in is unaffected: only an Admin loads the builder. On 2026-12-23 the total
+ * had grown to 399.9, and dropping TipTap's unused extensions (vite.config.ts) took it to 397.8. */
 export const BUDGETS = { signIn: 67, largest: 148, total: 400, css: 22, builder: 50 };
 const gz = (p) => gzipSync(readFileSync(p), { level: 9 }).length;
 

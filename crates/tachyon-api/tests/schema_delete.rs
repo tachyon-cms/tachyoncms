@@ -1,5 +1,9 @@
 //! Before a collection or global is deleted, the Admin sees what would go with it and which
 //! other schemas still depend on it.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
 
 mod common;
 
@@ -1144,4 +1148,64 @@ async fn a_delete_of_many_files_runs_as_a_job(pool: PgPool) {
     }
     let res = delete(&app, "media?confirm=true").await;
     assert_eq!(res.status, 202, "{}", res.json);
+}
+
+/// Another worker takes a queued delete over while it waits to lock the collection's
+/// documents: the run's delete rolls back with its completion, and the job is left as the
+/// taker has it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_delete_taken_over_as_it_runs_deletes_nothing(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    let app = {
+        drop(app);
+        api(&pool, &d, Some(1), 0).await
+    };
+    schema(
+        &app,
+        json!({"slug": "notes", "fields": [{"name": "body", "type": "text"}]}),
+    )
+    .await;
+    for body in ["a", "b", "c"] {
+        ok(&app, "POST", "/api/notes", json!({"body": body})).await;
+    }
+    let id = id_of(&app, "notes").await;
+    let res = delete(&app, "notes?confirm=true").await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    let job: uuid::Uuid = res.json["job"]["id"].as_str().unwrap().parse().unwrap();
+    // Held as a write holds it, so the delete waits there, inside its transaction.
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT id FROM documents WHERE collection_id = $1::uuid ORDER BY id LIMIT 1
+         FOR KEY SHARE",
+    )
+    .bind(&id)
+    .execute(&mut *hold)
+    .await
+    .unwrap();
+    let running = tachyon_api::RunningJobs::default();
+    let options = Options {
+        jobs: tachyon_api::JobsConfig {
+            workers: 1,
+            running: running.clone(),
+        },
+        ..Options::default()
+    };
+    let _worker = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    common::until_lock_wait(
+        &pool,
+        "%FROM documents WHERE tenant_id = $1 AND collection_id = $2%ORDER BY id FOR UPDATE",
+    )
+    .await;
+    let attempt = common::take_over(&pool, job).await;
+    hold.commit().await.unwrap();
+    common::until_runs_end(&running).await;
+    assert_eq!(
+        common::job_row(&pool, job).await,
+        ("running".to_owned(), attempt, None)
+    );
+    assert_eq!(rows(&pool, "collections", "id", &id).await, 1);
+    assert_eq!(rows(&pool, "documents", "collection_id", &id).await, 3);
 }

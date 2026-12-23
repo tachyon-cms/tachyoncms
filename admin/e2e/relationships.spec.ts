@@ -177,29 +177,38 @@ test.describe("relationships", { tag: "@cross" }, () => {
     await expect(save(page)).toBeDisabled();
   });
 
-  // Only those who manage schemas get a link's filterOptions with the schema (`shown_schema`);
-  // for anyone else the server's check on save is what holds it.
-  test("filterOptions is honoured", async ({ page, admin }) => {
-    const mark = uniqueTitle("x").split(" ")[1];
-    await topic(admin, `Live ${mark}`);
-    await topic(admin, `Dead ${mark}`);
-    const review = await make(admin, "reviews", { title: uniqueTitle("Review") });
-    await signIn(page, "admin");
-    await page.goto(`/admin/collections/reviews/${review.id}/`);
-    await combo(page, "Live topic").fill(mark);
-    await expect(results(page)).toHaveText([`Live ${mark}`]);
-    await combo(page, "Topic").fill(mark);
-    await expect(results(page)).toHaveCount(2);
-  });
+  // Only those who manage schemas get a link's filterOptions with the schema (`shown_schema`),
+  // so the search asks the server to apply it (`linkedFrom`): an Editor is offered only what
+  // the save will take, as an Admin is.
+  for (const role of ["admin", "editor"] as const)
+    test(`filterOptions is honoured for an ${role === "admin" ? "Admin" : "Editor"}`, async ({ page, admin }) => {
+      const mark = uniqueTitle("x").split(" ")[1];
+      await topic(admin, `Live ${mark}`);
+      await topic(admin, `Dead ${mark}`);
+      const review = await make(admin, "reviews", { title: uniqueTitle("Review") });
+      await signIn(page, role);
+      await page.goto(`/admin/collections/reviews/${review.id}/`);
+      const searched = page.waitForRequest((r) => r.url().includes("linkedFrom=reviews.liveTopic"));
+      await combo(page, "Live topic").fill(mark);
+      await searched;
+      await expect(results(page)).toHaveText([`Live ${mark}`]);
+      await combo(page, "Topic").fill(mark);
+      await expect(results(page)).toHaveCount(2);
+    });
+
+  /** A topic the "Live topic" search offers, which stops fitting once picked. */
+  async function goesDead(api: APIRequestContext, page: Page, mark: string) {
+    const live = await topic(api, `Live ${mark}`);
+    await pick(page, combo(page, "Live topic"), mark, live.name as string);
+    expect((await api.patch(`/api/topics/${live.id}`, { data: { name: `Dead ${mark}` } })).status()).toBe(200);
+  }
 
   test("a link the field can't take is named neutrally, not as a draft", async ({ page, admin }) => {
     const mark = uniqueTitle("x").split(" ")[1];
-    const dead = await topic(admin, `Dead ${mark}`);
     const review = await make(admin, "reviews", { title: uniqueTitle("Review") });
-    // An Editor's schema leaves filterOptions out, so only the save can refuse it.
     await signIn(page, "editor");
     await page.goto(`/admin/collections/reviews/${review.id}/`);
-    await pick(page, combo(page, "Live topic"), mark, dead.name as string);
+    await goesDead(admin, page, mark);
     await save(page).click();
     const message = "Live topic links to a document it can't take: one in the Trash, not published, or outside what the field allows";
     await expect(page.locator(".summary").getByRole("link", { name: message })).toBeVisible();
@@ -209,15 +218,15 @@ test.describe("relationships", { tag: "@cross" }, () => {
   });
 
   // The server won't trash a document something links to, so the refused link here is one
-  // outside the field's filterOptions; it gets the same answer as one in the Trash.
+  // that left the field's filterOptions after it was picked; it gets the same answer as one in
+  // the Trash.
   test("Publish names a refused link neutrally too, even when the save before it is refused", async ({ page, admin }) => {
     const mark = uniqueTitle("x").split(" ")[1];
-    const dead = await topic(admin, `Dead ${mark}`);
     const doc = await make(admin, "articles", { title: uniqueTitle("Article") });
     await signIn(page, "editor");
     await page.goto(`/admin/collections/articles/${doc.id}/`);
     // Dirty, so Publish saves the draft first, and that save is what's refused.
-    await pick(page, combo(page, "Live topic"), mark, dead.name as string);
+    await goesDead(admin, page, mark);
     await page.getByRole("group", { name: "Publish", exact: true }).getByRole("button", { name: "Publish", exact: true }).click();
     const message = "Live topic links to a document it can't take: one in the Trash, not published, or outside what the field allows";
     await expect(page.locator(".summary").getByRole("link", { name: message })).toBeVisible();

@@ -34,7 +34,7 @@ use crate::collections::Collection;
 use crate::documents::{DocCopy, Relation, sync_relations};
 use crate::indexes::{Wanted, concurrently, existing_indexes, wanted_indexes};
 use crate::query::get_many_matching;
-use crate::{DEFAULT_TENANT, DbError};
+use crate::{DEFAULT_TENANT, DbError, End, in_tx};
 
 const BATCH: i64 = 500;
 const MAX_EXAMPLES: usize = 5;
@@ -172,8 +172,8 @@ pub enum ChangeError {
     #[error("documents would share the file names {0:?}")]
     NameClashes(Vec<String>),
     /// The stored schema isn't at the version the caller last read: someone else changed
-    /// it since. `label` is its plural label, else its slug. Not under `Db`, whose errors a
-    /// job retries: a stale change stays stale.
+    /// it since. `label` is its plural label, made from the slug when it has none. Not
+    /// under `Db`, whose errors a job retries: a stale change stays stale.
     #[error("{label} changed since it was read")]
     Stale { label: String },
     #[error(transparent)]
@@ -199,11 +199,13 @@ pub struct Save<'a> {
     pub version: Option<i32>,
 }
 
-/// How a stale refusal names a schema: its plural label, else its slug.
+/// How a stale refusal names a schema, as the API names it: a collection by its plural
+/// label, a global or shared block by its singular ("Cta changed since you opened it").
 pub fn label_of(schema: &CollectionSchema) -> String {
-    match &schema.labels {
-        Some(l) if !l.plural.is_empty() => l.plural.clone(),
-        _ => schema.slug.clone(),
+    let labels = schema.labels_or_default();
+    match schema.kind {
+        CollectionKind::Collection => labels.plural,
+        CollectionKind::Global | CollectionKind::Block => labels.singular,
     }
 }
 
@@ -576,8 +578,12 @@ async fn run(
     write: Option<bool>,
 ) -> Result<Vec<Outcome>, ChangeError> {
     if write.is_none() {
-        let mut tx = pool.begin().await?;
-        return run_in(&mut tx, saves, None, &HashMap::new()).await;
+        return in_tx(pool, async |tx| {
+            Ok(End::Rollback(
+                run_in(tx, saves, None, &HashMap::new()).await?,
+            ))
+        })
+        .await;
     }
     let owned: Vec<(String, CollectionSchema, Renames, bool, Option<i32>)> = saves
         .iter()
@@ -605,13 +611,11 @@ async fn run(
             .collect();
         let built = prebuild(&pool, &saves).await?;
         let mut committing = false;
-        let out = async {
-            let mut tx = pool.begin().await?;
-            let out = run_in(&mut tx, &saves, write, &built.ids).await?;
+        let out = in_tx(&pool, async |tx| {
+            let out = run_in(tx, &saves, write, &built.ids).await?;
             committing = true;
-            tx.commit().await?;
-            Ok(out)
-        }
+            Ok(End::Commit(out))
+        })
         .await;
         match out {
             Ok(_) => built.keep(),
@@ -1136,7 +1140,8 @@ async fn run_in(
     let stored_differs: Vec<bool> = current
         .iter()
         .zip(saves)
-        .map(|(c, s)| c.schema.0 != *s.schema)
+        // Labels compared as named: a row stored with them written out is no different.
+        .map(|(c, s)| c.schema.canonical() != s.schema.canonical())
         .collect();
     let entry = |i: usize, previews: &[Preview]| -> Preview {
         if saves[i].new {
