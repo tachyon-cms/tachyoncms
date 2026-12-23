@@ -429,6 +429,99 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    async fn state(pool: &sqlx::PgPool) -> AppState {
+        AppState {
+            pool: pool.clone(),
+            schemas: Arc::new(crate::schemas::Schemas::load(pool).await.unwrap()),
+            auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
+            inline_rows: crate::collections::INLINE_ROWS,
+            media: Default::default(),
+            live_preview: Default::default(),
+            fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+            allow_id_on_create: false,
+            admin: crate::admin::AdminState::unbuilt(),
+        }
+    }
+
+    /// Every login pays for exactly one Argon2 run, never a hash on top: a wrong or right
+    /// password a real check, an unknown email and a locked account a dummy one, which
+    /// costs what a real one does (`the_dummy_hash_costs_what_a_real_one_does`). So none
+    /// answers sooner than another and tells which emails have accounts. Counted, not
+    /// timed, so a busy machine can't sway it.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn every_login_runs_one_argon2_check(pool: sqlx::PgPool) {
+        let state = state(&pool).await;
+        let users = auth::ensure_users_collection(&pool).await.unwrap();
+        let hash = state
+            .auth
+            .hasher
+            .hash("the right passphrase")
+            .await
+            .unwrap();
+        for email in ["a@example.com", "b@example.com"] {
+            let new = NewAccount {
+                email,
+                name: "A",
+                password_hash: &hash,
+                role: "editor",
+            };
+            auth::create_account(&pool, &users, &new, false)
+                .await
+                .unwrap();
+        }
+        let checks = || {
+            state
+                .auth
+                .hasher
+                .checks
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        // Whether the login was let in, and the Argon2 runs it took.
+        let tried = async |email: &str, password: &str| {
+            let ip: std::net::IpAddr = "203.0.113.1".parse().unwrap();
+            let client = Client {
+                key: ip.to_string(),
+                ip,
+            };
+            let body = json!({"email": email, "password": password});
+            let before = checks();
+            let res = login(
+                State(state.clone()),
+                client,
+                HeaderMap::new(),
+                Ok(Json(body)),
+            )
+            .await;
+            if let Err(e) = &res {
+                assert!(
+                    matches!(e, ApiError::Unauthorized(m) if m == "Email or password is wrong."),
+                    "{email}: {e:?}"
+                );
+            }
+            (res.is_ok(), checks() - before)
+        };
+        assert_eq!(
+            tried("b@example.com", "the right passphrase").await,
+            (true, 1)
+        );
+        assert_eq!(
+            tried("nobody@example.com", "the right passphrase").await,
+            (false, 1)
+        );
+        // The default lockout is five wrong passwords; the right one is refused after them.
+        for _ in 0..5 {
+            assert_eq!(
+                tried("a@example.com", "not the passphrase").await,
+                (false, 1)
+            );
+        }
+        assert_eq!(
+            tried("a@example.com", "the right passphrase").await,
+            (false, 1),
+            "locked"
+        );
+    }
+
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn an_attempt_turned_away_busy_isnt_counted(pool: sqlx::PgPool) {
         let users = auth::ensure_users_collection(&pool).await.unwrap();
@@ -441,17 +534,7 @@ mod tests {
         auth::create_account(&pool, &users, &new, false)
             .await
             .unwrap();
-        let state = AppState {
-            pool: pool.clone(),
-            schemas: Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
-            auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
-            inline_rows: crate::collections::INLINE_ROWS,
-            media: Default::default(),
-            live_preview: Default::default(),
-            fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
-            allow_id_on_create: false,
-            admin: crate::admin::AdminState::unbuilt(),
-        };
+        let state = state(&pool).await;
         // Every turn taken, as by a flood of other checks.
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let mut held = Vec::new();

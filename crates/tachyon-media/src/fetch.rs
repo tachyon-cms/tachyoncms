@@ -511,7 +511,7 @@ mod tests {
     /// However many wildcards and however long the path, matching is linear in the path.
     #[test]
     fn a_long_path_matches_quickly() {
-        let started = std::time::Instant::now();
+        let started = crate::fixtures::cpu_time();
         let p = serde_json::json!({"hostname": "x.io", "pathname": "/i/*-*-*.png"});
         let long = format!("https://x.io/i/{}", "-".repeat(100_000));
         assert!(!allows(p.clone(), &long));
@@ -521,11 +521,8 @@ mod tests {
             deep,
             &format!("https://x.io/{}", "a/".repeat(50_000))
         ));
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "{:?}",
-            started.elapsed()
-        );
+        let took = crate::fixtures::cpu_time() - started;
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
     }
 
     /// The recursive matcher `glob` replaced, kept as the reference for what a glob means.

@@ -8,6 +8,13 @@ use sqlx::PgPool;
 use tachyon_db::auth::{self, Limits, NewAccount};
 use uuid::Uuid;
 
+/// This thread's CPU time. A guard on how long work takes reads this, not the wall clock:
+/// other work on a busy machine, such as tests running beside it, doesn't add to it.
+pub fn cpu_time() -> std::time::Duration {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    std::time::Duration::try_from(t).expect("CPU time is never negative")
+}
+
 pub fn limits() -> Limits {
     Limits {
         idle: Duration::from_secs(7 * 86400),

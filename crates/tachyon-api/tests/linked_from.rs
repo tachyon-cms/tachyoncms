@@ -623,6 +623,12 @@ async fn catching_up_still_refuses_and_sees_the_new_target(pool: PgPool) {
             .unwrap()
         }
     };
+    // Tags first, as two saves must go: posts' save checks `newFresh`'s filterOptions
+    // against tags, and refuses them until tags has `fresh`. A reload reads every schema
+    // in one query, so none can hold posts' new fields without tags' new one.
+    bump("tags", r#"[{"name": "fresh", "type": "text"}]"#.into()).await;
+    // The admin's server reloads between the two: a miss catches it up to tags alone.
+    refused(&admin, "/api/tags?linkedFrom=posts.newFresh").await;
     bump(
         "posts",
         format!(
@@ -635,10 +641,12 @@ async fn catching_up_still_refuses_and_sees_the_new_target(pool: PgPool) {
         ),
     )
     .await;
-    bump("tags", r#"[{"name": "fresh", "type": "text"}]"#.into()).await;
-    // First, while every cache is behind. No tag has `fresh`, so all match; against the
-    // stale tags, the filter wouldn't parse and would match none.
+    // The editor's server is behind on posts, and on tags too unless its listener
+    // reloaded between the writes. No tag has `fresh`, so all match; against the stale
+    // tags, the filter wouldn't parse and would match none.
     let found = ids(&editor, "/api/tags?linkedFrom=posts.newFresh").await;
+    assert_eq!(found.len(), 4);
+    let found = ids(&admin, "/api/tags?linkedFrom=posts.newFresh").await;
     assert_eq!(found.len(), 4);
     let message = |path: &str| {
         format!(

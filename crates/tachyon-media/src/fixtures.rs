@@ -6,6 +6,14 @@ use std::io::Cursor;
 use ::image::{DynamicImage, ImageFormat as Codec, RgbImage, Rgba, RgbaImage};
 use img_parts::{ImageEXIF, ImageICC};
 
+/// This thread's CPU time. A guard on how long work takes reads this, not the wall clock:
+/// other work on a busy machine, such as tests running beside it, doesn't add to it.
+#[cfg(test)]
+pub fn cpu_time() -> std::time::Duration {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    std::time::Duration::try_from(t).expect("CPU time is never negative")
+}
+
 /// `img` in `format`.
 pub fn encoded(img: &DynamicImage, format: Codec) -> Vec<u8> {
     let mut out = Cursor::new(Vec::new());
