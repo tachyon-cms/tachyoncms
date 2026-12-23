@@ -608,30 +608,45 @@ async fn a_miss_reads_the_schemas_again(pool: PgPool) {
 async fn catching_up_still_refuses_and_sees_the_new_target(pool: PgPool) {
     let (admin, editor, _) = setup(&pool).await;
     let admins = r#"{"role": ["admin"]}"#;
-    // Both in one statement: a reload between them, such as a listener's first, would
-    // hold posts' new fields but not the field tags gained, and never catch up.
-    let posts = format!(
-        r#"[{{"name": "newHidden", "type": "relationship", "relationTo": "tags",
-             "access": {{"read": {admins}}}}},
-           {{"name": "newLocked", "type": "relationship", "relationTo": "tags",
-             "access": {{"create": {admins}, "update": {admins}}}}},
-           {{"name": "newFresh", "type": "relationship", "relationTo": "tags",
-             "filterOptions": {{"fresh": {{"exists": false}}}}}}]"#
-    );
-    sqlx::query(
-        "UPDATE collections SET schema = jsonb_set(schema, '{fields}', schema->'fields' ||
-         CASE slug WHEN 'posts' THEN $1::jsonb ELSE $2::jsonb END),
-         schema_version = schema_version + 1, updated_at = now()
-         WHERE slug IN ('posts', 'tags')",
+    let bump = |slug: &'static str, fields: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE collections SET schema = jsonb_set(schema, '{fields}',
+                 schema->'fields' || $1::jsonb), schema_version = schema_version + 1,
+                 updated_at = now() WHERE slug = $2",
+            )
+            .bind(fields)
+            .bind(slug)
+            .execute(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    // Tags first, as two saves must go: posts' save checks `newFresh`'s filterOptions
+    // against tags, and refuses them until tags has `fresh`. A reload reads every schema
+    // in one query, so none can hold posts' new fields without tags' new one.
+    bump("tags", r#"[{"name": "fresh", "type": "text"}]"#.into()).await;
+    // The admin's server reloads between the two: a miss catches it up to tags alone.
+    refused(&admin, "/api/tags?linkedFrom=posts.newFresh").await;
+    bump(
+        "posts",
+        format!(
+            r#"[{{"name": "newHidden", "type": "relationship", "relationTo": "tags",
+                 "access": {{"read": {admins}}}}},
+               {{"name": "newLocked", "type": "relationship", "relationTo": "tags",
+                 "access": {{"create": {admins}, "update": {admins}}}}},
+               {{"name": "newFresh", "type": "relationship", "relationTo": "tags",
+                 "filterOptions": {{"fresh": {{"exists": false}}}}}}]"#
+        ),
     )
-    .bind(posts)
-    .bind(r#"[{"name": "fresh", "type": "text"}]"#)
-    .execute(&pool)
-    .await
-    .unwrap();
-    // First, while every cache is behind. No tag has `fresh`, so all match; against the
-    // stale tags, the filter wouldn't parse and would match none.
+    .await;
+    // The editor's server is behind on posts, and on tags too unless its listener
+    // reloaded between the writes. No tag has `fresh`, so all match; against the stale
+    // tags, the filter wouldn't parse and would match none.
     let found = ids(&editor, "/api/tags?linkedFrom=posts.newFresh").await;
+    assert_eq!(found.len(), 4);
+    let found = ids(&admin, "/api/tags?linkedFrom=posts.newFresh").await;
     assert_eq!(found.len(), 4);
     let message = |path: &str| {
         format!(
