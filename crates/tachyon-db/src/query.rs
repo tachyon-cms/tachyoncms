@@ -874,17 +874,17 @@ fn list_select<'q>(
                     push_filter_in(qb, f, &base);
                 }
             };
-            piece.push(&mut qb, &from, rows.saturating_add(q.offset), way.copy);
+            piece.push(&mut qb, &from, rows.saturating_add(q.offset));
             qb.push(")");
         }
         qb.push(") AS documents");
     } else if q
         .after
-        .is_some_and(|c| null_tail(q.sort, &sort_expr, c).is_some())
+        .is_some_and(|c| splits(q.sort, c, trash) || null_tail(q.sort, &sort_expr, c).is_some())
     {
         qb.push(" FROM (");
         let limit = rows.saturating_add(q.offset);
-        piece.push(&mut qb, &|qb| push_from(qb, &scope), limit, q.read.copy);
+        piece.push(&mut qb, &|qb| push_from(qb, &scope), limit);
         qb.push(") AS documents");
     } else {
         push_from(&mut qb, &scope);
@@ -920,15 +920,14 @@ enum Part {
 }
 
 impl Piece<'_, '_> {
-    /// `SELECT *` `from` (` FROM … WHERE …`) after the cursor, ordered, `rows` at most,
-    /// reading `copy`. Split into parts, each part is its own limited scan, started only
+    /// `SELECT *` `from` (` FROM … WHERE …`) after the cursor, ordered, `rows` at most.
+    /// Split into parts, each part is its own limited scan, started only
     /// when the ones before it don't fill the page: one OR over them can't seek.
     fn push(
         &self,
         qb: &mut QueryBuilder<Postgres>,
         from: &dyn Fn(&mut QueryBuilder<Postgres>),
         rows: i64,
-        copy: DocCopy,
     ) {
         let q = self.q;
         let ordered = |qb: &mut QueryBuilder<Postgres>| {
@@ -942,14 +941,7 @@ impl Piece<'_, '_> {
             return;
         };
         let mut parts = Vec::new();
-        // Ascending, the newest-first tie-break runs against the value, so one condition
-        // would filter the cursor's ties. Split where an index serves both parts; with
-        // none, each part would be another scan of the collection.
-        let split = !self.descending
-            && copy == DocCopy::Published
-            && cursor.value.is_some()
-            && q.sort.is_some_and(|s| s.indexed);
-        match split {
+        match splits(q.sort, cursor, self.trash) {
             true => parts.extend([Part::Ties, Part::Values]),
             false => parts.push(Part::After),
         }
@@ -1306,8 +1298,13 @@ fn push_references(
 }
 
 /// A read-only transaction whose every query sees one snapshot, so what an earlier query
-/// found still holds for a later one.
+/// found still holds for a later one. End it with `roll_back` once read: while it's open, a
+/// concurrent index build waits for it.
 pub async fn snapshot(pool: &PgPool) -> Result<sqlx::Transaction<'static, Postgres>, DbError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "hands its caller a snapshot, which the caller ends with `roll_back`"
+    )]
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
@@ -1634,6 +1631,15 @@ fn push_after(
         bind(qb, &sort.target, v);
         qb.push(" OR id < ").push_bind(cursor.id).push("))");
     }
+}
+
+/// Whether a cursor page splits into the cursor's tie run and the values after it
+/// (`Part::Ties`, `Part::Values`). Ascending, the newest-first tie-break runs against the
+/// value, so one condition would filter the cursor's ties. Split where an index serves
+/// both parts; with none, each part would be another scan of the collection. Never in the
+/// trash (`trash`), which no sort index covers: they're all of live documents.
+fn splits(sort: Option<&Sort>, cursor: &Cursor, trash: Option<bool>) -> bool {
+    trash.is_none() && sort.is_some_and(|s| !s.descending && s.indexed) && cursor.value.is_some()
 }
 
 /// The rows without a value, which follow every row with one (NULLS LAST): after a cursor

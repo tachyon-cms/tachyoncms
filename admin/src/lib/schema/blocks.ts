@@ -26,7 +26,8 @@ export function resolveBlocks(field: Field, schemas: SchemaEntry[], at: string):
   });
 }
 
-/** What a block type is called: its singular label, else its slug as words. */
+/** What a block type is called: its singular label, which the server fills in from the slug
+ * when the schema has none ("Hero"), else its slug as words for a draft not yet saved. */
 export const blockLabel = (b: Pick<Block, "slug" | "labels">): string => b.labels?.singular ?? b.labels?.plural ?? humanise(b.slug);
 
 /** A new row: its fields' static defaults, as a new document's (`$user.id` is left for the

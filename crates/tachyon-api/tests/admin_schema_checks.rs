@@ -37,8 +37,12 @@ async fn the_admins_creator_presets_are_rules_the_server_takes(pool: PgPool) {
     // Stored as written, so a draft holding a preset reads clean once saved.
     let answers = run_cases(pool, path).await;
     assert_eq!(answers.len(), 3);
-    for (case, answer) in answers {
+    for (case, mut answer) in answers {
         if case["expected"].is_null() {
+            // Labels the slug makes are filled into every answer, not stored.
+            if case["schema"].get("labels").is_none() {
+                answer["schema"].as_object_mut().unwrap().remove("labels");
+            }
             assert_eq!(answer["schema"], case["schema"], "{}", case["name"]);
         }
     }

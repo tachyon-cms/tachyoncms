@@ -36,7 +36,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::jobs::{self, NewJob};
-use crate::{DEFAULT_TENANT, DbError, DocCopy};
+use crate::{DEFAULT_TENANT, DbError, DocCopy, End, in_tx};
 
 /// The job that deletes a file from storage. Its payload is `{"file": id}`, or
 /// `{"keys": [..], "storage": name}` for objects no row records; its dedupe key
@@ -293,10 +293,11 @@ pub async fn reserve(
     f: &NewFile<'_>,
     key_of: impl Fn(Uuid, &str) -> Result<String, String>,
 ) -> Result<FileRow, DbError> {
-    let mut tx = pool.begin().await?;
-    let row = reserve_in(&mut tx, f, &HashSet::new(), key_of).await?;
-    tx.commit().await?;
-    Ok(row)
+    in_tx(pool, async |tx| {
+        let row = reserve_in(tx, f, &HashSet::new(), key_of).await?;
+        Ok(End::Commit(row))
+    })
+    .await
 }
 
 /// `reserve` inside `tx`.
@@ -395,127 +396,127 @@ pub async fn issue(
             "an issued file needs whom it's issued to".into(),
         ));
     };
-    let mut tx = pool.begin().await?;
-    // The collection's row before any file's, the order a collection's delete takes them,
-    // which its insert would otherwise take last; a collection deleted meanwhile is gone.
-    sqlx::query_scalar!(
-        "SELECT 1 FROM collections WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE",
-        DEFAULT_TENANT,
-        f.collection_id,
-    )
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(DbError::NotFound)?;
-    // One count at a time per client, so two requests can't both take the last place.
-    sqlx::query!(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        format!("files:issued:{}:{user}:{key:?}", f.collection_id),
-    )
-    .execute(&mut *tx)
-    .await?;
-    let window = ISSUED_PUT.as_secs_f64();
-    let working = sqlx::query!(
-        r#"SELECT count(*) AS "n!",
+    in_tx(pool, async |tx| {
+        // The collection's row before any file's, the order a collection's delete takes them,
+        // which its insert would otherwise take last; a collection deleted meanwhile is gone.
+        sqlx::query_scalar!(
+            "SELECT 1 FROM collections WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE",
+            DEFAULT_TENANT,
+            f.collection_id,
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DbError::NotFound)?;
+        // One count at a time per client, so two requests can't both take the last place.
+        sqlx::query!(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            format!("files:issued:{}:{user}:{key:?}", f.collection_id),
+        )
+        .execute(&mut *tx)
+        .await?;
+        let window = ISSUED_PUT.as_secs_f64();
+        let working = sqlx::query!(
+            r#"SELECT count(*) AS "n!",
                   ceil(extract(epoch FROM min(created_at) + make_interval(secs => $5) - now()))::bigint AS wait
            FROM jobs
            WHERE tenant_id = $1 AND kind = 'file_cleanup' AND collection_id = $2
              AND payload ? 'staging' AND created_by = $3 AND key_id IS NOT DISTINCT FROM $4
              AND created_at > now() - make_interval(secs => $5)"#,
-        DEFAULT_TENANT,
-        f.collection_id,
-        user,
-        key,
-        window,
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    if working.n >= ISSUED_CAP {
-        let secs = working.wait.unwrap_or(1).max(1);
-        let full = Issued::Full {
-            retry_after: Duration::from_secs(secs.unsigned_abs()),
-        };
-        return Ok(crate::roll_back(tx, full).await);
-    }
-    let waiting: HashSet<String> = sqlx::query_scalar!(
-        r#"SELECT filename FROM files
+            DEFAULT_TENANT,
+            f.collection_id,
+            user,
+            key,
+            window,
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if working.n >= ISSUED_CAP {
+            let secs = working.wait.unwrap_or(1).max(1);
+            return Ok(End::Rollback(Issued::Full {
+                retry_after: Duration::from_secs(secs.unsigned_abs()),
+            }));
+        }
+        let waiting: HashSet<String> = sqlx::query_scalar!(
+            r#"SELECT filename FROM files
            WHERE tenant_id = $1 AND collection_id = $2 AND state = 'pending'
              AND issued_to = $3 AND issued_key IS NOT DISTINCT FROM $4
              AND (document_id IS DISTINCT FROM $5 OR $5 IS NULL)"#,
-        DEFAULT_TENANT,
-        f.collection_id,
-        user,
-        key,
-        f.document,
-    )
-    .fetch_all(&mut *tx)
-    .await?
-    .into_iter()
-    .collect();
-    // The files this may give up, locked before the numbering lock, as a claim (`settle_in`)
-    // takes them.
-    if let Some(document) = f.document {
-        sqlx::query!(
-            "SELECT id FROM files
+            DEFAULT_TENANT,
+            f.collection_id,
+            user,
+            key,
+            f.document,
+        )
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+        // The files this may give up, locked before the numbering lock, as a claim (`settle_in`)
+        // takes them.
+        if let Some(document) = f.document {
+            sqlx::query!(
+                "SELECT id FROM files
              WHERE tenant_id = $1 AND collection_id = $2 AND document_id = $3
                AND state = 'pending' AND issued_to = $4 AND issued_key IS NOT DISTINCT FROM $5
              ORDER BY id FOR UPDATE",
+                DEFAULT_TENANT,
+                f.collection_id,
+                document,
+                user,
+                key,
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+        }
+        let row = reserve_in(tx, f, &waiting, key_of).await?;
+        sqlx::query!(
+            "UPDATE files SET staging_key = $3 WHERE tenant_id = $1 AND id = $2",
             DEFAULT_TENANT,
-            f.collection_id,
-            document,
-            user,
-            key,
+            row.id,
+            staging,
         )
-        .fetch_all(&mut *tx)
+        .execute(&mut *tx)
         .await?;
-    }
-    let row = reserve_in(&mut tx, f, &waiting, key_of).await?;
-    sqlx::query!(
-        "UPDATE files SET staging_key = $3 WHERE tenant_id = $1 AND id = $2",
-        DEFAULT_TENANT,
-        row.id,
-        staging,
-    )
-    .execute(&mut *tx)
-    .await?;
-    let sweep = time::Duration::try_from(PENDING_GRACE + CLAIM_SKEW).expect("an hour fits");
-    jobs::enqueue(
-        &mut tx,
-        &NewJob {
-            kind: CLEANUP,
-            document_id: None,
-            collection_id: Some(f.collection_id),
-            payload: json!({ "keys": [staging], "storage": f.storage, "staging": true }),
-            run_at: OffsetDateTime::now_utc() + sweep,
-            dedupe_key: None,
-            created_by: Some(user),
-            key_id: key,
-            max_attempts: Some(CLEANUP_ATTEMPTS),
-        },
-    )
-    .await?;
-    if let Some(document) = f.document {
-        let earlier = sqlx::query_scalar!(
-            "UPDATE files SET state = 'gone', released_at = now()
+        let sweep = time::Duration::try_from(PENDING_GRACE + CLAIM_SKEW).expect("an hour fits");
+        jobs::enqueue(
+            tx,
+            &NewJob {
+                kind: CLEANUP,
+                document_id: None,
+                collection_id: Some(f.collection_id),
+                payload: json!({ "keys": [staging], "storage": f.storage, "staging": true }),
+                run_at: OffsetDateTime::now_utc() + sweep,
+                dedupe_key: None,
+                created_by: Some(user),
+                key_id: key,
+                max_attempts: Some(CLEANUP_ATTEMPTS),
+            },
+        )
+        .await?;
+        if let Some(document) = f.document {
+            let earlier = sqlx::query_scalar!(
+                "UPDATE files SET state = 'gone', released_at = now()
              WHERE tenant_id = $1 AND collection_id = $2 AND document_id = $3 AND filename = $4
                AND state = 'pending' AND issued_to = $6 AND issued_key IS NOT DISTINCT FROM $7
                AND id <> $5
              RETURNING id",
-            DEFAULT_TENANT,
-            f.collection_id,
-            document,
-            row.filename,
-            row.id,
-            user,
-            key,
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        for id in earlier {
-            jobs::enqueue(&mut tx, &cleanup(id, OffsetDateTime::now_utc())).await?;
+                DEFAULT_TENANT,
+                f.collection_id,
+                document,
+                row.filename,
+                row.id,
+                user,
+                key,
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            for id in earlier {
+                jobs::enqueue(tx, &cleanup(id, OffsetDateTime::now_utc())).await?;
+            }
         }
-    }
-    tx.commit().await?;
-    Ok(Issued::Reserved(Box::new(row)))
+        Ok(End::Commit(Issued::Reserved(Box::new(row))))
+    })
+    .await
 }
 
 /// Which of `staging` (keys on `storage`) a pending file waits on.
@@ -1064,16 +1065,16 @@ pub async fn fill_hashes_in(tx: &mut PgConnection, id: Uuid, hex: &str) -> Resul
 /// and says so as `hashSkipped` in each document copy and version holding it, as
 /// `fill_hashes_in` writes hashes: a client waiting for every hash stops waiting for it.
 pub async fn skip_hash(pool: &PgPool, id: Uuid) -> Result<(), DbError> {
-    let mut tx = pool.begin().await?;
-    sqlx::query!(
-        "UPDATE files SET hash_skipped_at = now() WHERE tenant_id = $1 AND id = $2",
-        DEFAULT_TENANT,
-        id,
-    )
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query!(
-        r#"UPDATE documents SET
+    in_tx(pool, async |tx| {
+        sqlx::query!(
+            "UPDATE files SET hash_skipped_at = now() WHERE tenant_id = $1 AND id = $2",
+            DEFAULT_TENANT,
+            id,
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query!(
+            r#"UPDATE documents SET
                published = CASE WHEN published_file = $2
                                 THEN jsonb_set(published, '{hashSkipped}', 'true')
                                 ELSE published END,
@@ -1081,21 +1082,22 @@ pub async fn skip_hash(pool: &PgPool, id: Uuid) -> Result<(), DbError> {
                             THEN jsonb_set(draft, '{hashSkipped}', 'true')
                             ELSE draft END
            WHERE tenant_id = $1 AND (published_file = $2 OR draft_file = $2)"#,
-        DEFAULT_TENANT,
-        id,
-    )
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query!(
-        r#"UPDATE versions SET data = jsonb_set(data, '{hashSkipped}', 'true')
+            DEFAULT_TENANT,
+            id,
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query!(
+            r#"UPDATE versions SET data = jsonb_set(data, '{hashSkipped}', 'true')
            WHERE tenant_id = $1 AND file_id = $2"#,
-        DEFAULT_TENANT,
-        id,
-    )
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
+            DEFAULT_TENANT,
+            id,
+        )
+        .execute(&mut *tx)
+        .await?;
+        Ok(End::Commit(()))
+    })
+    .await
 }
 
 /// What `lock_for_size_in` found.
@@ -1497,38 +1499,40 @@ pub async fn expire(pool: &PgPool, id: Uuid) -> Result<bool, DbError> {
 /// nothing can take it, and its cleanup is due now instead of after the grace. False when
 /// it wasn't pending.
 pub async fn abandon(pool: &PgPool, id: Uuid) -> Result<bool, DbError> {
-    let mut tx = pool.begin().await?;
-    let done = sqlx::query!(
-        "UPDATE files SET state = 'gone', released_at = now()
+    in_tx(pool, async |tx| {
+        let done = sqlx::query!(
+            "UPDATE files SET state = 'gone', released_at = now()
          WHERE tenant_id = $1 AND id = $2 AND state = 'pending'",
-        DEFAULT_TENANT,
-        id,
-    )
-    .execute(&mut *tx)
-    .await?;
-    if done.rows_affected() == 0 {
-        return Ok(false);
-    }
-    // `enqueue` replaces the queued cleanup that `reserve` made.
-    jobs::enqueue(&mut tx, &cleanup(id, OffsetDateTime::now_utc())).await?;
-    tx.commit().await?;
-    Ok(true)
+            DEFAULT_TENANT,
+            id,
+        )
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() == 0 {
+            return Ok(End::Rollback(false));
+        }
+        // `enqueue` replaces the queued cleanup that `reserve` made.
+        jobs::enqueue(tx, &cleanup(id, OffsetDateTime::now_utc())).await?;
+        Ok(End::Commit(true))
+    })
+    .await
 }
 
 /// Deletes file `id`'s row, given up by `abandon` and its objects deleted, with its queued
 /// cleanup cancelled. False, and nothing done, when that cleanup is already under way (it
 /// finishes the job) or something holds the file.
 pub async fn forget_abandoned(pool: &PgPool, id: Uuid) -> Result<bool, DbError> {
-    let mut tx = pool.begin().await?;
-    // The job first: a cleanup that's running keeps it, and deletes the row itself.
-    if !jobs::cancel_queued(&mut tx, &format!("{CLEANUP}:{id}")).await? {
-        return Ok(crate::roll_back(tx, false).await);
-    }
-    if !forget_in(&mut tx, id).await? {
-        return Ok(crate::roll_back(tx, false).await);
-    }
-    tx.commit().await?;
-    Ok(true)
+    in_tx(pool, async |tx| {
+        // The job first: a cleanup that's running keeps it, and deletes the row itself.
+        if !jobs::cancel_queued(tx, &format!("{CLEANUP}:{id}")).await? {
+            return Ok(End::Rollback(false));
+        }
+        if !forget_in(tx, id).await? {
+            return Ok(End::Rollback(false));
+        }
+        Ok(End::Commit(true))
+    })
+    .await
 }
 
 /// `abandon` for `file`, whose object the failed write may have stored. When it was no

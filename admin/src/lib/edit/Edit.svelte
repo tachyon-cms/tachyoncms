@@ -165,7 +165,7 @@
         // lost), so the stored `updatedAt` is the one to go on.
         if (!form.dirty) form = createForm(e, doc, m, () => context.schemas, a.fields);
       }
-      Object.assign(context, { mode: m, links: form.links, fields: e.schema.fields });
+      Object.assign(context, { mode: m, links: form.links, fields: e.schema.fields, source: e.schema.slug });
       if (created) void arrived(left, published);
     };
     if (m === "create") {

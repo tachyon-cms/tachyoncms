@@ -334,10 +334,6 @@
   .foot .primary {
     margin-left: auto;
   }
-  /* Nothing to publish yet reads as such, not only by the cursor. */
-  .foot .primary:disabled {
-    opacity: 0.6;
-  }
   .text,
   .trash {
     padding: 0;

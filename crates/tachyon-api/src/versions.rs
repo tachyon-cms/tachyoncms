@@ -3,6 +3,7 @@
 //! under `/api/globals/{slug}/…`. Versions are read at depth 0: links stay IDs.
 
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use axum::Json;
@@ -18,10 +19,10 @@ use tachyon_core::publish::changes;
 use tachyon_core::query::Readable;
 use tachyon_core::uploads::SERVER_SET;
 use tachyon_core::validate::Mode;
-use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Document, FileChange, Prepared};
+use tachyon_db::{DbError, End, in_tx};
 use tachyon_db::{files, jobs, versions};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -174,23 +175,24 @@ async fn publish_doc(
     // so whoever may not is refused whatever they sent.
     let body = PublishBody::read(&body);
     paused("publish", d.id).await;
-    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    let locked = lock(&mut tx, &d, &guard).await?;
-    let body = body?;
-    if let Some(p) = judged(&mut tx, access, &d, &body, &locked).await? {
-        // Nothing to write, but what's live is what they meant: a scheduled publish of an
-        // older snapshot would replace it.
-        jobs::cancel(&mut tx, &dedupe_key(PUBLISH, d.id)).await?;
-        tx.commit().await.map_err(DbError::from)?;
-        return answer(state, access, &d, &p, DocCopy::Published).await;
-    }
-    let draft = &locked.0;
-    let prepared = validated(access, &targets, c, draft)?;
-    published_links(&mut tx, state, access, c, &prepared)
-        .await
-        .map_err(|e| access.hide(c, e, Some(draft)))?;
-    let doc = published(&mut tx, access, &d, &prepared).await?;
-    tx.commit().await.map_err(DbError::from)?;
+    let doc = in_tx::<_, ApiError>(&state.pool, async |tx| {
+        let locked = lock(tx, &d, &guard).await?;
+        let body = body?;
+        if let Some(p) = judged(tx, access, &d, &body, &locked).await? {
+            // Nothing to write, but what's live is what they meant: a scheduled publish of an
+            // older snapshot would replace it.
+            jobs::cancel(tx, &dedupe_key(PUBLISH, d.id)).await?;
+            return Ok(End::Commit(p));
+        }
+        let draft = &locked.0;
+        let prepared = validated(access, &targets, c, draft)?;
+        published_links(tx, state, access, c, &prepared)
+            .await
+            .map_err(|e| access.hide(c, e, Some(draft)))?;
+        let doc = published(tx, access, &d, &prepared).await?;
+        Ok(End::Commit(doc))
+    })
+    .await?;
     answer(state, access, &d, &doc, DocCopy::Published).await
 }
 
@@ -570,56 +572,58 @@ pub async fn publish_batch(
     // can't each hold one the other waits on.
     let mut order: Vec<usize> = (0..members.len()).collect();
     order.sort_by_key(|&i| (members[i].d.c.id, members[i].d.id));
-    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    let mut locked = Vec::with_capacity(members.len());
-    for i in order {
-        let m = &mut members[i];
-        paused("publish-batch", m.d.id).await;
-        let draft = lock(&mut tx, &m.d, &m.guard)
-            .await
-            .map_err(|e| entry_error(i, e))?;
-        // The body is refused only once the lock says they may publish the document.
-        let body = entry_body(std::mem::take(&mut m.rest)).map_err(|e| entry_error(i, e))?;
-        locked.push((i, draft, body));
-    }
-    locked.sort_by_key(|l| l.0);
-    let mut written = Vec::with_capacity(locked.len());
-    for (i, draft, body) in locked {
-        let m = &members[i];
-        let entry = |e| entry_error(i, e);
-        // It took no `skipUnchanged`, so it never answers with the published copy.
-        judged(&mut tx, &access, &m.d, &body, &draft)
-            .await
-            .map_err(entry)?;
-        let prepared = validated(&access, &m.targets, &m.d.c, &draft.0).map_err(entry)?;
-        let doc = published(&mut tx, &access, &m.d, &prepared)
-            .await
-            .map_err(entry)?;
-        written.push((prepared, draft.0, doc));
-    }
-    // Only now, with every member's published copy written, does a link to another
-    // member find it. Every entry is checked, so each one refused is named.
-    let (mut refused, mut errors) = (vec![], vec![]);
-    for (i, (m, (prepared, draft, _))) in members.iter().zip(&written).enumerate() {
-        let c = &m.d.c;
-        match published_links(&mut tx, &state, &access, c, prepared).await {
-            Ok(()) => {}
-            Err(e) => match access.hide(c, e, Some(draft)) {
-                ApiError::Validation(e) => {
-                    refused.push(i);
-                    errors.extend(under_entry(i, e));
-                }
-                e => return Err(entry_error(i, e)),
-            },
+    let written = in_tx(&state.pool, async |tx| {
+        let mut locked = Vec::with_capacity(members.len());
+        for i in order {
+            let m = &mut members[i];
+            paused("publish-batch", m.d.id).await;
+            let draft = lock(tx, &m.d, &m.guard)
+                .await
+                .map_err(|e| entry_error(i, e))?;
+            // The body is refused only once the lock says they may publish the document.
+            let body = entry_body(std::mem::take(&mut m.rest)).map_err(|e| entry_error(i, e))?;
+            locked.push((i, draft, body));
         }
-    }
-    if !refused.is_empty() {
-        return Err(ApiError::InBatch {
-            documents: refused,
-            error: Box::new(ApiError::Validation(errors)),
-        });
-    }
-    tx.commit().await.map_err(DbError::from)?;
+        locked.sort_by_key(|l| l.0);
+        let mut written = Vec::with_capacity(locked.len());
+        for (i, draft, body) in locked {
+            let m = &members[i];
+            let entry = |e| entry_error(i, e);
+            // It took no `skipUnchanged`, so it never answers with the published copy.
+            judged(tx, &access, &m.d, &body, &draft)
+                .await
+                .map_err(entry)?;
+            let prepared = validated(&access, &m.targets, &m.d.c, &draft.0).map_err(entry)?;
+            let doc = published(tx, &access, &m.d, &prepared)
+                .await
+                .map_err(entry)?;
+            written.push((prepared, draft.0, doc));
+        }
+        // Only now, with every member's published copy written, does a link to another
+        // member find it. Every entry is checked, so each one refused is named.
+        let (mut refused, mut errors) = (vec![], vec![]);
+        for (i, (m, (prepared, draft, _))) in members.iter().zip(&written).enumerate() {
+            let c = &m.d.c;
+            match published_links(tx, &state, &access, c, prepared).await {
+                Ok(()) => {}
+                Err(e) => match access.hide(c, e, Some(draft)) {
+                    ApiError::Validation(e) => {
+                        refused.push(i);
+                        errors.extend(under_entry(i, e));
+                    }
+                    e => return Err(entry_error(i, e)),
+                },
+            }
+        }
+        if !refused.is_empty() {
+            return Err(ApiError::InBatch {
+                documents: refused,
+                error: Box::new(ApiError::Validation(errors)),
+            });
+        }
+        Ok(End::Commit(written))
+    })
+    .await?;
     let docs: Vec<Value> = written
         .iter()
         .map(|(_, _, doc)| {
@@ -646,23 +650,25 @@ async fn unpublish_doc(
     let guard = access.publish_guard(&state.pool, c, d.id).await?;
     // The answer is the draft, its links read as a draft's are.
     let copy = access.write_copy(c)?;
-    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    documents::lock_in(
-        &mut tx,
-        c.id,
-        c.schema_version,
-        d.id,
-        DocCopy::Draft,
-        guard.filter.as_ref(),
-        guard.owner,
-    )
+    let doc = in_tx::<_, ApiError>(&state.pool, async |tx| {
+        documents::lock_in(
+            tx,
+            c.id,
+            c.schema_version,
+            d.id,
+            DocCopy::Draft,
+            guard.filter.as_ref(),
+            guard.owner,
+        )
+        .await?;
+        let doc = documents::unpublish_in(tx, c, d.id, access.user_id()).await?;
+        // A scheduled publish would undo this, and a scheduled unpublish has nothing left to do.
+        for kind in [PUBLISH, UNPUBLISH] {
+            jobs::cancel(tx, &dedupe_key(kind, d.id)).await?;
+        }
+        Ok(End::Commit(doc))
+    })
     .await?;
-    let doc = documents::unpublish_in(&mut tx, c, d.id, access.user_id()).await?;
-    // A scheduled publish would undo this, and a scheduled unpublish has nothing left to do.
-    for kind in [PUBLISH, UNPUBLISH] {
-        jobs::cancel(&mut tx, &dedupe_key(kind, d.id)).await?;
-    }
-    tx.commit().await.map_err(DbError::from)?;
     answer(state, access, &d, &doc, copy).await
 }
 
@@ -846,83 +852,85 @@ async fn restore_version(
     // tried again.
     let mut copied = crate::media_jobs::Copied::default();
     for _ in 0..crate::media_jobs::RESTORE_TRIES {
-        let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-        let data = match v.file_id.filter(|_| c.schema.upload.is_some()) {
-            Some(file) => {
-                // The hash walk may have hashed the file since `data` was read: its hashes
-                // come from the file row, read under the locks the write takes, in its
-                // order (the document, then its old and new files together in ID order), so
-                // the walk can't land in between.
-                documents::lock_in(
-                    &mut tx,
-                    c.id,
-                    c.schema_version,
-                    d.id,
-                    copy,
-                    guard.as_ref(),
-                    None,
-                )
-                .await
-                .map_err(|e| access.hide(c, e.into(), None))?;
-                let held = documents::file_of(&mut *tx, c.id, d.id, copy).await?;
-                files::lock_in(&mut tx, &[held, Some(file)]).await?;
-                let row = files::get(&mut *tx, file).await?;
-                let mut data = data.clone();
-                // From the locked row, not the version read before the lock: a hash or a
-                // skip landing in between is kept.
-                let skipped = row.stored_sha256.is_none() && row.hash_skipped_at.is_some();
-                if row.stored_sha256.is_some() {
-                    data.insert("sha256".into(), row.sha256.into());
-                    data.insert("storedSha256".into(), row.stored_sha256.into());
+        let round = in_tx::<_, ApiError>(&state.pool, async |tx| {
+            let data = match v.file_id.filter(|_| c.schema.upload.is_some()) {
+                Some(file) => {
+                    // The hash walk may have hashed the file since `data` was read: its hashes
+                    // come from the file row, read under the locks the write takes, in its
+                    // order (the document, then its old and new files together in ID order), so
+                    // the walk can't land in between.
+                    documents::lock_in(
+                        tx,
+                        c.id,
+                        c.schema_version,
+                        d.id,
+                        copy,
+                        guard.as_ref(),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| access.hide(c, e.into(), None))?;
+                    let held = documents::file_of(&mut *tx, c.id, d.id, copy).await?;
+                    files::lock_in(tx, &[held, Some(file)]).await?;
+                    let row = files::get(&mut *tx, file).await?;
+                    let mut data = data.clone();
+                    // From the locked row, not the version read before the lock: a hash or a
+                    // skip landing in between is kept.
+                    let skipped = row.stored_sha256.is_none() && row.hash_skipped_at.is_some();
+                    if row.stored_sha256.is_some() {
+                        data.insert("sha256".into(), row.sha256.into());
+                        data.insert("storedSha256".into(), row.stored_sha256.into());
+                    }
+                    match skipped {
+                        true => data.insert("hashSkipped".into(), true.into()),
+                        false => data.remove("hashSkipped"),
+                    };
+                    data
                 }
-                match skipped {
-                    true => data.insert("hashSkipped".into(), true.into()),
-                    false => data.remove("hashSkipped"),
-                };
-                data
+                None => data.clone(),
+            };
+            let mut doc = documents::update_in(
+                tx,
+                c.id,
+                c.schema_version,
+                d.id,
+                copy,
+                actor,
+                guard.as_ref(),
+                |current| {
+                    let next = apply(current, &data)?;
+                    vouched_links(access, c, &next, &link_ids(c, current), &vouched)?;
+                    Ok(next)
+                },
+            )
+            .await
+            .map_err(|e| access.hide(c, unique_error(c, e), None))?;
+            let renamed = files::renumber_in(tx, d.id).await?;
+            if !copied.covers(&renamed) {
+                return Ok(End::Rollback(ControlFlow::Continue(renamed)));
             }
-            None => data.clone(),
-        };
-        let mut doc = documents::update_in(
-            &mut tx,
-            c.id,
-            c.schema_version,
-            d.id,
-            copy,
-            actor,
-            guard.as_ref(),
-            |current| {
-                let next = apply(current, &data)?;
-                vouched_links(access, c, &next, &link_ids(c, current), &vouched)?;
-                Ok(next)
-            },
-        )
-        .await
-        .map_err(|e| access.hide(c, unique_error(c, e), None))?;
-        let renamed = files::renumber_in(&mut tx, d.id).await?;
-        if !copied.covers(&renamed) {
-            // Now, not on drop, so nothing is locked while they're copied.
-            tx.rollback().await.map_err(DbError::from)?;
-            copied.copy(state, &renamed).await?;
-            continue;
-        }
-        if !renamed.is_empty() {
-            doc = documents::get(&mut *tx, c.id, d.id, copy).await?;
-        }
-        filtered_links(
-            &mut tx,
-            state,
-            access,
-            c,
-            &doc.data.0,
-            Sent::All,
-            access.linked(),
-        )
+            if !renamed.is_empty() {
+                doc = documents::get(&mut *tx, c.id, d.id, copy).await?;
+            }
+            filtered_links(
+                tx,
+                state,
+                access,
+                c,
+                &doc.data.0,
+                Sent::All,
+                access.linked(),
+            )
+            .await?;
+            record(tx, c, &doc, copy, actor.map(|a| a.id), false).await?;
+            crate::media_jobs::forget_old_in(tx, &renamed).await?;
+            Ok(End::Commit(ControlFlow::Break(doc)))
+        })
         .await?;
-        record(&mut tx, c, &doc, copy, actor.map(|a| a.id), false).await?;
-        crate::media_jobs::forget_old_in(&mut tx, &renamed).await?;
-        tx.commit().await.map_err(DbError::from)?;
-        return answer(state, access, &d, &doc, copy).await;
+        match round {
+            ControlFlow::Break(doc) => return answer(state, access, &d, &doc, copy).await,
+            ControlFlow::Continue(renamed) => copied.copy(state, &renamed).await?,
+        }
     }
     Err(ApiError::Conflict(
         "its file was renamed while the version was being restored; try again".into(),

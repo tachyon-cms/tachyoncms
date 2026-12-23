@@ -16,7 +16,6 @@ use tachyon_core::query::ValueKind;
 use tachyon_core::select::{Select, project};
 use tachyon_core::validate::{Mode, fill_caller};
 use tachyon_core::{CollectionKind, Field, FieldError, adopt_ids, merged};
-use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Document, FileChange, Reference};
@@ -24,6 +23,7 @@ use tachyon_db::indexes::{IndexKind, index_name};
 use tachyon_db::jobs;
 use tachyon_db::query::{self, ListQuery, Readable, get_many_readable};
 use tachyon_db::versions::record_version;
+use tachyon_db::{DbError, End, in_tx};
 use uuid::Uuid;
 
 use crate::access::Access;
@@ -168,12 +168,20 @@ pub(crate) async fn list_in(
     access.permit(Action::Read, &c)?;
     let p = list_params(raw.as_deref(), &c, access)?;
     let read = access.listed_of(&c).ok_or_else(|| access.refuse())?;
+    let linked = match &p.linked_from {
+        Some(from) => crate::populate::linked_from(state, access, &c, from).await?,
+        None => None,
+    };
+    let filter = match (p.filter.clone(), linked) {
+        (Some(a), Some(b)) => Some(tachyon_core::query::Filter::All(vec![a, b])),
+        (a, b) => a.or(b),
+    };
     let page = p.page.unwrap_or(1);
     let offset = (page - 1)
         .checked_mul(p.limit)
         .ok_or_else(|| ApiError::BadRequest("page is too large".into()))?;
     let q = ListQuery {
-        filter: p.filter.as_ref(),
+        filter: filter.as_ref(),
         sort: p.sort.as_ref(),
         limit: p.limit,
         offset: if p.after.is_some() { 0 } else { offset },
@@ -377,45 +385,47 @@ pub async fn create(
             prepared.file = FileChange::Set(s.file.id);
         }
         let by = access.actor(Action::Create, &c).map(|a| a.id);
-        taken_or_abandoned(&state, stored.as_ref(), async {
-            let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-            if moves {
-                folders::lock(&mut tx).await?;
-            }
-            if let Some(id) = sent {
-                documents::check_client_id_in(&mut tx, id).await?;
-                paused("create", id).await;
-            }
-            let doc =
-                documents::insert_in(&mut tx, c.id, c.schema_version, sent, copy, &prepared, by)
-                    .await
-                    .map_err(documents::clash_is_taken)
-                    .map_err(|e| access.hide(&c, unique_error(&c, e.into()), None))?;
-            if let Some(id) = sent {
-                documents::claim_client_id_in(&mut tx, id).await?;
-            }
-            if moves {
-                folders::check_place(&mut tx, doc.id).await?;
-            }
-            folders::check_filed(&mut tx, &c, doc.id, copy, None, doc.data.0.get("folder")).await?;
-            filtered_links(
-                &mut tx,
-                &state,
-                &access,
-                &c,
-                &doc.data.0,
-                Sent::All,
-                access.linked(),
-            )
-            .await?;
-            record(&mut tx, &c, &doc, copy, by, false).await?;
-            let sizes = match &stored {
-                Some(s) => queue_sizes(&mut tx, &c, s.file.id).await?,
-                None => None,
-            };
-            tx.commit().await.map_err(DbError::from)?;
-            Ok((doc, sizes))
-        })
+        taken_or_abandoned(
+            &state,
+            stored.as_ref(),
+            in_tx(&state.pool, async |tx| {
+                if moves {
+                    folders::lock(tx).await?;
+                }
+                if let Some(id) = sent {
+                    documents::check_client_id_in(tx, id).await?;
+                    paused("create", id).await;
+                }
+                let doc =
+                    documents::insert_in(tx, c.id, c.schema_version, sent, copy, &prepared, by)
+                        .await
+                        .map_err(documents::clash_is_taken)
+                        .map_err(|e| access.hide(&c, unique_error(&c, e.into()), None))?;
+                if let Some(id) = sent {
+                    documents::claim_client_id_in(tx, id).await?;
+                }
+                if moves {
+                    folders::check_place(tx, doc.id).await?;
+                }
+                folders::check_filed(tx, &c, doc.id, copy, None, doc.data.0.get("folder")).await?;
+                filtered_links(
+                    tx,
+                    &state,
+                    &access,
+                    &c,
+                    &doc.data.0,
+                    Sent::All,
+                    access.linked(),
+                )
+                .await?;
+                record(tx, &c, &doc, copy, by, false).await?;
+                let sizes = match &stored {
+                    Some(s) => queue_sizes(tx, &c, s.file.id).await?,
+                    None => None,
+                };
+                Ok(End::Commit((doc, sizes)))
+            }),
+        )
         .await
     }
     .await;
@@ -843,95 +853,96 @@ pub async fn update(
             }
             None => None,
         };
-        taken_or_abandoned(&state, saved.as_ref(), async {
-            let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-            if moves {
-                folders::lock(&mut tx).await?;
-            }
-            // The locked copy's folder, so only a change of it is judged.
-            let mut filed_before = None;
-            // The locked copy, when the write would change nothing.
-            let mut unchanged = None;
-            // A copy not there is the update's to answer; any other failure, at once.
-            let stale = match stale_in(&mut tx, &c, id, copy, seen).await {
-                Err(ApiError::NotFound) => false,
-                stale => stale?,
-            };
-            let doc = documents::update_in(
-                &mut tx,
-                c.id,
-                c.schema_version,
-                id,
-                copy,
-                actor,
-                guard.as_ref(),
-                |current| {
-                    // Told only once the write's own checks pass, so it says nothing of a
-                    // document the caller may not change.
-                    if stale {
-                        return Err(ApiError::Stale);
-                    }
-                    filed_before = current.get("folder").cloned();
-                    let (mut next, own) = apply(current, saved.as_ref().map(|s| &s.fields))?;
-                    let own = own.as_ref().unwrap_or(&next);
-                    vouched_links(&access, &c, own, &link_ids(&c, current), &vouched)?;
-                    // Judged under the lock, on what would be stored: validated, with what
-                    // the caller can't read put back, so it neither hides nor fakes a change.
-                    if skip && next.data == *current {
-                        unchanged = Some(next.data);
-                        return Err(ApiError::Unchanged);
-                    }
-                    let from = checked.as_ref().and_then(|(_, f)| f.edits);
-                    next.file = match (&saved, from) {
-                        (Some(s), Some(from)) => {
-                            focal_moved(&c, &patch, &stored, current)?;
-                            FileChange::Edit {
-                                from,
-                                to: s.file.id,
+        taken_or_abandoned(
+            &state,
+            saved.as_ref(),
+            in_tx(&state.pool, async |tx| {
+                if moves {
+                    folders::lock(tx).await?;
+                }
+                // The locked copy's folder, so only a change of it is judged.
+                let mut filed_before = None;
+                // The locked copy, when the write would change nothing.
+                let mut unchanged = None;
+                // A copy not there is the update's to answer; any other failure, at once.
+                let stale = match stale_in(tx, &c, id, copy, seen).await {
+                    Err(ApiError::NotFound) => false,
+                    stale => stale?,
+                };
+                let doc = documents::update_in(
+                    tx,
+                    c.id,
+                    c.schema_version,
+                    id,
+                    copy,
+                    actor,
+                    guard.as_ref(),
+                    |current| {
+                        // Told only once the write's own checks pass, so it says nothing of a
+                        // document the caller may not change.
+                        if stale {
+                            return Err(ApiError::Stale);
+                        }
+                        filed_before = current.get("folder").cloned();
+                        let (mut next, own) = apply(current, saved.as_ref().map(|s| &s.fields))?;
+                        let own = own.as_ref().unwrap_or(&next);
+                        vouched_links(&access, &c, own, &link_ids(&c, current), &vouched)?;
+                        // Judged under the lock, on what would be stored: validated, with what
+                        // the caller can't read put back, so it neither hides nor fakes a change.
+                        if skip && next.data == *current {
+                            unchanged = Some(next.data);
+                            return Err(ApiError::Unchanged);
+                        }
+                        let from = checked.as_ref().and_then(|(_, f)| f.edits);
+                        next.file = match (&saved, from) {
+                            (Some(s), Some(from)) => {
+                                focal_moved(&c, &patch, &stored, current)?;
+                                FileChange::Edit {
+                                    from,
+                                    to: s.file.id,
+                                }
                             }
-                        }
-                        (Some(s), None) => FileChange::Set(s.file.id),
-                        (None, _) => {
-                            focal_moved(&c, &patch, &stored, current)?;
-                            FileChange::Keep
-                        }
-                    };
-                    Ok(next)
-                },
-            )
-            .await;
-            // A body is valid or not whatever the parameter says: the links the write would
-            // check after it are checked before it's given up.
-            if let Some(current) = &unchanged {
-                let sent = Sent::Keys(&sent);
-                filtered_links(&mut tx, &state, &access, &c, current, sent, access.linked())
-                    .await?;
-            }
-            let doc = doc.map_err(|e| access.hide(&c, unique_error(&c, e), None))?;
-            if moves {
-                folders::check_place(&mut tx, id).await?;
-            }
-            let after = doc.data.0.get("folder");
-            folders::check_filed(&mut tx, &c, id, copy, filed_before.as_ref(), after).await?;
-            let data = &doc.data.0;
-            filtered_links(
-                &mut tx,
-                &state,
-                &access,
-                &c,
-                data,
-                Sent::Keys(&sent),
-                access.linked(),
-            )
-            .await?;
-            record(&mut tx, &c, &doc, copy, actor.map(|a| a.id), autosave).await?;
-            let sizes = match &saved {
-                Some(s) => queue_sizes(&mut tx, &c, s.file.id).await?,
-                None => None,
-            };
-            tx.commit().await.map_err(DbError::from)?;
-            Ok((doc, sizes))
-        })
+                            (Some(s), None) => FileChange::Set(s.file.id),
+                            (None, _) => {
+                                focal_moved(&c, &patch, &stored, current)?;
+                                FileChange::Keep
+                            }
+                        };
+                        Ok(next)
+                    },
+                )
+                .await;
+                // A body is valid or not whatever the parameter says: the links the write would
+                // check after it are checked before it's given up.
+                if let Some(current) = &unchanged {
+                    let sent = Sent::Keys(&sent);
+                    filtered_links(tx, &state, &access, &c, current, sent, access.linked()).await?;
+                }
+                let doc = doc.map_err(|e| access.hide(&c, unique_error(&c, e), None))?;
+                if moves {
+                    folders::check_place(tx, id).await?;
+                }
+                let after = doc.data.0.get("folder");
+                folders::check_filed(tx, &c, id, copy, filed_before.as_ref(), after).await?;
+                let data = &doc.data.0;
+                filtered_links(
+                    tx,
+                    &state,
+                    &access,
+                    &c,
+                    data,
+                    Sent::Keys(&sent),
+                    access.linked(),
+                )
+                .await?;
+                record(tx, &c, &doc, copy, actor.map(|a| a.id), autosave).await?;
+                let sizes = match &saved {
+                    Some(s) => queue_sizes(tx, &c, s.file.id).await?,
+                    None => None,
+                };
+                Ok(End::Commit((doc, sizes)))
+            }),
+        )
         .await
     }
     .await;
@@ -1138,7 +1149,9 @@ pub async fn references(
         false => Some(&judge),
     };
     let mut tx = query::snapshot(&state.pool).await?;
-    let (docs, more) = visible_references(&mut tx, id, &read, judge, limit, offset).await?;
+    let read = visible_references(&mut tx, id, &read, judge, limit, offset).await;
+    // Ended now: an open snapshot holds up any index build until it's gone.
+    let (docs, more) = tachyon_db::roll_back(tx, read).await?;
     Ok(Json(json!({
         "docs": docs,
         "limit": limit,

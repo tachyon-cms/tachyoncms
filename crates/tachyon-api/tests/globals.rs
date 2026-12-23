@@ -1,3 +1,8 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
+
 mod common;
 
 use common::{assert_problem, send};
@@ -193,4 +198,73 @@ async fn a_global_id_says_nothing_about_whether_it_was_saved(pool: PgPool) {
         }
         assert_eq!(answers[0], answers[1], "{sent:?}: {answers:?}");
     }
+}
+
+/// Two first saves race: the other one's insert lands first, so this one's insert hits the
+/// primary key, rolls back, and saves again as an update over what the other saved.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_first_save_that_loses_the_race_saves_over_the_winner(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let schema = json!({"slug": "settings", "kind": "global", "fields": [
+        {"name": "siteName", "type": "text"},
+        {"name": "tagline", "type": "text"}
+    ]});
+    let res = send(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        Some(&schema.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let c = tachyon_db::collections::get_by_slug(&pool, "settings")
+        .await
+        .unwrap();
+    // The winner's insert, not yet committed: the loser's update finds nothing, and its
+    // insert waits on this one's key.
+    let mut winner = pool.begin().await.unwrap();
+    let data = json!({"siteName": "Winner", "tagline": "Theirs"});
+    tachyon_db::documents::insert_in(
+        &mut winner,
+        c.id,
+        c.schema_version,
+        Some(c.id),
+        tachyon_db::DocCopy::Published,
+        &tachyon_db::documents::Prepared::plain(data.as_object().unwrap().clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    let loser = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            send(
+                &app,
+                "PATCH",
+                "/api/globals/settings",
+                Some(r#"{"tagline": "Mine"}"#),
+            )
+            .await
+        })
+    };
+    common::until_lock_wait(&pool, "INSERT INTO documents%").await;
+    winner.commit().await.unwrap();
+    let res = loser.await.unwrap();
+    assert_eq!(res.status, 200, "{}", res.json);
+    let both = (res.json["siteName"].clone(), res.json["tagline"].clone());
+    assert_eq!(both, (json!("Winner"), json!("Mine")), "{}", res.json);
+    let stored = send(&app, "GET", "/api/globals/settings", None).await;
+    assert_eq!(
+        (
+            stored.json["siteName"].clone(),
+            stored.json["tagline"].clone()
+        ),
+        both
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM documents WHERE collection_id = $1")
+        .bind(c.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
 }

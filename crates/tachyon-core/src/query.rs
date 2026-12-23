@@ -1190,8 +1190,10 @@ fn scalar(target: &Target, field: Option<&Field>, v: &Value) -> Result<Scalar, S
 pub struct Sort {
     pub target: Target,
     pub descending: bool,
-    /// Whether the published copy has an index in this order: a filterable top-level
-    /// field (see `tachyon_db::indexes`). Never part of what a query or cursor writes.
+    /// Whether the copy read has an index in this order: `createdAt` and `updatedAt`
+    /// always, or a filterable top-level field, whose draft copy is indexed too where
+    /// drafts are on, the only place a draft is read (see `tachyon_db::indexes`). Never
+    /// part of what a query or cursor writes.
     pub indexed: bool,
 }
 
@@ -1267,8 +1269,15 @@ pub fn parse_sort(fields: &[Field], input: &str) -> Result<Sort, FilterError> {
             format!("`{name}` holds rich text and can't be sorted"),
         ));
     }
-    let indexed = matches!(&target, Target::Field { path, .. } if path.len() == 1)
-        && crate::schema::find_field(&fields, name).is_some_and(|f| f.filterable);
+    let indexed = match &target {
+        // Indexed for both copies (`tachyon_db::indexes::TIME_INDEXES`).
+        Target::CreatedAt | Target::UpdatedAt => true,
+        Target::Field { path, .. } => {
+            path.len() == 1
+                && crate::schema::find_field(&fields, name).is_some_and(|f| f.filterable)
+        }
+        _ => false,
+    };
     Ok(Sort {
         target,
         descending,
@@ -1741,7 +1750,7 @@ mod tests {
             Sort {
                 target: Target::CreatedAt,
                 descending: false,
-                indexed: false
+                indexed: true
             }
         );
         assert_eq!(
