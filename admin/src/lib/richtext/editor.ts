@@ -8,9 +8,10 @@ import Superscript from "@tiptap/extension-superscript";
 import { TableKit } from "@tiptap/extension-table";
 import StarterKit from "@tiptap/starter-kit";
 import { t } from "#lib/i18n/t.ts";
-import { linkMark } from "./link.ts";
+import { linkMark, readData } from "./link.ts";
 import { EDITOR_BLOCK, forEditor } from "./normalise.ts";
 import { gatePasted } from "./paste.ts";
+import type { Accept, Pasted } from "./pasted.ts";
 
 export type { Editor };
 
@@ -31,6 +32,9 @@ export type EditorOptions = {
   views?: Partial<Record<"relationship" | "upload" | "block", NodeViewRenderer>>;
   /** Files pasted or dropped at `pos`; true when they're taken care of. */
   onFiles?: (files: File[], pos: number) => boolean;
+  /** A pasted embed's or document link's attributes as this field may hold them, or `null` to
+   * drop it (`pastedAttrs`). Without it, every one is dropped. */
+  pasted?: Accept;
 };
 
 /** The stored value as the editor loads it: a document with at least one block, and `block`
@@ -50,26 +54,32 @@ export function load(editor: Editor, value: unknown) {
   editor.commands.setContent(toEditor(value), { emitUpdate: false });
 }
 
-/** One of the server's atom nodes: its node view where one is given, else a labelled box,
- * which is also what a copy of it carries. */
-const embed = (name: string, type: string, attrs: string[], label: (a: Record<string, unknown>) => string, view?: NodeViewRenderer) =>
+/** One of the server's atom nodes: its node view where one is given, else a labelled box.
+ * A copy carries its attributes as JSON in `data-attrs`, read back on a paste only as far as
+ * `accept` lets them in; never as attributes of their own, which TipTap would read unchecked. */
+const embed = (name: string, type: Pasted, attrs: string[], label: (a: Record<string, unknown>) => string, accept: Accept, view?: NodeViewRenderer) =>
   Node.create({
     name,
     group: "block",
     atom: true,
     selectable: true,
     draggable: false,
-    addAttributes: () => Object.fromEntries(attrs.map((a) => [a, { default: null, rendered: false }])),
-    renderHTML: ({ node }) => ["div", { class: "rt-embed", "data-type": type }, label(node.attrs)],
+    addAttributes: () => Object.fromEntries(attrs.map((a) => [a, { default: null, rendered: false, parseHTML: () => null }])),
+    parseHTML: () => [
+      { tag: `div.rt-embed[data-type="${type}"]`, getAttrs: (el) => accept(type, readData(el, "data-attrs")) ?? false },
+      // One this field can't hold goes whole: its label isn't text anyone wrote.
+      { tag: `div.rt-embed[data-type="${type}"]`, ignore: true },
+    ],
+    renderHTML: ({ node }) => ["div", { class: "rt-embed", "data-type": type, "data-attrs": JSON.stringify(node.attrs) }, label(node.attrs)],
     ...(view && { addNodeView: () => view }),
   });
 
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 
-const embeds = (views: EditorOptions["views"] = {}) => [
-  embed("relationship", "relationship", ["relationTo", "value"], (a) => t("richtext.embed.relationship", { collection: str(a.relationTo) }), views.relationship),
-  embed("upload", "upload", ["relationTo", "value", "fields"], (a) => t("richtext.embed.upload", { collection: str(a.relationTo) }), views.upload),
-  embed(EDITOR_BLOCK, "block", ["blockType", "id", "fields"], (a) => t("richtext.embed.block", { type: str(a.blockType) }), views.block),
+const embeds = (accept: Accept, views: EditorOptions["views"] = {}) => [
+  embed("relationship", "relationship", ["relationTo", "value"], (a) => t("richtext.embed.relationship", { collection: str(a.relationTo) }), accept, views.relationship),
+  embed("upload", "upload", ["relationTo", "value", "fields"], (a) => t("richtext.embed.upload", { collection: str(a.relationTo) }), accept, views.upload),
+  embed(EDITOR_BLOCK, "block", ["blockType", "id", "fields"], (a) => t("richtext.embed.block", { type: str(a.blockType) }), accept, views.block),
 ];
 
 /** Editors whose transactions are the user's from now on (see `createEditor`). */
@@ -131,6 +141,7 @@ export function stripStyles(html: string): string {
  * loads and what plugins append (the trailing paragraph, table fixes) never do. */
 export async function createEditor(el: HTMLElement, o: EditorOptions): Promise<Editor> {
   const allowed = (f: string) => !o.features || o.features.includes(f);
+  const accept: Accept = o.pasted ?? (() => null);
   const rules = o.features ? [...o.features, ...(allowed("taskList") ? ["taskItem"] : [])] : true;
   const editor = new Editor({
     element: el,
@@ -177,8 +188,8 @@ export async function createEditor(el: HTMLElement, o: EditorOptions): Promise<E
       TableKit,
       Subscript,
       Superscript,
-      linkMark(allowed("link")),
-      ...embeds(o.views),
+      linkMark(allowed("link"), accept),
+      ...embeds(accept, o.views),
       blockShortcuts(allowed),
     ],
     content: toEditor(o.value),

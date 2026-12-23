@@ -10,6 +10,7 @@
   import UploadView from "#lib/richtext/nodes/UploadView.svelte";
   import { svelteView } from "#lib/richtext/nodes/view.svelte.ts";
   import Toolbar from "#lib/richtext/Toolbar.svelte";
+  import { pastedAttrs } from "#lib/richtext/pasted.ts";
   import { checkFile, refusal, sendFile, uploadOf } from "#lib/media/upload.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { can } from "#lib/session.svelte.ts";
@@ -79,6 +80,12 @@
     relationship: svelteView(RelationshipView, base),
     upload: svelteView(UploadView, base),
     block: svelteView(BlockView, base),
+  };
+
+  // A pasted node's fields as the save would send them: only those the user may write.
+  const may = (p: string) => {
+    const a = form.fieldState?.(field, p).access;
+    return !a || a[form.mode === "create" ? "create" : "update"];
   };
 
   // What happened to the last files pasted or dropped, read out as it changes.
@@ -179,6 +186,7 @@
           onContentError: () => (phase = "broken"),
           views,
           onFiles,
+          pasted: (type, a) => pastedAttrs(type, a, { field, schemas: form.schemas, path, may }),
         });
         mine = e;
         if (gone || phase === "broken") return e.destroy();

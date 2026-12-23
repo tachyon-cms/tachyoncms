@@ -60,6 +60,23 @@ async function paste(target: Locator, data: { html?: string; file?: { name: stri
   }, data);
 }
 
+/** Cuts or copies what's selected in `from` as the browser would, then pastes it into `to`: the
+ * cut or copy event fills a DataTransfer through the editor's own handler, and the paste event
+ * carries that DataTransfer, so nothing is put together by hand. */
+async function clip(page: Page, kind: "cut" | "copy", from: Locator, to: Locator, beforePaste: () => Promise<void> = async () => {}) {
+  const data = await page.evaluateHandle(() => new DataTransfer());
+  const fire = (el: Element, [type, dt]: readonly [string, DataTransfer]) => {
+    // Firefox drops a constructed ClipboardEvent's clipboardData; ProseMirror only reads the property.
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: dt });
+    el.dispatchEvent(event);
+  };
+  await from.evaluate(fire, [kind, data] as const);
+  expect(await data.evaluate((dt) => dt.getData("text/html"))).not.toBe("");
+  await beforePaste();
+  await to.evaluate(fire, ["paste", data] as const);
+}
+
 // macOS moves by line and document with Command and the arrows; Home and End scroll there.
 const mac = process.platform === "darwin";
 const KEY = mac
@@ -222,6 +239,61 @@ test.describe("rich text", { tag: "@cross" }, () => {
     await expect(remove).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(body.getByRole("textbox", { name: "Label" })).toHaveCount(0);
+  });
+
+  test("embeds and document links survive a cut and paste; pasted into a field that can't hold them, they drop", async ({ page, admin }) => {
+    const target = await admin.post("/api/articles", { data: { title: uniqueTitle("Target") } });
+    const article = (await target.json()) as { id: string; title: string };
+    const file = await uploaded(admin, "library", `${uniqueTitle("pic").replace(/\W+/g, "-")}.png`);
+    const linked = { type: "link", attrs: { doc: { relationTo: "articles", value: article.id } } };
+    const sent = doc(
+      p("see this", [linked]),
+      { type: "relationship", attrs: { relationTo: "articles", value: article.id } },
+      { type: "upload", attrs: { relationTo: "library", value: file.id, fields: { caption: "A caption" } } },
+      { type: "block", attrs: { blockType: "note", fields: { label: "Hi" } } },
+    );
+    // `text` in a Prose row takes every feature but links to nothing and offers no blocks or files.
+    const story = await newStory(admin, { body: sent, sections: [{ blockType: "prose", text: doc({ type: "paragraph" }) }] });
+    /** The stored body without what the server and the editor add: the block's id, the trailing paragraph. */
+    const bodyNow = async () => {
+      const got = structuredClone((await read(admin, story.id)).body) as Node;
+      for (const n of got?.content ?? []) if (n.type === "block") delete n.attrs?.id;
+      if (got?.content?.at(-1)?.type === "paragraph" && !got.content.at(-1)!.content) got.content.pop();
+      return got;
+    };
+    // As the server keeps it: the Note with its default filled in.
+    const want = structuredClone(sent);
+    want.content![3].attrs!.fields = { label: "Hi", tone: "calm" };
+    expect(await bodyNow()).toEqual(want);
+    await signIn(page, "editor");
+    await page.goto(story.href);
+    const body = editorOf(page, "Body");
+    await expect(body.getByRole("textbox", { name: "Label" })).toHaveValue("Hi");
+
+    // Cut whole, the body is empty; pasted back, every node is there again and saved as it was.
+    await body.getByText("see this").click();
+    await page.keyboard.press("ControlOrMeta+A");
+    await clip(page, "cut", body, body, async () => {
+      await expect(body.getByRole("textbox", { name: "Label" })).toHaveCount(0);
+      await expect(body.getByRole("link", { name: article.title })).toHaveCount(0);
+    });
+    await expect(body.getByRole("textbox", { name: "Label" })).toHaveValue("Hi");
+    await expect(body.getByRole("textbox", { name: "Caption" })).toHaveValue("A caption");
+    await expect(body.getByRole("link", { name: article.title })).toBeVisible();
+    await expect.poll(bodyNow, { timeout: 3 * INTERVAL + 5000 }).toEqual(want);
+
+    // Copied into a field that can't link to articles or hold files or Notes: only the text lands.
+    const text = editorOf(page, "Text");
+    await body.getByText("see this").click();
+    await page.keyboard.press("ControlOrMeta+A");
+    await clip(page, "copy", body, text, () => text.click());
+    await expect(text).toContainText("see this");
+    const sections = async () => JSON.stringify((await read(admin, story.id)).sections);
+    await expect.poll(sections, { timeout: 3 * INTERVAL + 5000 }).toContain("see this");
+    expect(await sections()).not.toMatch(/"(relationship|upload|block|link)"/);
+    await expect(text.locator(".rt-embed, .rt-node, a")).toHaveCount(0);
+    // The copy left the body as it was.
+    expect(await bodyNow()).toEqual(want);
   });
 
   test("a new document's block node leaves out a default the caller may not write", async ({ page }) => {

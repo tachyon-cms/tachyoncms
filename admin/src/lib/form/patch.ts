@@ -53,7 +53,7 @@ function rowsMay(f: Field, rows: unknown, path: string, may: (path: string) => b
   });
 }
 
-function keysMay(fields: Field[], obj: Obj, prefix: string, may: (path: string) => boolean, schemas: SchemaEntry[]): Obj {
+export function keysMay(fields: Field[], obj: Obj, prefix: string, may: (path: string) => boolean, schemas: SchemaEntry[]): Obj {
   const out: Obj = { ...obj };
   for (const f of fields) {
     if (!f.name || !Object.hasOwn(out, f.name)) continue;
