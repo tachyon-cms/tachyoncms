@@ -24,6 +24,9 @@ pub(crate) struct Hasher {
     /// Hashes and checks running at once, one per core: each holds the configured memory,
     /// so a flood of logins waits its turn instead of piling up.
     gate: Arc<Semaphore>,
+    /// Argon2 checks run, real or dummy, so a test can see each refusal paid for one.
+    #[cfg(test)]
+    pub(crate) checks: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Hasher {
@@ -40,6 +43,8 @@ impl Hasher {
             argon2,
             dummy: Arc::new(dummy),
             gate: Arc::new(Semaphore::new(cores)),
+            #[cfg(test)]
+            checks: Arc::default(),
         })
     }
 
@@ -89,10 +94,15 @@ impl Hasher {
     ) -> bool {
         let argon2 = self.argon2.clone();
         let (password, hash) = (password.to_owned(), hash.to_owned());
+        #[cfg(test)]
+        let checks = self.checks.clone();
         tokio::task::spawn_blocking(move || {
             let _turn = turn;
-            PasswordHash::new(&hash)
-                .is_ok_and(|parsed| argon2.verify_password(password.as_bytes(), &parsed).is_ok())
+            PasswordHash::new(&hash).is_ok_and(|parsed| {
+                #[cfg(test)]
+                checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                argon2.verify_password(password.as_bytes(), &parsed).is_ok()
+            })
         })
         .await
         .unwrap_or(false)
@@ -236,8 +246,9 @@ mod tests {
         )
     }
 
-    /// The timing test can't see a dummy a little cheaper than a real check; this can. The
-    /// memory cost is read once at startup, so the dummy is made with it in `Hasher::new`.
+    /// With `the_dummy_check_runs_argon2_as_a_real_one_does`, the dummy check is the same
+    /// work as a real one. The memory cost is read once at startup, so the dummy is made
+    /// with it in `Hasher::new`.
     #[tokio::test]
     async fn the_dummy_hash_costs_what_a_real_one_does() {
         for memory_kib in [1024, 19_456, 65_536] {
@@ -252,28 +263,20 @@ mod tests {
         }
     }
 
+    /// The dummy check runs Argon2 on a hash it can parse, as a real check does: counted,
+    /// not timed, so a busy machine can't sway it. Skipping the hash for an unknown email, or
+    /// a dummy that fails to parse and so is never checked, counts nothing.
     #[tokio::test]
-    async fn the_dummy_check_takes_as_long_as_a_real_one() {
-        let h = Hasher::new(19_456).unwrap();
+    async fn the_dummy_check_runs_argon2_as_a_real_one_does() {
+        let h = hasher();
         let real = h.hash("correct horse battery").await.unwrap();
-        // The fastest of many runs of each, taken in turns and in alternating order: a busy
-        // machine slows any one run, but seldom every run of one kind. Skipping the hash for
-        // an unknown email would make the dummy a thousand times faster, far past the bound.
-        let (mut verify, mut dummy) = (Duration::MAX, Duration::MAX);
-        for round in 0..30 {
-            for dummy_turn in [round % 2 == 0, round % 2 == 1] {
-                let start = Instant::now();
-                if dummy_turn {
-                    h.dummy_verify().await.unwrap();
-                    dummy = dummy.min(start.elapsed());
-                } else {
-                    h.verify("nope nope nope", &real).await.unwrap();
-                    verify = verify.min(start.elapsed());
-                }
-            }
-        }
-        let (lo, hi) = (verify.min(dummy), verify.max(dummy));
-        assert!(hi < lo * 3, "verify {verify:?} vs dummy {dummy:?}");
+        let checks = || h.checks.load(std::sync::atomic::Ordering::Relaxed);
+        h.verify("nope nope nope", &real).await.unwrap();
+        assert_eq!(checks(), 1, "a real check");
+        h.dummy_verify().await.unwrap();
+        assert_eq!(checks(), 2, "a dummy check");
+        h.verify("anything", "not a hash").await.unwrap();
+        assert_eq!(checks(), 2, "a malformed hash is never checked");
     }
 
     /// A stand-in for the breach service: knows one password.

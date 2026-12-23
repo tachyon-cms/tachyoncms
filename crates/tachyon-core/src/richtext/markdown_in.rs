@@ -3539,10 +3539,10 @@ mod tests {
         let mut s: String = (0..50_000).map(|i| format!("k{i}=\"v\" ")).collect();
         s.insert(0, '{');
         s.push('}');
-        let start = std::time::Instant::now();
+        let start = crate::cpu_time();
         assert_eq!(attributes(&s).map(|a| a.len()), Some(50_000));
         // Linear work is milliseconds even in a debug build; quadratic took seconds.
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(crate::cpu_time() - start < std::time::Duration::from_secs(2));
         assert_eq!(
             attributes(r#"{a="1" b="2" a="3"}"#),
             None,

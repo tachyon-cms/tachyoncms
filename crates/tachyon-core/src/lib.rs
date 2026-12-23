@@ -15,6 +15,14 @@ pub mod uploads;
 pub mod validate;
 pub mod virtuals;
 
+/// This thread's CPU time. A guard on how long work takes reads this, not the wall clock:
+/// other work on a busy machine, such as tests running beside it, doesn't add to it.
+#[cfg(test)]
+pub(crate) fn cpu_time() -> std::time::Duration {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    std::time::Duration::try_from(t).expect("CPU time is never negative")
+}
+
 pub use schema::{
     Admin, Autosave, BlockDef, BlockSource, Breakpoint, CollectionAdmin, CollectionKind,
     CollectionSchema, Condition, ConditionTest, Drafts, FOLDERS, Field, FieldKind,

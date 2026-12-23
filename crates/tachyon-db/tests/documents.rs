@@ -267,13 +267,12 @@ async fn checking_many_links_takes_time_linear_in_them(pool: PgPool) {
         .unwrap();
     let mut to: Vec<(Uuid, Uuid)> = vec![(authors, ann.id); 60_000];
     to.extend((0..60_000).map(|_| (authors, Uuid::now_v7())));
-    let start = std::time::Instant::now();
+    // The CPU time of this thread, where the links are matched: the test runtime runs
+    // every task on it.
+    let start = common::cpu_time();
     let err = link(&pool, posts, "bad", &to).await.unwrap_err();
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(10),
-        "{:?}",
-        start.elapsed()
-    );
+    let took = common::cpu_time() - start;
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     let DbError::Validation(errors) = err else {
         panic!("expected validation error, got {err:?}")
     };

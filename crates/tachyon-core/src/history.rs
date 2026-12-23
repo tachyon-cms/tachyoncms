@@ -371,10 +371,10 @@ mod tests {
         let before = doc(json!({"links": rows}));
         let mut after = before.clone();
         after["links"][19_999]["url"] = json!("b");
-        let start = std::time::Instant::now();
+        let start = crate::cpu_time();
         let got = diff_documents(&fields, &before, &after);
         // Linear work is milliseconds even in a debug build; quadratic took seconds.
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(crate::cpu_time() - start < std::time::Duration::from_secs(2));
         assert_eq!(
             got,
             [change(

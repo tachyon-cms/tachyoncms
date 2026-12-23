@@ -3505,6 +3505,7 @@ version = "0.6.0"
 dependencies = [
  "pluralizer",
  "pulldown-cmark",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",
@@ -3518,6 +3519,7 @@ dependencies = [
 name = "tachyon-db"
 version = "0.6.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
  "sqlx",
@@ -3548,6 +3550,7 @@ dependencies = [
  "object_store",
  "quick-xml",
  "reqwest",
+ "rustix",
  "serde_json",
  "sha2",
  "tachyon-core",
