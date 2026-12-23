@@ -273,13 +273,25 @@ fn number_index(id: uuid::Uuid, field: &str) -> String {
 const BUILDING: i64 = 0x7461_6368_7969_6478;
 
 async fn hold_building(pool: &PgPool) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+    hold(pool, BUILDING).await
+}
+
+/// A connection holding advisory lock `key`, taken as the indexes module takes it: by trying
+/// until it's free. Waiting in `pg_advisory_lock` holds a snapshot, which startup's index
+/// build, holding the lock, waits out: a deadlock.
+async fn hold(pool: &PgPool, key: i64) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
     let mut other = pool.acquire().await.unwrap();
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(BUILDING)
-        .execute(&mut *other)
-        .await
-        .unwrap();
-    other
+    loop {
+        let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(key)
+            .fetch_one(&mut *other)
+            .await
+            .unwrap();
+        if taken {
+            return other;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 async fn release_building(other: &mut sqlx::PgConnection) {
@@ -362,13 +374,8 @@ async fn startup_doesnt_wait_for_another_servers_index_build(pool: PgPool) {
         .await
         .unwrap();
     // Another server is mid-reconcile for this collection.
-    let mut other = pool.acquire().await.unwrap();
     let key = i64::from_le_bytes(posts.id.as_bytes()[..8].try_into().unwrap());
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(key)
-        .execute(&mut *other)
-        .await
-        .unwrap();
+    let mut other = hold(&pool, key).await;
     let started = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         tachyon_api::router(pool.clone()),
