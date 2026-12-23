@@ -112,9 +112,10 @@ export async function withoutAutosave(page: Page): Promise<void> {
     const json = (await response.json()) as { docs: { schema: { versions?: { drafts?: unknown } } }[] };
     let changed = 0;
     for (const { schema } of json?.docs ?? []) {
-      const drafts = schema?.versions?.drafts as { autosave?: unknown } | null | undefined;
-      if (typeof drafts !== "object" || !drafts?.autosave) continue;
-      schema.versions.drafts = true;
+      const versions = schema?.versions;
+      const drafts = versions?.drafts as { autosave?: unknown } | null | undefined;
+      if (!versions || typeof drafts !== "object" || !drafts?.autosave) continue;
+      versions.drafts = true;
       changed++;
     }
     // Otherwise the test would run with autosave on and pass or flake as before, unnoticed.
