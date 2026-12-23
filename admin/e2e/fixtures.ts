@@ -102,6 +102,19 @@ export async function expectAccessible(page: Page): Promise<void> {
   expect(violations).toEqual([]);
 }
 
+/** Turns autosave off on this page, for a test about a save by hand. Save draft is disabled
+ * while the form is clean, so a step that stalls past the interval (a slow runner) lets the
+ * autosave save first, and the click then waits on a button with nothing left to do. Call it
+ * before the page loads the schemas: `drafts: true` keeps drafts without the autosave. */
+export async function withoutAutosave(page: Page): Promise<void> {
+  await page.route("**/api/admin/collections", async (route) => {
+    const response = await route.fetch();
+    const json = (await response.json()) as { docs: { schema: { versions?: { drafts?: unknown } } }[] };
+    for (const { schema } of json.docs) if (schema.versions && typeof schema.versions.drafts === "object") schema.versions.drafts = true;
+    await route.fulfill({ response, json });
+  });
+}
+
 /** Moves focus back one stop. macOS WebKit skips links on a plain Tab unless Safari's "Press
  * Tab to highlight each item" is on; Alt (Option) with Tab reaches them either way. */
 export async function shiftTab(page: Page): Promise<void> {
