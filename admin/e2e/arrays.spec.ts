@@ -1,5 +1,5 @@
 import type { APIRequestContext, Locator, Page } from "@playwright/test";
-import { expect, expectAccessible, signIn, test, uniqueTitle } from "./fixtures.ts";
+import { expect, expectAccessible, signIn, test, uniqueTitle, withoutAutosave } from "./fixtures.ts";
 
 // Menus (schema.json): links is an array of 1 to 3 rows, a link's Href shown only for an
 // external one; sections are blocks, a shared Callout and an inline Hero. Drafts autosave
@@ -164,6 +164,7 @@ test.describe("arrays and blocks", { tag: "@cross" }, () => {
   });
 
   test("save and reload keep block order and ids", async ({ page, admin }) => {
+    await withoutAutosave(page);
     const doc = await openMenu(page, admin, {
       sections: [
         { blockType: "hero", heading: "First" },
@@ -197,6 +198,7 @@ test.describe("arrays and blocks", { tag: "@cross" }, () => {
   });
 
   test("a row changed elsewhere opens the stale dialog, the list judged whole", async ({ page, admin }) => {
+    await withoutAutosave(page);
     const doc = await openMenu(page, admin);
     await expect(box(page).locator("p").filter({ hasText: /^Status:/ })).toHaveText("Status: Draft");
     expect((await admin.patch(`/api/menus/${doc.id}`, { data: { links: [{ label: "Theirs" }] } })).status()).toBe(200);
@@ -213,6 +215,7 @@ test.describe("arrays and blocks", { tag: "@cross" }, () => {
 
 test.describe("arrays and blocks, more", { tag: "@cross" }, () => {
   test("a new row's default the caller can't create isn't sent", async ({ page }) => {
+    await withoutAutosave(page);
     // links.flag has a default but no create access for an Editor.
     await signIn(page, "editor");
     await page.goto("/admin/collections/menus/new/");
@@ -242,6 +245,7 @@ test.describe("arrays and blocks, more", { tag: "@cross" }, () => {
   });
 
   test("Reload the saved version starts the rows afresh", async ({ page, admin }) => {
+    await withoutAutosave(page);
     const doc = await openMenu(page, admin);
     const row = links(page).getByRole("button", { name: /^Row 1/ });
     await row.click();

@@ -1,5 +1,5 @@
 import type { APIRequestContext, Page } from "@playwright/test";
-import { apiAs, expect, expectAccessible, signIn, test, uniqueTitle, USERS } from "./fixtures.ts";
+import { apiAs, expect, expectAccessible, signIn, test, uniqueTitle, USERS, withoutAutosave } from "./fixtures.ts";
 
 const title = (page: Page) => page.getByLabel("Title");
 const saved = (page: Page) => page.getByRole("status").filter({ hasText: "Saved." });
@@ -469,6 +469,7 @@ test.describe("publish box", { tag: "@cross" }, () => {
 
 test.describe("permalink, footer and globals", { tag: "@cross" }, () => {
   test("permalink follows the slug", async ({ page }) => {
+    await withoutAutosave(page);
     await signIn(page, "editor");
     await page.goto("/admin/collections/articles/new/");
     // The server makes the slug from the title on the first save.
