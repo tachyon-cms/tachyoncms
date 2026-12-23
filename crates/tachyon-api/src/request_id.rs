@@ -1,4 +1,5 @@
-//! Gives every request an ID, returns it in `x-request-id`, and makes it available to error responses.
+//! Gives every request an ID, returns it in `x-request-id`, makes it available to error responses,
+//! and logs one line per request with it, so the `requestId` in any answer can be found in the log.
 
 use axum::extract::Request;
 use axum::http::HeaderValue;
@@ -32,12 +33,22 @@ pub async fn middleware(req: Request, next: Next) -> Response {
         .and_then(|v| v.to_str().ok())
         .filter(|v| is_safe(v))
         .map_or_else(|| Uuid::now_v7().to_string(), str::to_owned);
-    let span =
-        tracing::info_span!("request", id = %id, method = %req.method(), path = %req.uri().path());
+    let (method, path) = (req.method().clone(), req.uri().path().to_owned());
+    let span = tracing::info_span!("request", requestId = %id, method = %method, path = %path);
+    let started = std::time::Instant::now();
     let mut res = REQUEST_ID
         .scope(id.clone(), next.run(req))
         .instrument(span)
         .await;
+    // The path only: a query string can carry a preview token or a search someone typed.
+    tracing::info!(
+        requestId = %id,
+        %method,
+        %path,
+        status = res.status().as_u16(),
+        ms = started.elapsed().as_millis() as u64,
+        "request"
+    );
     res.headers_mut().insert(
         "x-request-id",
         HeaderValue::from_str(&id).expect("request id is plain ASCII"),

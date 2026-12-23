@@ -1,4 +1,4 @@
-import type { Query, Where } from "#lib/api/where.ts";
+import { encodeQuery, type Query, type Where } from "#lib/api/where.ts";
 import { titleField } from "#lib/schema/title.ts";
 import type { Schema } from "#lib/session.svelte.ts";
 import { columnsFor, fieldOf, sortable } from "./columns.ts";
@@ -126,14 +126,20 @@ export function searchFields(schema: Schema): string[] {
   return title && fieldOf(schema, title)?.type === "text" ? [title] : [];
 }
 
-/** `GET /api/{slug}`'s query for the list (D11): one page of the columns, counted, with
- * the search, the filters, the status tab and, unless searching, the folder ANDed. `readable` keeps out of `select` what
- * the caller can't read, which the server would refuse as unknown; the search skips them too. */
+/** What a list's total depends on: what it matches and whether drafts are read, never the
+ * page, the page size or the order. */
+export const countKey = (q: Query): string => encodeQuery({ where: q.where, draft: q.draft });
+
+/** `GET /api/{slug}`'s query for the list (D11): one page of the columns, with the search,
+ * the filters, the status tab and, unless searching, the folder ANDed. `readable` keeps out of `select` what
+ * the caller can't read, which the server would refuse as unknown; the search skips them too. It's
+ * counted unless `counted` is its `countKey`: another page or order of the same matches has the same total. */
 export function listQuery(
   schema: Schema,
   state: ListState,
   canReadDrafts: boolean,
   readable: (field: string) => boolean = () => true,
+  counted?: string,
 ): Query {
   state = forSchema(schema, state, canReadDrafts, readable);
   const parts: Where[] = [];
@@ -147,14 +153,16 @@ export function listQuery(
   const title = titleField(schema);
   // A title read through a relationship (`author.name`) is selected by its first step.
   const selected = [...(title ? [title.split(".")[0]] : []), ...columnsFor(schema).map((c) => c.split(".")[0])];
+  const draft = (!!schema.versions?.drafts && canReadDrafts) || undefined;
+  const where = parts.length > 1 ? { and: parts } : parts[0];
   return {
     depth: 1,
     page: state.page,
     limit: state.limit ?? pageSizes(schema).defaultLimit,
-    count: true,
+    count: countKey({ where, draft }) !== counted || undefined,
     sort: state.sort ?? "-updatedAt",
-    draft: (!!schema.versions?.drafts && canReadDrafts) || undefined,
-    where: parts.length > 1 ? { and: parts } : parts[0],
+    draft,
+    where,
     // A thumbnail is worked out from the filename, the type and the sizes, so a library
     // reads whole documents.
     select: schema.upload ? undefined : Object.fromEntries(selected.filter(readable).map((c) => [c, true])),

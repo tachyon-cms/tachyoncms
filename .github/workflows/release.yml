@@ -58,11 +58,12 @@ jobs:
           [ "$INPUT" = "$crate" ] \
             || { echo "Cargo.toml says $crate; bump it in a PR first" >&2; exit 1; }
           echo "version=$INPUT" >> "$GITHUB_OUTPUT"
-      # A release never ships a lockfile with a known vulnerability, whenever it was found.
+      # A release never ships a lockfile with a known vulnerability, whenever it was found,
+      # or a dependency under a license deny.toml doesn't allow.
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-deny
-      - run: cargo deny check advisories
+      - run: cargo deny check
 
   # Only once every target has built and passed its smoke test, so a failed build leaves no
   # tag behind to block the next attempt.
