@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT a.user_id, a.email, a.role, a.password_hash\n           FROM accounts a JOIN documents d ON d.id = a.user_id\n           WHERE a.tenant_id = $1 AND a.user_id = $2 AND d.deleted_at IS NULL",
+  "query": "SELECT a.user_id, a.email, a.role, a.password_hash, a.password_changed_at\n           FROM accounts a JOIN documents d ON d.id = a.user_id\n           WHERE a.tenant_id = $1 AND a.user_id = $2 AND d.deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -46,6 +46,17 @@
             "name": "password_hash"
           }
         }
+      },
+      {
+        "ordinal": 4,
+        "name": "password_changed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "accounts",
+            "name": "password_changed_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -58,8 +69,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "1d45bdd2ddea00008652af9fc67d53bda82ea3bc22c14a9f71bb4037058a1f0a"
+  "hash": "a0fab0564e5281349c78a9e6ab50184a4c0942048724675387ad370d2d4983e0"
 }
