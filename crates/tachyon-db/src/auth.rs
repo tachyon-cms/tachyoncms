@@ -627,6 +627,26 @@ pub async fn set_password(
     Ok(())
 }
 
+/// Stores `new`, the same password hashed at today's cost, only while the account's hash is
+/// still `old`: a password change committed since wins. Not a change, so nothing else moves.
+/// Whether it was stored.
+pub async fn replace_hash(
+    pool: &PgPool,
+    user_id: Uuid,
+    old: &str,
+    new: &str,
+) -> Result<bool, DbError> {
+    let done = sqlx::query!(
+        "UPDATE accounts SET password_hash = $3 WHERE user_id = $1 AND password_hash = $2",
+        user_id,
+        old,
+        new,
+    )
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
 /// Changes a user's email and deletes their share links, as a new email ends their other
 /// sessions: whoever had the account before mustn't keep a way to show its drafts.
 pub async fn set_email(conn: &mut PgConnection, user_id: Uuid, email: &str) -> Result<(), DbError> {

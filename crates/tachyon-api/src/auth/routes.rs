@@ -298,6 +298,11 @@ async fn login(
         Err(tachyon_db::DbError::NotFound) => return Err(wrong()),
         r => r?,
     };
+    // Made at an older Argon2 cost: redone at today's, so its checks cost what an unknown
+    // email's dummy does. Until its first sign-in, a wrong password on it still costs the old.
+    if state.auth.hasher.outdated(&account.password_hash) {
+        rehash(&state, &account, &req.password).await;
+    }
     let expires = OffsetDateTime::now_utc() + limits.absolute;
     let mut body = json!({
         "user": user_json(&state, account.user_id, &signed_in_as(&account.role)).await?,
@@ -315,6 +320,20 @@ async fn login(
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
+}
+
+/// Hashes `password`, just checked against `account`'s hash, at today's cost and stores it.
+/// Best-effort: a busy hasher or a failed store leaves the old hash, tried again next time.
+async fn rehash(state: &AppState, account: &auth::Account, password: &str) {
+    let stored = match state.auth.hasher.hash(password).await {
+        Ok(hash) => auth::replace_hash(&state.pool, account.user_id, &account.password_hash, &hash)
+            .await
+            .map_err(ApiError::from),
+        Err(e) => Err(e),
+    };
+    if let Err(error) = stored {
+        tracing::warn!(?error, "couldn't rehash a password at today's cost");
+    }
 }
 
 async fn logout(State(state): State<AppState>, principal: Principal) -> Result<Response, ApiError> {
@@ -443,32 +462,9 @@ mod tests {
         }
     }
 
-    /// Every login pays for exactly one Argon2 run, never a hash on top: a wrong or right
-    /// password a real check, an unknown email and a locked account a dummy one, which
-    /// costs what a real one does (`the_dummy_hash_costs_what_a_real_one_does`). So none
-    /// answers sooner than another and tells which emails have accounts. Counted, not
-    /// timed, so a busy machine can't sway it.
-    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-    async fn every_login_runs_one_argon2_check(pool: sqlx::PgPool) {
-        let state = state(&pool).await;
-        let users = auth::ensure_users_collection(&pool).await.unwrap();
-        let hash = state
-            .auth
-            .hasher
-            .hash("the right passphrase")
-            .await
-            .unwrap();
-        for email in ["a@example.com", "b@example.com"] {
-            let new = NewAccount {
-                email,
-                name: "A",
-                password_hash: &hash,
-                role: "editor",
-            };
-            auth::create_account(&pool, &users, &new, false)
-                .await
-                .unwrap();
-        }
+    /// Signs in as a client at one address: whether it was let in, and the Argon2 runs it
+    /// took. A refusal must be the one every refusal is.
+    async fn tried(state: &AppState, email: &str, password: &str) -> (bool, usize) {
         let checks = || {
             state
                 .auth
@@ -476,30 +472,61 @@ mod tests {
                 .checks
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
-        // Whether the login was let in, and the Argon2 runs it took.
-        let tried = async |email: &str, password: &str| {
-            let ip: std::net::IpAddr = "203.0.113.1".parse().unwrap();
-            let client = Client {
-                key: ip.to_string(),
-                ip,
-            };
-            let body = json!({"email": email, "password": password});
-            let before = checks();
-            let res = login(
-                State(state.clone()),
-                client,
-                HeaderMap::new(),
-                Ok(Json(body)),
-            )
-            .await;
-            if let Err(e) = &res {
-                assert!(
-                    matches!(e, ApiError::Unauthorized(m) if m == "Email or password is wrong."),
-                    "{email}: {e:?}"
-                );
-            }
-            (res.is_ok(), checks() - before)
+        let ip: std::net::IpAddr = "203.0.113.1".parse().unwrap();
+        let client = Client {
+            key: ip.to_string(),
+            ip,
         };
+        let body = json!({"email": email, "password": password});
+        let before = checks();
+        let res = login(
+            State(state.clone()),
+            client,
+            HeaderMap::new(),
+            Ok(Json(body)),
+        )
+        .await;
+        if let Err(e) = &res {
+            assert!(
+                matches!(e, ApiError::Unauthorized(m) if m == "Email or password is wrong."),
+                "{email}: {e:?}"
+            );
+        }
+        (res.is_ok(), checks() - before)
+    }
+
+    async fn account_with(pool: &sqlx::PgPool, email: &str, password_hash: &str) {
+        let users = auth::ensure_users_collection(pool).await.unwrap();
+        let new = NewAccount {
+            email,
+            name: "A",
+            password_hash,
+            role: "editor",
+        };
+        auth::create_account(pool, &users, &new, false)
+            .await
+            .unwrap();
+    }
+
+    /// Every login pays for exactly one Argon2 run, never a hash on top: a wrong or right
+    /// password a real check, an unknown email and a locked account a dummy one, which
+    /// costs what a real one does (`the_dummy_hash_costs_what_a_real_one_does`). So none
+    /// answers sooner than another and tells which emails have accounts. Counted, not
+    /// timed, so a busy machine can't sway it. The one exception, a hash made at an older
+    /// cost, is `an_old_cost_hash_is_redone_at_its_first_sign_in`.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn every_login_runs_one_argon2_check(pool: sqlx::PgPool) {
+        let state = state(&pool).await;
+        let hash = state
+            .auth
+            .hasher
+            .hash("the right passphrase")
+            .await
+            .unwrap();
+        for email in ["a@example.com", "b@example.com"] {
+            account_with(&pool, email, &hash).await;
+        }
+        let tried = async |email: &str, password: &str| tried(&state, email, password).await;
         assert_eq!(
             tried("b@example.com", "the right passphrase").await,
             (true, 1)
@@ -520,6 +547,61 @@ mod tests {
             (false, 1),
             "locked"
         );
+    }
+
+    /// A hash made before the cost was raised is redone at today's cost when the right
+    /// password signs in, and only then: a wrong one leaves it as it was.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_old_cost_hash_is_redone_at_its_first_sign_in(pool: sqlx::PgPool) {
+        let state = state(&pool).await;
+        let hasher = &state.auth.hasher;
+        let old = super::super::password::Hasher::new(1024)
+            .unwrap()
+            .hash("the right passphrase")
+            .await
+            .unwrap();
+        assert!(hasher.outdated(&old));
+        account_with(&pool, "a@example.com", &old).await;
+        let stored = async || {
+            auth::account_by_email(&pool, "a@example.com")
+                .await
+                .unwrap()
+                .unwrap()
+                .password_hash
+        };
+
+        assert_eq!(
+            tried(&state, "a@example.com", "not the passphrase").await,
+            (false, 1)
+        );
+        assert_eq!(stored().await, old, "a wrong password rehashes nothing");
+
+        assert_eq!(
+            tried(&state, "a@example.com", "the right passphrase").await,
+            (true, 2),
+            "the check, and the hash at today's cost"
+        );
+        let new = stored().await;
+        assert!(!hasher.outdated(&new), "{new}");
+        assert!(hasher.verify("the right passphrase", &new).await.unwrap());
+        assert_eq!(
+            tried(&state, "a@example.com", "the right passphrase").await,
+            (true, 1),
+            "then one check, like any other"
+        );
+
+        // A password changed between the check and the store wins.
+        let user_id = auth::account_by_email(&pool, "a@example.com")
+            .await
+            .unwrap()
+            .unwrap()
+            .user_id;
+        assert!(
+            !auth::replace_hash(&pool, user_id, &old, "a stale rehash")
+                .await
+                .unwrap()
+        );
+        assert_eq!(stored().await, new);
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
