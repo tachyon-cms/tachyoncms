@@ -1190,8 +1190,9 @@ fn scalar(target: &Target, field: Option<&Field>, v: &Value) -> Result<Scalar, S
 pub struct Sort {
     pub target: Target,
     pub descending: bool,
-    /// Whether the published copy has an index in this order: a filterable top-level
-    /// field (see `tachyon_db::indexes`). Never part of what a query or cursor writes.
+    /// Whether the copy read has an index in this order: a filterable top-level field,
+    /// whose draft copy is indexed too where drafts are on, the only place a draft is
+    /// read (see `tachyon_db::indexes`). Never part of what a query or cursor writes.
     pub indexed: bool,
 }
 

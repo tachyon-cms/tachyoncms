@@ -874,7 +874,7 @@ fn list_select<'q>(
                     push_filter_in(qb, f, &base);
                 }
             };
-            piece.push(&mut qb, &from, rows.saturating_add(q.offset), way.copy);
+            piece.push(&mut qb, &from, rows.saturating_add(q.offset));
             qb.push(")");
         }
         qb.push(") AS documents");
@@ -884,7 +884,7 @@ fn list_select<'q>(
     {
         qb.push(" FROM (");
         let limit = rows.saturating_add(q.offset);
-        piece.push(&mut qb, &|qb| push_from(qb, &scope), limit, q.read.copy);
+        piece.push(&mut qb, &|qb| push_from(qb, &scope), limit);
         qb.push(") AS documents");
     } else {
         push_from(&mut qb, &scope);
@@ -920,15 +920,14 @@ enum Part {
 }
 
 impl Piece<'_, '_> {
-    /// `SELECT *` `from` (` FROM … WHERE …`) after the cursor, ordered, `rows` at most,
-    /// reading `copy`. Split into parts, each part is its own limited scan, started only
+    /// `SELECT *` `from` (` FROM … WHERE …`) after the cursor, ordered, `rows` at most.
+    /// Split into parts, each part is its own limited scan, started only
     /// when the ones before it don't fill the page: one OR over them can't seek.
     fn push(
         &self,
         qb: &mut QueryBuilder<Postgres>,
         from: &dyn Fn(&mut QueryBuilder<Postgres>),
         rows: i64,
-        copy: DocCopy,
     ) {
         let q = self.q;
         let ordered = |qb: &mut QueryBuilder<Postgres>| {
@@ -945,10 +944,7 @@ impl Piece<'_, '_> {
         // Ascending, the newest-first tie-break runs against the value, so one condition
         // would filter the cursor's ties. Split where an index serves both parts; with
         // none, each part would be another scan of the collection.
-        let split = !self.descending
-            && copy == DocCopy::Published
-            && cursor.value.is_some()
-            && q.sort.is_some_and(|s| s.indexed);
+        let split = !self.descending && cursor.value.is_some() && q.sort.is_some_and(|s| s.indexed);
         match split {
             true => parts.extend([Part::Ties, Part::Values]),
             false => parts.push(Part::After),
