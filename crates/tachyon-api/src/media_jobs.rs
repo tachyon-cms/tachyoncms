@@ -12,10 +12,10 @@ use tachyon_core::uploads::{
     ImageFormat, ImageSize, essence, numbered, rename_filenames, rename_sizes, sandboxed,
     suffixed_size_filename,
 };
-use tachyon_db::DbError;
 use tachyon_db::collections::Collection;
 use tachyon_db::files::{self, Renamed, SizeLock};
 use tachyon_db::jobs::{self, Job, NewJob};
+use tachyon_db::{DbError, End, in_tx};
 use tachyon_media::image::{self as picture, ImageError, Made, Original, SizeOut};
 use tachyon_media::storage::Storage;
 use time::OffsetDateTime;
@@ -96,32 +96,30 @@ pub(crate) async fn run_regenerate(state: &AppState, job: &Job) -> Result<(), Jo
                 .ok_or_else(|| JobError::Permanent("the payload's `after` isn't a file".into()))?,
         ),
     };
-    let mut tx = state.pool.begin().await.map_err(retry)?;
-    // One statement for the batch, not a savepoint per file. A size job queued for one of
-    // these files meanwhile (only a restore or a first run does) fails it, and it retries.
-    let batch = files::regenerate_batch_in(
-        &mut tx,
-        collection,
-        after,
-        REGENERATE_BATCH,
-        |file, mime| picture::size_format(mime).map(|_| size_job(collection, file, true)),
-    )
-    .await
-    .map_err(retry)?;
-    if !jobs::complete_in(&mut tx, job).await.map_err(retry)? {
-        return Ok(());
-    }
-    // Its own key, now this one's done: a newer walk then replaces it too.
-    if let Some(last) = batch
-        .last()
-        .filter(|_| batch.len() as i64 == REGENERATE_BATCH)
-    {
-        jobs::add(&mut tx, &files::regenerate_job(collection, Some(*last)))
+    in_tx(&state.pool, async |tx: &mut PgConnection| {
+        // One statement for the batch, not a savepoint per file. A size job queued for one of
+        // these files meanwhile (only a restore or a first run does) fails it, and it retries.
+        let batch =
+            files::regenerate_batch_in(tx, collection, after, REGENERATE_BATCH, |file, mime| {
+                picture::size_format(mime).map(|_| size_job(collection, file, true))
+            })
             .await
             .map_err(retry)?;
-    }
-    tx.commit().await.map_err(retry)?;
-    Ok(())
+        if !jobs::complete_in(tx, job).await.map_err(retry)? {
+            return Ok(End::Rollback(()));
+        }
+        // Its own key, now this one's done: a newer walk then replaces it too.
+        if let Some(last) = batch
+            .last()
+            .filter(|_| batch.len() as i64 == REGENERATE_BATCH)
+        {
+            jobs::add(tx, &files::regenerate_job(collection, Some(*last)))
+                .await
+                .map_err(retry)?;
+        }
+        Ok(End::Commit(()))
+    })
+    .await
 }
 
 /// Stores again, with the attributes `Storage::put_file` gives them now, the originals of
@@ -205,31 +203,32 @@ pub(crate) async fn run_attributes(state: &AppState, job: &Job) -> Result<(), Jo
             .map_err(retry)?;
     }
     drop(leased);
-    let mut tx = state.pool.begin().await.map_err(retry)?;
-    if !jobs::complete_in(&mut tx, job).await.map_err(retry)? {
-        return Ok(());
-    }
-    if let Some(last) = batch
-        .last()
-        .filter(|_| batch.len() as i64 == ATTRIBUTES_BATCH)
-    {
-        let next = NewJob {
-            kind: FILE_ATTRIBUTES,
-            document_id: None,
-            collection_id: None,
-            payload: json!({ "after": last.id }),
-            run_at: OffsetDateTime::now_utc(),
-            dedupe_key: Some(FILE_ATTRIBUTES.into()),
-            created_by: None,
-            key_id: None,
-            // Past each file it can't store again (`ATTRIBUTE_TRIES`); these attempts are
-            // for the database.
-            max_attempts: Some(files::CLEANUP_ATTEMPTS),
-        };
-        jobs::add(&mut tx, &next).await.map_err(retry)?;
-    }
-    tx.commit().await.map_err(retry)?;
-    Ok(())
+    in_tx(&state.pool, async |tx: &mut PgConnection| {
+        if !jobs::complete_in(tx, job).await.map_err(retry)? {
+            return Ok(End::Rollback(()));
+        }
+        if let Some(last) = batch
+            .last()
+            .filter(|_| batch.len() as i64 == ATTRIBUTES_BATCH)
+        {
+            let next = NewJob {
+                kind: FILE_ATTRIBUTES,
+                document_id: None,
+                collection_id: None,
+                payload: json!({ "after": last.id }),
+                run_at: OffsetDateTime::now_utc(),
+                dedupe_key: Some(FILE_ATTRIBUTES.into()),
+                created_by: None,
+                key_id: None,
+                // Past each file it can't store again (`ATTRIBUTE_TRIES`); these attempts are
+                // for the database.
+                max_attempts: Some(files::CLEANUP_ATTEMPTS),
+            };
+            jobs::add(tx, &next).await.map_err(retry)?;
+        }
+        Ok(End::Commit(()))
+    })
+    .await
 }
 
 /// Hashes the live files stored before files had hashes, and writes both hashes (the bytes
@@ -273,25 +272,30 @@ pub(crate) async fn run_hashes(state: &AppState, job: &Job) -> Result<(), JobErr
                 continue;
             }
         };
-        let mut tx = state.pool.begin().await.map_err(retry)?;
-        match files::lock_for_size_in(&mut tx, f.collection_id, f.id)
-            .await
-            .map_err(retry)?
-        {
-            // Hashed since the batch was read (a new upload's hashes, say): kept as they are.
-            SizeLock::Live { file, .. } if file.stored_sha256.is_some() => {
-                tx.commit().await.map_err(retry)?
-            }
-            SizeLock::Live { .. } => {
-                files::fill_hashes_in(&mut tx, f.id, &hex)
+        let filled = in_tx::<_, JobError>(&state.pool, async |tx: &mut PgConnection| {
+            Ok(
+                match files::lock_for_size_in(tx, f.collection_id, f.id)
                     .await
-                    .map_err(retry)?;
-                tx.commit().await.map_err(retry)?;
-                hashed += 1;
-            }
-            SizeLock::Released => tx.commit().await.map_err(retry)?,
-            // A user's write holds it: rolled back, so it goes on; a later walk hashes it.
-            SizeLock::Busy | SizeLock::Moved => drop(tx),
+                    .map_err(retry)?
+                {
+                    // Hashed since the batch was read (a new upload's hashes, say): kept as
+                    // they are.
+                    SizeLock::Live { file, .. } if file.stored_sha256.is_some() => {
+                        End::Commit(false)
+                    }
+                    SizeLock::Live { .. } => {
+                        files::fill_hashes_in(tx, f.id, &hex).await.map_err(retry)?;
+                        End::Commit(true)
+                    }
+                    SizeLock::Released => End::Commit(false),
+                    // A user's write holds it: rolled back, so it goes on; a later walk hashes it.
+                    SizeLock::Busy | SizeLock::Moved => End::Rollback(false),
+                },
+            )
+        })
+        .await?;
+        if filled {
+            hashed += 1;
         }
     }
     if !missing.is_empty() && missing.len() == batch.len() && job.attempts < HASH_TRIES {
@@ -306,19 +310,21 @@ pub(crate) async fn run_hashes(state: &AppState, job: &Job) -> Result<(), JobErr
         skipped += 1;
     }
     drop(leased);
-    let mut tx = state.pool.begin().await.map_err(retry)?;
-    if !jobs::complete_in(&mut tx, job).await.map_err(retry)? {
-        return Ok(());
-    }
-    match batch.last().filter(|_| batch.len() as i64 == HASH_BATCH) {
-        Some(last) => {
-            let next = hash_walk(json!({ "after": last.id, "hashed": hashed, "skipped": skipped }));
-            jobs::add(&mut tx, &next).await.map_err(retry)?;
+    in_tx(&state.pool, async |tx: &mut PgConnection| {
+        if !jobs::complete_in(tx, job).await.map_err(retry)? {
+            return Ok(End::Rollback(()));
         }
-        None => tracing::info!("hashed {hashed} files ({skipped} skipped)"),
-    }
-    tx.commit().await.map_err(retry)?;
-    Ok(())
+        match batch.last().filter(|_| batch.len() as i64 == HASH_BATCH) {
+            Some(last) => {
+                let next =
+                    hash_walk(json!({ "after": last.id, "hashed": hashed, "skipped": skipped }));
+                jobs::add(tx, &next).await.map_err(retry)?;
+            }
+            None => tracing::info!("hashed {hashed} files ({skipped} skipped)"),
+        }
+        Ok(End::Commit(()))
+    })
+    .await
 }
 
 /// Passes over file `f`, which the walk can't read, for good.
@@ -353,7 +359,10 @@ fn hash_walk(payload: Value) -> NewJob<'static> {
 /// otherwise. Whether it queued one. Run at start and then on `keep_requeuing_hashes`'s tick.
 pub async fn requeue_hashes(pool: &PgPool) -> Result<bool, DbError> {
     // Two replicas racing between these checks and the add is benign: the unique index decides.
-    if !files::any_unhashed(pool).await? || jobs::pending_key(pool, HASH_FILES).await?.is_some() {
+    // Pending first: a walk that ends between the checks leaves the files check fresh. The
+    // other way round, files a walk hashed just before ending still read as left, and a walk
+    // is queued for nothing.
+    if jobs::pending_key(pool, HASH_FILES).await?.is_some() || !files::any_unhashed(pool).await? {
         return Ok(false);
     }
     jobs::add_once(
@@ -482,13 +491,15 @@ pub(crate) async fn run_sizes(state: &AppState, job: &Job) -> Result<(), JobErro
     if todo.is_empty() && regenerate {
         // No sizes left to make: only those the collection dropped go.
         drop(leased);
-        let mut tx = state.pool.begin().await.map_err(retry)?;
-        let file = locked(&mut tx, &c, id).await?;
-        forget_stale(&mut tx, storage, &file.key, id, &u.image_sizes).await?;
-        if jobs::complete_in(&mut tx, job).await.map_err(retry)? {
-            tx.commit().await.map_err(retry)?;
-        }
-        return Ok(());
+        return in_tx(&state.pool, async |tx: &mut PgConnection| {
+            let file = locked(tx, &c, id).await?;
+            forget_stale(tx, storage, &file.key, id, &u.image_sizes).await?;
+            Ok(match jobs::complete_in(tx, job).await.map_err(retry)? {
+                true => End::Commit(()),
+                false => End::Rollback(()),
+            })
+        })
+        .await;
     }
     if todo.is_empty() {
         drop(leased);
@@ -770,73 +781,76 @@ impl Write<'_> {
                 self.verify_after = true;
             }
             let names: Vec<String> = objects.iter().map(|(n, _, _)| n.clone()).collect();
-            let mut tx = pool.begin().await.map_err(retry)?;
-            let file = locked(&mut tx, self.c, id).await?;
-            // Renamed by a restore since: stored again under the new names.
-            if file.filename != self.filename {
-                self.filename = file.filename;
-                continue;
-            }
-            // The numbering lock after the rows, in the order `files` sets out, only tried: a
-            // restore holding it may lock these rows next.
-            if !files::try_numbering_lock_in(&mut tx, id)
-                .await
-                .map_err(retry)?
-            {
-                return Err(JobError::Defer(
-                    "a restore was numbering its files as a size was written".into(),
-                ));
-            }
-            // Taken since they were picked: stored again under free ones.
-            if !files::names_taken_in(&mut tx, id, &names)
-                .await
-                .map_err(retry)?
-                .is_empty()
-            {
-                continue;
-            }
-            files::fill_size_in(&mut tx, id, name, &entry, &names)
-                .await
-                .map_err(retry)?;
-            if last {
-                if self.regenerate {
-                    forget_stale(&mut tx, self.storage, &self.key, id, self.sizes).await?;
+            // None: go round again; Some(false): the run lost the job.
+            let round = in_tx::<_, JobError>(pool, async |tx: &mut PgConnection| {
+                let file = locked(tx, self.c, id).await?;
+                // Renamed by a restore since: stored again under the new names.
+                if file.filename != self.filename {
+                    self.filename = file.filename;
+                    return Ok(End::Rollback(None));
                 }
-                drop(self.lease.take());
-                if !jobs::complete_in(&mut tx, self.job).await.map_err(retry)? {
-                    return Ok(false);
+                // The numbering lock after the rows, in the order `files` sets out, only tried: a
+                // restore holding it may lock these rows next.
+                if !files::try_numbering_lock_in(tx, id).await.map_err(retry)? {
+                    return Err(JobError::Defer(
+                        "a restore was numbering its files as a size was written".into(),
+                    ));
                 }
-                // A `{"keys"}` cleanup that decided before this commit may yet take an
-                // object stored above; the verify run, due once its delete can't still be
-                // landing, makes again what's gone.
-                if self.verify_after {
-                    let after = time::Duration::try_from(VERIFY_AFTER).expect("a minute fits");
-                    let verify = NewJob {
-                        kind: IMAGE_SIZES,
-                        document_id: None,
-                        collection_id: Some(self.c.id),
-                        payload: json!({ "file": id, "verify": true }),
-                        run_at: OffsetDateTime::now_utc() + after,
-                        // Its own key: sharing the size job's, either would cancel the other.
-                        dedupe_key: Some(format!("{IMAGE_SIZES}_verify:{id}")),
-                        created_by: None,
-                        key_id: None,
-                        max_attempts: None,
-                    };
-                    // One already running may have looked before these objects were
-                    // stored, so it isn't cancelled (it would never finish) nor relied on:
-                    // this job waits for it, then queues its own.
-                    if !jobs::replace_queued(&mut tx, &verify)
-                        .await
-                        .map_err(retry)?
-                    {
-                        return Err(JobError::Defer(
-                            "the file's verify run was running as its last size was written".into(),
-                        ));
+                // Taken since they were picked: stored again under free ones.
+                if !files::names_taken_in(tx, id, &names)
+                    .await
+                    .map_err(retry)?
+                    .is_empty()
+                {
+                    return Ok(End::Rollback(None));
+                }
+                files::fill_size_in(tx, id, name, &entry, &names)
+                    .await
+                    .map_err(retry)?;
+                if last {
+                    if self.regenerate {
+                        forget_stale(tx, self.storage, &self.key, id, self.sizes).await?;
+                    }
+                    drop(self.lease.take());
+                    if !jobs::complete_in(tx, self.job).await.map_err(retry)? {
+                        return Ok(End::Rollback(Some(false)));
+                    }
+                    // A `{"keys"}` cleanup that decided before this commit may yet take an
+                    // object stored above; the verify run, due once its delete can't still be
+                    // landing, makes again what's gone.
+                    if self.verify_after {
+                        let after = time::Duration::try_from(VERIFY_AFTER).expect("a minute fits");
+                        let verify = NewJob {
+                            kind: IMAGE_SIZES,
+                            document_id: None,
+                            collection_id: Some(self.c.id),
+                            payload: json!({ "file": id, "verify": true }),
+                            run_at: OffsetDateTime::now_utc() + after,
+                            // Its own key: sharing the size job's, either would cancel the other.
+                            dedupe_key: Some(format!("{IMAGE_SIZES}_verify:{id}")),
+                            created_by: None,
+                            key_id: None,
+                            max_attempts: None,
+                        };
+                        // One already running may have looked before these objects were
+                        // stored, so it isn't cancelled (it would never finish) nor relied on:
+                        // this job waits for it, then queues its own.
+                        if !jobs::replace_queued(tx, &verify).await.map_err(retry)? {
+                            return Err(JobError::Defer(
+                                "the file's verify run was running as its last size was written"
+                                    .into(),
+                            ));
+                        }
                     }
                 }
+                Ok(End::Commit(Some(true)))
+            })
+            .await?;
+            match round {
+                None => continue,
+                Some(false) => return Ok(false),
+                Some(true) => {}
             }
-            tx.commit().await.map_err(retry)?;
             self.known
                 .extend(known(&Map::from_iter([(name.to_owned(), entry)])));
             return Ok(true);
@@ -917,22 +931,23 @@ impl Write<'_> {
         };
         // Only a look: the write checks again under the numbering lock.
         let others: HashSet<String> = self.known.keys().cloned().collect();
-        let mut tx = self.state.pool.begin().await.map_err(retry)?;
-        let n = match kept {
-            Some(k)
-                if numbered_by(k).iter().all(|m| !others.contains(m))
-                    && files::names_taken_in(&mut tx, id, &numbered_by(k))
-                        .await
-                        .map_err(retry)?
-                        .is_empty() =>
-            {
-                k
-            }
-            _ => files::free_number_in(&mut tx, id, &mine, &others)
-                .await
-                .map_err(retry)?,
-        };
-        drop(tx);
+        let n = in_tx::<_, JobError>(&self.state.pool, async |tx: &mut PgConnection| {
+            Ok(End::Rollback(match kept {
+                Some(k)
+                    if numbered_by(k).iter().all(|m| !others.contains(m))
+                        && files::names_taken_in(tx, id, &numbered_by(k))
+                            .await
+                            .map_err(retry)?
+                            .is_empty() =>
+                {
+                    k
+                }
+                _ => files::free_number_in(tx, id, &mine, &others)
+                    .await
+                    .map_err(retry)?,
+            }))
+        })
+        .await?;
         if n == 0 {
             return Ok((entry, objects));
         }
@@ -1185,36 +1200,35 @@ pub(crate) async fn run_cleanup(state: &AppState, job: &Job) -> Result<(), JobEr
         for key in &keys {
             // The file is locked from the check until the delete is done, and a size is
             // only stored under that lock, so one can't be stored here in between.
-            let mut tx = state.pool.begin().await.map_err(retry)?;
-            if files::key_in_use_in(&mut tx, name, key)
-                .await
-                .map_err(retry)?
-            {
-                continue;
-            }
-            // A claim under way reads what the client put, then deletes it itself; the row
-            // is locked as the claim locks it, so it can't start or end in between. Asked
-            // again later: a claim cut off leaves it to this job once its file expires.
-            if staging
-                && files::staging_in_claim_in(&mut tx, name, key)
-                    .await
-                    .map_err(retry)?
-            {
-                return Err(JobError::Defer(format!("`{key}` is being claimed")));
-            }
-            // Bounded, so a stalled store can't hold the file's row from the writes that
-            // wait on it.
-            let delete = async {
-                match staging {
-                    true => storage.delete_staging(key).await,
-                    false => storage.delete(key).await,
+            in_tx::<_, JobError>(&state.pool, async |tx: &mut PgConnection| {
+                if files::key_in_use_in(tx, name, key).await.map_err(retry)? {
+                    return Ok(End::Rollback(()));
                 }
-            };
-            tokio::time::timeout(DELETE_TIMEOUT, delete)
-                .await
-                .map_err(|_| JobError::Retry(format!("deleting `{key}` took too long")))?
-                .map_err(retry)?;
-            tx.commit().await.map_err(retry)?;
+                // A claim under way reads what the client put, then deletes it itself; the row
+                // is locked as the claim locks it, so it can't start or end in between. Asked
+                // again later: a claim cut off leaves it to this job once its file expires.
+                if staging
+                    && files::staging_in_claim_in(tx, name, key)
+                        .await
+                        .map_err(retry)?
+                {
+                    return Err(JobError::Defer(format!("`{key}` is being claimed")));
+                }
+                // Bounded, so a stalled store can't hold the file's row from the writes that
+                // wait on it.
+                let delete = async {
+                    match staging {
+                        true => storage.delete_staging(key).await,
+                        false => storage.delete(key).await,
+                    }
+                };
+                tokio::time::timeout(DELETE_TIMEOUT, delete)
+                    .await
+                    .map_err(|_| JobError::Retry(format!("deleting `{key}` took too long")))?
+                    .map_err(retry)?;
+                Ok(End::Commit(()))
+            })
+            .await?;
         }
         return complete(state, job, None).await;
     }
@@ -1256,26 +1270,29 @@ pub(crate) async fn run_cleanup(state: &AppState, job: &Job) -> Result<(), JobEr
 
 /// Completes `job`, deleting gone file `forget`'s row in the same transaction.
 async fn complete(state: &AppState, job: &Job, forget: Option<Uuid>) -> Result<(), JobError> {
-    let mut tx = state.pool.begin().await.map_err(retry)?;
-    if let Some(id) = forget
-        && !files::forget_in(&mut tx, id).await.map_err(retry)?
-    {
-        match files::get(&mut *tx, id).await {
-            // Its collection was deleted meanwhile, which queued its keys' cleanup itself.
-            Err(DbError::NotFound) => {
-                tracing::debug!(file = %id, "a cleaned-up file's row went with its collection");
-            }
-            // Gone is final and nothing can point at a gone file, so this would mean a file
-            // something holds just lost its objects.
-            _ => {
-                tracing::error!(file = %id, "a cleaned-up file was still referenced; its objects are deleted")
+    in_tx(&state.pool, async |tx: &mut PgConnection| {
+        if let Some(id) = forget
+            && !files::forget_in(tx, id).await.map_err(retry)?
+        {
+            match files::get(&mut *tx, id).await {
+                // Its collection was deleted meanwhile, which queued its keys' cleanup itself.
+                Err(DbError::NotFound) => {
+                    tracing::debug!(file = %id, "a cleaned-up file's row went with its collection");
+                }
+                // Gone is final and nothing can point at a gone file, so this would mean a file
+                // something holds just lost its objects.
+                _ => {
+                    let why = "a cleaned-up file was still referenced; its objects are deleted";
+                    tracing::error!(file = %id, "{why}")
+                }
             }
         }
-    }
-    if jobs::complete_in(&mut tx, job).await.map_err(retry)? {
-        tx.commit().await.map_err(retry)?;
-    }
-    Ok(())
+        Ok(match jobs::complete_in(tx, job).await.map_err(retry)? {
+            true => End::Commit(()),
+            false => End::Rollback(()),
+        })
+    })
+    .await
 }
 
 /// Queues the next sweep, then each failed cleanup still worth trying and each failed size
@@ -1284,14 +1301,19 @@ async fn complete(state: &AppState, job: &Job, forget: Option<Uuid>) -> Result<(
 /// is queued first, in its own transaction, so it's there whatever happens to this one's
 /// work, which is safe to repeat.
 pub(crate) async fn run_cleanup_sweep(state: &AppState, job: &Job) -> Result<(), JobError> {
-    let mut tx = state.pool.begin().await.map_err(retry)?;
-    if !jobs::complete_in(&mut tx, job).await.map_err(retry)? {
+    let done = in_tx::<_, JobError>(&state.pool, async |tx: &mut PgConnection| {
+        if !jobs::complete_in(tx, job).await.map_err(retry)? {
+            return Ok(End::Rollback(false));
+        }
+        jobs::add(tx, &sweep(OffsetDateTime::now_utc() + SWEEP_EVERY))
+            .await
+            .map_err(retry)?;
+        Ok(End::Commit(true))
+    })
+    .await?;
+    if !done {
         return Ok(());
     }
-    jobs::add(&mut tx, &sweep(OffsetDateTime::now_utc() + SWEEP_EVERY))
-        .await
-        .map_err(retry)?;
-    tx.commit().await.map_err(retry)?;
     let names: Vec<String> = state.media.storages.0.keys().cloned().collect();
     // This run is done whatever happens now, and the next one is queued: a failure is only
     // logged, and the next run tries again.
@@ -1319,12 +1341,9 @@ pub(crate) async fn run_cleanup_sweep(state: &AppState, job: &Job) -> Result<(),
     }
     // Walks in a transaction of their own, so one that can't be queued again never takes
     // the cleanups with it.
-    let walks = async {
-        let mut tx = state.pool.begin().await?;
-        let n = files::requeue_walks_in(&mut tx).await?;
-        tx.commit().await?;
-        Ok::<_, DbError>(n)
-    };
+    let walks = in_tx::<_, DbError>(&state.pool, async |tx: &mut PgConnection| {
+        Ok(End::Commit(files::requeue_walks_in(tx).await?))
+    });
     match walks.await {
         Ok(0) => {}
         Ok(walks) => tracing::info!(walks, "queued failed size walks again"),
@@ -1332,12 +1351,9 @@ pub(crate) async fn run_cleanup_sweep(state: &AppState, job: &Job) -> Result<(),
             tracing::error!(%error, "couldn't queue failed size walks again; the next sweep tries in an hour");
         }
     }
-    let requeued = async {
-        let mut tx = state.pool.begin().await?;
-        let n = files::requeue_cleanups_in(&mut tx, &names).await?;
-        tx.commit().await?;
-        Ok::<_, DbError>(n)
-    };
+    let requeued = in_tx::<_, DbError>(&state.pool, async |tx: &mut PgConnection| {
+        Ok(End::Commit(files::requeue_cleanups_in(tx, &names).await?))
+    });
     let n = match requeued.await {
         Ok(n) => n,
         Err(error) => {

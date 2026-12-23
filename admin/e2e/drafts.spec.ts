@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { APIRequestContext, Page } from "@playwright/test";
-import { expect, expectAccessible, signIn, test, uniqueTitle } from "./fixtures.ts";
+import { expect, expectAccessible, signIn, test, uniqueTitle, withoutAutosave } from "./fixtures.ts";
 
 // A zone far from UTC, so a time sent unconverted would show.
 test.use({ timezoneId: "Pacific/Auckland" });
@@ -23,6 +23,7 @@ const stored = async (api: APIRequestContext, id: string) =>
 
 test.describe("drafts", { tag: "@cross" }, () => {
   test("publish, unpublish, schedule and cancel; status line with unpublished changes", async ({ page, admin }) => {
+    await withoutAutosave(page);
     const doc = await newArticle(admin);
     await signIn(page, "editor");
     await page.goto(doc.href);
@@ -564,6 +565,7 @@ test.describe("stale", { tag: "@cross" }, () => {
   });
 
   test("a publish from another tab only moved the time: the save goes through silently", async ({ page, admin }) => {
+    await withoutAutosave(page);
     const doc = await newArticle(admin);
     await signIn(page, "editor");
     await page.goto(doc.href);
@@ -594,6 +596,7 @@ test.describe("stale", { tag: "@cross" }, () => {
   });
 
   test("Save my changes keeps their other changes", async ({ page, admin }) => {
+    await withoutAutosave(page);
     const doc = await newArticle(admin);
     await signIn(page, "editor");
     await page.goto(doc.href);

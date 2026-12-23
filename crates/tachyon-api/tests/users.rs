@@ -1,3 +1,8 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
+
 mod common;
 
 use common::{ADMIN, PASSWORD, add_user, admin_app, app_as, assert_problem, send, signed_in};

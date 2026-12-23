@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::collections::Collection;
-use crate::{DEFAULT_TENANT, DbError, map_unique};
+use crate::{DEFAULT_TENANT, DbError, End, in_tx, map_unique};
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
@@ -240,19 +240,20 @@ pub async fn insert_as(
     doc: &Prepared,
     actor: Option<Uuid>,
 ) -> Result<Document, DbError> {
-    let mut tx = pool.begin().await?;
-    let created = insert_in(
-        &mut tx,
-        collection_id,
-        schema_version,
-        id,
-        DocCopy::Published,
-        doc,
-        actor,
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(created)
+    in_tx(pool, async |tx| {
+        let created = insert_in(
+            tx,
+            collection_id,
+            schema_version,
+            id,
+            DocCopy::Published,
+            doc,
+            actor,
+        )
+        .await?;
+        Ok(End::Commit(created))
+    })
+    .await
 }
 
 /// `insert_as` into `copy`, inside the caller's transaction. A new draft is unpublished:
@@ -449,20 +450,21 @@ pub async fn update_as<E: From<DbError>>(
     guard: Option<&Filter>,
     apply: impl FnOnce(&Map<String, Value>) -> Result<Prepared, E>,
 ) -> Result<Document, E> {
-    let mut tx = pool.begin().await.map_err(DbError::from)?;
-    let doc = update_in(
-        &mut tx,
-        collection_id,
-        schema_version,
-        id,
-        DocCopy::Published,
-        actor,
-        guard,
-        apply,
-    )
-    .await?;
-    tx.commit().await.map_err(DbError::from)?;
-    Ok(doc)
+    in_tx(pool, async |tx| {
+        let doc = update_in(
+            tx,
+            collection_id,
+            schema_version,
+            id,
+            DocCopy::Published,
+            actor,
+            guard,
+            apply,
+        )
+        .await?;
+        Ok(End::Commit(doc))
+    })
+    .await
 }
 
 /// `update_as` of `copy`, inside the caller's transaction, so other changes can commit
@@ -802,10 +804,11 @@ pub async fn delete_as(
     guard: Option<&Filter>,
     copy: DocCopy,
 ) -> Result<(), DbError> {
-    let mut tx = pool.begin().await?;
-    delete_in(&mut tx, collection_id, id, actor, guard, copy).await?;
-    tx.commit().await?;
-    Ok(())
+    in_tx(pool, async |tx| {
+        delete_in(tx, collection_id, id, actor, guard, copy).await?;
+        Ok(End::Commit(()))
+    })
+    .await
 }
 
 /// `delete_as`, inside the caller's transaction, so other changes can commit with it. Every

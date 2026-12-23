@@ -1,16 +1,18 @@
 //! Compiled collection schemas, held in memory so requests never wait on a lookup.
 //! Every server reloads when any server changes a schema, via Postgres LISTEN/NOTIFY.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use sqlx::PgPool;
 use sqlx::postgres::{PgListener, PgPoolOptions};
 use tachyon_core::{CollectionKind, CollectionSchema, SchemaError};
-use tachyon_db::DbError;
 use tachyon_db::collections::{self, Collection};
+use tachyon_db::{DEFAULT_TENANT, DbError};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub const CHANNEL: &str = "tachyon_schema";
@@ -21,6 +23,25 @@ pub struct Schemas {
     reloading: tokio::sync::Mutex<()>,
     /// Room for this server's schema saves run inside a request (see `Schemas::write`).
     writes: Arc<tokio::sync::Semaphore>,
+    /// Index builds a saved change left to the background.
+    pub(crate) indexing: Arc<Indexing>,
+    /// Full reads of every schema so far, for tests of `catch_up`.
+    reloads: AtomicUsize,
+}
+
+/// What changes whenever any schema is created, changed or removed: how many there are, the
+/// latest `updated_at`, and the sum of their `schema_version`s. Cheap to ask the database for.
+type Seen = (i64, Option<OffsetDateTime>, i64);
+
+/// `Seen` as stored now.
+async fn stored_seen(pool: &PgPool) -> Result<Seen, DbError> {
+    Ok(sqlx::query_as(
+        "SELECT count(*), max(updated_at), coalesce(sum(schema_version), 0)::bigint
+         FROM collections WHERE tenant_id = $1",
+    )
+    .bind(DEFAULT_TENANT)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// How long a schema save waits for room before it's turned away with `indexes::BUSY`.
@@ -34,6 +55,8 @@ struct Snapshot {
     by_id: HashMap<Uuid, Arc<Collection>>,
     /// Every schema as stored, shared blocks included.
     raw: HashMap<String, Arc<Collection>>,
+    /// `Seen` as these were read.
+    seen: Seen,
 }
 
 /// `c` with its references swapped for the definitions in `raw`, or `c` itself when it has
@@ -58,22 +81,128 @@ fn expand_in(raw: &HashMap<String, Arc<Collection>>, c: &Arc<Collection>) -> Arc
     }
 }
 
+/// Collections whose indexes a saved change left to the background, and the one task that
+/// builds them. One, on one connection, as builds on `documents` take turns anyway: a task
+/// per collection would each hold a connection while it waits.
+pub(crate) struct Indexing {
+    pool: PgPool,
+    queue: std::sync::Mutex<IndexQueue>,
+}
+
+#[derive(Default)]
+struct IndexQueue {
+    waiting: HashSet<Uuid>,
+    /// The one being reconciled, which read its schema when it started.
+    current: Option<Uuid>,
+    running: bool,
+}
+
+impl Indexing {
+    fn queue(&self) -> std::sync::MutexGuard<'_, IndexQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `id` is waiting or being reconciled, so a change to it would wait in vain.
+    pub(crate) fn has(&self, id: Uuid) -> bool {
+        let q = self.queue();
+        q.waiting.contains(&id) || q.current == Some(id)
+    }
+
+    /// Reconciles `id`'s indexes in the background. Queued again if it's being reconciled
+    /// now, as that reconcile may have read the schema before this change.
+    pub(crate) fn later(self: &Arc<Self>, id: Uuid) {
+        self.queue().waiting.insert(id);
+        self.wake();
+    }
+
+    fn wake(self: &Arc<Self>) {
+        let mut q = self.queue();
+        if !q.running && !q.waiting.is_empty() {
+            q.running = true;
+            tokio::spawn(self.clone().drain());
+        }
+    }
+
+    async fn drain(self: Arc<Self>) {
+        let mut running = Running(Some(self.clone()));
+        loop {
+            let next = {
+                let mut q = self.queue();
+                let next = q.waiting.iter().next().copied();
+                if let Some(id) = next {
+                    q.waiting.remove(&id);
+                }
+                q.current = next;
+                next
+            };
+            let Some(id) = next else {
+                // A delete outside the write room may have skipped an index built for it.
+                if let Err(error) = tachyon_db::indexes::drop_orphans(&self.pool).await {
+                    tracing::warn!(%error, "couldn't drop indexes left by a deleted collection");
+                }
+                let mut q = self.queue();
+                if q.waiting.is_empty() {
+                    q.running = false;
+                    running.0 = None;
+                    return;
+                }
+                continue;
+            };
+            // Reads the schema under the collection's lock, so the newest wins.
+            match tachyon_db::indexes::reconcile_indexes(&self.pool, id).await {
+                Ok(()) | Err(DbError::NotFound) => {}
+                Err(error) => tracing::warn!(
+                    %error,
+                    collection = %id,
+                    "couldn't build indexes; startup will retry"
+                ),
+            }
+        }
+    }
+}
+
+/// Lets go of `Indexing` if its task ends early, by a panic, starting another for what's
+/// left; set to `None` when it ends as it should.
+struct Running(Option<Arc<Indexing>>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let Some(indexing) = self.0.take() else {
+            return;
+        };
+        {
+            let mut q = indexing.queue();
+            q.running = false;
+            q.current = None;
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            indexing.wake();
+        }
+    }
+}
+
 impl Schemas {
     pub async fn load(pool: &PgPool) -> Result<Self, DbError> {
         let schemas = Self {
             current: ArcSwap::from_pointee(Snapshot::default()),
             reloading: tokio::sync::Mutex::new(()),
             writes: Arc::new(tokio::sync::Semaphore::new(1)),
+            indexing: Arc::new(Indexing {
+                pool: pool.clone(),
+                queue: std::sync::Mutex::default(),
+            }),
+            reloads: AtomicUsize::new(0),
         };
         schemas.reload(pool).await?;
         Ok(schemas)
     }
 
-    /// Lets `pool_size` connections, less what `workers` job workers can hold (three each)
-    /// and one for requests, go to schema saves inside requests: two each, as one building
-    /// a unique index holds its index session and its transaction. One at least.
+    /// Lets `pool_size` connections, less what `workers` job workers can hold (three each),
+    /// one for requests and one for `Indexing`, go to schema saves inside requests: two
+    /// each, as one building a unique index holds its index session and its transaction.
+    /// One at least.
     pub(crate) fn fit_writes(&self, pool_size: u32, workers: usize) {
-        let spare = (pool_size as usize).saturating_sub(3 * workers + 1);
+        let spare = (pool_size as usize).saturating_sub(3 * workers + 2);
         self.writes.add_permits((spare / 2).saturating_sub(1));
     }
 
@@ -92,15 +221,55 @@ impl Schemas {
         self.reload_then(pool, async {}).await
     }
 
+    /// Reloads only when what's stored has moved on from what's held, as a server whose
+    /// listener hasn't heard yet would be. Always asks the database first, one cheap query,
+    /// so a caller can't tell from the time taken whether it was needed. Callers waiting at
+    /// once share one reload: each checks again once it has its turn.
+    pub(crate) async fn catch_up(&self, pool: &PgPool) -> Result<(), DbError> {
+        let stored = stored_seen(pool).await?;
+        if self.current.load().seen == stored {
+            return Ok(());
+        }
+        let turn = self.reloading.lock().await;
+        // Asked again: what's stored may have moved on while this waited its turn.
+        if self.current.load().seen == stored_seen(pool).await? {
+            return Ok(());
+        }
+        self.reload_locked(pool, async {}, turn).await
+    }
+
+    /// How many full reads of every schema this has made.
+    #[cfg(test)]
+    fn reload_count(&self) -> usize {
+        self.reloads.load(Ordering::Relaxed)
+    }
+
     /// `reload`, running `before_store` between reading and storing (a seam for tests).
     async fn reload_then(
         &self,
         pool: &PgPool,
         before_store: impl Future<Output = ()>,
     ) -> Result<(), DbError> {
-        let _one_at_a_time = self.reloading.lock().await;
+        let turn = self.reloading.lock().await;
+        self.reload_locked(pool, before_store, turn).await
+    }
+
+    /// `reload_then`, holding the reload lock as `_turn`.
+    async fn reload_locked(
+        &self,
+        pool: &PgPool,
+        before_store: impl Future<Output = ()>,
+        _turn: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<(), DbError> {
+        self.reloads.fetch_add(1, Ordering::Relaxed);
         let mut next = Snapshot::default();
-        for c in collections::list(pool).await? {
+        let all = collections::list(pool).await?;
+        next.seen = (
+            all.len() as i64,
+            all.iter().map(|c| c.updated_at).max(),
+            all.iter().map(|c| i64::from(c.schema_version)).sum(),
+        );
+        for c in all {
             next.raw.insert(c.schema.slug.clone(), Arc::new(c));
         }
         for c in next.raw.values() {
@@ -255,6 +424,81 @@ mod tests {
         b.await.unwrap().unwrap();
 
         assert_eq!(schemas.get("posts").unwrap().schema_version, 2);
+    }
+
+    /// A miss on a cache that's current costs one small query, not a reload; one that's
+    /// behind reloads once, however many ask at once.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn catching_up_reloads_only_when_behind_and_once(pool: PgPool) {
+        let created = posts(&pool).await;
+        let schemas = Arc::new(Schemas::load(&pool).await.unwrap());
+        let before = schemas.reload_count();
+        for _ in 0..3 {
+            schemas.catch_up(&pool).await.unwrap();
+        }
+        assert_eq!(schemas.reload_count(), before, "current, so no reload");
+
+        // Changed behind the cache's back, as another server's save would be.
+        sqlx::query(
+            "UPDATE collections SET schema_version = schema_version + 1, updated_at = now()
+             WHERE id = $1",
+        )
+        .bind(created.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let ask = || {
+            let (schemas, pool) = (schemas.clone(), pool.clone());
+            tokio::spawn(async move { schemas.catch_up(&pool).await })
+        };
+        let asked: Vec<_> = (0..8).map(|_| ask()).collect();
+        for a in asked {
+            a.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            schemas.reload_count(),
+            before + 1,
+            "one reload for all of them"
+        );
+        assert_eq!(schemas.get("posts").unwrap().schema_version, 2);
+
+        // Two changes while one waits its turn: the first one's reload, which this waits
+        // behind, reads it; the second lands before that reload stores. Asked again with
+        // its turn, it sees the second and reloads.
+        let bump = || {
+            sqlx::query(
+                "UPDATE collections SET schema_version = schema_version + 1, updated_at = now()
+                 WHERE id = $1",
+            )
+            .bind(created.id)
+            .execute(&pool)
+        };
+        let turn = schemas.reloading.lock().await;
+        bump().await.unwrap();
+        let waiting = ask();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        schemas
+            .reload_locked(
+                &pool,
+                async {
+                    bump().await.unwrap();
+                },
+                turn,
+            )
+            .await
+            .unwrap();
+        assert_eq!(schemas.get("posts").unwrap().schema_version, 3);
+        waiting.await.unwrap().unwrap();
+        assert_eq!(schemas.get("posts").unwrap().schema_version, 4);
+
+        // A removal counts too.
+        sqlx::query("DELETE FROM collections WHERE id = $1")
+            .bind(created.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        schemas.catch_up(&pool).await.unwrap();
+        assert!(schemas.get("posts").is_none());
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

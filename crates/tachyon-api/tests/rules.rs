@@ -1,4 +1,8 @@
 //! Access rules on collections and globals, on every read path and write route.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
 
 mod common;
 

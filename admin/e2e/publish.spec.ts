@@ -1,5 +1,5 @@
 import type { APIRequestContext, Page } from "@playwright/test";
-import { apiAs, expect, expectAccessible, signIn, test, uniqueTitle, USERS } from "./fixtures.ts";
+import { apiAs, expect, expectAccessible, signIn, tab, test, uniqueTitle, USERS, withoutAutosave } from "./fixtures.ts";
 
 const title = (page: Page) => page.getByLabel("Title");
 const saved = (page: Page) => page.getByRole("status").filter({ hasText: "Saved." });
@@ -457,8 +457,7 @@ test.describe("publish box", { tag: "@cross" }, () => {
       await page.setViewportSize({ width, height: 900 });
       await page.goto("/admin/collections/layouts/new/");
       await page.locator(".side").getByLabel("Side").focus();
-      // macOS WebKit tabs only to text fields unless Option is held, as with links.
-      await page.keyboard.press(page.context().browser()?.browserType().name() === "webkit" ? "Alt+Tab" : "Tab");
+      await tab(page);
       await expect(page.getByRole("button", { name: "Create" })).toBeFocused();
       // Above the sidebar on screen.
       const [box, side] = [await page.getByRole("group", { name: "Publish" }).boundingBox(), await page.locator(".side").getByLabel("Side").boundingBox()];
@@ -469,6 +468,7 @@ test.describe("publish box", { tag: "@cross" }, () => {
 
 test.describe("permalink, footer and globals", { tag: "@cross" }, () => {
   test("permalink follows the slug", async ({ page }) => {
+    await withoutAutosave(page);
     await signIn(page, "editor");
     await page.goto("/admin/collections/articles/new/");
     // The server makes the slug from the title on the first save.

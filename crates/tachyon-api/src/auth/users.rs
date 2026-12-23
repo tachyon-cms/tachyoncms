@@ -12,9 +12,9 @@ use tachyon_core::access::{Caller, field_allows, lets_through_as_far};
 use tachyon_core::auth::{Abilities, Action, Decision, check_password};
 use tachyon_core::validate::Mode;
 use tachyon_core::{FieldError, is_email, merged};
-use tachyon_db::DocCopy;
 use tachyon_db::auth::{self, NewAccount};
 use tachyon_db::documents::{self, Actor};
+use tachyon_db::{DocCopy, End, in_tx};
 use uuid::Uuid;
 
 use super::client::Client;
@@ -568,33 +568,31 @@ pub(crate) async fn create(
         password_hash: &hash,
         role: &role,
     };
-    let mut tx = state
-        .pool
-        .begin()
+    let id = in_tx::<_, ApiError>(&state.pool, async |tx| {
+        let id = auth::create_account_in(
+            tx,
+            &users,
+            &new,
+            &prepared,
+            false,
+            actor(&principal, decision).map(|a| a.id),
+            sent,
+        )
         .await
-        .map_err(tachyon_db::DbError::from)?;
-    let id = auth::create_account_in(
-        &mut tx,
-        &users,
-        &new,
-        &prepared,
-        false,
-        actor(&principal, decision).map(|a| a.id),
-        sent,
-    )
-    .await
-    .map_err(|e| hide_errors(&users, unique_error(&users, e.into()), &caller, None))?;
-    filtered_links(
-        &mut tx,
-        &state,
-        &access,
-        &users,
-        &prepared.data,
-        Sent::All,
-        access.linked(),
-    )
+        .map_err(|e| hide_errors(&users, unique_error(&users, e.into()), &caller, None))?;
+        filtered_links(
+            tx,
+            &state,
+            &access,
+            &users,
+            &prepared.data,
+            Sent::All,
+            access.linked(),
+        )
+        .await?;
+        Ok(End::Commit(id))
+    })
     .await?;
-    tx.commit().await.map_err(tachyon_db::DbError::from)?;
     Ok((
         StatusCode::CREATED,
         Json(user_json(&state, id, &caller_of(&principal)).await?),
@@ -737,102 +735,99 @@ pub(crate) async fn update(
     };
 
     // The profile's row first, then the account's: the order a delete locks them in.
-    let mut tx = state
-        .pool
-        .begin()
-        .await
-        .map_err(tachyon_db::DbError::from)?;
-    guard_locked(&mut tx, &state, &principal, &users, id, &mine).await?;
-    // Judged once the caller is known to reach this account, so it tells no one else a
-    // thing. The profile's time is the account's `updatedAt`.
-    match stale_in(&mut tx, &users, id, DocCopy::Published, seen).await {
-        Ok(false) => {}
-        // No profile to hold a time: nothing the client saw can match.
-        Ok(true) | Err(ApiError::NotFound) => return Err(ApiError::Stale),
-        Err(e) => return Err(e),
-    }
-    if let Some((apply, vouched, access)) = &profile_write {
-        let who = principal.identity().map(|i| Actor {
-            id: i.user_id,
-            own_only: false,
-        });
-        let mut filed_before = None;
-        let doc = documents::update_in(
-            &mut tx,
-            users.id,
-            users.schema_version,
-            id,
-            DocCopy::Published,
-            who,
-            None,
-            |current| {
-                filed_before = current.get("folder").cloned();
-                let (next, own) = apply(current)?;
-                let own = own.as_ref().unwrap_or(&next);
-                vouched_links(access, &users, own, &link_ids(&users, current), vouched)?;
-                Ok(next)
-            },
-        )
-        .await
-        .map_err(|e| hide_errors(&users, unique_error(&users, e), &caller, None))?;
-        let after = doc.data.0.get("folder");
-        crate::folders::check_filed(
-            &mut tx,
-            &users,
-            id,
-            DocCopy::Published,
-            filed_before.as_ref(),
-            after,
-        )
-        .await?;
-        let sent = Sent::Keys(&profile);
-        filtered_links(
-            &mut tx,
-            &state,
-            access,
-            &users,
-            &doc.data.0,
-            sent,
-            access.linked(),
-        )
-        .await?;
-    }
-    if let Some(role) = role {
-        auth::set_role(&mut tx, id, role).await?;
-    }
-    // A new email or password ends every other session of theirs; an Admin changing their
-    // own keeps this one.
-    let keep = match &principal {
-        Principal::User {
-            identity, session, ..
-        } if identity.user_id == id => Some(*session),
-        _ => None,
-    };
-    if let Some(email) = email {
-        // A 409 here does tell the caller that another account has this address; only one
-        // who has confirmed their own password (or an Admin) gets this far.
-        auth::set_email(&mut tx, id, email)
+    in_tx::<_, ApiError>(&state.pool, async |tx| {
+        guard_locked(tx, &state, &principal, &users, id, &mine).await?;
+        // Judged once the caller is known to reach this account, so it tells no one else a
+        // thing. The profile's time is the account's `updatedAt`.
+        match stale_in(tx, &users, id, DocCopy::Published, seen).await {
+            Ok(false) => {}
+            // No profile to hold a time: nothing the client saw can match.
+            Ok(true) | Err(ApiError::NotFound) => return Err(ApiError::Stale),
+            Err(e) => return Err(e),
+        }
+        if let Some((apply, vouched, access)) = &profile_write {
+            let who = principal.identity().map(|i| Actor {
+                id: i.user_id,
+                own_only: false,
+            });
+            let mut filed_before = None;
+            let doc = documents::update_in(
+                tx,
+                users.id,
+                users.schema_version,
+                id,
+                DocCopy::Published,
+                who,
+                None,
+                |current| {
+                    filed_before = current.get("folder").cloned();
+                    let (next, own) = apply(current)?;
+                    let own = own.as_ref().unwrap_or(&next);
+                    vouched_links(access, &users, own, &link_ids(&users, current), vouched)?;
+                    Ok(next)
+                },
+            )
             .await
-            .map_err(|e| match e {
+            .map_err(|e| hide_errors(&users, unique_error(&users, e), &caller, None))?;
+            let after = doc.data.0.get("folder");
+            crate::folders::check_filed(
+                tx,
+                &users,
+                id,
+                DocCopy::Published,
+                filed_before.as_ref(),
+                after,
+            )
+            .await?;
+            let sent = Sent::Keys(&profile);
+            filtered_links(
+                tx,
+                &state,
+                access,
+                &users,
+                &doc.data.0,
+                sent,
+                access.linked(),
+            )
+            .await?;
+        }
+        if let Some(role) = role {
+            auth::set_role(tx, id, role).await?;
+        }
+        // A new email or password ends every other session of theirs; an Admin changing their
+        // own keeps this one.
+        let keep = match &principal {
+            Principal::User {
+                identity, session, ..
+            } if identity.user_id == id => Some(*session),
+            _ => None,
+        };
+        if let Some(email) = email {
+            // A 409 here does tell the caller that another account has this address; only one
+            // who has confirmed their own password (or an Admin) gets this far.
+            auth::set_email(tx, id, email).await.map_err(|e| match e {
                 tachyon_db::DbError::Conflict(_) => {
                     ApiError::Conflict("That email can't be used. Choose another.".into())
                 }
                 e => e.into(),
             })?;
-        auth::revoke_other_sessions(&mut *tx, id, keep).await?;
-    }
-    if let Some(hash) = &password_hash {
-        auth::set_password(&mut *tx, id, hash).await?;
-        // Its keys are revoked too.
-        auth::revoke_other_sessions(&mut *tx, id, keep).await?;
-        auth::revoke_api_keys(&mut *tx, id).await?;
-    }
-    // The account's fields live outside the profile, so the profile's time is moved for
-    // them too: the `updatedAt` every read gives then covers the whole account.
-    if profile_write.is_none() && (role.is_some() || email.is_some() || password_hash.is_some()) {
-        documents::touch_in(&mut tx, users.id, id).await?;
-    }
-    tx.commit().await.map_err(tachyon_db::DbError::from)?;
+            auth::revoke_other_sessions(&mut *tx, id, keep).await?;
+        }
+        if let Some(hash) = &password_hash {
+            auth::set_password(&mut *tx, id, hash).await?;
+            // Its keys are revoked too.
+            auth::revoke_other_sessions(&mut *tx, id, keep).await?;
+            auth::revoke_api_keys(&mut *tx, id).await?;
+        }
+        // The account's fields live outside the profile, so the profile's time is moved for
+        // them too: the `updatedAt` every read gives then covers the whole account.
+        if profile_write.is_none() && (role.is_some() || email.is_some() || password_hash.is_some())
+        {
+            documents::touch_in(tx, users.id, id).await?;
+        }
+        Ok(End::Commit(()))
+    })
+    .await?;
     Ok(Json(user_json(&state, id, &caller_of(&principal)).await?))
 }
 
@@ -850,15 +845,13 @@ pub(crate) async fn delete(
     }
     let users = any_collection(&state, auth::USERS)?;
     let who = actor(&principal, Decision::Allow);
-    let mut tx = state
-        .pool
-        .begin()
-        .await
-        .map_err(tachyon_db::DbError::from)?;
-    if account.is_some() {
-        guard_locked(&mut tx, &state, &principal, &users, id, &mine).await?;
-    }
-    documents::delete_in(&mut tx, users.id, id, who, None, DocCopy::Published).await?;
-    tx.commit().await.map_err(tachyon_db::DbError::from)?;
+    in_tx::<_, ApiError>(&state.pool, async |tx| {
+        if account.is_some() {
+            guard_locked(tx, &state, &principal, &users, id, &mine).await?;
+        }
+        documents::delete_in(tx, users.id, id, who, None, DocCopy::Published).await?;
+        Ok(End::Commit(()))
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

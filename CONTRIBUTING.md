@@ -79,6 +79,8 @@ cargo test --workspace
 
 All tests should pass before you change anything. If they don't, that's a bug, so please tell us.
 
+Running the tests from two checkouts at once? Give each its own Postgres. `#[sqlx::test]` names each test's database after the test, so two runs against one server drop each other's databases halfway through, and you'll see `database "_sqlx_test_…" does not exist` or a `500` at setup that has nothing to do with your change. A second container on another port, with `DATABASE_URL` pointing at it, is enough.
+
 ## Making a change
 
 1. Fork the repo and create a branch from `main` (`fix/empty-slug`, `feat/number-step`).

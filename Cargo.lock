@@ -2258,15 +2258,25 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "pluralizer"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04ce2d0ba56221e6c35e611c313f5cdff3686691d59ff212a042256cc0b93c37"
+dependencies = [
+ "once_cell",
+ "regex",
+]
 
 [[package]]
 name = "png"
@@ -2630,10 +2640,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "regex-automata"
-version = "0.4.18"
+name = "regex"
+version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "regex-automata"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -2642,9 +2664,9 @@ dependencies = [
 
 [[package]]
 name = "regex-syntax"
-version = "0.8.11"
+version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reqwest"
@@ -3401,7 +3423,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3430,7 +3452,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-admin"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "rust-embed",
  "tempfile",
@@ -3438,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-api"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -3479,8 +3501,9 @@ dependencies = [
 
 [[package]]
 name = "tachyon-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "pluralizer",
  "pulldown-cmark",
  "serde",
  "serde_json",
@@ -3493,7 +3516,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-db"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3508,7 +3531,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-media"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "avif-decode",

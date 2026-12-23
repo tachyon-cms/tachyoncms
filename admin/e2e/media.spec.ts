@@ -586,6 +586,37 @@ test.describe("the upload field", () => {
     return slug;
   }
 
+  // An Editor isn't shown the field's filterOptions, so the library asks the server to apply it.
+  test("the library offers an Editor only the files the field takes", { tag: "@cross" }, async ({ page, admin }) => {
+    const lib = await pics(admin);
+    await stored(admin, lib, "cat.png", { alt: "A cat" });
+    const menu = await admin.post(`/api/${lib}?wait=true`, { multipart: { file: pdf("menu.pdf"), _data: "{}" } });
+    expect(menu.status(), await menu.text()).toBe(201);
+    const slug = `fposts_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 5)}`;
+    const made = await admin.post("/api/admin/collections", {
+      data: {
+        slug,
+        labels: { singular: "Story", plural: "Stories" },
+        admin: { hidden: true, useAsTitle: "title" },
+        fields: [
+          { name: "title", type: "text" },
+          { name: "cover", type: "upload", relationTo: lib, filterOptions: { mimeType: { like: "image" } } },
+        ],
+      },
+    });
+    expect(made.status(), await made.text()).toBe(201);
+    const { id } = (await (await admin.post(`/api/${slug}`, { data: { title: "Menu" } })).json()) as { id: string };
+
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/${id}/`);
+    const asked = page.waitForRequest((r) => r.url().includes(`/api/${lib}?`) && r.url().includes(`linkedFrom=${slug}.cover`));
+    await page.locator('[data-path="cover"]').getByRole("button", { name: "Choose from library" }).click();
+    await asked;
+    const dialog = page.getByRole("dialog", { name: "Choose from pictures" });
+    await expect(dialog.getByRole("button", { name: "A cat, cat.png", exact: true })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: /menu\.pdf/ })).toHaveCount(0);
+  });
+
   test("upload field picks from the library dialog, by keyboard", { tag: "@cross" }, async ({ page, admin }) => {
     const lib = await pics(admin, {}, { folders: true });
     const cat = await stored(admin, lib, "cat.png", { alt: "A cat" });

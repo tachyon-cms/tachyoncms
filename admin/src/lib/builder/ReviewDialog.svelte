@@ -161,7 +161,8 @@
       const entry = v.preview ? await confirmSave(draft, slug, v.preview, h) : await createFlow(draft, h);
       settled();
       onentry(entry);
-      onsaved(t("builder.review.saved", { name, count: topLevel(entry.schema.fields).length }));
+      const saved = t("builder.review.saved", { name, count: topLevel(entry.schema.fields).length });
+      onsaved(entry.indexesPending ? `${saved} ${t("builder.review.indexesPending")}` : saved);
       close();
     } catch (e) {
       settled();

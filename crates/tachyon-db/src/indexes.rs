@@ -18,6 +18,10 @@ pub enum IndexKind {
     Filter,
     /// Sorts highest first. One B-tree can't keep missing values last in both directions.
     FilterDesc,
+    /// `Filter` on the draft copy, where drafts are on: the admin's lists read drafts.
+    FilterDraft,
+    /// `FilterDesc` on the draft copy.
+    FilterDraftDesc,
     /// Equality on the published copy: an upload's hash lookups.
     Equal,
     /// Equality on the draft copy, where drafts are on.
@@ -39,12 +43,15 @@ pub fn index_name(collection_id: Uuid, field: &str, kind: IndexKind, value: Valu
         ValueKind::RichText => b'r',
     };
     // FNV-1a: tiny, stable across releases, and good enough to avoid collisions here.
-    // Ascending names predate the other kinds, so only the others add bytes.
+    // Ascending names predate the other kinds, so only the others add bytes. Each starts
+    // with a byte no field name has, so no field and kind can spell another's.
     let direction: &[u8] = match kind {
         IndexKind::Unique | IndexKind::Filter => b"",
         IndexKind::FilterDesc => b"-",
         IndexKind::Equal => b"=",
         IndexKind::EqualDraft => b"=d",
+        IndexKind::FilterDraft => b":d",
+        IndexKind::FilterDraftDesc => b"-:d",
     };
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in collection_id
@@ -59,7 +66,10 @@ pub fn index_name(collection_id: Uuid, field: &str, kind: IndexKind, value: Valu
     }
     let prefix = match kind {
         IndexKind::Unique => "uq",
-        IndexKind::Filter | IndexKind::FilterDesc => "ix",
+        IndexKind::Filter
+        | IndexKind::FilterDesc
+        | IndexKind::FilterDraft
+        | IndexKind::FilterDraftDesc => "ix",
         IndexKind::Equal | IndexKind::EqualDraft => "eq",
     };
     format!("documents_{prefix}_{hash:016x}")
@@ -82,8 +92,8 @@ pub(crate) fn wanted_indexes(collection_id: Uuid, schema: &CollectionSchema) -> 
         let Some(value) = value_kind(&f.kind) else {
             continue;
         };
-        // shortcut: filter/sort indexes cover the published copy only; draft reads scan the collection's live partial index. Add draft expression indexes if admin lists get slow.
         let expr = field_expr(std::slice::from_ref(&f.name), value);
+        let draft = field_expr_for(DocCopy::Draft, std::slice::from_ref(&f.name), value);
         let mut want = |kind: IndexKind, definition: String| {
             out.push(Wanted {
                 name: index_name(collection_id, &f.name, kind, value),
@@ -109,12 +119,23 @@ pub(crate) fn wanted_indexes(collection_id: Uuid, schema: &CollectionSchema) -> 
                 IndexKind::FilterDesc,
                 format!("ON documents (({expr}) DESC NULLS LAST, id DESC) {scope}"),
             );
+            // A draft list sorted by the field seeks too. They cost a draft save its
+            // heap-only update: about 0.04 ms and 0.7 kB of WAL more per save.
+            if schema.drafts() {
+                want(
+                    IndexKind::FilterDraft,
+                    format!("ON documents (({draft}), id DESC) {scope}"),
+                );
+                want(
+                    IndexKind::FilterDraftDesc,
+                    format!("ON documents (({draft}) DESC NULLS LAST, id DESC) {scope}"),
+                );
+            }
         }
         // `content push` finds an upload by hash on either copy, so both get an index.
         if schema.uploads().is_some() && HASHES.contains(&f.name.as_str()) {
             want(IndexKind::Equal, format!("ON documents (({expr})) {scope}"));
             if schema.drafts() {
-                let draft = field_expr_for(DocCopy::Draft, std::slice::from_ref(&f.name), value);
                 want(
                     IndexKind::EqualDraft,
                     format!("ON documents (({draft})) {scope}"),
@@ -137,6 +158,8 @@ impl Wanted {
             IndexKind::FilterDesc => "filter desc",
             IndexKind::Equal => "equal",
             IndexKind::EqualDraft => "equal draft",
+            IndexKind::FilterDraft => "filter draft",
+            IndexKind::FilterDraftDesc => "filter desc draft",
         };
         format!("{} ({kind})", self.field)
     }
@@ -147,26 +170,23 @@ impl Wanted {
 /// Only touches indexes it names itself. A per-collection advisory lock stops two servers
 /// reconciling at once, and the schema is read inside that lock so the newest one wins.
 pub async fn reconcile_indexes(pool: &PgPool, collection_id: Uuid) -> Result<(), DbError> {
-    let mut conn = locked(pool, collection_id).await?;
-    reconcile_locked(&mut conn, collection_id).await
+    reconcile_indexes_by(pool, collection_id, None).await
+}
+
+/// `reconcile_indexes`, giving up with `BUSY` if it's still waiting for a lock at `until`.
+/// What it built or dropped before then stays; the next reconcile does the rest.
+pub async fn reconcile_indexes_by(
+    pool: &PgPool,
+    collection_id: Uuid,
+    until: Option<tokio::time::Instant>,
+) -> Result<(), DbError> {
+    let mut conn = session(pool).await?;
+    take_lock(&mut conn, collection_id, until).await?;
+    reconcile_locked(&mut conn, collection_id, until).await
 }
 
 fn lock_key(collection_id: Uuid) -> i64 {
     i64::from_le_bytes(collection_id.as_bytes()[..8].try_into().expect("8 bytes"))
-}
-
-/// A connection of its own holding `collection_id`'s index lock, which a reconcile and a
-/// schema change's builds (`schema_change::prebuild`) take. The lock is the session's, so
-/// the connection ends when dropped, never going back to the pool still holding it, and its
-/// statements may run as long as an index build takes: CREATE INDEX CONCURRENTLY runs
-/// outside a transaction, so the limit is lifted for the session, which ends with it.
-pub(crate) async fn locked(
-    pool: &PgPool,
-    collection_id: Uuid,
-) -> Result<PoolConnection<Postgres>, DbError> {
-    let mut conn = session(pool).await?;
-    take_lock(&mut conn, collection_id, None).await?;
-    Ok(conn)
 }
 
 /// A connection of its own for index work: ended when dropped, so the advisory locks it
@@ -194,6 +214,9 @@ pub(crate) async fn take_lock(
     take(conn, lock_key(collection_id), until).await
 }
 
+/// How often `take` tries a lock that's held.
+const POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Takes the session advisory lock `key`, trying again until it's free rather than waiting
 /// in a statement: a statement waiting holds a snapshot, which a concurrent index build
 /// waits out, while the build's session may hold the lock it waits for.
@@ -213,7 +236,7 @@ async fn take(
         if until.is_some_and(|u| tokio::time::Instant::now() >= u) {
             return Err(DbError::Refused(BUSY.into()));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(POLL).await;
     }
 }
 
@@ -270,7 +293,87 @@ pub async fn drop_orphans(pool: &PgPool) -> Result<(), DbError> {
     Ok(())
 }
 
-async fn reconcile_locked(conn: &mut PgConnection, collection_id: Uuid) -> Result<(), DbError> {
+/// The indexes every collection's lists sort on by time, `(time DESC, id DESC)` on live
+/// documents: the draft copy's `updated_at`, the published copy's own
+/// `published_updated_at`, and `created_at`, which both share. Descending, that's the
+/// order itself; ascending (`time ASC, id DESC`), Postgres walks it backwards and sorts
+/// only each run of equal times. Built here rather than by a migration so a server's start
+/// never waits on, or dies in, a build: until they exist, lists are right, just slower.
+pub const TIME_INDEXES: [(&str, &str); 3] = [
+    ("documents_updated", "updated_at"),
+    ("documents_published_updated", "published_updated_at"),
+    ("documents_created", "created_at"),
+];
+
+/// Builds any of `TIME_INDEXES` that's missing, after dropping one a build cut short left
+/// invalid and any leftover of a `REINDEX CONCURRENTLY` (`<name>_ccnew`, `_ccold`). Under
+/// the build lock, which is taken by polling, so a server waiting its turn holds no
+/// snapshot for the build to wait out; what's there is read once the lock is held.
+pub async fn ensure_time_indexes(pool: &PgPool) -> Result<(), DbError> {
+    let mut conn = session(pool).await?;
+    // One at a time, so a schema change waiting on the lock waits out one build, not three.
+    // Between them the lock is left free for longer than a waiter's poll, so it gets a turn.
+    for (i, (name, column)) in TIME_INDEXES.into_iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(POLL * 4).await;
+        }
+        take(&mut conn, BUILDING, None).await?;
+        let result = ensure_time_index(&mut conn, name, column).await;
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(BUILDING)
+            .execute(&mut *conn)
+            .await?;
+        result?;
+    }
+    Ok(())
+}
+
+async fn ensure_time_index(
+    conn: &mut PgConnection,
+    name: &str,
+    column: &str,
+) -> Result<(), DbError> {
+    let existing: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT c.relname::text, i.indisvalid FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indexrelid
+         WHERE i.indrelid = 'documents'::regclass
+           AND (c.relname = $1 OR c.relname ~ ('^' || $1 || '_cc(new|old)[0-9]*$'))",
+    )
+    .bind(name)
+    .fetch_all(&mut *conn)
+    .await?;
+    // A `REINDEX CONCURRENTLY` run by hand on one of these as a server starts can have its
+    // `_ccnew` taken for a leftover: Postgres aborts one side, and the next start repairs it.
+    for (index, valid) in &existing {
+        if index != name || !valid {
+            ddl(
+                &mut *conn,
+                format!("DROP INDEX CONCURRENTLY IF EXISTS {index}"),
+            )
+            .await?;
+        }
+    }
+    if !existing
+        .iter()
+        .any(|(index, valid)| index == name && *valid)
+    {
+        ddl(
+            &mut *conn,
+            format!(
+                "CREATE INDEX CONCURRENTLY {name} ON documents \
+                 (tenant_id, collection_id, {column} DESC, id DESC) WHERE deleted_at IS NULL"
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn reconcile_locked(
+    conn: &mut PgConnection,
+    collection_id: Uuid,
+    until: Option<tokio::time::Instant>,
+) -> Result<(), DbError> {
     let schema = sqlx::query_scalar!(
         r#"SELECT schema AS "schema: Json<CollectionSchema>" FROM collections WHERE id = $1"#,
         collection_id,
@@ -288,7 +391,7 @@ async fn reconcile_locked(conn: &mut PgConnection, collection_id: Uuid) -> Resul
             concurrently(
                 &mut *conn,
                 format!("DROP INDEX CONCURRENTLY IF EXISTS \"{quoted}\""),
-                None,
+                until,
             )
             .await?;
         }
@@ -302,7 +405,7 @@ async fn reconcile_locked(conn: &mut PgConnection, collection_id: Uuid) -> Resul
                     "CREATE {unique}INDEX CONCURRENTLY {} {}",
                     w.name, w.definition
                 ),
-                None,
+                until,
             )
             .await?;
         }
@@ -342,7 +445,7 @@ pub(crate) async fn ddl(conn: &mut PgConnection, sql: String) -> Result<(), DbEr
 /// Held around each concurrent build or drop on `documents`. Two at once, even for different
 /// collections, can deadlock: each waits out the other's transaction. They take turns on
 /// the table anyway, so nothing is lost by queueing here.
-const BUILDING: i64 = 0x7461_6368_7969_6478;
+pub const BUILDING: i64 = 0x7461_6368_7969_6478;
 
 /// `ddl` for a `CREATE` or `DROP INDEX CONCURRENTLY`, one at a time across every server.
 /// The wait for its turn ends at `until`, with `BUSY`.
