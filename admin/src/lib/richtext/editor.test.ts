@@ -317,6 +317,38 @@ test("a pasted address that isn't allowed never becomes a link", async () => {
   expect(JSON.stringify(editor.getJSON())).not.toMatch(/"link"/);
 });
 
+const links = (editor: Editor) =>
+  ((editor.getJSON() as JSONContent).content?.[0].content ?? []).flatMap((n) => (n.marks ?? []).filter((m) => m.type === "link").map((m) => [n.text, m.attrs?.href]));
+
+test.each([
+  ["see https://a.example/x?y=1 ", [["https://a.example/x?y=1", "https://a.example/x?y=1"]]],
+  ["(https://a.example/x) ", [["https://a.example/x", "https://a.example/x"]]],
+  ["https://en.example/A_(b) ", [["https://en.example/A_(b)", "https://en.example/A_(b)"]]],
+  ["a.example ", []],
+  ["me@a.example ", []],
+  ["xhttps://a.example ", []],
+  ["https://a.example. ", []],
+  ["https://a.example", []],
+])("typing %j links only a whole web address", async (typed, want) => {
+  const { editor, dom } = await open({ type: "doc", content: [{ type: "paragraph" }] });
+  await fireEvent.focus(dom);
+  editor.commands.insertContent(typed);
+  expect(links(editor)).toEqual(want);
+});
+
+test("a web address pasted over a selection links it, and one pasted as text links itself", async () => {
+  globalThis.ClipboardEvent ??= class extends Event {} as unknown as typeof ClipboardEvent;
+  const { editor, dom } = await open(one([]));
+  await fireEvent.focus(dom);
+  editor.commands.setTextSelection({ from: 1, to: 3 });
+  editor.view.pasteText("https://a.example/");
+  expect(links(editor)).toEqual([["ab", "https://a.example/"]]);
+  const empty = await open({ type: "doc", content: [{ type: "paragraph" }] });
+  await fireEvent.focus(empty.dom);
+  empty.editor.view.pasteText("see https://b.example/p, then");
+  expect(links(empty.editor)).toEqual([["https://b.example/p", "https://b.example/p"]]);
+});
+
 test("a read-only field's links have no href to follow", async () => {
   const value = one([{ type: "link", attrs: { href: "/about" } }]);
   renderField("richText", {}, value, { readOnly: true });
