@@ -382,6 +382,32 @@ fn say(
     }
 }
 
+/// The upload collection a local file at `rel` (under the folder pushed) goes to, of the
+/// `targets` its field or body takes: the only one; else the one whose folder holds it, as
+/// pull writes uploads (`photos/a.png`); else `upload_to`. Or why there's none, after the
+/// file's path.
+pub(crate) fn target_for(
+    targets: &[String],
+    rel: &Path,
+    upload_to: Option<&str>,
+) -> Result<String, String> {
+    if let [one] = targets {
+        return Ok(one.clone());
+    }
+    let folder = rel.components().next().and_then(|c| c.as_os_str().to_str());
+    if let Some(t) = targets.iter().find(|t| Some(t.as_str()) == folder) {
+        return Ok(t.clone());
+    }
+    let list = or_list(targets);
+    match upload_to {
+        Some(to) if targets.iter().any(|t| t == to) => Ok(to.to_owned()),
+        Some(to) => Err(format!("can't go to {to}; it takes uploads from {list}")),
+        None => Err(format!(
+            "could go to {list}; choose one with --upload-to, or put it in that collection's folder"
+        )),
+    }
+}
+
 /// The local files of `input`, each with its target, its path under `dir` and its
 /// sidecar's id (as input 0, none resolved); or every reason it can't go.
 fn check(
@@ -402,31 +428,6 @@ fn check(
             errors.push(format!("{}: {path}: {why}", l.place));
             continue;
         }
-        let target = match (l.targets.as_slice(), upload_to) {
-            ([one], _) => one.clone(),
-            (several, Some(to)) if several.iter().any(|t| t == to) => to.to_owned(),
-            (several, to) => {
-                let list = or_list(several);
-                errors.push(match to {
-                    Some(to) => format!(
-                        "{}: {path} can't go to {to}; it takes uploads from {list}",
-                        l.place
-                    ),
-                    None => format!(
-                        "{}: {path} could go to {list}; choose one with --upload-to",
-                        l.place
-                    ),
-                });
-                continue;
-            }
-        };
-        if !(site.collections.get(&target)).is_some_and(|r| r.schema.upload.is_some()) {
-            errors.push(format!(
-                "{}: {path}: {target} isn't an upload collection this key can see",
-                l.place
-            ));
-            continue;
-        }
         // The walk found an upload folder's file, by its name as it is: never a path to
         // decode. Nor is front matter's: only a Markdown destination is percent-encoded.
         let markdown = !matches!(l.spot, Spot::Field(_));
@@ -440,6 +441,20 @@ fn check(
                 }
             },
         };
+        let target = match target_for(&l.targets, &rel, upload_to) {
+            Ok(t) => t,
+            Err(why) => {
+                errors.push(format!("{}: {path} {why}", l.place));
+                continue;
+            }
+        };
+        if !(site.collections.get(&target)).is_some_and(|r| r.schema.upload.is_some()) {
+            errors.push(format!(
+                "{}: {path}: {target} isn't an upload collection this key can see",
+                l.place
+            ));
+            continue;
+        }
         match sidecar(dir, &rel) {
             Ok(side) => picked.push(Want {
                 input: 0,
