@@ -86,6 +86,7 @@ Running the tests from two checkouts at once? Give each its own Postgres. `#[sql
 1. Fork the repo and create a branch from `main` (`fix/empty-slug`, `feat/number-step`).
 2. Write a failing test first, then the change that makes it pass. Database tests use `#[sqlx::test]`, which gives each test its own fresh database, so don't mock Postgres.
 3. If you add or change a SQL query, run `cargo sqlx prepare --workspace` and commit the updated `.sqlx/` folder. CI builds without a database and needs it.
+   A new migration runs on databases that already hold content, inside one transaction. An index on a table that already has rows blocks every write to it until the build ends, so build it with `CREATE INDEX CONCURRENTLY` and start the file with `-- no-transaction` (sqlx then runs it outside a transaction). `python3 scripts/check_migrations.py` checks this, and so does CI.
 4. Run the same checks CI runs:
 
    ```bash
