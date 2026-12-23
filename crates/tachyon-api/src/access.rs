@@ -17,9 +17,9 @@ use axum::http::request::Parts;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use tachyon_core::access::{
-    Caller, Compiled, Rule, UNKNOWN_MARK, all_rules, compile, error_visible, field_answers,
-    has_blocks, hides, mark_unknown, path_exists, profile_names, reached_fields, readable_fields,
-    readable_rows, reads_profile, strip_to, unwritable, visible_errors,
+    Caller, Compiled, Rule, UNKNOWN_MARK, all_rules, compile, conditional_updates, error_visible,
+    field_answers, has_blocks, hides, mark_unknown, path_exists, profile_names, reached_fields,
+    readable_fields, readable_rows, reads_profile, strip_to, unwritable, visible_errors,
 };
 use tachyon_core::auth::{Action, Decision, Scope, decide, decide_anonymous, scopes_allow};
 use tachyon_core::query::{DocCopy, Filter, Guards, Readable, Target};
@@ -1863,19 +1863,40 @@ fn answer(c: &Compiled) -> Value {
 /// Each field of `c` the caller may do something with, by dotted path: `{read, create,
 /// update}`, or `{read, update}` for a global, which is only ever updated. `gate` is the
 /// collection's own `[read, create, update]`: no field allows more than that.
+///
+/// An update the document decides is `"update": "conditional"`: a blocks or rich text field
+/// (or a group or array holding one) the caller may update as long as no row or node of a
+/// type they can't write is stored or sent. Such a path lists those types as `lockedBlocks`
+/// (by slug) and `lockedUploads` (upload nodes, by collection).
 fn field_map(c: &Collection, caller: &Caller, gate: [bool; 3]) -> Value {
     let global = c.schema.kind == CollectionKind::Global;
+    let mut conditional = conditional_updates(c.schema.data(), caller);
     let fields = field_answers(c.schema.data(), caller)
         .into_iter()
         .map(|(path, a)| (path, [0, 1, 2].map(|i| a[i] && gate[i])))
-        .filter(|(_, [read, create, update])| *read || *update || (*create && !global))
-        .map(|(path, [read, create, update])| {
-            let a = if global {
-                json!({"read": read, "update": update})
-            } else {
-                json!({"read": read, "create": create, "update": update})
+        .filter_map(|(path, [read, create, update])| {
+            let locked = match conditional.iter().position(|(p, _)| *p == path) {
+                // A path the caller can't read stays unnamed, as before.
+                Some(i) if gate[2] && !update && read => Some(conditional.swap_remove(i).1),
+                _ => None,
             };
-            (path, a)
+            if !(read || update || locked.is_some() || (create && !global)) {
+                return None;
+            }
+            let mut a = json!({"read": read, "update": update});
+            if !global {
+                a["create"] = create.into();
+            }
+            if let Some(locked) = locked {
+                a["update"] = "conditional".into();
+                if !locked.blocks.is_empty() {
+                    a["lockedBlocks"] = locked.blocks.into();
+                }
+                if !locked.uploads.is_empty() {
+                    a["lockedUploads"] = locked.uploads.into();
+                }
+            }
+            Some((path, a))
         });
     Value::Object(fields.collect())
 }

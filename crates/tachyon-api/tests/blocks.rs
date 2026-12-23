@@ -465,14 +465,48 @@ async fn block_rows_follow_list_rules(pool: PgPool) {
     assert!(v.get("layout.secret").is_none(), "{v}");
     assert!(v.get("layout.inner.secret").is_none(), "{v}");
     let a = fields(get(&author, "/api/access").await.json);
+    // Only hero rows lock the list (its `secret`), and in quote's `inner` only note rows:
+    // with none stored or sent, the author may update it.
     assert_eq!(
         a["layout"],
-        json!({"read": true, "create": true, "update": false})
+        json!({"read": true, "create": true, "update": "conditional", "lockedBlocks": ["hero"]})
     );
     assert_eq!(
         a["layout.text"],
-        json!({"read": true, "create": true, "update": false})
+        json!({"read": true, "create": true, "update": "conditional"})
     );
+    assert_eq!(
+        a["layout.inner"],
+        json!({"read": true, "create": true, "update": "conditional", "lockedBlocks": ["note"]})
+    );
+    assert_eq!(a["layout.inner.body"]["update"], "conditional");
+    // Hero's own fields can't be written at all, since a hero row locks the list.
+    assert_eq!(a["layout.heading"]["update"], false);
+    let quotes = create(
+        &admin,
+        "/api/pages",
+        json!({"title": "Q", "layout": [{"blockType": "quote", "text": "T"}]}),
+    )
+    .await;
+    let quotes = format!("/api/pages/{}", id(&quotes));
+    let rows = |extra: Value| {
+        json!({"layout": [{"blockType": "quote", "text": "T2",
+            "inner": [{"blockType": "plain", "body": "b"}]}, extra]})
+    };
+    let res = patch(
+        &author,
+        &quotes,
+        rows(json!({"blockType": "quote", "text": "T3"})),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = patch(
+        &author,
+        &quotes,
+        rows(json!({"blockType": "hero", "heading": "H"})),
+    )
+    .await;
+    assert_eq!(res.status, 403, "{}", res.json);
     assert_eq!(a["layout.cards.label"]["create"], true);
     assert!(a.get("layout.secret").is_none(), "{a}");
     let e = fields(get(&editor, "/api/access").await.json);
