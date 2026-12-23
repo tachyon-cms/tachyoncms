@@ -8,6 +8,7 @@
   import { labelOf } from "#lib/schema/labels.ts";
   import { can, errorText, fieldAccess, type Field, type Schema } from "#lib/session.svelte.ts";
   import { FORM, type FormContext } from "#lib/fields/props.ts";
+  import type { LinkedFrom } from "#lib/fields/relationship.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
   import Uploads from "./Uploads.svelte";
 
@@ -20,6 +21,7 @@
   let {
     schema,
     field,
+    from,
     chosen,
     many,
     onpick,
@@ -27,6 +29,8 @@
   }: {
     schema: Schema;
     field: Field;
+    /** The field the picked file goes in, so the server narrows the library to what it takes. */
+    from?: LinkedFrom;
     /** IDs already chosen in this collection, which can't be chosen twice. */
     chosen: string[];
     /** Stays open after a pick, for another. */
@@ -87,14 +91,15 @@
       const likes = searchable.map((f) => ({ [f]: { like: text } }));
       parts.push(likes.length > 1 ? { or: likes } : likes[0]);
     } else if (browsing) parts.push(folderWhere(folder));
-    if (isObj(field.filterOptions)) parts.push(field.filterOptions as Where);
+    if (!from && isObj(field.filterOptions)) parts.push(field.filterOptions as Where);
     return {
       ...(parts.length && { where: parts.length > 1 ? { and: parts } : parts[0] }),
       sort: "-createdAt",
       limit: PAGE,
       page: p,
       depth: 0,
-      ...(!!schema.versions?.drafts && can(slug, "readDrafts") && { draft: true }),
+      ...(from && { linkedFrom: from.field }),
+      ...(!!schema.versions?.drafts && can(slug, "readDrafts") && (from?.drafts ?? true) && { draft: true }),
     };
   }
 

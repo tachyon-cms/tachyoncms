@@ -38,6 +38,8 @@ pub(crate) struct ListParams {
     pub format: Format,
     /// The trash only: least recently deleted first (`sort=deletedAt`).
     pub oldest_first: bool,
+    /// `linkedFrom`, as sent: the link field whose `filterOptions` narrows the list.
+    pub linked_from: Option<String>,
 }
 
 /// How a single read is shaped.
@@ -522,8 +524,19 @@ pub(crate) fn list_params(
         c,
         access,
         &[
-            "limit", "page", "after", "count", "depth", "where", "sort", "select", "populate",
-            "joins", "format", "draft",
+            "limit",
+            "page",
+            "after",
+            "count",
+            "depth",
+            "where",
+            "sort",
+            "select",
+            "populate",
+            "joins",
+            "format",
+            "draft",
+            "linkedFrom",
         ],
         false,
     )
@@ -613,6 +626,7 @@ fn list_params_of(
         filter,
         sort,
         oldest_first,
+        linked_from: single(&params, "linkedFrom")?.map(str::to_owned),
     })
 }
 
