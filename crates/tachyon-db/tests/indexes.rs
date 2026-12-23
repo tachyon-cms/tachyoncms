@@ -8,7 +8,9 @@ use sqlx::PgPool;
 use tachyon_core::CollectionSchema;
 use tachyon_core::query::{Cursor, DocCopy, Scalar, ValueKind, parse_filter, parse_query};
 use tachyon_db::documents::{self, Prepared};
-use tachyon_db::indexes::{IndexKind, index_name, reconcile_indexes};
+use tachyon_db::indexes::{
+    IndexKind, TIME_INDEXES, ensure_time_indexes, index_name, reconcile_indexes,
+};
 use tachyon_db::query::{self, ListQuery, Readable};
 use tachyon_db::{DbError, collections};
 
@@ -763,4 +765,277 @@ async fn a_late_cursor_page_seeks_to_the_cursor(pool: PgPool) {
         (lines.iter()).any(|l| l.contains("Index Cond:") && l.contains("id <")),
         "{lines:#?}"
     );
+}
+
+/// The admin's default list, newest-edited first, and the other built-in time sorts read
+/// their index (`TIME_INDEXES`), page 1 and a mid-collection cursor page alike: no sort of the
+/// collection, and the cursor is where the scan starts, not a filter. Published, the time
+/// is the published copy's own; as drafts, the document's; an Author's list reads each.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_built_in_time_sorts_read_their_index(pool: PgPool) {
+    let schema: CollectionSchema = serde_json::from_value(json!({
+        "slug": "items", "versions": {"drafts": true},
+        "fields": [{"name": "title", "type": "text"}]
+    }))
+    .unwrap();
+    let c = collections::create(&pool, &schema).await.unwrap();
+    let other = collections::create(
+        &pool,
+        &serde_json::from_value(json!({"slug": "other", "fields": []})).unwrap(),
+    )
+    .await
+    .unwrap();
+    // Times unrelated to the ID's order, and the other collection's in among them. A
+    // tenth are the Author's.
+    for (collection, rows) in [(c.id, 20000), (other.id, 20000)] {
+        sqlx::query(
+            "INSERT INTO documents (id, tenant_id, collection_id, status, published, draft,
+                 created_by, created_at, updated_at, published_updated_at)
+             SELECT gen_random_uuid(), $1, $2, 'published', '{}', '{}',
+                 CASE WHEN i % 10 = 0 THEN $3 ELSE $5 END,
+                 t - interval '1 day', t, t - random() * interval '1 day'
+             FROM generate_series(1, $4) i,
+                 LATERAL (SELECT now() - random() * interval '1 year' + i * interval '0 s') AS t(t)",
+        )
+        .bind(tachyon_db::DEFAULT_TENANT)
+        .bind(collection)
+        .bind(uuid::Uuid::from_u128(7))
+        .bind(rows)
+        .bind(uuid::Uuid::from_u128(8))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    ensure_time_indexes(&pool).await.unwrap();
+    sqlx::query("ANALYZE documents")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let published = Readable::published(None);
+    let drafts = Readable {
+        copy: DocCopy::Draft,
+        ..Readable::published(None)
+    };
+    let authors = Readable {
+        filter: None,
+        copy: DocCopy::Draft,
+        owner: Some(uuid::Uuid::from_u128(7)),
+        otherwise: Some(Box::new(Readable::published(None))),
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let mid: String = sqlx::query_scalar(
+        "SELECT to_char((now() - interval '180 days') AT TIME ZONE 'UTC',
+             'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    let mid = Scalar::Text(mid);
+    let id = uuid::Uuid::from_u128(u128::MAX / 3);
+    for sort in ["-updatedAt", "updatedAt", "-createdAt", "createdAt"] {
+        let s = tachyon_core::query::parse_sort(&schema.fields, sort).unwrap();
+        assert!(s.indexed, "{sort}");
+        let reads: [(&Readable, &[(&str, &str)]); 3] = [
+            (
+                &published,
+                &[("published_updated_at", "documents_published_updated")],
+            ),
+            (&drafts, &[("updated_at", "documents_updated")]),
+            (
+                &authors,
+                &[
+                    ("published_updated_at", "documents_published_updated"),
+                    ("updated_at", "documents_updated"),
+                ],
+            ),
+        ];
+        for (read, copies) in reads {
+            // Mid-collection: half the documents come before it, and a page follows.
+            let late = Cursor {
+                value: Some(mid.clone()),
+                id,
+                sort: Some(s.key()),
+            };
+            for after in [None, Some(&late)] {
+                let q = ListQuery {
+                    filter: None,
+                    sort: Some(&s),
+                    limit: 20,
+                    offset: 0,
+                    after,
+                    count: false,
+                    read,
+                };
+                let lines = query::explain_list(&mut conn, c.id, &q).await.unwrap();
+                let what = format!("{sort} {:?} {}: {lines:#?}", read.copy, after.is_some());
+                // Ascending, Postgres walks the index backwards and sorts each run of
+                // equal times by ID: an incremental sort, not one of the collection. A sort
+                // may only merge limited scans (an Author's copies, a split cursor page),
+                // never take rows from a scan.
+                for (i, l) in lines.iter().enumerate() {
+                    if l.contains("Sort  (") && !l.contains("Incremental") {
+                        let input = lines[i + 1..].iter().find(|l| l.contains("->  "));
+                        assert!(
+                            input.is_some_and(|l| !(l.contains(" Scan") && l.contains(" using "))),
+                            "{what}"
+                        );
+                    }
+                }
+                assert!(
+                    !(lines.iter()).any(|l| l.contains("Seq Scan") || l.contains("Bitmap")),
+                    "{what}"
+                );
+                // The scan starts at the collection (and, from a cursor, at the cursor).
+                assert!(
+                    (lines.iter())
+                        .any(|l| l.contains("Index Cond:") && l.contains("collection_id = ")),
+                    "{what}"
+                );
+                for (column, index) in copies {
+                    let (column, index) = match sort.trim_start_matches('-') {
+                        "createdAt" => ("created_at", "documents_created"),
+                        _ => (*column, *index),
+                    };
+                    assert!(lines.iter().any(|l| l.contains(index)), "{index} {what}");
+                    if after.is_some() {
+                        // `(updated_at >`, or `ROW(updated_at, id) <` descending.
+                        let cond = format!("({column}");
+                        assert!(
+                            (lines.iter()).any(|l| l.contains("Index Cond:") && l.contains(&cond)),
+                            "{column} {what}"
+                        );
+                        assert!(
+                            !(lines.iter()).any(|l| l.contains("Filter:") && l.contains(&cond)),
+                            "{column} {what}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Startup's `ensure_time_indexes` builds a time index that's missing, rebuilds one a
+/// failed build left invalid, and drops what a cut-short `REINDEX CONCURRENTLY` leaves.
+/// Two servers starting together each run it: neither deadlocks, and both finish.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn ensure_builds_the_time_indexes_once_and_repairs_them(pool: PgPool) {
+    for (name, _) in TIME_INDEXES {
+        assert_eq!(index_state(&pool, name).await, None, "{name}");
+    }
+    let both = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(ensure_time_indexes(&pool), ensure_time_indexes(&pool))
+    })
+    .await
+    .expect("two at once finish");
+    both.0.unwrap();
+    both.1.unwrap();
+    for (name, _) in TIME_INDEXES {
+        assert_eq!(index_state(&pool, name).await, Some(true), "{name}");
+    }
+
+    let exec = |sql: &'static str| {
+        let pool = pool.clone();
+        async move { sqlx::query(sql).execute(&pool).await.unwrap() }
+    };
+    let oids = || async {
+        let names: Vec<&str> = TIME_INDEXES.iter().map(|(name, _)| *name).collect();
+        sqlx::query_scalar::<_, String>(
+            "SELECT c.relname || ':' || c.oid FROM pg_class c WHERE c.relname = ANY($1) \
+             ORDER BY c.relname",
+        )
+        .bind(names)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    // Valid ones are left alone: the same indexes, not rebuilt.
+    let before = oids().await;
+    ensure_time_indexes(&pool).await.unwrap();
+    assert_eq!(oids().await, before);
+
+    exec("UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'documents_updated'::regclass")
+        .await;
+    exec("DROP INDEX documents_created").await;
+    // What a cut-short `REINDEX CONCURRENTLY` leaves: the new copy, invalid, or the old one,
+    // and numbered where the name was taken.
+    exec("CREATE INDEX documents_published_updated_ccnew ON documents (id)").await;
+    exec(
+        "UPDATE pg_index SET indisvalid = false \
+         WHERE indexrelid = 'documents_published_updated_ccnew'::regclass",
+    )
+    .await;
+    exec("CREATE INDEX documents_updated_ccold ON documents (id)").await;
+    exec("CREATE INDEX documents_created_ccnew1 ON documents (id)").await;
+    ensure_time_indexes(&pool).await.unwrap();
+    for (name, _) in TIME_INDEXES {
+        assert_eq!(index_state(&pool, name).await, Some(true), "{name}");
+    }
+    for leftover in [
+        "documents_published_updated_ccnew",
+        "documents_updated_ccold",
+        "documents_created_ccnew1",
+    ] {
+        assert_eq!(index_state(&pool, leftover).await, None, "{leftover}");
+    }
+}
+
+/// A schema change waiting on the build lock while the time indexes are built gets its turn
+/// between two of them, not after all three.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_waiter_gets_the_build_lock_between_time_indexes(pool: PgPool) {
+    use tachyon_db::indexes::BUILDING;
+    let mut waiter = pool.acquire().await.unwrap();
+    let try_lock = "SELECT pg_try_advisory_lock($1)";
+    let taken: bool = sqlx::query_scalar(try_lock)
+        .bind(BUILDING)
+        .fetch_one(&mut *waiter)
+        .await
+        .unwrap();
+    assert!(taken);
+    // Held here, so the builds can't start until the waiter lets go.
+    let ensure = tokio::spawn({
+        let pool = pool.clone();
+        async move { ensure_time_indexes(&pool).await }
+    });
+    let built = "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+                 WHERE i.indisvalid AND c.relname IN \
+                 ('documents_updated', 'documents_published_updated', 'documents_created')";
+    let unlock = "SELECT pg_advisory_unlock($1)";
+    let mut seen = 0_i64;
+    // Polling far faster than `take` does, and never waiting in a statement, so a build
+    // never waits on this session.
+    while seen == 0 {
+        sqlx::query(unlock)
+            .bind(BUILDING)
+            .execute(&mut *waiter)
+            .await
+            .unwrap();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let taken: bool = sqlx::query_scalar(try_lock)
+                .bind(BUILDING)
+                .fetch_one(&mut *waiter)
+                .await
+                .unwrap();
+            if taken {
+                break;
+            }
+        }
+        seen = sqlx::query_scalar(built)
+            .fetch_one(&mut *waiter)
+            .await
+            .unwrap();
+    }
+    assert!(seen < 3, "the waiter waited out all {seen} builds");
+    sqlx::query(unlock)
+        .bind(BUILDING)
+        .execute(&mut *waiter)
+        .await
+        .unwrap();
+    ensure.await.unwrap().unwrap();
+    for (name, _) in TIME_INDEXES {
+        assert_eq!(index_state(&pool, name).await, Some(true), "{name}");
+    }
 }
