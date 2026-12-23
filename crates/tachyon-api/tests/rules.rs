@@ -3179,9 +3179,27 @@ async fn bears_out<L: Fn(&str) -> Value>(p: Probe<'_, L>) {
         .clone();
     // A name inside blocks answers for every block type that has it (R7), so it allows a
     // write only when the write goes through in a row of each type.
+    // A conditional update depends on what's stored: a fresh document takes a write in a
+    // row of some type, while one holding a row of every type (the seeds) refuses one.
+    // Made by the caller when they can, since some may update only their own.
+    let mine = send(
+        app,
+        "POST",
+        &format!("/api/{slug}"),
+        Some(&marked(json!({})).to_string()),
+    )
+    .await;
+    let blank = match went_through(&mine) {
+        true => id(&mine.json),
+        false => id(&create(admin, &format!("/api/{slug}"), marked(json!({}))).await),
+    };
+    let blank_writable = went_through(&patch(app, &url(&blank), json!({ mark: who })).await);
     for (path, f) in fields {
-        let (mut created, mut updated) = (Vec::new(), Vec::new());
+        let (mut created, mut updated, mut fresh) = (Vec::new(), Vec::new(), Vec::new());
         for body in bodies_at(path, leaf(path)) {
+            if f["update"] == "conditional" {
+                fresh.push(wrote(&patch(app, &url(&blank), body.clone()).await));
+            }
             let res = send(
                 app,
                 "POST",
@@ -3195,8 +3213,13 @@ async fn bears_out<L: Fn(&str) -> Value>(p: Probe<'_, L>) {
         let all = |w: Vec<bool>| json!(w.iter().all(|w| *w));
         let what_c = what(&format!("field {path} create {created:?}"));
         assert_eq!(f["create"], all(created), "{what_c}");
-        let what_u = what(&format!("field {path} update {updated:?}"));
-        assert_eq!(f["update"], all(updated), "{what_u}");
+        let what_u = what(&format!("field {path} update {updated:?} {fresh:?}"));
+        if f["update"] == "conditional" {
+            assert!(!blank_writable || fresh.iter().any(|w| *w), "{what_u}");
+            assert!(!updated.iter().all(|w| *w), "{what_u}");
+        } else {
+            assert_eq!(f["update"], all(updated), "{what_u}");
+        }
     }
 
     let mut deletes = Vec::new();
@@ -4494,7 +4517,9 @@ async fn access_answers_cover_blocks(pool: PgPool) {
         author,
         &json!({
             "title": crud(t, t, t),
-            "layout": crud(t, t, f),
+            // Each type has a field an Author can't change: the list takes no row,
+            // though an empty one is theirs to save.
+            "layout": {"read": t, "create": t, "update": "conditional", "lockedBlocks": ["hero", "quote"]},
             "layout.heading": crud(t, t, f),
             "layout.cite": crud(t, t, f),
             "article": crud(t, t, t),
