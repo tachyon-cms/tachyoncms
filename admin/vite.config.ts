@@ -29,6 +29,8 @@ export default defineConfig({
     sourcemap: false,
     // The CSP allows fonts and styles only from 'self', so no asset may become a data: URI.
     assetsInlineLimit: 0,
+    // What the client bundle contains, for scripts/notices.mjs. It stays out of build/.
+    license: { fileName: ".vite/license.json" },
     // TipTap's packages create every extension at module level, and the bundler can't tell
     // `Extension.create()` has no side effects, so unused ones (CharacterCount, Placeholder,
     // Focus, Selection, ListKit) shipped anyway. Marked pure, they drop when nothing uses them.
