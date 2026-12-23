@@ -274,11 +274,17 @@ const BUILDING: i64 = 0x7461_6368_7969_6478;
 
 async fn hold_building(pool: &PgPool) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
     let mut other = pool.acquire().await.unwrap();
-    sqlx::query("SELECT pg_advisory_lock($1)")
+    // Tried until it's taken, never waited for: startup's index check may hold the turn
+    // while it builds, and a concurrent build waits for every transaction, so a session
+    // waiting here would wait on the build as the build waits on it, a deadlock.
+    while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
         .bind(BUILDING)
-        .execute(&mut *other)
+        .fetch_one(&mut *other)
         .await
-        .unwrap();
+        .unwrap()
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     other
 }
 
