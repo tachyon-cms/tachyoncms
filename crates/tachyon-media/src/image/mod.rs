@@ -2994,15 +2994,16 @@ mod tests {
         }
     }
 
-    /// What `f` gives and how long it took, the best of up to three runs, stopping at the
-    /// first under a second: a busy machine can slow one run of cheap work, but work that
-    /// grows with its input is slow every time.
+    /// What `f` gives and the CPU time it took, the best of up to three runs, stopping at
+    /// the first under a second. Other work on a busy machine doesn't add to CPU time, but a
+    /// cold cache can still slow one run of cheap work; work that grows with its input is
+    /// slow every time.
     fn best_of_three<T>(mut f: impl FnMut() -> T) -> (T, std::time::Duration) {
         let mut best: Option<(T, std::time::Duration)> = None;
         for _ in 0..3 {
-            let started = std::time::Instant::now();
+            let started = crate::fixtures::cpu_time();
             let out = f();
-            let took = started.elapsed();
+            let took = crate::fixtures::cpu_time() - started;
             if best.as_ref().is_none_or(|(_, b)| took < *b) {
                 best = Some((out, took));
             }
@@ -3461,7 +3462,7 @@ mod tests {
                         let _ = avif::decode_bound(&parsed.primary_item);
                     }
                 });
-                // A second, plus one per 20 MB: a busy runner copies a 15 MB file in
+                // A second, plus one per 20 MB: a slow runner copies a 15 MB file in
                 // about a second, while a blowup on input this size takes minutes.
                 let limit = 1000 + file.len() as u128 / 20_000;
                 assert!(
@@ -3513,9 +3514,10 @@ mod tests {
             }))
         };
         // 200 leaves 136 after the 64-pixel picture: room for one 8×8 thumbnail.
-        let started = std::time::Instant::now();
+        let started = crate::fixtures::cpu_time();
         let kept = stored(&run(&many, &limited(200)).unwrap());
-        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        let took = crate::fixtures::cpu_time() - started;
+        assert!(took.as_secs() < 10, "{took:?}");
         assert_eq!(copies(&kept), 2, "the picture and one thumbnail");
         assert_eq!(pixels_of(&kept), want);
         // 100 leaves 36: no thumbnail fits, so it's zeroed, and the file is still stored.

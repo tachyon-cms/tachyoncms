@@ -2332,10 +2332,10 @@ mod tests {
         let input: Map<String, Value> = (0..20_000)
             .map(|i| (format!("k{i:05}"), json!("x")))
             .collect();
-        let start = std::time::Instant::now();
+        let start = crate::cpu_time();
         let got = errs(&f, Value::Object(input));
         // Linear work is milliseconds even in a debug build; quadratic was most of a minute.
-        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert!(crate::cpu_time() - start < std::time::Duration::from_secs(3));
         assert_eq!(got.len(), MAX_UNKNOWN + 1);
         assert_eq!(got[0], e("k00000", "unknown field"));
         assert_eq!(
@@ -2360,11 +2360,11 @@ mod tests {
             .collect();
         let rows: Vec<Value> = (0..100_000).map(|_| json!({"url": 1})).collect();
         input.insert("links".into(), Value::Array(rows));
-        let start = std::time::Instant::now();
+        let start = crate::cpu_time();
         let got = errs(&f, Value::Object(input));
         // Linear work is well under a second even in a debug build; keys times errors took
         // many seconds.
-        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert!(crate::cpu_time() - start < std::time::Duration::from_secs(3));
         // The rows fill the list up to the cap, beside the unknown keys.
         assert_eq!(got.len(), MAX_ERRORS + 1);
         assert!(got.contains(&e("k00100", "unknown field, and 899 more not listed")));
@@ -2386,9 +2386,12 @@ mod tests {
         for key in ["rows", "tags", "layout"] {
             let mut input = Map::new();
             input.insert(key.into(), Value::Array(vec![json!(1); 5_000_000]));
-            let start = std::time::Instant::now();
+            let start = crate::cpu_time();
             let got = errs(&f, Value::Object(input));
-            assert!(start.elapsed() < std::time::Duration::from_secs(3), "{key}");
+            assert!(
+                crate::cpu_time() - start < std::time::Duration::from_secs(3),
+                "{key}"
+            );
             assert_eq!(got.len(), MAX_ERRORS + 1, "{key}");
             assert_eq!(got[MAX_ERRORS], e("", MORE_ERRORS), "{key}");
         }

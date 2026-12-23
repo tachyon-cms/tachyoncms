@@ -3,12 +3,12 @@
 //! strips must walk again with nothing left to strip. Structure-aware cases set the
 //! declared sizes and offsets to their edges and run the real probe as well.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{avif, gif, ico, jpeg, probe};
 use crate::fixtures::{
-    avif_extents, avif_set_extent, avif_with_exif, encoded, exif, gradient, iccp_bomb_png,
-    ico_around, ico_of, moving_gif, rgba, with_exif,
+    avif_extents, avif_set_extent, avif_with_exif, cpu_time, encoded, exif, gradient,
+    iccp_bomb_png, ico_around, ico_of, moving_gif, rgba, with_exif,
 };
 use ::image::ImageFormat as Codec;
 
@@ -70,15 +70,15 @@ fn mutate(rng: &mut Rng, seed: &[u8]) -> Vec<u8> {
     b
 }
 
-/// Runs `check` on `cases` mutations of each seed, each within `budget`.
+/// Runs `check` on `cases` mutations of each seed, each within `budget` of CPU time.
 fn fuzz(name: &str, seed: u64, seeds: &[Vec<u8>], cases: usize, check: impl Fn(&[u8])) {
     let mut rng = Rng(seed);
     let budget = Duration::from_millis(250);
     for i in 0..cases {
         let input = mutate(&mut rng, &seeds[i % seeds.len()]);
-        let start = Instant::now();
+        let start = cpu_time();
         check(&input);
-        let took = start.elapsed();
+        let took = cpu_time() - start;
         assert!(took < budget, "{name} case {i} took {took:?}");
     }
 }
@@ -180,12 +180,12 @@ fn probe_bytes(bytes: &[u8]) -> Result<super::Probe, super::ImageError> {
     out
 }
 
-/// Runs `check` on each of `cases` within the step budget.
+/// Runs `check` on each of `cases` within the budget of CPU time.
 fn each(name: &str, cases: Vec<Vec<u8>>, check: impl Fn(&[u8])) {
     for (i, input) in cases.iter().enumerate() {
-        let start = Instant::now();
+        let start = cpu_time();
         check(input);
-        let took = start.elapsed();
+        let took = cpu_time() - start;
         assert!(
             took < Duration::from_millis(250),
             "{name} case {i} took {took:?}"
