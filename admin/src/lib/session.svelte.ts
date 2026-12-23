@@ -49,6 +49,8 @@ export type SchemaEntry = {
   dataOnly: Field[];
   /** The change queued or running on this schema, for Schemas holders; the builder holds it read-only till it ends. */
   pendingJob?: { id: string; kind: string; state: JobState; runAt: string };
+  /** On a save's answer only: the change saved, but its indexes are still to come. */
+  indexesPending?: boolean;
 };
 export type Action = "create" | "update" | "delete" | "publish" | "readDrafts" | "read" | "readVersions";
 

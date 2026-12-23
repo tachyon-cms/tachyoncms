@@ -471,6 +471,7 @@
   "builder.review.queued": "Another change to {name} is running (started {time}). You can review yours once it's done.",
   "builder.review.saved_one": "Saved. {name} now has 1 field.",
   "builder.review.saved_other": "Saved. {name} now has {count} fields.",
+  "builder.review.indexesPending": "Lists may be slower for a while: its indexes are still being built.",
   "builder.stale.body": "Someone changed {name} since you opened it: {changes}.",
   "builder.stale.bodyNone": "Someone changed {name} since you opened it.",
   "builder.stale.added": "added {fields}",
