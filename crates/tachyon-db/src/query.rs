@@ -581,8 +581,21 @@ fn push_cond(qb: &mut QueryBuilder<Postgres>, c: &Cond, base: &Base) {
     };
     match (c.op, &c.value) {
         (Op::Exists, Operand::One(Scalar::Bool(present))) => {
-            qb.push(&e)
-                .push(if *present { " IS NOT NULL" } else { " IS NULL" });
+            // A list is set only when it holds something: `[]`, `null` and anything left
+            // behind by a retype all read as not set. `<>` can't fail on a non-array, so
+            // the AND's order doesn't matter.
+            let set = match c.target.kind() {
+                ValueKind::List | ValueKind::LinkList => {
+                    format!("(jsonb_typeof({e}) = 'array' AND {e} <> '[]'::jsonb)")
+                }
+                // `#>` gives a stored `null` as JSON null, not SQL NULL.
+                ValueKind::Point | ValueKind::RichText => {
+                    format!("(jsonb_typeof({e}) <> 'null')")
+                }
+                _ => format!("({e} IS NOT NULL)"),
+            };
+            qb.push(set)
+                .push(if *present { " IS TRUE" } else { " IS NOT TRUE" });
         }
         (Op::Equals, Operand::One(v)) => compare(qb, " = ", v),
         (Op::NotEquals, Operand::One(v)) => compare(qb, " IS DISTINCT FROM ", v),

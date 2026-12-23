@@ -23,7 +23,9 @@ fn schema() -> CollectionSchema {
         {"name": "live", "type": "boolean"},
         {"name": "at", "type": "date"},
         {"name": "tags", "type": "select", "options": ["a", "b"], "multiple": true},
-        {"name": "seo", "type": "group", "fields": [{"name": "title", "type": "text"}]}
+        {"name": "seo", "type": "group", "fields": [{"name": "title", "type": "text"}]},
+        {"name": "body", "type": "richText"},
+        {"name": "spot", "type": "point"}
     ]}))
     .unwrap()
 }
@@ -31,8 +33,9 @@ fn schema() -> CollectionSchema {
 async fn seed(pool: &PgPool) -> Uuid {
     let c = collections::create(pool, &schema()).await.unwrap().id;
     for item in [
-        json!({"title": "Apple", "price": 3, "live": true, "at": "2026-01-01T00:00:00.000Z", "tags": ["a"], "seo": {"title": "Red fruit"}}),
-        json!({"title": "banana", "price": 1.5, "live": false, "at": "2026-02-01T00:00:00.000Z", "tags": ["a", "b"]}),
+        json!({"title": "Apple", "price": 3, "live": true, "at": "2026-01-01T00:00:00.000Z", "tags": ["a"], "seo": {"title": "Red fruit"},
+               "body": {"type": "doc", "content": []}, "spot": [1, 2]}),
+        json!({"title": "banana", "price": 1.5, "live": false, "at": "2026-02-01T00:00:00.000Z", "tags": ["a", "b"], "body": null, "spot": null}),
         json!({"title": "Cherry 100%", "price": 10, "live": true, "tags": []}),
         json!({"title": "date_fruit", "live": true}),
     ] {
@@ -97,6 +100,14 @@ async fn filters_by_every_operator(pool: PgPool) {
         ("where[title][like]=_", vec!["date_fruit"]),
         ("where[at][gte]=2026-01-15T00:00:00Z", vec!["banana"]),
         ("where[tags][contains]=b", vec!["banana"]),
+        // An empty list isn't set, any more than a missing one.
+        ("where[tags][exists]=false", vec!["Cherry 100%", "date_fruit"]),
+        ("where[tags][exists]=true", vec!["Apple", "banana"]),
+        // A stored `null` isn't set either.
+        ("where[body][exists]=true", vec!["Apple"]),
+        ("where[body][exists]=false", vec!["banana", "Cherry 100%", "date_fruit"]),
+        ("where[spot][exists]=true", vec!["Apple"]),
+        ("where[spot][exists]=false", vec!["banana", "Cherry 100%", "date_fruit"]),
         ("where[seo.title][equals]=Red fruit", vec!["Apple"]),
         (
             "where[or][0][price][lt]=2&where[or][1][title][equals]=Apple",
@@ -988,7 +999,7 @@ mod cross {
                    "sections": [{"parts": [{"n": 1}, {"n": 7}]}],
                    "related": [{"relationTo": "companies", "value": ann_co}],
                    "links": [{"url": "https://a.test", "label": "y"}]}),
-            json!({"title": "alone", "links": []}),
+            json!({"title": "alone", "links": [], "related": []}),
             json!({"title": "broken", "author": "not-a-uuid", "tags": "nope", "links": [5, {"url": 3}]}),
             json!({"title": "by-gone", "author": gone}),
         ] {
@@ -1062,6 +1073,28 @@ mod cross {
         assert_eq!(
             titles_where(&pool, &w, "where[links.label][exists]=true").await,
             ["by-ann", "by-bo"]
+        );
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_link_list_is_set_only_when_it_holds_a_link(pool: PgPool) {
+        let w = world(&pool).await;
+        // alone's `related` is `[]`, broken's `tags` a string: neither is set.
+        assert_eq!(
+            titles_where(&pool, &w, "where[tags][exists]=false").await,
+            ["alone", "broken", "by-gone"]
+        );
+        assert_eq!(
+            titles_where(&pool, &w, "where[tags][exists]=true").await,
+            ["by-ann", "by-bo"]
+        );
+        assert_eq!(
+            titles_where(&pool, &w, "where[related][exists]=false").await,
+            ["alone", "broken", "by-ann", "by-gone"]
+        );
+        assert_eq!(
+            titles_where(&pool, &w, "where[related][exists]=true").await,
+            ["by-bo"]
         );
     }
 
