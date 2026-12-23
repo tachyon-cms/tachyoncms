@@ -75,8 +75,9 @@ jobs:
       DATABASE_URL: postgres://tachyon:tachyon@localhost:5432/tachyon
       # Most tests wait on Postgres, not the CPU: three times the runner's 4 cores runs the
       # suite in about a third of the time. So a test of how long work takes counts the work
-      # or reads its thread's CPU time, which the tests beside it don't add to, never the
-      # wall clock.
+      # or reads its thread's CPU time, which the tests beside it don't add to. The wall
+      # clock is only for bounds a busy machine can't reach: a wait's least, or a loose
+      # guard on work done outside the test's thread.
       RUST_TEST_THREADS: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

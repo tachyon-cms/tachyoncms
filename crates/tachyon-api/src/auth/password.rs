@@ -24,7 +24,8 @@ pub(crate) struct Hasher {
     /// Hashes and checks running at once, one per core: each holds the configured memory,
     /// so a flood of logins waits its turn instead of piling up.
     gate: Arc<Semaphore>,
-    /// Argon2 checks run, real or dummy, so a test can see each refusal paid for one.
+    /// Argon2 runs, hashes and checks alike (real or dummy), so a test can see each login
+    /// paid for exactly one, whichever way it went.
     #[cfg(test)]
     pub(crate) checks: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -65,6 +66,9 @@ impl Hasher {
         let turn = self.turn().await?;
         let argon2 = self.argon2.clone();
         let password = password.to_owned();
+        #[cfg(test)]
+        self.checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tokio::task::spawn_blocking(move || {
             let _turn = turn;
             argon2
@@ -269,14 +273,15 @@ mod tests {
     #[tokio::test]
     async fn the_dummy_check_runs_argon2_as_a_real_one_does() {
         let h = hasher();
-        let real = h.hash("correct horse battery").await.unwrap();
         let checks = || h.checks.load(std::sync::atomic::Ordering::Relaxed);
+        let real = h.hash("correct horse battery").await.unwrap();
+        assert_eq!(checks(), 1, "a hash");
         h.verify("nope nope nope", &real).await.unwrap();
-        assert_eq!(checks(), 1, "a real check");
+        assert_eq!(checks(), 2, "a real check");
         h.dummy_verify().await.unwrap();
-        assert_eq!(checks(), 2, "a dummy check");
+        assert_eq!(checks(), 3, "a dummy check");
         h.verify("anything", "not a hash").await.unwrap();
-        assert_eq!(checks(), 2, "a malformed hash is never checked");
+        assert_eq!(checks(), 3, "a malformed hash is never checked");
     }
 
     /// A stand-in for the breach service: knows one password.

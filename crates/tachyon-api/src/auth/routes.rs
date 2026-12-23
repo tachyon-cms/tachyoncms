@@ -443,13 +443,13 @@ mod tests {
         }
     }
 
-    /// Every refused login pays for one Argon2 check: a wrong password a real one, an
-    /// unknown email and a locked account a dummy one, which costs what a real one does
-    /// (`the_dummy_hash_costs_what_a_real_one_does`). So none answers sooner than another
-    /// and tells which emails have accounts. Counted, not timed, so a busy machine can't
-    /// sway it.
+    /// Every login pays for exactly one Argon2 run, never a hash on top: a wrong or right
+    /// password a real check, an unknown email and a locked account a dummy one, which
+    /// costs what a real one does (`the_dummy_hash_costs_what_a_real_one_does`). So none
+    /// answers sooner than another and tells which emails have accounts. Counted, not
+    /// timed, so a busy machine can't sway it.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-    async fn every_refused_login_runs_one_argon2_check(pool: sqlx::PgPool) {
+    async fn every_login_runs_one_argon2_check(pool: sqlx::PgPool) {
         let state = state(&pool).await;
         let users = auth::ensure_users_collection(&pool).await.unwrap();
         let hash = state
@@ -458,15 +458,17 @@ mod tests {
             .hash("the right passphrase")
             .await
             .unwrap();
-        let new = NewAccount {
-            email: "a@example.com",
-            name: "A",
-            password_hash: &hash,
-            role: "editor",
-        };
-        auth::create_account(&pool, &users, &new, false)
-            .await
-            .unwrap();
+        for email in ["a@example.com", "b@example.com"] {
+            let new = NewAccount {
+                email,
+                name: "A",
+                password_hash: &hash,
+                role: "editor",
+            };
+            auth::create_account(&pool, &users, &new, false)
+                .await
+                .unwrap();
+        }
         let checks = || {
             state
                 .auth
@@ -474,7 +476,8 @@ mod tests {
                 .checks
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
-        let refused = async |email: &str, password: &str| {
+        // Whether the login was let in, and the Argon2 runs it took.
+        let tried = async |email: &str, password: &str| {
             let ip: std::net::IpAddr = "203.0.113.1".parse().unwrap();
             let client = Client {
                 key: ip.to_string(),
@@ -489,24 +492,32 @@ mod tests {
                 Ok(Json(body)),
             )
             .await;
-            assert!(
-                matches!(&res, Err(ApiError::Unauthorized(m)) if m == "Email or password is wrong."),
-                "{email}: {:?}",
-                res.err()
-            );
-            checks() - before
+            if let Err(e) = &res {
+                assert!(
+                    matches!(e, ApiError::Unauthorized(m) if m == "Email or password is wrong."),
+                    "{email}: {e:?}"
+                );
+            }
+            (res.is_ok(), checks() - before)
         };
         assert_eq!(
-            refused("nobody@example.com", "the right passphrase").await,
-            1
+            tried("b@example.com", "the right passphrase").await,
+            (true, 1)
+        );
+        assert_eq!(
+            tried("nobody@example.com", "the right passphrase").await,
+            (false, 1)
         );
         // The default lockout is five wrong passwords; the right one is refused after them.
         for _ in 0..5 {
-            assert_eq!(refused("a@example.com", "not the passphrase").await, 1);
+            assert_eq!(
+                tried("a@example.com", "not the passphrase").await,
+                (false, 1)
+            );
         }
         assert_eq!(
-            refused("a@example.com", "the right passphrase").await,
-            1,
+            tried("a@example.com", "the right passphrase").await,
+            (false, 1),
             "locked"
         );
     }

@@ -138,7 +138,7 @@ async fn login_sets_a_secure_host_cookie_and_can_return_a_bearer_token(pool: PgP
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn wrong_password_unknown_email_and_lockout_look_the_same(pool: PgPool) {
     // That each also takes as long, one Argon2 check, is counted in the login's unit test,
-    // `every_refused_login_runs_one_argon2_check`. Three wrong passwords stay under the
+    // `every_login_runs_one_argon2_check`. Three wrong passwords stay under the
     // lockout of five.
     let app = tachyon_api::router(pool).await.unwrap();
     setup(&app).await;
