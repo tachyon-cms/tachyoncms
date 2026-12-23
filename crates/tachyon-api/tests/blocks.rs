@@ -507,6 +507,29 @@ async fn block_rows_follow_list_rules(pool: PgPool) {
     )
     .await;
     assert_eq!(res.status, 403, "{}", res.json);
+    // A document's own answer settles it: the quotes page holds no hero, the first page does.
+    let quotes_id = quotes.rsplit('/').next().unwrap().to_owned();
+    let q = get(&author, &format!("{quotes}/access")).await.json["fields"].clone();
+    assert_eq!(
+        q["layout"],
+        json!({"read": true, "create": true, "update": true, "lockedBlocks": ["hero"]})
+    );
+    assert_eq!(q["layout.text"]["update"], true);
+    assert_eq!(q["layout.heading"]["update"], false);
+    let p = get(&author, &format!("{url}/access")).await.json["fields"].clone();
+    assert_eq!(
+        p["layout"],
+        json!({"read": true, "create": true, "update": false})
+    );
+    assert_eq!(p["layout.text"]["update"], false);
+    let many = get(
+        &author,
+        &format!("/api/pages/access?ids={},{quotes_id}", id(&page)),
+    )
+    .await
+    .json;
+    assert_eq!(many[id(&page)]["fields"]["layout"]["update"], false);
+    assert_eq!(many[&quotes_id]["fields"]["layout"]["update"], true);
     assert_eq!(a["layout.cards.label"]["create"], true);
     assert!(a.get("layout.secret").is_none(), "{a}");
     let e = fields(get(&editor, "/api/access").await.json);

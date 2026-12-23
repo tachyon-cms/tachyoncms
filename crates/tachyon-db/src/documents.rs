@@ -395,6 +395,32 @@ pub async fn get<'e>(
     .ok_or(DbError::NotFound)
 }
 
+/// The data of each live document of `ids` in `collection_id` that has a `copy`, by id: what
+/// an update to it would replace.
+pub async fn data_many(
+    pool: &PgPool,
+    collection_id: Uuid,
+    ids: &[Uuid],
+    copy: DocCopy,
+) -> Result<Vec<(Uuid, Map<String, Value>)>, DbError> {
+    let rows: Vec<(Uuid, Json<Map<String, Value>>)> = sqlx::query_as(
+        "SELECT id, CASE WHEN $4 THEN draft ELSE published END
+         FROM documents
+         WHERE tenant_id = $1 AND collection_id = $2 AND id = ANY($3) AND deleted_at IS NULL
+           AND CASE WHEN $4 THEN draft IS NOT NULL ELSE published IS NOT NULL END",
+    )
+    .bind(DEFAULT_TENANT)
+    .bind(collection_id)
+    .bind(ids)
+    .bind(copy == DocCopy::Draft)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, Json(data))| (id, data))
+        .collect())
+}
+
 /// Live published documents with these IDs, from any collection, paired with their
 /// collection ID.
 pub async fn get_many(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<(Uuid, Document)>, DbError> {

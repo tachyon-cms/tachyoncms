@@ -1740,7 +1740,14 @@ impl Access {
 
     /// `a`, the answers for `c`, with its `fields`: none allowing more than `a` does. A
     /// field is read in whichever copy the caller can read, so `readDrafts` opens it too.
-    fn with_fields(&self, c: &Collection, mut a: Value) -> Value {
+    /// `stored` is the document's copy an update replaces, when the answer is for one: a
+    /// conditional field update is then settled against it.
+    fn with_fields(
+        &self,
+        c: &Collection,
+        mut a: Value,
+        stored: Option<&Map<String, Value>>,
+    ) -> Value {
         let caller = self.caller();
         let yes = |k: &str| a[k] != false && !a[k].is_null();
         let gate = [
@@ -1748,7 +1755,7 @@ impl Access {
             yes("create"),
             yes("update"),
         ];
-        a["fields"] = field_map(c, &caller, gate);
+        a["fields"] = field_map(c, &caller, gate, stored);
         if c.schema.slug == USERS && !self.manages_users() {
             // What a rule trusts, editing their own profile won't change.
             let fields = a["fields"].as_object_mut().expect("a map");
@@ -1770,7 +1777,7 @@ impl Access {
     /// `c`'s entry in `/api/access`, or `None` when every answer would be false.
     fn entry(&self, c: &Collection) -> Option<Value> {
         let a = self.answers(c);
-        (!none(&a)).then(|| self.with_fields(c, a))
+        (!none(&a)).then(|| self.with_fields(c, a, None))
     }
 
     /// `a`, the answers for `c`, with each `"conditional"` settled for document `id` by
@@ -1868,9 +1875,39 @@ fn answer(c: &Compiled) -> Value {
 /// (or a group or array holding one) the caller may update as long as no row or node of a
 /// type they can't write is stored or sent. Such a path lists those types as `lockedBlocks`
 /// (by slug) and `lockedUploads` (upload nodes, by collection).
-fn field_map(c: &Collection, caller: &Caller, gate: [bool; 3]) -> Value {
+///
+/// For one document (`stored`, the copy an update replaces), a conditional update is
+/// settled: `true` when what's stored holds none of the locked types, keeping the lists so
+/// an editor knows what it can't add, and `false` when it does.
+fn field_map(
+    c: &Collection,
+    caller: &Caller,
+    gate: [bool; 3],
+    stored: Option<&Map<String, Value>>,
+) -> Value {
     let global = c.schema.kind == CollectionKind::Global;
     let mut conditional = conditional_updates(c.schema.data(), caller);
+    // Whether the field at the top of `path` may be updated over what's stored: sending
+    // the stored value back is refused exactly when a locked type is in it.
+    let mut settled: HashMap<String, bool> = HashMap::new();
+    let mut settle = |path: &str, stored: &Map<String, Value>| {
+        let top = path.split('.').next().unwrap_or(path);
+        *settled.entry(top.to_owned()).or_insert_with(|| {
+            let mut input = Map::new();
+            input.insert(
+                top.to_owned(),
+                stored.get(top).cloned().unwrap_or(Value::Null),
+            );
+            unwritable(
+                c.schema.data(),
+                &input,
+                Action::Update,
+                caller,
+                Some(stored),
+            )
+            .is_empty()
+        })
+    };
     let fields = field_answers(c.schema.data(), caller)
         .into_iter()
         .map(|(path, a)| (path, [0, 1, 2].map(|i| a[i] && gate[i])))
@@ -1887,8 +1924,18 @@ fn field_map(c: &Collection, caller: &Caller, gate: [bool; 3]) -> Value {
             if !global {
                 a["create"] = create.into();
             }
+            let locked = match (locked, stored) {
+                (Some(locked), Some(doc)) => {
+                    a["update"] = settle(&path, doc).into();
+                    (a["update"] == true).then_some(locked)
+                }
+                (Some(locked), None) => {
+                    a["update"] = "conditional".into();
+                    Some(locked)
+                }
+                (None, _) => None,
+            };
             if let Some(locked) = locked {
-                a["update"] = "conditional".into();
                 if !locked.blocks.is_empty() {
                     a["lockedBlocks"] = locked.blocks.into();
                 }
@@ -1947,6 +1994,18 @@ pub(crate) async fn report(
         body["allowIDOnCreate"] = state.allow_id_on_create.into();
     }
     Ok(Json(body))
+}
+
+/// An empty document, for one whose copy isn't there to settle against.
+static NO_DATA: std::sync::LazyLock<Map<String, Value>> = std::sync::LazyLock::new(Map::new);
+
+/// Whether `c` has a field the caller may update only depending on the document, so its
+/// answers for one need the stored copy.
+fn settles_fields(c: &Collection, caller: &Caller) -> bool {
+    let strict = field_answers(c.schema.data(), caller);
+    conditional_updates(c.schema.data(), caller)
+        .iter()
+        .any(|(p, _)| strict.iter().any(|(q, a)| q == p && !a[2]))
 }
 
 /// `GET /api/{collection}/{id}/access`: `/api/access`'s entry for the collection, each
@@ -2056,6 +2115,20 @@ async fn document_answers(
     if c.schema.drafts() {
         access.write_copy(c)?;
     }
+    let stored: HashMap<Uuid, Map<String, Value>> = match settles_fields(c, &access.caller()) {
+        true => {
+            let copy = if c.schema.drafts() {
+                DocCopy::Draft
+            } else {
+                DocCopy::Published
+            };
+            tachyon_db::documents::data_many(&state.pool, c.id, &seen, copy)
+                .await?
+                .into_iter()
+                .collect()
+        }
+        false => HashMap::new(),
+    };
     for (id, mut a) in access
         .settle_many(state, c, &seen, access.answers(c))
         .await?
@@ -2065,7 +2138,8 @@ async fn document_answers(
         if users && access.is_own_account(id) {
             a["read"] = true.into();
         }
-        out.insert(id.to_string(), access.with_fields(c, a));
+        let doc = stored.get(&id).unwrap_or(&NO_DATA);
+        out.insert(id.to_string(), access.with_fields(c, a, Some(doc)));
     }
     Ok(out)
 }
@@ -2269,7 +2343,25 @@ pub(crate) async fn global_report(
         access.write_copy(&c)?;
     }
     let a = access.settle(&state, &c, c.id, a).await?;
-    Ok(Json(access.with_fields(&c, a)))
+    let stored = match settles_fields(&c, &access.caller()) {
+        true => {
+            let copy = if c.schema.drafts() {
+                DocCopy::Draft
+            } else {
+                DocCopy::Published
+            };
+            tachyon_db::documents::data_many(&state.pool, c.id, &[c.id], copy)
+                .await?
+                .pop()
+                .map(|(_, data)| data)
+        }
+        false => None,
+    };
+    Ok(Json(access.with_fields(
+        &c,
+        a,
+        Some(stored.as_ref().unwrap_or(&NO_DATA)),
+    )))
 }
 
 #[cfg(test)]
