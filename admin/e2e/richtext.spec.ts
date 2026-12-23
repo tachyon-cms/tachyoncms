@@ -77,6 +77,23 @@ async function clip(page: Page, kind: "cut" | "copy", from: Locator, to: Locator
   await to.evaluate(fire, ["paste", data] as const);
 }
 
+/** Copies what's selected in `from` and drops it on the middle of `to`, as a drag from another
+ * editor arrives: a drop event carrying the copy's DataTransfer, at a point in `to`. */
+async function dropCopy(page: Page, from: Locator, to: Locator) {
+  const data = await page.evaluateHandle(() => new DataTransfer());
+  await from.evaluate((el, dt) => {
+    const event = new Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: dt });
+    el.dispatchEvent(event);
+  }, data);
+  await to.evaluate((el, dt) => {
+    const r = el.getBoundingClientRect();
+    const event = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperties(event, { dataTransfer: { value: dt }, clientX: { value: r.left + r.width / 2 }, clientY: { value: r.top + r.height / 2 } });
+    el.dispatchEvent(event);
+  }, data);
+}
+
 // macOS moves by line and document with Command and the arrows; Home and End scroll there.
 const mac = process.platform === "darwin";
 const KEY = mac
@@ -292,7 +309,15 @@ test.describe("rich text", { tag: "@cross" }, () => {
     await expect.poll(sections, { timeout: 3 * INTERVAL + 5000 }).toContain("see this");
     expect(await sections()).not.toMatch(/"(relationship|upload|block|link)"/);
     await expect(text.locator(".rt-embed, .rt-node, a")).toHaveCount(0);
-    // The copy left the body as it was.
+
+    // Dragged over from the body, the same: the text lands again, nothing else does.
+    await body.getByText("see this").click();
+    await page.keyboard.press("ControlOrMeta+A");
+    await dropCopy(page, body, text);
+    await expect.poll(async () => (await sections()).split("see this").length - 1, { timeout: 3 * INTERVAL + 5000 }).toBe(2);
+    expect(await sections()).not.toMatch(/"(relationship|upload|block|link)"/);
+    await expect(text.locator(".rt-embed, .rt-node, a")).toHaveCount(0);
+    // Neither copy changed the body.
     expect(await bodyNow()).toEqual(want);
   });
 

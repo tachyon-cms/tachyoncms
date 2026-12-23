@@ -4,14 +4,37 @@ import type { Accept } from "./pasted.ts";
 
 export { isAllowedUri };
 
-/** A `data-` attribute's JSON, or `null` when it isn't JSON. */
+/** The most a pasted `data-` attribute may hold: far past any real embed, and short of what
+ * would make reading the editor's JSON back overflow the stack. */
+const MAX_DATA = 1 << 20;
+const MAX_DEPTH = 128;
+
+/** Whether `v` nests deeper than `max`, counted without recursing. */
+function tooDeep(v: unknown, max: number): boolean {
+  const stack: [unknown, number][] = [[v, 1]];
+  for (let top = stack.pop(); top; top = stack.pop()) {
+    const [x, d] = top;
+    if (typeof x !== "object" || x === null) continue;
+    if (d > max) return true;
+    for (const y of Object.values(x)) stack.push([y, d + 1]);
+  }
+  return false;
+}
+
+/** A `data-` attribute's JSON, or `null` when it isn't JSON or holds too much. */
 export function readData(el: HTMLElement, name: string): unknown {
+  const raw = el.getAttribute(name) ?? "null";
+  if (raw.length > MAX_DATA) return null;
   try {
-    return JSON.parse(el.getAttribute(name) ?? "null");
+    const v: unknown = JSON.parse(raw);
+    return tooDeep(v, MAX_DEPTH) ? null : v;
   } catch {
     return null;
   }
 }
+
+/** A link's document as its ID, when it's populated. */
+export const docId = (v: unknown) => (typeof v === "object" && v !== null && "id" in v ? v.id : v);
 
 /** The stored `link` mark (D17): `href` or `doc` (a link to a document), and `newTab`. Never
  * followed in the editor; typed web addresses become links only when `autolink` is on. A copy
@@ -26,7 +49,12 @@ export function linkMark(autolink: boolean, accept: Accept = () => null) {
     addAttributes() {
       return {
         href: (this.parent?.() as Record<string, unknown> | undefined)?.href,
-        doc: { default: null, parseHTML: docOf, renderHTML: (a: { doc?: unknown }) => (a.doc ? { "data-doc": JSON.stringify(a.doc) } : {}) },
+        doc: {
+          default: null,
+          parseHTML: docOf,
+          renderHTML: ({ doc }: { doc?: { relationTo?: unknown; value?: unknown } }) =>
+            doc ? { "data-doc": JSON.stringify({ relationTo: doc.relationTo, value: docId(doc.value) }) } : {},
+        },
         // `target` isn't kept, so a copy says so itself.
         newTab: {
           default: null,

@@ -39,14 +39,30 @@ function fixAttrs(node: Node): Record<string, unknown> | null {
   return null;
 }
 
-function gate(nodes: readonly Node[], allowed: (f: string) => boolean): Node[] {
+/** `v` with the `id` of every block row and block node in it dropped, at any depth: each copy
+ * gets a new one from the server, since two may not share one. */
+export function dropBlockIds(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(dropBlockIds);
+  if (typeof v !== "object" || v === null) return v;
+  return Object.fromEntries(Object.entries(v).flatMap(([k, x]) => (k === "id" && "blockType" in v ? [] : [[k, dropBlockIds(x)]])));
+}
+
+/** An embed's attributes with its block ids dropped, or `null` when it holds none. */
+function unblocked(node: Node): Record<string, unknown> | null {
+  const a = node.attrs;
+  if (node.type.name !== EDITOR_BLOCK && node.type.name !== "upload") return null;
+  const next = { ...a, ...(node.type.name === EDITOR_BLOCK && { id: null }), fields: dropBlockIds(a.fields) };
+  return JSON.stringify(next) === JSON.stringify(a) ? null : next;
+}
+
+function gate(nodes: readonly Node[], allowed: (f: string) => boolean, keepIds: boolean): Node[] {
   return nodes.flatMap((n): Node[] => {
     const schema = n.type.schema;
     if (n.isText) return [n.mark(n.marks.filter((m) => !FEATURES.includes(m.type.name) || allowed(m.type.name)))];
     const name = n.type.name === EDITOR_BLOCK ? "block" : n.type.name;
-    const kids = gate(n.children, allowed);
+    const kids = gate(n.children, allowed, keepIds);
     if (!FEATURES.includes(name) || allowed(name)) {
-      const attrs = fixAttrs(n);
+      const attrs = fixAttrs(n) ?? (keepIds ? null : unblocked(n));
       return [attrs ? n.type.create(attrs, kids, n.marks) : n.copy(Fragment.from(kids))];
     }
     if (name === "hardBreak") return [schema.text(" ")];
@@ -58,9 +74,10 @@ function gate(nodes: readonly Node[], allowed: (f: string) => boolean): Node[] {
   });
 }
 
-/** `slice` with only what `allowed` lets in and what the server takes. */
-export function gatePasted(slice: Slice, allowed: (f: string) => boolean): Slice {
-  const nodes = gate(slice.content.content, allowed);
+/** `slice` with only what `allowed` lets in and what the server takes. Block ids go unless
+ * `keepIds`: only a move keeps them, since anything else makes a copy. */
+export function gatePasted(slice: Slice, allowed: (f: string) => boolean, keepIds = false): Slice {
+  const nodes = gate(slice.content.content, allowed, keepIds);
   const same = nodes.length === slice.content.childCount && nodes.every((n, i) => n.type === slice.content.child(i).type);
   const content = Fragment.from(nodes);
   // Unwrapped, the slice's open depths no longer fit; open it as far as it now goes.

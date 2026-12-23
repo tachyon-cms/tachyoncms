@@ -8,7 +8,7 @@ import Superscript from "@tiptap/extension-superscript";
 import { TableKit } from "@tiptap/extension-table";
 import StarterKit from "@tiptap/starter-kit";
 import { t } from "#lib/i18n/t.ts";
-import { linkMark, readData } from "./link.ts";
+import { docId, linkMark, readData } from "./link.ts";
 import { EDITOR_BLOCK, forEditor } from "./normalise.ts";
 import { gatePasted } from "./paste.ts";
 import type { Accept, Pasted } from "./pasted.ts";
@@ -54,6 +54,11 @@ export function load(editor: Editor, value: unknown) {
   editor.commands.setContent(toEditor(value), { emitUpdate: false });
 }
 
+/** What a copy of an embed carries: a populated document by its ID, and no block id, which no
+ * paste keeps. */
+const copyOf = (a: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(a).flatMap(([k, v]) => (k === "id" || v == null ? [] : [[k, k === "value" ? docId(v) : v]])));
+
 /** One of the server's atom nodes: its node view where one is given, else a labelled box.
  * A copy carries its attributes as JSON in `data-attrs`, read back on a paste only as far as
  * `accept` lets them in; never as attributes of their own, which TipTap would read unchecked. */
@@ -70,7 +75,7 @@ const embed = (name: string, type: Pasted, attrs: string[], label: (a: Record<st
       // One this field can't hold goes whole: its label isn't text anyone wrote.
       { tag: `div.rt-embed[data-type="${type}"]`, ignore: true },
     ],
-    renderHTML: ({ node }) => ["div", { class: "rt-embed", "data-type": type, "data-attrs": JSON.stringify(node.attrs) }, label(node.attrs)],
+    renderHTML: ({ node }) => ["div", { class: "rt-embed", "data-type": type, "data-attrs": JSON.stringify(copyOf(node.attrs)) }, label(node.attrs)],
     ...(view && { addNodeView: () => view }),
   });
 
@@ -81,6 +86,9 @@ const embeds = (accept: Accept, views: EditorOptions["views"] = {}) => [
   embed("upload", "upload", ["relationTo", "value", "fields"], (a) => t("richtext.embed.upload", { collection: str(a.relationTo) }), accept, views.upload),
   embed(EDITOR_BLOCK, "block", ["blockType", "id", "fields"], (a) => t("richtext.embed.block", { type: str(a.blockType) }), accept, views.block),
 ];
+
+/** The key that makes a drag a copy, as ProseMirror reads it. */
+const COPY_KEY = typeof navigator !== "undefined" && /Mac/.test(navigator.platform) ? "altKey" : "ctrlKey";
 
 /** Editors whose transactions are the user's from now on (see `createEditor`). */
 const armed = new WeakSet<Editor>();
@@ -142,6 +150,7 @@ export function stripStyles(html: string): string {
 export async function createEditor(el: HTMLElement, o: EditorOptions): Promise<Editor> {
   const allowed = (f: string) => !o.features || o.features.includes(f);
   const accept: Accept = o.pasted ?? (() => null);
+  let dropped: DragEvent | undefined;
   const rules = o.features ? [...o.features, ...(allowed("taskList") ? ["taskItem"] : [])] : true;
   const editor = new Editor({
     element: el,
@@ -156,7 +165,9 @@ export async function createEditor(el: HTMLElement, o: EditorOptions): Promise<E
       // `<style>` is a violation even though nothing would apply it; none has a node to become.
       // Whole pairs first, then a lone opening tag, so no text outside them is ever lost.
       transformPastedHTML: stripStyles,
-      transformPasted: (slice) => gatePasted(slice, allowed),
+      // A drag inside this editor brings its own slice: a move keeps its block ids, a copy
+      // (Alt on a Mac, Ctrl elsewhere, as ProseMirror reads the drop) doesn't.
+      transformPasted: (slice, view) => gatePasted(slice, allowed, view.dragging?.slice === slice && !!dropped && !dropped[COPY_KEY]),
       handlePaste: (view, event) => {
         const files = filesOf(event.clipboardData);
         return files.length > 0 && !!o.onFiles?.(files, view.state.selection.from);
@@ -200,5 +211,6 @@ export async function createEditor(el: HTMLElement, o: EditorOptions): Promise<E
     },
   });
   for (const type of ["focus", "beforeinput", "input", "paste", "drop"]) editor.view.dom.addEventListener(type, () => arm(editor), { capture: true });
+  editor.view.dom.addEventListener("drop", (e) => (dropped = e), { capture: true });
   return editor;
 }
