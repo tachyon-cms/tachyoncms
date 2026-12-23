@@ -124,11 +124,12 @@ async fn state(pool: &PgPool, file: Uuid) -> String {
     files::get(pool, file).await.unwrap().state
 }
 
-/// Pending `file_cleanup` jobs for `file`.
+/// Pending `file_cleanup` jobs for `file`, due now. Made due now by the host's clock, which
+/// can run ahead of the database's, a job is allowed a minute's skew.
 async fn cleanups(pool: &PgPool, file: Uuid) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM jobs WHERE kind = $1 AND payload->>'file' = $2
-           AND state IN ('queued', 'running') AND run_at <= now()",
+           AND state IN ('queued', 'running') AND run_at <= now() + interval '1 minute'",
     )
     .bind(CLEANUP)
     .bind(file.to_string())
@@ -314,7 +315,8 @@ async fn pending_files_expire(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(state, "queued");
-    assert!((3590.0..=3600.0).contains(&wait), "+1 h, was {wait}");
+    // Set by the host's clock, a minute ahead of the database's at most (as `cleanups` allows).
+    assert!((3590.0..=3660.0).contains(&wait), "+1 h, was {wait}");
     assert_eq!(max_attempts, CLEANUP_ATTEMPTS);
     assert_eq!(CLEANUP_ATTEMPTS, 20);
     assert_eq!(payload, json!({"file": f.id}));
@@ -358,7 +360,7 @@ async fn a_stored_file_given_up_too_late_is_deleted_by_key(pool: PgPool) {
             sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM jobs WHERE kind = $1 AND payload->'keys' ? $2
                    AND payload->>'storage' = 'default'
-                   AND state = 'queued' AND run_at <= now()",
+                   AND state = 'queued' AND run_at <= now() + interval '1 minute'",
             )
             .bind(CLEANUP)
             .bind(key)
@@ -1471,7 +1473,8 @@ async fn a_collection_drops_its_files_without_a_savepoint_each(pool: PgPool) {
         assert_eq!(cleanups(&pool, *id).await, 1, "{id}");
     }
     let due: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM jobs WHERE kind = $1 AND state = 'queued' AND run_at <= now()",
+        "SELECT count(*) FROM jobs WHERE kind = $1 AND state = 'queued'
+           AND run_at <= now() + interval '1 minute'",
     )
     .bind(CLEANUP)
     .fetch_one(&pool)
