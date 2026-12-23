@@ -244,6 +244,21 @@ test.describe("arrays and blocks, more", { tag: "@cross" }, () => {
     await expect(sections(page).getByRole("button", { name: "Hero" })).toBeHidden();
   });
 
+  test("a block type with a field the user can't write isn't offered, and one stored locks the list", async ({ page, admin }) => {
+    // Embed's `html` is the Admin's alone to change.
+    await openMenu(page, admin);
+    const add = sections(page).getByRole("button", { name: "Add block" });
+    await add.click();
+    await expect(sections(page).getByRole("button", { name: "Hero" })).toBeVisible();
+    await expect(sections(page).getByRole("button", { name: "Embed" })).toHaveCount(0);
+    const res = await admin.post("/api/menus", { data: { title: uniqueTitle("Menu"), links: [{ label: "A" }], sections: [{ blockType: "embed", html: "<b>x</b>" }] } });
+    expect(res.status(), await res.text()).toBe(201);
+    await page.goto(`/admin/collections/menus/${((await res.json()) as Menu).id}/`);
+    await expect(page.getByLabel(/^Title/)).toBeVisible();
+    await expect(sections(page).getByRole("button", { name: /^Embed/ })).toBeVisible();
+    await expect(sections(page).getByRole("button", { name: "Add block" })).toHaveCount(0);
+  });
+
   test("Reload the saved version starts the rows afresh", async ({ page, admin }) => {
     await withoutAutosave(page);
     const doc = await openMenu(page, admin);

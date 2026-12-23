@@ -30,6 +30,9 @@ export type PasteContext = {
   path: string;
   /** Whether the user may write the field at a data path; without it, every one. */
   may?: (path: string) => boolean;
+  /** The block types and upload collections a blocks or rich text field at a data path
+   * mustn't gain; without it, none. */
+  locked?: (path: string) => { blocks: string[]; uploads: string[] };
   nested: NestedCheck;
 };
 type Ctx = Required<PasteContext>;
@@ -98,7 +101,7 @@ function value(f: Field, v: unknown, path: string, c: Ctx): unknown {
       return each(v, (row) => (isObj(row) ? fieldsOf(f.fields ?? [], row, path, c) : BAD));
     case "blocks":
       return each(v, (row) => {
-        const block = isObj(row) && resolveBlocks(f, c.schemas, "").find((b) => b.slug === row.blockType);
+        const block = isObj(row) && resolveBlocks(f, c.schemas, "").find((b) => b.slug === row.blockType && !c.locked(path).blocks.includes(b.slug));
         const out = block && fieldsOf(block.fields, row as Obj, path, c);
         return block && out !== BAD ? { blockType: block.slug, ...out } : BAD;
       });
@@ -176,7 +179,7 @@ function pastedDoc(doc: unknown, c: Ctx): JSONContent | null {
  * the node. Block ids, the node's and those of rows and nodes inside, are left for the server
  * to give, as a copied row's are, since two blocks may not share one. */
 export function pastedAttrs(type: Pasted, attrs: unknown, ctx: PasteContext): Obj | null {
-  const c: Ctx = { may: () => true, ...ctx };
+  const c: Ctx = { may: () => true, locked: () => ({ blocks: [], uploads: [] }), ...ctx };
   if (!isObj(attrs)) return null;
   const targets = targetsOf(c.field).filter(Boolean);
   if (type === "doc" || type === "relationship") return link(attrs, targets);
@@ -185,11 +188,11 @@ export function pastedAttrs(type: Pasted, attrs: unknown, ctx: PasteContext): Ob
   if (type === "upload") {
     const to = link(attrs, targets);
     const held = to && (c.field.upload as { collections?: Record<string, { fields?: Field[] }> } | undefined)?.collections?.[to.relationTo];
-    if (!to || !isObj(held)) return null;
+    if (!to || !isObj(held) || c.locked(c.path).uploads.includes(to.relationTo)) return null;
     [own, defs] = [to, held.fields ?? []];
   } else {
     const block = resolveBlocks(c.field, c.schemas, "").find((b) => b.slug === attrs.blockType);
-    if (!block) return null;
+    if (!block || c.locked(c.path).blocks.includes(block.slug)) return null;
     [own, defs] = [{ blockType: block.slug }, block.fields];
   }
   const sent = attrs.fields ?? {};

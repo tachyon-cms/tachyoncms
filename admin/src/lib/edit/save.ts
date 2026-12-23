@@ -9,7 +9,9 @@ import { held, heldRequest } from "#lib/session.svelte.ts";
 import type { Diff, Schedule } from "./state.ts";
 
 type Obj = Record<string, unknown>;
-type Answers = { read?: boolean; create?: boolean; update?: boolean };
+/** A blocks or rich text field also names the block types and upload collections whose rows
+ * or nodes the user can't write: with none stored, `update` is true, and none may be added. */
+type Answers = { read?: boolean; create?: boolean; update?: boolean; lockedBlocks?: string[]; lockedUploads?: string[] };
 /** S5's answer for one document: `/api/access`'s entry with each "conditional" settled. */
 export type DocAccess = { update?: boolean; delete?: boolean; publish?: boolean; fields?: Record<string, Answers> };
 

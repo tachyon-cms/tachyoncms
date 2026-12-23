@@ -548,6 +548,7 @@
   "richtext.node.upload": "File",
   "richtext.paste.noFiles": "{name} can't be added here: {label} doesn't take files.",
   "richtext.paste.cantCreate": "{name} can't be added here: you can't upload to {label}.",
+  "richtext.paste.locked": "{name} can't be added here: you can't edit files from {label} in this field.",
   "richtext.paste.uploading": "Uploading {name} to {label}…",
   "richtext.paste.uploaded": "{name} uploaded to {label}.",
   "richtext.paste.failed": "{name} wasn't uploaded: {reason}",

@@ -213,6 +213,8 @@
     readOnly: readOnly(f, path),
     errors: fieldErrors.get(path) ?? [],
     access: { create: answer(path)?.create === true, update: answer(path)?.update === true },
+    // A create sends only what it holds, so no type locks it.
+    locked: mode === "edit" ? { blocks: answer(path)?.lockedBlocks ?? [], uploads: answer(path)?.lockedUploads ?? [] } : undefined,
   });
   context.fieldState = fieldState;
   context.doc = () => form?.values ?? {};

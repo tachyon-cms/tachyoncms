@@ -2,7 +2,7 @@
   import type { Editor } from "@tiptap/core";
   import { tick } from "svelte";
   import { targetsOf, linkTitle, schemaOf } from "#lib/fields/relationship.ts";
-  import { formContext, listsHere } from "#lib/fields/props.ts";
+  import { formContext, listsHere, lockedAt } from "#lib/fields/props.ts";
   import { nameAt } from "#lib/form/conditions.ts";
   import { defaults } from "#lib/form/values.ts";
   import { t } from "#lib/i18n/t.ts";
@@ -104,11 +104,17 @@
   }
 
   // What Insert offers: a linked document, a file from each upload collection, each block type.
+  // A type with a field the user can't write isn't offered: the save would be refused.
   const targets = $derived(targetsOf(field).filter(Boolean));
+  const locked = $derived(lockedAt(form, field, path));
   const uploads = $derived(
-    allowed("upload") ? Object.keys((field.upload as { collections?: Record<string, unknown> } | undefined)?.collections ?? {}).filter((s) => can(s, "read") && schemaOf(s, form.schemas)) : [],
+    allowed("upload")
+      ? Object.keys((field.upload as { collections?: Record<string, unknown> } | undefined)?.collections ?? {}).filter(
+          (s) => can(s, "read") && schemaOf(s, form.schemas) && !locked.uploads.includes(s),
+        )
+      : [],
   );
-  const blockTypes = $derived(allowed("block") ? resolveBlocks(field, form.schemas, nameAt(path, lists())) : []);
+  const blockTypes = $derived(allowed("block") ? resolveBlocks(field, form.schemas, nameAt(path, lists())).filter((b) => !locked.blocks.includes(b.slug)) : []);
   const offersRelationship = $derived(allowed("relationship") && targets.length > 0);
   const inserts = $derived(offersRelationship || uploads.length > 0 || blockTypes.length > 0);
 

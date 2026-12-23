@@ -235,3 +235,15 @@ test("a cancelled press in the Add block menu doesn't stop Tab from closing it",
     vi.useRealTimers();
   }
 });
+
+test("blocks: a type the field mustn't gain isn't offered, and with none left nothing is", async () => {
+  const state = (blocks: string[]) => () => ({ readOnly: false, errors: [], access: { create: true, update: true }, locked: { blocks, uploads: [] } });
+  const types = { blocks: [{ slug: "cta", fields: [] }, { slug: "hero", fields: [] }] };
+  const r = renderField("blocks", types, [], { fieldState: state(["hero"]) });
+  await fireEvent.click(button("Add block"));
+  expect(button("Cta")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Hero" })).toBeNull();
+  r.unmount();
+  renderField("blocks", types, [], { fieldState: state(["cta", "hero"]) });
+  expect(button("Add block").hasAttribute("disabled")).toBe(true);
+});
