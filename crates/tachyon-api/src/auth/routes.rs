@@ -286,7 +286,7 @@ async fn login(
     match auth::create_session(
         &state.pool,
         account.user_id,
-        &account.password_hash,
+        account.password_changed_at,
         &token_hash(&token),
         &limits,
         user_agent,
@@ -294,7 +294,8 @@ async fn login(
     )
     .await
     {
-        // The password changed after it was checked: the old one no longer signs in.
+        // The password changed after it was checked: the old one no longer signs in. A
+        // rehash by a login beside this one isn't a change.
         Err(tachyon_db::DbError::NotFound) => return Err(wrong()),
         r => r?,
     };
@@ -576,12 +577,59 @@ mod tests {
         );
         assert_eq!(stored().await, old, "a wrong password rehashes nothing");
 
+        // A second login read the old hash and checked it before the first rehashed it.
+        let beside = auth::account_by_email(&pool, "a@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        let before = hasher.checks.load(std::sync::atomic::Ordering::Relaxed);
+        let ip: std::net::IpAddr = "203.0.113.1".parse().unwrap();
+        let client = Client {
+            key: ip.to_string(),
+            ip,
+        };
+        let body =
+            json!({"email": "a@example.com", "password": "the right passphrase", "bearer": true});
+        let res = login(
+            State(state.clone()),
+            client,
+            HeaderMap::new(),
+            Ok(Json(body)),
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            tried(&state, "a@example.com", "the right passphrase").await,
-            (true, 2),
+            hasher.checks.load(std::sync::atomic::Ordering::Relaxed) - before,
+            2,
             "the check, and the hash at today's cost"
         );
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let token: Value = serde_json::from_slice(&body).unwrap();
+        let token = token["token"].as_str().unwrap();
         let new = stored().await;
+        assert_ne!(new, old);
+        let limits = state.auth.config.limits();
+        assert!(
+            auth::session_by_hash(&pool, &token_hash(token), &limits)
+                .await
+                .unwrap()
+                .is_some(),
+            "the session started on the old hash outlives its rehash"
+        );
+        // Its session starts after the rehash, which isn't a password change.
+        auth::create_session(
+            &pool,
+            beside.user_id,
+            beside.password_changed_at,
+            b"beside",
+            &limits,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert!(!hasher.outdated(&new), "{new}");
         assert!(hasher.verify("the right passphrase", &new).await.unwrap());
         assert_eq!(
@@ -602,6 +650,54 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(stored().await, new);
+    }
+
+    /// A rehash that can't be done leaves the old hash for next time, and never fails the
+    /// login it's part of: it has nothing to return.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_rehash_that_fails_leaves_the_old_hash(pool: sqlx::PgPool) {
+        let state = state(&pool).await;
+        let old = super::super::password::Hasher::new(1024)
+            .unwrap()
+            .hash("the right passphrase")
+            .await
+            .unwrap();
+        account_with(&pool, "a@example.com", &old).await;
+        let account = auth::account_by_email(&pool, "a@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The hasher busy: every turn taken, so the rehash is turned away.
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let mut held = Vec::new();
+        for _ in 0..cores {
+            held.push(state.auth.hasher.turn().await.unwrap());
+        }
+        rehash(&state, &account, "the right passphrase").await;
+        drop(held);
+
+        // The store failing: a database that can't be reached.
+        let unreachable = AppState {
+            pool: sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(std::time::Duration::from_millis(500))
+                .connect_lazy("postgres://nobody@127.0.0.1:9/nothing")
+                .unwrap(),
+            ..state.clone()
+        };
+        rehash(&unreachable, &account, "the right passphrase").await;
+
+        let stored = auth::account_by_email(&pool, "a@example.com")
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash;
+        assert_eq!(stored, old);
+        assert_eq!(
+            tried(&state, "a@example.com", "the right passphrase").await,
+            (true, 2),
+            "the next sign-in still gets in, and tries again"
+        );
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

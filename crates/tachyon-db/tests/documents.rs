@@ -861,9 +861,17 @@ async fn preview_prefixes(pool: &PgPool) -> Vec<String> {
 /// A signed-in editor, and their session.
 async fn editor_session(pool: &PgPool) -> (Uuid, Uuid) {
     let ada = common::account(pool, "ada@example.com", "editor").await;
-    let s = auth::create_session(pool, ada, "hash", b"token", &common::limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        pool,
+        ada,
+        common::changed_at(pool, ada).await,
+        b"token",
+        &common::limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     (ada, s)
 }
 

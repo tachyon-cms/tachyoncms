@@ -97,6 +97,8 @@ pub struct Account {
     pub email: String,
     pub role: String,
     pub password_hash: String,
+    /// Moved by every password change, and only by one: a rehash at today's cost leaves it.
+    pub password_changed_at: OffsetDateTime,
 }
 
 /// Who a session or key belongs to, and what their role lets them do.
@@ -352,7 +354,7 @@ pub async fn create_account_in(
 pub async fn account_by_email(pool: &PgPool, email: &str) -> Result<Option<Account>, DbError> {
     Ok(sqlx::query_as!(
         Account,
-        r#"SELECT a.user_id, a.email, a.role, a.password_hash
+        r#"SELECT a.user_id, a.email, a.role, a.password_hash, a.password_changed_at
            FROM accounts a JOIN documents d ON d.id = a.user_id
            WHERE a.tenant_id = $1 AND lower(a.email) = lower($2) AND d.deleted_at IS NULL"#,
         DEFAULT_TENANT,
@@ -365,7 +367,7 @@ pub async fn account_by_email(pool: &PgPool, email: &str) -> Result<Option<Accou
 pub async fn account(pool: &PgPool, user_id: Uuid) -> Result<Option<Account>, DbError> {
     Ok(sqlx::query_as!(
         Account,
-        r#"SELECT a.user_id, a.email, a.role, a.password_hash
+        r#"SELECT a.user_id, a.email, a.role, a.password_hash, a.password_changed_at
            FROM accounts a JOIN documents d ON d.id = a.user_id
            WHERE a.tenant_id = $1 AND a.user_id = $2 AND d.deleted_at IS NULL"#,
         DEFAULT_TENANT,
@@ -618,7 +620,11 @@ pub async fn set_password(
     hash: &str,
 ) -> Result<(), DbError> {
     sqlx::query!(
-        "UPDATE accounts SET password_hash = $2, password_changed_at = now() WHERE user_id = $1",
+        // Strictly later than the last change, even within one clock tick, so a session
+        // started against the old password can always tell.
+        "UPDATE accounts SET password_hash = $2,
+           password_changed_at = greatest(now(), password_changed_at + interval '1 microsecond')
+         WHERE user_id = $1",
         user_id,
         hash,
     )
@@ -678,13 +684,14 @@ async fn delete_user_shares(conn: &mut PgConnection, user_id: Uuid) -> Result<()
     Ok(())
 }
 
-/// Starts a session, only while the account's password is still `password_hash`, the one
-/// just checked: a change committed since then (which ends every session) wins, and
-/// `NotFound` says so. The account row is share-locked, so a change mid-way waits or is seen.
+/// Starts a session, only while the account's password is still the one just checked, read
+/// with `password_changed_at`: a change committed since then (which ends every session)
+/// wins, and `NotFound` says so. A rehash at today's cost isn't a change and doesn't count.
+/// The account row is share-locked, so a change mid-way waits or is seen.
 pub async fn create_session(
     pool: &PgPool,
     user_id: Uuid,
-    password_hash: &str,
+    password_changed_at: OffsetDateTime,
     token_hash: &[u8],
     limits: &Limits,
     user_agent: Option<&str>,
@@ -695,7 +702,7 @@ pub async fn create_session(
     let made = sqlx::query!(
         r#"INSERT INTO sessions (id, tenant_id, user_id, token_hash, expires_at, user_agent, ip)
            SELECT $1, $2, user_id, $4, now() + make_interval(secs => $5), $6, $7::text::inet
-           FROM accounts WHERE tenant_id = $2 AND user_id = $3 AND password_hash = $8
+           FROM accounts WHERE tenant_id = $2 AND user_id = $3 AND password_changed_at = $8
            FOR SHARE"#,
         id,
         DEFAULT_TENANT,
@@ -704,7 +711,7 @@ pub async fn create_session(
         secs(limits.absolute),
         user_agent,
         ip,
-        password_hash,
+        password_changed_at,
     )
     .execute(pool)
     .await?;
