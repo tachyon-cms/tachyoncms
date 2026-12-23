@@ -17,9 +17,10 @@ use axum::http::request::Parts;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use tachyon_core::access::{
-    Caller, Compiled, Rule, UNKNOWN_MARK, all_rules, compile, error_visible, field_answers,
-    has_blocks, hides, mark_unknown, path_exists, profile_names, reached_fields, readable_fields,
-    readable_rows, reads_profile, strip_to, unwritable, visible_errors,
+    Caller, Compiled, Locked, Rule, UNKNOWN_MARK, all_rules, compile, conditional_updates,
+    error_visible, field_answers, has_blocks, hides, mark_unknown, path_exists, profile_names,
+    reached_fields, readable_fields, readable_rows, reads_profile, strip_to, unwritable,
+    visible_errors,
 };
 use tachyon_core::auth::{Action, Decision, Scope, decide, decide_anonymous, scopes_allow};
 use tachyon_core::query::{DocCopy, Filter, Guards, Readable, Target};
@@ -1740,7 +1741,15 @@ impl Access {
 
     /// `a`, the answers for `c`, with its `fields`: none allowing more than `a` does. A
     /// field is read in whichever copy the caller can read, so `readDrafts` opens it too.
-    fn with_fields(&self, c: &Collection, mut a: Value) -> Value {
+    /// `stored` is the document's copy an update replaces, when the answer is for one: a
+    /// conditional field update is then settled against it.
+    fn with_fields(
+        &self,
+        c: &Collection,
+        mut a: Value,
+        stored: Option<&Map<String, Value>>,
+        rules: &FieldRules<'_>,
+    ) -> Value {
         let caller = self.caller();
         let yes = |k: &str| a[k] != false && !a[k].is_null();
         let gate = [
@@ -1748,7 +1757,7 @@ impl Access {
             yes("create"),
             yes("update"),
         ];
-        a["fields"] = field_map(c, &caller, gate);
+        a["fields"] = field_map(c, rules, gate, stored);
         if c.schema.slug == USERS && !self.manages_users() {
             // What a rule trusts, editing their own profile won't change.
             let fields = a["fields"].as_object_mut().expect("a map");
@@ -1770,7 +1779,7 @@ impl Access {
     /// `c`'s entry in `/api/access`, or `None` when every answer would be false.
     fn entry(&self, c: &Collection) -> Option<Value> {
         let a = self.answers(c);
-        (!none(&a)).then(|| self.with_fields(c, a))
+        (!none(&a)).then(|| self.with_fields(c, a, None, &FieldRules::new(c, self.caller())))
     }
 
     /// `a`, the answers for `c`, with each `"conditional"` settled for document `id` by
@@ -1863,21 +1872,154 @@ fn answer(c: &Compiled) -> Value {
 /// Each field of `c` the caller may do something with, by dotted path: `{read, create,
 /// update}`, or `{read, update}` for a global, which is only ever updated. `gate` is the
 /// collection's own `[read, create, update]`: no field allows more than that.
-fn field_map(c: &Collection, caller: &Caller, gate: [bool; 3]) -> Value {
+///
+/// An update the document decides is `"update": "conditional"`: a blocks or rich text field
+/// (or a group or array holding one) the caller may update as long as no row or node of a
+/// type they can't write is stored or sent. Such a path lists those types as `lockedBlocks`
+/// (by slug) and `lockedUploads` (upload nodes, by collection).
+///
+/// For one document (`stored`, the copy an update replaces), a conditional update is
+/// settled: `true` when what's stored holds none of the locked types, keeping the lists so
+/// an editor knows what it can't add, and `false` when it does.
+fn field_map(
+    c: &Collection,
+    rules: &FieldRules<'_>,
+    gate: [bool; 3],
+    stored: Option<&Map<String, Value>>,
+) -> Value {
     let global = c.schema.kind == CollectionKind::Global;
-    let fields = field_answers(c.schema.data(), caller)
-        .into_iter()
+    // Whether the list a conditional path sits in may be updated over what's stored:
+    // sending the stored list back is refused exactly when a locked type is in it.
+    let mut settled: HashMap<Vec<String>, bool> = HashMap::new();
+    let mut settle = |list: &[String], stored: &Map<String, Value>| -> bool {
+        if let Some(ok) = settled.get(list) {
+            return *ok;
+        }
+        let ok = unwritable(
+            c.schema.data(),
+            &sent_back(list, stored),
+            Action::Update,
+            &rules.caller,
+            Some(stored),
+        )
+        .is_empty();
+        settled.insert(list.to_vec(), ok);
+        ok
+    };
+    let fields = rules
+        .strict
+        .iter()
         .map(|(path, a)| (path, [0, 1, 2].map(|i| a[i] && gate[i])))
-        .filter(|(_, [read, create, update])| *read || *update || (*create && !global))
-        .map(|(path, [read, create, update])| {
-            let a = if global {
-                json!({"read": read, "update": update})
-            } else {
-                json!({"read": read, "create": create, "update": update})
+        .filter_map(|(path, [read, create, update])| {
+            let conditional = match rules.conditional.get(path) {
+                Some(cond) if gate[2] && !update => Some(cond),
+                _ => None,
             };
-            (path, a)
+            // Settled whether or not the caller reads it: a field the form doesn't know it
+            // may write is left out of the rows it sends, and the list is replaced whole.
+            let (update, locked): (Value, _) = match (conditional, stored) {
+                (Some((list, locked)), Some(doc)) => {
+                    let ok = settle(list, doc);
+                    (ok.into(), ok.then_some(locked))
+                }
+                (Some((_, locked)), None) => ("conditional".into(), Some(locked)),
+                (None, _) => (update.into(), None),
+            };
+            if !(read || update != false || (create && !global)) {
+                return None;
+            }
+            let mut a = json!({"read": read, "update": update});
+            if !global {
+                a["create"] = create.into();
+            }
+            // The locked types only where the path itself is named to the caller.
+            if let Some(locked) = locked.filter(|_| read) {
+                if !locked.blocks.is_empty() {
+                    a["lockedBlocks"] = locked.blocks.clone().into();
+                }
+                if !locked.uploads.is_empty() {
+                    a["lockedUploads"] = locked.uploads.clone().into();
+                }
+            }
+            Some((path.clone(), a))
         });
     Value::Object(fields.collect())
+}
+
+/// What `field_map` needs to know about a collection's fields for one caller: worked out
+/// once, however many documents it answers for.
+pub(crate) struct FieldRules<'a> {
+    caller: Caller<'a>,
+    /// `field_answers`, in schema order.
+    strict: Vec<(String, [bool; 3])>,
+    /// Each path `field_answers` can't call updatable but the document might allow, with
+    /// the path of the outermost list holding it (what a save replaces whole) and the types
+    /// locked at it.
+    conditional: HashMap<String, (Vec<String>, Locked)>,
+}
+
+impl<'a> FieldRules<'a> {
+    pub(crate) fn new(c: &Collection, caller: Caller<'a>) -> Self {
+        let fields = c.schema.data();
+        let strict = field_answers(fields, &caller);
+        let conditional = conditional_updates(fields, &caller)
+            .into_iter()
+            .filter(|(p, _)| strict.iter().any(|(q, a)| q == p && !a[2]))
+            .map(|(p, locked)| {
+                let list = outermost_list(fields, &p);
+                (p, (list, locked))
+            })
+            .collect();
+        Self {
+            caller,
+            strict,
+            conditional,
+        }
+    }
+
+    /// The top-level fields a document's answer settles against, if any.
+    fn settled_on(&self) -> Vec<String> {
+        let mut tops: Vec<String> = self
+            .conditional
+            .values()
+            .map(|(list, _)| list[0].clone())
+            .collect();
+        tops.sort();
+        tops.dedup();
+        tops
+    }
+}
+
+/// The path, by name, of the first array, blocks or rich text field on `path`: groups are
+/// written key by key, a list whole. The whole path when there's none.
+fn outermost_list(fields: &[tachyon_core::Field], path: &str) -> Vec<String> {
+    use tachyon_core::{FieldKind, schema::data_fields};
+    let mut level = data_fields(fields);
+    let mut out = Vec::new();
+    for name in path.split('.') {
+        out.push(name.to_owned());
+        let next = match level.iter().find(|f| f.name == name).map(|f| &f.kind) {
+            Some(FieldKind::Group { fields }) => data_fields(fields).into_owned(),
+            _ => break,
+        };
+        level = std::borrow::Cow::Owned(next);
+    }
+    out
+}
+
+/// What sending `stored`'s list at `list` back unchanged looks like: nested in its groups.
+fn sent_back(list: &[String], stored: &Map<String, Value>) -> Map<String, Value> {
+    let mut at = stored.get(&list[0]);
+    for name in &list[1..] {
+        at = at.and_then(|v| v.get(name));
+    }
+    let mut leaf = at.cloned().unwrap_or(Value::Null);
+    for name in list[1..].iter().rev() {
+        leaf = json!({ name: leaf });
+    }
+    let mut out = Map::new();
+    out.insert(list[0].clone(), leaf);
+    out
 }
 
 /// `GET /api/access`: what the caller may do with each collection, global and field, and
@@ -1926,6 +2068,34 @@ pub(crate) async fn report(
         body["allowIDOnCreate"] = state.allow_id_on_create.into();
     }
     Ok(Json(body))
+}
+
+/// An empty document, for one whose copy isn't there to settle against.
+static NO_DATA: std::sync::LazyLock<Map<String, Value>> = std::sync::LazyLock::new(Map::new);
+
+/// The stored copies of `ids` (documents of `c`) a conditional field update settles
+/// against, holding only the fields it reads: none when `rules` has nothing to settle.
+async fn settled_against(
+    state: &AppState,
+    c: &Collection,
+    rules: &FieldRules<'_>,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Map<String, Value>>, ApiError> {
+    let keys = rules.settled_on();
+    if keys.is_empty() || ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let copy = if c.schema.drafts() {
+        DocCopy::Draft
+    } else {
+        DocCopy::Published
+    };
+    Ok(
+        tachyon_db::documents::data_many(&state.pool, c.id, ids, copy, &keys)
+            .await?
+            .into_iter()
+            .collect(),
+    )
 }
 
 /// `GET /api/{collection}/{id}/access`: `/api/access`'s entry for the collection, each
@@ -2035,16 +2205,25 @@ async fn document_answers(
     if c.schema.drafts() {
         access.write_copy(c)?;
     }
-    for (id, mut a) in access
+    let rules = FieldRules::new(c, access.caller());
+    let answers = access
         .settle_many(state, c, &seen, access.answers(c))
-        .await?
-    {
+        .await?;
+    // Only a document the caller may update has a field update to settle.
+    let updatable: Vec<Uuid> = answers
+        .iter()
+        .filter(|(_, a)| a["update"] == true)
+        .map(|(id, _)| *id)
+        .collect();
+    let stored = settled_against(state, c, &rules, &updatable).await?;
+    for (id, mut a) in answers {
         // `GET /api/users/{id}` reads your own profile whatever the read rule says, when
         // signed in or using a key with the `admin` scope; other keys can't read accounts.
         if users && access.is_own_account(id) {
             a["read"] = true.into();
         }
-        out.insert(id.to_string(), access.with_fields(c, a));
+        let doc = stored.get(&id).unwrap_or(&NO_DATA);
+        out.insert(id.to_string(), access.with_fields(c, a, Some(doc), &rules));
     }
     Ok(out)
 }
@@ -2248,7 +2427,11 @@ pub(crate) async fn global_report(
         access.write_copy(&c)?;
     }
     let a = access.settle(&state, &c, c.id, a).await?;
-    Ok(Json(access.with_fields(&c, a)))
+    let rules = FieldRules::new(&c, access.caller());
+    let ids: &[Uuid] = if a["update"] == true { &[c.id] } else { &[] };
+    let stored = settled_against(&state, &c, &rules, ids).await?;
+    let doc = stored.get(&c.id).unwrap_or(&NO_DATA);
+    Ok(Json(access.with_fields(&c, a, Some(doc), &rules)))
 }
 
 #[cfg(test)]

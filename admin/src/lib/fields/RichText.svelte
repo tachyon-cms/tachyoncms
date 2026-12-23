@@ -18,7 +18,7 @@
   import Field from "./Field.svelte";
   import { featureLabel } from "#lib/richtext/feature-labels.ts";
   import { reportInvalid } from "./invalid.svelte.ts";
-  import { formContext, type FieldProps } from "./props.ts";
+  import { formContext, lockedAt, type FieldProps } from "./props.ts";
 
   // The dirty rule (D17): `value` stays the stored JSON, byte for byte, until the user changes
   // the document; only then does it become the editor's canonical output. So opening, at any
@@ -110,6 +110,10 @@
         said = t("richtext.paste.noFiles", { name, label: fieldLabel(field) });
         continue;
       }
+      if (lockedAt(form, field, path).uploads.includes(slug)) {
+        said = t("richtext.paste.locked", { name, label: into });
+        continue;
+      }
       if (!can(slug, "create")) {
         said = t("richtext.paste.cantCreate", { name, label: into });
         continue;
@@ -186,7 +190,7 @@
           onContentError: () => (phase = "broken"),
           views,
           onFiles,
-          pasted: (type, a, nested) => pastedAttrs(type, a, { field, schemas: form.schemas, path, may, nested }),
+          pasted: (type, a, nested) => pastedAttrs(type, a, { field, schemas: form.schemas, path, may, locked: (p) => lockedAt(form, field, p), nested }),
         });
         mine = e;
         if (gone || phase === "broken") return e.destroy();

@@ -103,6 +103,18 @@ test("a node's field the user may not write is left out", () => {
   expect(pastedAttrs("upload", { relationTo: "media", value: M, fields: { caption: "Hi", credit: A } }, { ...ctx, may })).toEqual({ relationTo: "media", value: M, fields: { credit: A } });
 });
 
+test("a block type or upload collection the field mustn't gain is dropped, at every depth", () => {
+  const locked = (p: string) => (p === "body" ? { blocks: ["cta"], uploads: ["media"] } : p === "body.rows" ? { blocks: ["raw"], uploads: [] } : { blocks: [], uploads: [] });
+  expect(pastedAttrs("block", { blockType: "cta", fields: { label: "Go" } }, { ...ctx, locked })).toBeNull();
+  expect(pastedAttrs("upload", { relationTo: "media", value: M }, { ...ctx, locked })).toBeNull();
+  // A blocks field inside a node: a row of a locked type drops the node.
+  const rows = { name: "rows", type: "blocks", blocks: [{ slug: "plain", fields: [{ name: "t", type: "text" }] }, { slug: "raw", fields: [{ name: "t", type: "text" }] }] };
+  const f = { ...body, blocks: [{ slug: "box", fields: [rows] }] } as Field;
+  const box = (type: string) => ({ blockType: "box", fields: { rows: [{ blockType: type, t: "x" }] } });
+  expect(pastedAttrs("block", box("plain"), { ...ctx, field: f, locked })).toEqual({ blockType: "box", fields: { rows: [{ blockType: "plain", t: "x" }] } });
+  expect(pastedAttrs("block", box("raw"), { ...ctx, field: f, locked })).toBeNull();
+});
+
 test("a value that breaks only a constraint is kept, for the form to show as it would one typed", () => {
   const strict = {
     ...body,

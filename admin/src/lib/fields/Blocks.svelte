@@ -1,11 +1,12 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { nameAt } from "#lib/form/conditions.ts";
+  import { withoutLocked } from "#lib/form/locks.ts";
   import { t } from "#lib/i18n/t.ts";
   import { blockLabel, copyRow, newRow, resolveBlocks } from "#lib/schema/blocks.ts";
   import { dataFields } from "#lib/schema/data-fields.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
-  import { type FieldProps, formContext, listsHere } from "./props.ts";
+  import { type FieldProps, formContext, listsHere, lockedAt } from "./props.ts";
   import Rows from "./Rows.svelte";
 
   type Obj = Record<string, unknown>;
@@ -19,6 +20,8 @@
   // The form hands blocks already resolved; resolving again changes nothing.
   const blocks = $derived(resolveBlocks(field, form.schemas, nameAt(path, lists())));
   const blockOf = (row: unknown) => blocks.find((b) => b.slug === (row as Obj | null)?.blockType);
+  // A type with a field the user can't write can't be added: the save would be refused.
+  const addable = $derived(blocks.filter((b) => !lockedAt(form, field, path).blocks.includes(b.slug)));
 
   function titleOf(row: unknown): string {
     const b = blockOf(row);
@@ -84,7 +87,7 @@
       <button
         type="button"
         bind:this={toggle}
-        disabled={full || !blocks.length}
+        disabled={full || !addable.length}
         aria-expanded={menu}
         aria-controls="{id}-menu"
         aria-describedby={full ? note : undefined}
@@ -93,13 +96,13 @@
         {t("rows.addBlock")}<Icon name="chevron" />
       </button>
       <ul id="{id}-menu" bind:this={list} hidden={!menu}>
-        {#each blocks as b (b.slug)}
+        {#each addable as b (b.slug)}
           <li>
             <button
               type="button"
               onclick={() => {
                 close(false);
-                insert(newRow(b.fields, form.schemas, b.slug));
+                insert(withoutLocked(b.fields, newRow(b.fields, form.schemas, b.slug), path, (p) => lockedAt(form, field, p), form.schemas));
               }}>{blockLabel(b)}</button
             >
           </li>

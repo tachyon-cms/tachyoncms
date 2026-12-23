@@ -462,19 +462,81 @@ async fn block_rows_follow_list_rules(pool: PgPool) {
         v["layout.heading"],
         json!({"read": true, "create": true, "update": false})
     );
-    assert!(v.get("layout.secret").is_none(), "{v}");
+    // Only quote's `secret` can be in a row the viewer saves, and that one is anyone's: it's
+    // named, unreadable by path, so the admin keeps it in the rows it sends.
+    assert_eq!(
+        v["layout.secret"],
+        json!({"read": false, "create": false, "update": "conditional"})
+    );
     assert!(v.get("layout.inner.secret").is_none(), "{v}");
     let a = fields(get(&author, "/api/access").await.json);
+    // Only hero rows lock the list (its `secret`), and in quote's `inner` only note rows:
+    // with none stored or sent, the author may update it.
     assert_eq!(
         a["layout"],
-        json!({"read": true, "create": true, "update": false})
+        json!({"read": true, "create": true, "update": "conditional", "lockedBlocks": ["hero"]})
     );
     assert_eq!(
         a["layout.text"],
+        json!({"read": true, "create": true, "update": "conditional"})
+    );
+    assert_eq!(
+        a["layout.inner"],
+        json!({"read": true, "create": true, "update": "conditional", "lockedBlocks": ["note"]})
+    );
+    assert_eq!(a["layout.inner.body"]["update"], "conditional");
+    // Hero's own fields can't be written at all, since a hero row locks the list.
+    assert_eq!(a["layout.heading"]["update"], false);
+    let quotes = create(
+        &admin,
+        "/api/pages",
+        json!({"title": "Q", "layout": [{"blockType": "quote", "text": "T"}]}),
+    )
+    .await;
+    let quotes = format!("/api/pages/{}", id(&quotes));
+    let rows = |extra: Value| {
+        json!({"layout": [{"blockType": "quote", "text": "T2",
+            "inner": [{"blockType": "plain", "body": "b"}]}, extra]})
+    };
+    let res = patch(
+        &author,
+        &quotes,
+        rows(json!({"blockType": "quote", "text": "T3"})),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = patch(
+        &author,
+        &quotes,
+        rows(json!({"blockType": "hero", "heading": "H"})),
+    )
+    .await;
+    assert_eq!(res.status, 403, "{}", res.json);
+    // A document's own answer settles it: the quotes page holds no hero, the first page does.
+    let quotes_id = quotes.rsplit('/').next().unwrap().to_owned();
+    let q = get(&author, &format!("{quotes}/access")).await.json["fields"].clone();
+    assert_eq!(
+        q["layout"],
+        json!({"read": true, "create": true, "update": true, "lockedBlocks": ["hero"]})
+    );
+    assert_eq!(q["layout.text"]["update"], true);
+    assert_eq!(q["layout.heading"]["update"], false);
+    let p = get(&author, &format!("{url}/access")).await.json["fields"].clone();
+    assert_eq!(
+        p["layout"],
         json!({"read": true, "create": true, "update": false})
     );
+    assert_eq!(p["layout.text"]["update"], false);
+    let many = get(
+        &author,
+        &format!("/api/pages/access?ids={},{quotes_id}", id(&page)),
+    )
+    .await
+    .json;
+    assert_eq!(many[id(&page)]["fields"]["layout"]["update"], false);
+    assert_eq!(many[&quotes_id]["fields"]["layout"]["update"], true);
     assert_eq!(a["layout.cards.label"]["create"], true);
-    assert!(a.get("layout.secret").is_none(), "{a}");
+    assert_eq!(a["layout.secret"]["update"], "conditional");
     let e = fields(get(&editor, "/api/access").await.json);
     for path in [
         "layout",
@@ -488,6 +550,69 @@ async fn block_rows_follow_list_rules(pool: PgPool) {
             "{path}"
         );
     }
+}
+
+/// A list settled for one document: a field an open type shares with a locked one is still
+/// writable, so a save keeps it; and each list in a group is settled on its own.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_document_settles_each_list_for_what_it_holds(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let ed = json!({"read": {"role": "editor"}, "update": {"role": "editor"}});
+    let types = json!([
+        {"slug": "a", "fields": [{"name": "t", "type": "text"}, {"name": "u", "type": "text"}]},
+        {"slug": "b", "fields": [{"name": "t", "type": "text", "access": ed}]}
+    ]);
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "pages", "access": {"update": {"role": "viewer"}}, "fields": [
+            {"name": "layout", "type": "blocks", "blocks": types},
+            {"name": "seo", "type": "group", "fields": [
+                {"name": "one", "type": "blocks", "blocks": types},
+                {"name": "two", "type": "blocks", "blocks": types}
+            ]}
+        ]}),
+    )
+    .await;
+    let viewer = app_as(&pool, "viewer@example.com", "viewer").await;
+    let page = create(
+        &admin,
+        "/api/pages",
+        json!({"layout": [{"blockType": "a", "t": "keep", "u": "u"}],
+               "seo": {"one": [{"blockType": "b", "t": "x"}], "two": [{"blockType": "a", "t": "y"}]}}),
+    )
+    .await;
+    let url = format!("/api/pages/{}", id(&page));
+    let f = get(&viewer, &format!("{url}/access")).await.json["fields"].clone();
+    assert_eq!(f["layout"]["update"], true, "{f}");
+    assert_eq!(
+        f["layout.t"],
+        json!({"read": false, "create": false, "update": true})
+    );
+    assert_eq!(f["seo.one"]["update"], false, "{f}");
+    assert_eq!(f["seo.two"]["update"], true, "{f}");
+    // What those answers let through is what the server takes.
+    let res = patch(
+        &viewer,
+        &url,
+        json!({"layout": [{"blockType": "a", "t": "keep", "u": "v"}]}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = patch(
+        &viewer,
+        &url,
+        json!({"seo": {"two": [{"blockType": "a", "t": "z"}]}}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = patch(
+        &viewer,
+        &url,
+        json!({"seo": {"one": [{"blockType": "a", "t": "z"}]}}),
+    )
+    .await;
+    assert_eq!(res.status, 403, "{}", res.json);
 }
 
 /// Filters through links inside block rows: `(query, what an Admin sees)`. A visitor sees

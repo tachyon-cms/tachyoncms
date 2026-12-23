@@ -69,7 +69,12 @@ export type FormContext = {
    * keeps its editor's state with it (the builder's editor view). */
   key?: (f: Field, i: number) => unknown;
 };
-export type FieldState = { readOnly: boolean; errors: string[]; access: { create: boolean; update: boolean } };
+/** Block types and upload collections a blocks or rich text field mustn't gain (edit only). */
+export type Locked = { blocks: string[]; uploads: string[] };
+export type FieldState = { readOnly: boolean; errors: string[]; access: { create: boolean; update: boolean }; locked?: Locked };
+const UNLOCKED: Locked = { blocks: [], uploads: [] };
+/** What `field` at `path` mustn't gain, from the form's field state. */
+export const lockedAt = (form: FormContext, field: Field, path: string): Locked => form.fieldState?.(field, path).locked ?? UNLOCKED;
 export const FORM = Symbol("form");
 /** The lists around an editor, outermost first, for conditions (D13): a list's rows set it, as
  * a function, since a row that moves changes its path. */

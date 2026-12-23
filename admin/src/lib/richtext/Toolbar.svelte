@@ -2,8 +2,9 @@
   import type { Editor } from "@tiptap/core";
   import { tick } from "svelte";
   import { targetsOf, linkTitle, schemaOf } from "#lib/fields/relationship.ts";
-  import { formContext, listsHere } from "#lib/fields/props.ts";
+  import { formContext, listsHere, lockedAt } from "#lib/fields/props.ts";
   import { nameAt } from "#lib/form/conditions.ts";
+  import { withoutLocked } from "#lib/form/locks.ts";
   import { defaults } from "#lib/form/values.ts";
   import { t } from "#lib/i18n/t.ts";
   import LibraryDialog from "#lib/media/LibraryDialog.svelte";
@@ -104,11 +105,17 @@
   }
 
   // What Insert offers: a linked document, a file from each upload collection, each block type.
+  // A type with a field the user can't write isn't offered: the save would be refused.
   const targets = $derived(targetsOf(field).filter(Boolean));
+  const locked = $derived(lockedAt(form, field, path));
   const uploads = $derived(
-    allowed("upload") ? Object.keys((field.upload as { collections?: Record<string, unknown> } | undefined)?.collections ?? {}).filter((s) => can(s, "read") && schemaOf(s, form.schemas)) : [],
+    allowed("upload")
+      ? Object.keys((field.upload as { collections?: Record<string, unknown> } | undefined)?.collections ?? {}).filter(
+          (s) => can(s, "read") && schemaOf(s, form.schemas) && !locked.uploads.includes(s),
+        )
+      : [],
   );
-  const blockTypes = $derived(allowed("block") ? resolveBlocks(field, form.schemas, nameAt(path, lists())) : []);
+  const blockTypes = $derived(allowed("block") ? resolveBlocks(field, form.schemas, nameAt(path, lists())).filter((b) => !locked.blocks.includes(b.slug)) : []);
   const offersRelationship = $derived(allowed("relationship") && targets.length > 0);
   const inserts = $derived(offersRelationship || uploads.length > 0 || blockTypes.length > 0);
 
@@ -196,9 +203,11 @@
     const sel = editor.state.selection as { node?: unknown; to: number };
     (sel.node ? chain().insertContentAt(sel.to, content) : chain().insertContent(content)).run();
   }
+  /** A new node's fields: their defaults, without what the field can't gain. */
+  const seeded = (fields: Field[]) => withoutLocked(fields, defaults(fields, form.schemas), path, (p) => lockedAt(form, field, p), form.schemas);
   function insertBlock(slug: string, fields: Field[]) {
     closeMenu(false);
-    const f = defaults(fields, form.schemas);
+    const f = seeded(fields);
     insert({ type: EDITOR_BLOCK, attrs: { blockType: slug, ...(Object.keys(f).length && { fields: f }) } });
   }
   function nodeFields(slug: string): Field[] {
@@ -387,7 +396,7 @@
     onpick={(d) => {
       const title = typeof d.filename === "string" ? d.filename : d.id;
       form.links.set(`${slug}:${d.id}`, typeof d.thumbnailURL === "string" ? { title, thumbnail: d.thumbnailURL } : { title });
-      const f = defaults(nodeFields(slug), form.schemas);
+      const f = seeded(nodeFields(slug));
       insert({ type: "upload", attrs: { relationTo: slug, value: d.id, ...(Object.keys(f).length && { fields: f }) } });
     }}
     onclose={() => (dialog = null)}

@@ -877,6 +877,104 @@ pub fn field_answers(fields: &[Field], caller: &Caller) -> Vec<(String, [bool; 3
     out
 }
 
+/// The block types and upload node collections at one blocks or rich text path whose
+/// fields the caller can't all update: rows or nodes of these can't be added, changed or
+/// removed. Blocks by slug, upload nodes by the collection they show.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Locked {
+    pub blocks: Vec<String>,
+    pub uploads: Vec<String>,
+}
+
+/// The paths (as `field_answers` names them) an update may write, depending on the
+/// document: those `field_answers` calls updatable, and the lists that would be if none of
+/// their `Locked` types appeared in what's stored or sent, as `unwritable` judges it. Each
+/// comes with the types locked at it, if it's a blocks or rich text path.
+pub fn conditional_updates(fields: &[Field], caller: &Caller) -> Vec<(String, Locked)> {
+    /// Whether an update may replace `fields` when no locked type is in it: every field
+    /// allows it, through groups and arrays, which are checked whole.
+    fn open(fields: &[Field], caller: &Caller) -> bool {
+        fields.iter().all(|f| {
+            field_allows(f, Action::Update, caller)
+                && writes(f)
+                && match &f.kind {
+                    FieldKind::Group { fields } | FieldKind::Array { fields, .. } => {
+                        open(fields, caller)
+                    }
+                    _ => true,
+                }
+        })
+    }
+    fn writes(f: &Field) -> bool {
+        !matches!(f.kind, FieldKind::Join { .. }) && f.virtual_path.is_none() && !f.computed
+    }
+    /// One level: each part's fields, and whether rows of its type may be written at all.
+    fn walk(
+        level: &[(&[Field], bool)],
+        prefix: &str,
+        caller: &Caller,
+        out: &mut Vec<(String, Locked)>,
+    ) {
+        let parts: Vec<&[Field]> = level.iter().map(|(f, _)| *f).collect();
+        for name in names(&parts) {
+            // A locked type's rows can't be there, so only the open types' fields count.
+            let peers: Vec<&Field> = level
+                .iter()
+                .filter(|(_, ok)| *ok)
+                .filter_map(|(fields, _)| fields.iter().find(|f| f.name == name))
+                .collect();
+            // A group sent as an object is written key by key, so only its own rule counts
+            // here; a list (or anything inside one) is replaced whole.
+            let here = |f: &Field| match f.kind {
+                FieldKind::Group { .. } => field_allows(f, Action::Update, caller) && writes(f),
+                _ => open(std::slice::from_ref(f), caller),
+            };
+            if peers.is_empty() || !peers.iter().all(|f| here(f)) {
+                continue;
+            }
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            let mut locked = Locked::default();
+            let mut next: Vec<(&[Field], bool)> = Vec::new();
+            for f in &peers {
+                match &f.kind {
+                    FieldKind::Group { fields } | FieldKind::Array { fields, .. } => {
+                        next.push((fields, true));
+                    }
+                    kind => {
+                        for (upload, key, fields) in kind.node_types() {
+                            let writable = open(fields, caller);
+                            if !writable {
+                                let (list, key) = match upload {
+                                    true => (
+                                        &mut locked.uploads,
+                                        key.trim_start_matches('@').to_owned(),
+                                    ),
+                                    false => (&mut locked.blocks, key.into_owned()),
+                                };
+                                // Paths name no block type, so a type locked under one
+                                // peer is locked under all: never fewer than the server.
+                                if !list.contains(&key) {
+                                    list.push(key);
+                                }
+                            }
+                            next.push((fields, writable));
+                        }
+                    }
+                }
+            }
+            out.push((path.clone(), locked));
+            walk(&next, &path, caller, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&[(fields, true)], "", caller, &mut out);
+    out
+}
+
 /// Whether the caller can't read some field in `fields`, at any depth.
 pub fn hides(fields: &[Field], caller: &Caller) -> bool {
     fields.iter().any(|f| {
@@ -2337,6 +2435,110 @@ mod tests {
                 .iter()
                 .all(|(_, a)| *a == [true; 3])
         );
+    }
+
+    #[test]
+    fn a_list_is_conditionally_updatable_when_only_some_types_lock() {
+        let ed = json!({"update": {"role": "editor"}});
+        let s = schema(json!({"slug": "pages", "fields": [
+            {"name": "body", "type": "richText", "relationTo": ["media", "docs"],
+             "blocks": [
+                {"slug": "quote", "fields": [{"name": "text", "type": "text"}]},
+                {"slug": "embed", "fields": [{"name": "html", "type": "code", "access": ed}]}
+             ],
+             "upload": {"collections": {
+                "media": {"fields": [{"name": "alt", "type": "text", "access": ed}]},
+                "docs": {"fields": [{"name": "note", "type": "text"}]}
+             }}},
+            {"name": "rows", "type": "array", "fields": [
+                {"name": "layout", "type": "blocks", "blocks": [
+                    {"slug": "plain", "fields": [{"name": "t", "type": "text"}]},
+                    {"slug": "raw", "fields": [{"name": "t", "type": "text", "access": ed}]}
+                ]}
+            ]},
+            {"name": "locked", "type": "array", "fields": [{"name": "x", "type": "text", "access": ed}]},
+            {"name": "seo", "type": "group", "fields": [{"name": "x", "type": "text", "access": ed}]},
+            {"name": "meta", "type": "group", "fields": [
+                {"name": "x", "type": "text", "access": ed},
+                {"name": "layout", "type": "blocks", "blocks": [
+                    {"slug": "p", "fields": [{"name": "t", "type": "text"}]},
+                    {"slug": "q", "fields": [{"name": "t", "type": "text", "access": ed}]}
+                ]}
+            ]}
+        ]}));
+        assert_eq!(check(&s), Ok(()));
+        let viewer = signed_in("viewer");
+        let got = conditional_updates(s.data(), &viewer);
+        let paths: Vec<&str> = got.iter().map(|(p, _)| p.as_str()).collect();
+        // An array is checked whole: one locked field locks it. A group is written key by
+        // key, so a locked sibling leaves its list alone. A name a locked type shares counts
+        // only for the open types, whose rows can be there.
+        assert_eq!(
+            paths,
+            [
+                "body",
+                "body.text",
+                "body.note",
+                "rows",
+                "rows.layout",
+                "rows.layout.t",
+                "seo",
+                "meta",
+                "meta.layout",
+                "meta.layout.t"
+            ]
+        );
+        let locks = |path: &str| got.iter().find(|(p, _)| p == path).unwrap().1.clone();
+        assert_eq!(
+            locks("body"),
+            Locked {
+                blocks: vec!["embed".into()],
+                uploads: vec!["media".into()]
+            }
+        );
+        assert_eq!(locks("rows"), Locked::default());
+        assert_eq!(
+            locks("rows.layout"),
+            Locked {
+                blocks: vec!["raw".into()],
+                uploads: vec![]
+            }
+        );
+        // The strict answers stay false for every conditional list.
+        let strict = field_answers(s.data(), &viewer);
+        for p in ["body", "rows", "rows.layout"] {
+            assert!(strict.iter().any(|(q, a)| q == p && !a[2]), "{p}");
+        }
+        // Everyone else's answers: an editor may update all of it, with nothing locked.
+        let editor = conditional_updates(s.data(), &signed_in("editor"));
+        assert_eq!(
+            editor.len(),
+            field_answers(s.data(), &signed_in("editor")).len()
+        );
+        assert!(editor.iter().all(|(_, l)| *l == Locked::default()));
+
+        // And they agree with what an update is refused for.
+        let node =
+            |t: &str| json!({"type": "block", "attrs": {"blockType": t, "fields": {"text": "x"}}});
+        let body = |types: &[&str]| json!({"body": {"type": "doc", "content": types.iter().map(|t| node(t)).collect::<Vec<_>>()}});
+        let refused = |sent: Value, stored: Value| {
+            unwritable(
+                &s.fields,
+                sent.as_object().unwrap(),
+                Action::Update,
+                &viewer,
+                Some(stored.as_object().unwrap()),
+            )
+        };
+        assert!(refused(body(&["quote"]), body(&[])).is_empty());
+        assert!(!refused(body(&["quote", "embed"]), body(&["quote"])).is_empty());
+        assert!(!refused(body(&["quote"]), body(&["embed"])).is_empty());
+        let rows = |t: &str| json!({"rows": [{"layout": [{"blockType": t, "t": "x"}]}]});
+        assert!(refused(rows("plain"), json!({})).is_empty());
+        assert!(!refused(rows("raw"), json!({})).is_empty());
+        let meta = |t: &str| json!({"meta": {"layout": [{"blockType": t, "t": "x"}]}});
+        assert!(refused(meta("p"), json!({})).is_empty());
+        assert!(!refused(meta("q"), json!({})).is_empty());
     }
 
     #[test]

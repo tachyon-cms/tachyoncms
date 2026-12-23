@@ -139,6 +139,16 @@ test("using the toolbar without changing anything writes nothing", async () => {
   expect(edited).not.toHaveBeenCalled();
 });
 
+test("Insert leaves out a block type or upload collection the field mustn't gain", async () => {
+  const fieldState = () => ({ readOnly: false, errors: [], access: { create: true, update: true }, locked: { blocks: ["hero"], uploads: [] } });
+  renderField("richText", { blocks: [{ slug: "cta", fields: [] }, { slug: "hero", fields: [] }] }, doc(para("a")), { fieldState });
+  const insert = within(await toolbar()).getByRole("button", { name: "Insert" });
+  await fireEvent.pointerDown(insert);
+  await fireEvent.click(insert);
+  expect(screen.getByRole("button", { name: "Cta" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Hero" })).toBeNull();
+});
+
 test("the link dialog takes only what the server takes, and sets newTab", async () => {
   const r = renderField("richText", {}, doc(para("ab")));
   const box = await screen.findByRole("textbox", { name: "Thing" });

@@ -214,6 +214,11 @@
               { "name": "heading", "type": "text" },
               { "name": "subheading", "type": "textarea" }
             ]
+          },
+          {
+            "slug": "embed",
+            "labels": { "singular": "Embed", "plural": "Embeds" },
+            "fields": [{ "name": "html", "type": "textarea", "access": { "update": { "role": "admin" } } }]
           }
         ]
       }
