@@ -317,6 +317,78 @@ test("a pasted address that isn't allowed never becomes a link", async () => {
   expect(JSON.stringify(editor.getJSON())).not.toMatch(/"link"/);
 });
 
+const links = (editor: Editor) =>
+  ((editor.getJSON() as JSONContent).content?.[0].content ?? []).flatMap((n) => (n.marks ?? []).filter((m) => m.type === "link").map((m) => [n.text, m.attrs?.href]));
+
+test.each([
+  ["see https://a.example/x?y=1 ", [["https://a.example/x?y=1", "https://a.example/x?y=1"]]],
+  ["(https://a.example/x) ", [["https://a.example/x", "https://a.example/x"]]],
+  ["https://en.example/A_(b) ", [["https://en.example/A_(b)", "https://en.example/A_(b)"]]],
+  ["a.example ", []],
+  ["me@a.example ", []],
+  ["xhttps://a.example ", []],
+  ["https://a.example. ", []],
+  ["https://a.example", []],
+  ["https://unpkg.com/pkg@1.0.0/dist/* ", [["https://unpkg.com/pkg@1.0.0/dist/*", "https://unpkg.com/pkg@1.0.0/dist/*"]]],
+  ["https://a.example/x） ", []],
+  ["https://a.example/100% ", []],
+  ["1https://a.example ", []],
+])("typing %j links only a whole web address", async (typed, want) => {
+  const { editor, dom } = await open({ type: "doc", content: [{ type: "paragraph" }] });
+  await fireEvent.focus(dom);
+  editor.commands.insertContent(typed);
+  expect(links(editor)).toEqual(want);
+});
+
+test("a web address pasted over a selection links it, and one pasted as text links itself", async () => {
+  globalThis.ClipboardEvent ??= class extends Event {} as unknown as typeof ClipboardEvent;
+  const { editor, dom } = await open(one([]));
+  await fireEvent.focus(dom);
+  editor.commands.setTextSelection({ from: 1, to: 3 });
+  editor.view.pasteText("https://a.example/");
+  expect(links(editor)).toEqual([["ab", "https://a.example/"]]);
+  const empty = await open({ type: "doc", content: [{ type: "paragraph" }] });
+  await fireEvent.focus(empty.dom);
+  empty.editor.view.pasteText("see https://b.example/p, then");
+  expect(links(empty.editor)).toEqual([["https://b.example/p", "https://b.example/p"]]);
+});
+
+// Where a pasted address starts and ends, as linkify finds it.
+test.each([
+  ["詳細はhttps://a.example/x", ["https://a.example/x"]],
+  ["见https://a.example/x。", ["https://a.example/x。"]],
+  ["éhttps://a.example", ["https://a.example"]],
+  ["see_https://a.example/x", ["https://a.example/x"]],
+  ["日1https://a.example", ["https://a.example"]],
+  ["xhttps://a.example 1https://a.example", []],
+  ['https://www.google.com/search?q="exact+phrase"&hl=en', ['https://www.google.com/search?q="exact+phrase"&hl=en']],
+  ["https://a.example/users/<id>/posts", ["https://a.example/users/<id>/posts"]],
+  ["https://unpkg.com/pkg@1.0.0/dist/*", ["https://unpkg.com/pkg@1.0.0/dist/*"]],
+  ["（https://a.example/x）", ["https://a.example/x"]],
+  ["「https://a.example/x」", ["https://a.example/x"]],
+  ["https://a.example/100%", ["https://a.example/100"]],
+  ["https://a.example/x(", ["https://a.example/x"]],
+  ["https://😀.example/", ["https://😀.example/"]],
+  ["https://a.example/a(b(c)d)", ["https://a.example/a(b(c)d"]],
+  ["https://(a.example)", []],
+])("pasting %j links %j", async (text, want) => {
+  globalThis.ClipboardEvent ??= class extends Event {} as unknown as typeof ClipboardEvent;
+  const { editor, dom } = await open({ type: "doc", content: [{ type: "paragraph" }] });
+  await fireEvent.focus(dom);
+  editor.view.pasteText(text);
+  expect(links(editor).map(([, href]) => href)).toEqual(want);
+});
+
+test("a pasted address followed by 40,000 brackets links at once", async () => {
+  globalThis.ClipboardEvent ??= class extends Event {} as unknown as typeof ClipboardEvent;
+  const { editor, dom } = await open({ type: "doc", content: [{ type: "paragraph" }] });
+  await fireEvent.focus(dom);
+  // Trimming one bracket at a time and recounting took 26 s here; the test's timeout is 5 s.
+  editor.view.pasteText("https://a" + ")]".repeat(20000));
+  editor.view.pasteText(" https://b" + ")".repeat(40000));
+  expect(links(editor).map(([, href]) => href)).toEqual(["https://a", "https://b"]);
+});
+
 test("a read-only field's links have no href to follow", async () => {
   const value = one([{ type: "link", attrs: { href: "/about" } }]);
   renderField("richText", {}, value, { readOnly: true });
