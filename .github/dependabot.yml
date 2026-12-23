@@ -35,6 +35,11 @@ updates:
       default-days: 7
     commit-message:
       prefix: ci
+    # Every codeql-action step in a workflow must run the same version.
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
 
   - package-ecosystem: docker-compose
     directory: /
