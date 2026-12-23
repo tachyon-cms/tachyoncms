@@ -12,6 +12,7 @@ ignore = [
 
 # Permissive licenses only. Copyleft never goes on this list; a crate under one fails
 # the build until someone decides. One-off licenses are allowed per crate below.
+# about.toml's `accepted` list, for the release's notices, takes the same licenses.
 [licenses]
 allow = [
     "Apache-2.0",

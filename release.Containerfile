@@ -8,6 +8,7 @@ WORKDIR /uploads
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 ARG TARGETPLATFORM
 COPY $TARGETPLATFORM/tachyon /usr/local/bin/tachyon
+COPY THIRD-PARTY-NOTICES /usr/share/doc/tachyon/THIRD-PARTY-NOTICES
 # Local storage's default root, ./uploads, owned by the server's user, so a new
 # named volume mounted on it starts with that owner and uploads can write to it.
 COPY --from=dirs --chown=65532:65532 /uploads /home/nonroot/uploads
