@@ -44,6 +44,7 @@ object_store.workspace = true
 http-body-util.workspace = true
 image.workspace = true
 img-parts.workspace = true
+rustix.workspace = true
 tower.workspace = true
 
 [lints]
