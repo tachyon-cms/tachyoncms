@@ -55,7 +55,9 @@ test("the WordPress test: setup, the Blog starter, an image, a post with links, 
       const check = () => void (document.activeElement === document.body && w.onBody++);
       new MutationObserver(check).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
     });
-    await page.getByRole("button", { name: "Finish setup" }).click();
+    // By keyboard: a click on macOS WebKit leaves focus on the page before the app can move it.
+    await page.getByRole("button", { name: "Finish setup" }).focus();
+    await page.keyboard.press("Enter");
     const progress = page.getByRole("list", { name: "Blog starter progress" });
     await expect(progress).toBeFocused();
     await expect(page.getByRole("status").filter({ hasText: "Your blog is ready to write in." })).toBeAttached();
