@@ -110,7 +110,14 @@ export async function withoutAutosave(page: Page): Promise<void> {
   await page.route("**/api/admin/collections", async (route) => {
     const response = await route.fetch();
     const json = (await response.json()) as { docs: { schema: { versions?: { drafts?: unknown } } }[] };
-    for (const { schema } of json.docs) if (schema.versions && typeof schema.versions.drafts === "object") schema.versions.drafts = true;
+    let changed = 0;
+    for (const { schema } of json?.docs ?? []) {
+      if (typeof schema?.versions?.drafts !== "object") continue;
+      schema.versions.drafts = true;
+      changed++;
+    }
+    // Otherwise the test would run with autosave on and pass or flake as before, unnoticed.
+    if (!changed) throw new Error("withoutAutosave: no autosaving collection in GET /api/admin/collections, so autosave is still on. Did the response shape change?");
     await route.fulfill({ response, json });
   });
 }
