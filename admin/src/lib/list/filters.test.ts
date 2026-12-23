@@ -399,3 +399,26 @@ test("images only can't be added past the most filters a list takes, unless it r
   expect(imagesOnlyBlocked([...full.slice(1), { field: "mimeType", op: "equals", value: "image/png" }])).toBe(false);
   expect(imagesOnlyBlocked([...full.slice(1), IMAGES_ONLY])).toBe(false);
 });
+
+test("images only keeps a type it leaves out: is not", () => {
+  const not: Row = { field: "mimeType", op: "not_equals", value: "image/svg+xml" };
+  const is: Row = { field: "mimeType", op: "equals", value: "application/pdf" };
+  const like: Row = { field: "mimeType", op: "like", value: "pdf" };
+  expect(setImagesOnly([not, is, like], true)).toEqual([not, IMAGES_ONLY]);
+  const full: Row[] = Array.from({ length: MAX_FILTERS - 1 }, () => ({ field: "alt", op: "like", value: "x" }));
+  // Is not stays, so there's no room for one more.
+  expect(imagesOnlyBlocked([...full, not])).toBe(true);
+  expect(imagesOnlyBlocked([...full, like])).toBe(false);
+});
+
+test("a type from the address or stored filter options is sent in lower case", () => {
+  expect(fromWhere({ mimeType: { equals: " Image/PNG " } }, files).rows).toEqual([{ field: "mimeType", op: "equals", value: "image/png" }]);
+  expect(fromWhere({ mimeType: { not_equals: "IMAGE/SVG+XML" } }, files).rows).toEqual([{ field: "mimeType", op: "not_equals", value: "image/svg+xml" }]);
+});
+
+test("a size from the address is whole bytes no larger than a number holds exactly", () => {
+  expect(fromWhere({ filesize: { lt: 1.5 } }, files).rows).toEqual([]);
+  expect(fromWhere({ filesize: { gt: Number.MAX_SAFE_INTEGER + 2 } }, files).rows).toEqual([]);
+  expect(fromWhere({ filesize: { gt: Number.MAX_SAFE_INTEGER } }, files).rows).toHaveLength(1);
+  expect(problem({ field: "filesize", op: "gt", value: 1e17 }, m("filesize"))).toBe("expected a number");
+});

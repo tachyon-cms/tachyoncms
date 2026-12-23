@@ -47,13 +47,16 @@ export const isImagesOnly = (r: Row) =>
   r.field === IMAGES_ONLY.field && r.op === "like" && typeof r.value === "string" && ["image", "image/"].includes(r.value.trim().toLowerCase());
 /** Whether `rows` hold the "Images only" filter. */
 export const hasImagesOnly = (rows: Row[]) => rows.some(isImagesOnly);
-/** `rows` with Images only on, in place of any other filter on the type (which would leave
- * nothing or only images), or off. `make` builds the row added. */
+// A type "is" or "contains" that Images only replaces: with it, they'd leave nothing or only
+// images. "Is not" still narrows, so it stays.
+const replaced = (r: Row) => r.field === IMAGES_ONLY.field && (r.op === "equals" || r.op === "like");
+/** `rows` with Images only on, in place of a type "is" or "contains", or off. `make` builds
+ * the row added. */
 export function setImagesOnly<R extends Row>(rows: R[], on: boolean, make: () => R = () => ({ ...IMAGES_ONLY }) as R): R[] {
-  return on ? [...rows.filter((r) => r.field !== IMAGES_ONLY.field), make()] : rows.filter((r) => !isImagesOnly(r));
+  return on ? [...rows.filter((r) => !replaced(r)), make()] : rows.filter((r) => !isImagesOnly(r));
 }
 /** Whether turning Images only on would take `rows` past `MAX_FILTERS`. */
-export const imagesOnlyBlocked = (rows: Row[]) => !rows.some((r) => r.field === IMAGES_ONLY.field) && rows.length >= MAX_FILTERS;
+export const imagesOnlyBlocked = (rows: Row[]) => !rows.some(replaced) && rows.length >= MAX_FILTERS;
 
 /** The fields a list can be filtered by (D11): top-level ones the caller reads, of a kind the
  * server compares, that the admin shows and the server stores; on an upload collection, the
@@ -185,10 +188,12 @@ function rowOf(part: unknown, fields: Field[]): Row | null {
   const ops = Object.entries(cond);
   if (ops.length !== 1) return null;
   const [[op, value]] = ops;
-  const row: Row =
+  const raw: Row =
     op === "exists" && (value === true || value === false)
       ? { field: name, op: value ? "set" : "unset" }
       : { field: name, op: op as Operator, value };
+  // A type in lower case, as the builder sends it; a size stays in bytes.
+  const row = isFileSize(field) ? raw : applied(raw, field);
   return operatorsFor(field).includes(row.op) && problem(row, field) === null ? row : null;
 }
 
@@ -216,6 +221,8 @@ export function problem(row: Row, field: Field): string | null {
   if (row.op === "set" || row.op === "unset") return null;
   if (typeof row.value === "number" && !Number.isFinite(row.value)) return t("check.number");
   if (isFileSize(field) && typeof row.value === "number") {
+    // Bytes are whole, and past 2^53 they can't all be told apart.
+    if (!Number.isSafeInteger(row.value)) return t("check.number");
     if (row.value < 0) return t("filters.negative");
     // No file is smaller than 0 bytes.
     if (row.op === "lt" && row.value <= 0) return t("filters.aboveZero");

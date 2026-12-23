@@ -60,6 +60,8 @@
   const fieldOf = (name: string) => fields.find((f) => f.name === name);
   // A one-press "Images only" where the files' type can be filtered: an upload collection.
   const images = $derived(fields.some((f) => f.builtin && f.name === IMAGES_ONLY.field));
+  // Turning it on would take the list, or the open builder, past the most filters.
+  const blocked = $derived(!hasImagesOnly(rows) && (imagesOnlyBlocked(rows) || (open && imagesOnlyBlocked(drafts))));
   const path = (d: Draft) => `filter-${d.key}`;
   const shape = (op: Operator) => (op === "set" || op === "unset" ? "none" : op === "in" ? "many" : "one");
   const plain = (d: Row): Row => (shape(d.op) === "none" ? { field: d.field, op: d.op } : { field: d.field, op: d.op, value: d.value });
@@ -172,7 +174,17 @@
     toggle?.focus();
   }
 
+  // Drafts that `keep` refuses go, with what their editors reported.
+  function prune(keep: (d: Draft) => boolean) {
+    for (const d of drafts) if (!keep(d)) invalid.delete(path(d));
+    drafts = drafts.filter(keep);
+  }
+
+  // A chip, Clear and Images only apply at once; an open builder's rows follow, so Apply
+  // doesn't undo them.
   async function drop(i: number) {
+    const gone = JSON.stringify(rows[i]);
+    if (open) prune((d) => JSON.stringify(applied(plain(d), fieldOf(d.field))) !== gone);
     await onapply(rows.toSpliced(i, 1));
     await tick();
     // The chip that took its place, else the one before, else the button.
@@ -180,14 +192,20 @@
     (left[Math.min(i, left.length - 1)] ?? toggle)?.focus();
   }
 
-  // Applied at once; an open builder's rows follow, so Apply doesn't undo it.
   function imagesOnly() {
     const on = !hasImagesOnly(rows);
-    if (open) drafts = setImagesOnly(drafts, on, () => ({ ...IMAGES_ONLY, key: next++ }));
+    if (on && blocked) return;
+    if (open) {
+      // A row still waiting for its value goes too: it would only stop Apply.
+      const kept = setImagesOnly(drafts, on, () => ({ ...IMAGES_ONLY, key: next++ }));
+      prune((d) => kept.includes(d) && (d.value !== undefined || shape(d.op) === "none"));
+      if (on) drafts.push(kept.at(-1)!);
+    }
     void onapply(setImagesOnly(rows, on));
   }
 
   async function clear() {
+    if (open) prune(() => false);
     await onapply([]);
     await tick();
     toggle?.focus();
@@ -209,12 +227,12 @@
       <Icon name="chevron" />
     </button>
     {#if images}
-      {@const blocked = !hasImagesOnly(rows) && imagesOnlyBlocked(rows)}
+      <!-- aria-disabled, not disabled: it stays focusable, so its reason is read out. -->
       <button
         type="button"
         class="images"
         aria-pressed={hasImagesOnly(rows)}
-        disabled={blocked}
+        aria-disabled={blocked || undefined}
         aria-describedby={blocked ? `${id}-images-max` : undefined}
         onclick={imagesOnly}>{t("filters.imagesOnly")}</button
       >
@@ -339,6 +357,10 @@
     display: inline-flex;
     gap: 0.375rem;
     align-items: center;
+  }
+  .images[aria-disabled] {
+    cursor: not-allowed;
+    opacity: 0.55;
   }
   .images[aria-pressed="true"] {
     background: var(--c-text);
