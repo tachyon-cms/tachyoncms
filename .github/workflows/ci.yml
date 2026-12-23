@@ -29,7 +29,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
-  # Known vulnerabilities in Cargo.lock fail the build; deny.toml lists the accepted notices.
+  # Known vulnerabilities, non-permissive licenses and unknown sources in Cargo.lock fail
+  # the build; deny.toml lists the accepted notices and the per-crate license exceptions.
   advisories:
     runs-on: ubuntu-latest
     steps:
@@ -39,7 +40,7 @@ jobs:
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-deny
-      - run: cargo deny check advisories
+      - run: cargo deny check
 
   # vendor/avif-decode is the published crate plus vendor/avif-decode.patch, and nothing else.
   vendor:

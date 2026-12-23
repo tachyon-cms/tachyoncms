@@ -13,6 +13,8 @@ export type Query = {
   depth?: number;
   count?: boolean;
   draft?: boolean;
+  /** `collection.field`: a list narrowed to what that link field's `filterOptions` takes. */
+  linkedFrom?: string;
   select?: Record<string, boolean>;
   populate?: Record<string, Record<string, true>>;
   joins?: false | Record<string, JoinOptions>;
