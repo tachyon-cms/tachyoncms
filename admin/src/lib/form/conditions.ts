@@ -92,22 +92,26 @@ export function blockFields(f: Field, blockType: unknown, at: string, schemas: S
 }
 
 /** The field at the data path `path` of `doc` (row indices included; a rich text node's fields
- * as `body.content.1.attrs.fields.cite`), and the lists enclosing it, outermost first. */
-export function locate(fields: Field[], path: string, doc: Obj, schemas: SchemaEntry[]): { field: Field; lists: ListAt[] } | undefined {
+ * as `body.content.1.attrs.fields.cite`), the lists enclosing it, outermost first, and its `key`:
+ * where it sits in the schema as the server names it, without row indices and with each block's
+ * type (`layout.gallery.image`) and upload node's collection (`body.@media.credit`). */
+export function locate(fields: Field[], path: string, doc: Obj, schemas: SchemaEntry[]): { field: Field; lists: ListAt[]; key: string } | undefined {
   const segs = path.split(".");
   const lists: ListAt[] = [];
   let level: Field[] | undefined = dataFields(fields);
-  let [name, at] = ["", ""];
+  let [name, at, key] = ["", "", ""];
   for (let i = 0; i < segs.length; i++) {
     const f: Field | undefined = level?.find((x) => x.name === segs[i]);
     if (!f?.name) return undefined;
-    [name, at] = [join(name, f.name), join(at, f.name)];
-    if (i === segs.length - 1) return { field: f, lists };
+    [name, at, key] = [join(name, f.name), join(at, f.name), join(key, f.name)];
+    if (i === segs.length - 1) return { field: f, lists, key };
     if (f.type === "group") level = f.fields;
     else if (f.type === "array" || f.type === "blocks") {
       at = join(at, segs[++i]);
       lists.push({ name, row: at });
-      level = f.type === "array" ? dataFields(f.fields ?? []) : blockFields(f, (read(doc, at) as Obj | undefined)?.blockType, name, schemas);
+      const blockType = (read(doc, at) as Obj | undefined)?.blockType;
+      if (f.type === "blocks") key = join(key, String(blockType));
+      level = f.type === "array" ? dataFields(f.fields ?? []) : blockFields(f, blockType, name, schemas);
     } else if (f.type === "richText") {
       while (segs[i + 1] === "content") {
         at = join(at, `content.${segs[i + 2]}`);
@@ -120,6 +124,7 @@ export function locate(fields: Field[], path: string, doc: Obj, schemas: SchemaE
       i += 2;
       lists.push({ name, row: at });
       const nodes = (f.upload as { collections?: Record<string, { fields?: Field[] }> } | undefined)?.collections;
+      key = join(key, node?.type === "upload" ? `@${String(attrs.relationTo)}` : String(attrs.blockType));
       level =
         node?.type === "block"
           ? blockFields(f, attrs.blockType, name, schemas)
