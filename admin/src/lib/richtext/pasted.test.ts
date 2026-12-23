@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import type { Editor, JSONContent } from "@tiptap/core";
-import type { Schema } from "@tiptap/pm/model";
+import { Fragment, type Schema, Slice } from "@tiptap/pm/model";
 import { afterEach, beforeAll, expect, test } from "vitest";
 import type { Field } from "#lib/session.svelte.ts";
 import { createEditor, nestedDoc } from "./editor.ts";
@@ -364,4 +364,24 @@ test.each([
   ["marks in a code block", inner({ type: "codeBlock", content: [{ type: "text", text: "x", marks: [{ type: "bold" }] }] })],
 ])("a block whose rich text holds %s is dropped", (_, copy) => {
   expect(cta({ copy })).toBeNull();
+});
+
+test("a pasted table too big to lay out is unwrapped to its text, at once; one that fits stays a table", async () => {
+  const cells = (n: number, span: number) => Array.from({ length: n }, (_, i) => `<td colspan="${span}"><p>c${i}</p></td>`).join("");
+  const started = performance.now();
+  const wide = await pasteInto(`<table><tr>${cells(60, 1000)}</tr><tr><td><p>x</p></td></tr></table>`);
+  expect(performance.now() - started).toBeLessThan(1000);
+  expect(wide.content?.map((n) => n.type)).toEqual(Array(61).fill("paragraph"));
+  expect(JSON.stringify(wide)).not.toMatch(/colspan/);
+
+  const small = await pasteInto(`<table><tr>${cells(2, 1)}</tr><tr>${cells(2, 1)}</tr></table>`);
+  expect(small.content?.map((n) => n.type)).toEqual(["table"]);
+});
+
+test("a table copied cell by cell, open at its edges, isn't judged as a whole table", async () => {
+  const editor = await open({ type: "doc", content: [{ type: "paragraph" }] });
+  const big = editor.schema.nodeFromJSON(table(Array.from({ length: 60 }, () => cell({ colspan: 1000 }))));
+  const open1 = new Slice(Fragment.from(big), 1, 1);
+  expect(gatePasted(open1, () => true).content.firstChild?.type.name).toBe("table");
+  expect(gatePasted(new Slice(Fragment.from(big), 0, 0), () => true).content.firstChild?.type.name).toBe("paragraph");
 });

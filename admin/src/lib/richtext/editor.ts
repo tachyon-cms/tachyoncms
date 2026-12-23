@@ -6,7 +6,7 @@ import { ListItem, TaskItem, TaskList } from "@tiptap/extension-list";
 import Subscript from "@tiptap/extension-subscript";
 import Superscript from "@tiptap/extension-superscript";
 import { TableKit } from "@tiptap/extension-table";
-import { type Node as PMNode, type Schema, Slice } from "@tiptap/pm/model";
+import { type Schema, Slice } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 import { t } from "#lib/i18n/t.ts";
 import { linkMark, readData } from "./link.ts";
@@ -90,43 +90,16 @@ const nav = typeof navigator !== "undefined" ? navigator : undefined;
 const ios = !!nav && /Apple Computer/.test(nav.vendor) && (/Mobile\/\w+/.test(nav.userAgent) || nav.maxTouchPoints > 2);
 const COPY_KEY = ios || (!!nav && /Mac/.test(nav.platform)) ? "altKey" : "ctrlKey";
 
-/** The most grid cells a table in pasted rich text may cover: the server's node limit. A wider
- * one would have the editor pad every row out to it. */
-const MAX_GRID = 50_000;
-
-/** Whether `table` is one the server takes (`table` in `richtext/mod.rs`): every row holds a
- * cell and spans as many columns, counting cells reaching down from above, none past the last. */
-function square(table: PMNode): boolean {
-  const rows = table.childCount;
-  const carried = new Array<number>(rows).fill(0);
-  let first = -1;
-  for (let r = 0; r < rows; r++) {
-    const row = table.child(r);
-    let width = carried[r];
-    if (!row.childCount) return false;
-    for (const cell of row.children) {
-      const { colspan, rowspan } = cell.attrs as { colspan: number; rowspan: number };
-      if (rowspan > rows - r) return false;
-      width += colspan;
-      for (let k = r + 1; k < r + rowspan; k++) carried[k] += colspan;
-    }
-    if (first < 0) first = width;
-    else if (width !== first) return false;
-  }
-  return first * rows <= MAX_GRID;
-}
-
 /** Rich text from inside a pasted embed's fields, as `schema` holds it: its content model
- * checked, attributes the server refuses put back to their defaults as a paste's are
- * (`gatePasted`), and tables the server takes. `null` when it doesn't fit. */
+ * checked, attributes the server refuses put back to their defaults and tables held to the
+ * server's rule, as a paste's are (`gatePasted`), but a table that fails drops it whole. `null`
+ * when it doesn't fit. */
 export function nestedDoc(schema: Schema, doc: unknown): JSONContent | null {
   try {
     const node = schema.nodeFromJSON(toEditor(doc));
-    const out = schema.topNodeType.create(null, gatePasted(new Slice(node.content, 0, 0), () => true).content);
+    const out = schema.topNodeType.create(null, gatePasted(new Slice(node.content, 0, 0), () => true, undefined, true).content);
     out.check();
-    let ok = true;
-    out.descendants((n) => (ok &&= n.type.name !== "table" || square(n)));
-    return ok ? out.toJSON() : null;
+    return out.toJSON();
   } catch {
     return null;
   }
