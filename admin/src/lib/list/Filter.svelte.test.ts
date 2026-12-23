@@ -176,3 +176,154 @@ test("is one of takes 100 picks across every filter, and says so", async () => {
   expect(within(screen.getByRole("group", { name: "Filter 1" })).queryByText(/100 picks/)).toBeNull();
   await waitFor(() => expect(document.activeElement).toBe(within(second).getByRole("combobox", { name: "Value" })));
 });
+
+test("an upload's size is typed in MB, shows the unit, and is applied in bytes", async () => {
+  const media = filterableFields({ slug: "media", upload: {}, fields: [] }, () => true);
+  const onapply = vi.fn(async () => {});
+  render(Filter, { props: { fields: media, rows: [], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply } });
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  const row = screen.getByRole("group", { name: "Filter 1" });
+  const field = within(row).getByLabelText("Field") as HTMLSelectElement;
+  expect([...field.options].map((o) => o.textContent)).toEqual(["Type", "Size", "Created", "Updated"]);
+  expect((within(row).getByLabelText("Condition") as HTMLSelectElement).value).toBe("like");
+  await fireEvent.change(field, { target: { value: "filesize" } });
+  expect(row.querySelector(".unit")?.textContent).toBe("MB");
+  await fireEvent.input(within(row).getByLabelText("Value in MB"), { target: { value: "2.5" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+  expect(onapply).toHaveBeenCalledWith([{ field: "filesize", op: "lt", value: 2_500_000 }]);
+});
+
+test("images only is a pressed-or-not button on an upload collection alone", async () => {
+  const media = filterableFields({ slug: "media", upload: {}, fields: [] }, () => true);
+  const onapply = vi.fn(async () => {});
+  const r = render(Filter, { props: { fields: media, rows: [], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply } });
+  const button = screen.getByRole("button", { name: "Images only" });
+  expect(button.getAttribute("aria-pressed")).toBe("false");
+  await fireEvent.click(button);
+  expect(onapply).toHaveBeenCalledWith([{ field: "mimeType", op: "like", value: "image/" }]);
+  await r.rerender({ fields: media, rows: [{ field: "mimeType", op: "like", value: "image/" }], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply });
+  expect(button.getAttribute("aria-pressed")).toBe("true");
+  await fireEvent.click(button);
+  expect(onapply).toHaveBeenLastCalledWith([]);
+  cleanup();
+  show([]);
+  expect(screen.queryByRole("button", { name: "Images only" })).toBeNull();
+});
+
+test("images only pressed while the builder is open changes its rows too, so Apply keeps it", async () => {
+  const media = filterableFields({ slug: "media", upload: {}, fields: [] }, () => true);
+  const onapply = vi.fn(async () => {});
+  const props = { fields: media, rows: [] as Row[], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply };
+  const r = render(Filter, { props });
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  const first = screen.getByRole("group", { name: "Filter 1" });
+  await fireEvent.change(within(first).getByLabelText("Field"), { target: { value: "filesize" } });
+  await fireEvent.input(within(first).getByLabelText("Value in MB"), { target: { value: "1.2345678" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Images only" }));
+  expect(onapply).toHaveBeenLastCalledWith([{ field: "mimeType", op: "like", value: "image/" }]);
+  await r.rerender({ ...props, rows: [{ field: "mimeType", op: "like", value: "image/" }] });
+  // What's typed isn't rounded while typing.
+  expect((within(first).getByLabelText("Value in MB") as HTMLInputElement).value).toBe("1.2345678");
+  await fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+  expect(onapply).toHaveBeenLastCalledWith([
+    { field: "filesize", op: "lt", value: 1_234_568 },
+    { field: "mimeType", op: "like", value: "image/" },
+  ]);
+  // And off again with the builder open: Apply doesn't bring it back.
+  await r.rerender({ ...props, rows: [{ field: "filesize", op: "lt", value: 1_234_568 }, { field: "mimeType", op: "like", value: "image/" }] });
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  expect((within(screen.getByRole("group", { name: "Filter 1" })).getByLabelText("Value in MB") as HTMLInputElement).value).toBe("1.234568");
+  await fireEvent.click(screen.getByRole("button", { name: "Images only" }));
+  expect(onapply).toHaveBeenLastCalledWith([{ field: "filesize", op: "lt", value: 1_234_568 }]);
+  await fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+  expect(onapply).toHaveBeenLastCalledWith([{ field: "filesize", op: "lt", value: 1_234_568 }]);
+});
+
+test("a size below 0, or less than 0 bytes, isn't applied", async () => {
+  const media = filterableFields({ slug: "media", upload: {}, fields: [] }, () => true);
+  const onapply = vi.fn(async () => {});
+  render(Filter, { props: { fields: media, rows: [], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply } });
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  const row = screen.getByRole("group", { name: "Filter 1" });
+  await fireEvent.change(within(row).getByLabelText("Field"), { target: { value: "filesize" } });
+  const box = within(row).getByLabelText("Value in MB");
+  await fireEvent.input(box, { target: { value: "0" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+  expect(row.textContent).toContain("must be more than 0.");
+  await fireEvent.change(within(row).getByLabelText("Condition"), { target: { value: "gt" } });
+  await fireEvent.input(box, { target: { value: "-2" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+  expect(row.textContent).toContain("can’t be negative.");
+  expect(onapply).not.toHaveBeenCalled();
+});
+
+test("images only says why it can't be pressed with every filter in use", () => {
+  const media = filterableFields({ slug: "media", upload: {}, fields: [] }, () => true);
+  const full: Row[] = Array.from({ length: 20 }, () => ({ field: "createdAt", op: "lt", value: "2026-01-01T00:00:00.000Z" }));
+  render(Filter, { props: { fields: media, rows: full, links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply: vi.fn(async () => {}) } });
+  const button = screen.getByRole("button", { name: "Images only" });
+  // Still focusable, so the reason is announced.
+  expect(button.getAttribute("aria-disabled")).toBe("true");
+  expect((button as HTMLButtonElement).disabled).toBe(false);
+  expect(document.getElementById(button.getAttribute("aria-describedby")!)?.textContent).toBe("That’s as many filters as a list takes (20).");
+});
+
+test("no Images only where the file type can't be filtered", () => {
+  const media = filterableFields({ slug: "media", upload: {}, fields: [] }, (n) => n !== "mimeType");
+  render(Filter, { props: { fields: media, rows: [], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply: vi.fn(async () => {}) } });
+  expect(screen.queryByRole("button", { name: "Images only" })).toBeNull();
+});
+
+const mediaFields = () => filterableFields({ slug: "media", upload: {}, fields: [] }, () => true);
+const IMG: Row = { field: "mimeType", op: "like", value: "image/" };
+
+test("images only can't take an open builder past the most filters", async () => {
+  const onapply = vi.fn(async () => {});
+  render(Filter, { props: { fields: mediaFields(), rows: [], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply } });
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  for (let i = 1; i < 20; i++) await fireEvent.click(screen.getByRole("button", { name: "Add filter" }));
+  for (let i = 1; i <= 20; i++) {
+    const row = screen.getByRole("group", { name: `Filter ${i}` });
+    await fireEvent.change(within(row).getByLabelText("Field"), { target: { value: "filesize" } });
+    await fireEvent.input(within(row).getByLabelText("Value in MB"), { target: { value: "1" } });
+  }
+  const images = screen.getByRole("button", { name: "Images only" });
+  expect(images.getAttribute("aria-disabled")).toBe("true");
+  await fireEvent.click(images);
+  expect(onapply).not.toHaveBeenCalled();
+});
+
+test("removing a chip or clearing with the builder open isn't undone by Apply", async () => {
+  const onapply = vi.fn(async () => {});
+  const size: Row = { field: "filesize", op: "lt", value: 2_000_000 };
+  const props = { fields: mediaFields(), rows: [size, IMG], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply };
+  const r = render(Filter, { props });
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Remove filter: Size is less than 2 MB" }));
+  expect(onapply).toHaveBeenLastCalledWith([IMG]);
+  await r.rerender({ ...props, rows: [IMG] });
+  await fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+  expect(onapply).toHaveBeenLastCalledWith([IMG]);
+
+  await r.rerender({ ...props, rows: [size, IMG] });
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+  expect(onapply).toHaveBeenLastCalledWith([]);
+  await r.rerender({ ...props, rows: [] });
+  await fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+  expect(onapply).toHaveBeenLastCalledWith([]);
+});
+
+test("images only with the blank first row open applies without asking for its value", async () => {
+  const onapply = vi.fn(async () => {});
+  const fields = filterableFields({ slug: "media", upload: {}, fields: [{ name: "alt", type: "text" }] }, () => true);
+  const props = { fields, rows: [] as Row[], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply };
+  const r = render(Filter, { props });
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Images only" }));
+  await r.rerender({ ...props, rows: [IMG] });
+  await fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+  expect(onapply).toHaveBeenCalledTimes(2);
+  expect(onapply).toHaveBeenLastCalledWith([IMG]);
+  expect(screen.queryByRole("form", { name: "Filters" })).toBeNull();
+});

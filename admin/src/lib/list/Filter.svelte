@@ -11,7 +11,7 @@
   import { titleOf } from "#lib/schema/title.ts";
   import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
-  import { describe, editorField, fromEditor, MAX_FILTERS, MAX_PICKS, operatorLabel, operatorsFor, overPicks, problem, toEditor, type Operator, type Row } from "./filters.ts";
+  import { applied, describe, draftOf, editorField, fromEditor, hasImagesOnly, IMAGES_ONLY, imagesOnlyBlocked, isFileSize, setImagesOnly, MAX_FILTERS, MAX_PICKS, operatorLabel, operatorsFor, overPicks, problem, toEditor, type Operator, type Row } from "./filters.ts";
 
   // The Filter button, the applied filters as chips, and the builder it opens (D11): one row
   // per condition, all of them ANDed, each value in the field's own editor.
@@ -58,6 +58,10 @@
   let chips = $state<HTMLElement>();
 
   const fieldOf = (name: string) => fields.find((f) => f.name === name);
+  // A one-press "Images only" where the files' type can be filtered: an upload collection.
+  const images = $derived(fields.some((f) => f.builtin && f.name === IMAGES_ONLY.field));
+  // Turning it on would take the list, or the open builder, past the most filters.
+  const blocked = $derived(!hasImagesOnly(rows) && (imagesOnlyBlocked(rows) || (open && imagesOnlyBlocked(drafts))));
   const path = (d: Draft) => `filter-${d.key}`;
   const shape = (op: Operator) => (op === "set" || op === "unset" ? "none" : op === "in" ? "many" : "one");
   const plain = (d: Row): Row => (shape(d.op) === "none" ? { field: d.field, op: d.op } : { field: d.field, op: d.op, value: d.value });
@@ -107,7 +111,7 @@
 
   async function show() {
     if (open) return close();
-    drafts = rows.length ? rows.map((r) => ({ ...r, key: next++ })) : [fresh()];
+    drafts = rows.length ? rows.map((r) => ({ ...draftOf(r, fieldOf(r.field)), key: next++ })) : [fresh()];
     invalid.clear();
     open = true;
     await tick();
@@ -153,7 +157,7 @@
     e.preventDefault();
     for (const d of drafts) {
       const f = fieldOf(d.field);
-      d.error = f ? (invalid.get(path(d))?.message ?? problem(d, f) ?? undefined) : undefined;
+      d.error = f ? (invalid.get(path(d))?.message ?? problem(applied(d, f), f) ?? undefined) : undefined;
     }
     const over = overPicks(drafts);
     if (over >= 0) drafts[over].error ??= t("filters.tooMany", { count: MAX_PICKS });
@@ -163,14 +167,24 @@
       rowEl(wrong)?.querySelector<HTMLElement>(".value :is(input, select, textarea)")?.focus();
       return;
     }
-    const applied = drafts.filter((d) => fieldOf(d.field)).map(plain);
+    const done = drafts.filter((d) => fieldOf(d.field)).map((d) => applied(plain(d), fieldOf(d.field)));
     open = false;
-    await onapply(applied);
+    await onapply(done);
     await tick();
     toggle?.focus();
   }
 
+  // Drafts that `keep` refuses go, with what their editors reported.
+  function prune(keep: (d: Draft) => boolean) {
+    for (const d of drafts) if (!keep(d)) invalid.delete(path(d));
+    drafts = drafts.filter(keep);
+  }
+
+  // A chip, Clear and Images only apply at once; an open builder's rows follow, so Apply
+  // doesn't undo them.
   async function drop(i: number) {
+    const gone = JSON.stringify(rows[i]);
+    if (open) prune((d) => JSON.stringify(applied(plain(d), fieldOf(d.field))) !== gone);
     await onapply(rows.toSpliced(i, 1));
     await tick();
     // The chip that took its place, else the one before, else the button.
@@ -178,7 +192,20 @@
     (left[Math.min(i, left.length - 1)] ?? toggle)?.focus();
   }
 
+  function imagesOnly() {
+    const on = !hasImagesOnly(rows);
+    if (on && blocked) return;
+    if (open) {
+      // A row still waiting for its value goes too: it would only stop Apply.
+      const kept = setImagesOnly(drafts, on, () => ({ ...IMAGES_ONLY, key: next++ }));
+      prune((d) => kept.includes(d) && (d.value !== undefined || shape(d.op) === "none"));
+      if (on) drafts.push(kept.at(-1)!);
+    }
+    void onapply(setImagesOnly(rows, on));
+  }
+
   async function clear() {
+    if (open) prune(() => false);
     await onapply([]);
     await tick();
     toggle?.focus();
@@ -199,6 +226,18 @@
       {#if rows.length}<span class="badge" aria-hidden="true">{rows.length}</span>{/if}
       <Icon name="chevron" />
     </button>
+    {#if images}
+      <!-- aria-disabled, not disabled: it stays focusable, so its reason is read out. -->
+      <button
+        type="button"
+        class="images"
+        aria-pressed={hasImagesOnly(rows)}
+        aria-disabled={blocked || undefined}
+        aria-describedby={blocked ? `${id}-images-max` : undefined}
+        onclick={imagesOnly}>{t("filters.imagesOnly")}</button
+      >
+      {#if blocked}<span id="{id}-images-max" class="vh">{t("filters.max", { count: MAX_FILTERS })}</span>{/if}
+    {/if}
     {#if rows.length}
       <ul class="chips" aria-label={t("filters.applied")} bind:this={chips}>
         {#each rows as r, i (i)}
@@ -258,7 +297,7 @@
               {/if}
             </select>
           </span>
-          <span class="cell value">
+          <span class="cell value" class:sized={f && isFileSize(f)}>
             {#if f && shape(d.op) !== "none"}
               {@const ef = editorField(f, d.op)}
               {@const Editor = editorFor(ef)}
@@ -278,6 +317,8 @@
                   />
                 {/if}
               {/key}
+              <!-- The editor's label says the unit to a screen reader. -->
+              {#if isFileSize(f)}<span class="unit" aria-hidden="true">{t("filters.unitMB")}</span>{/if}
             {/if}
           </span>
           <button type="button" class="remove" aria-label={t("filters.remove", { n: i + 1 })} onclick={() => remove(i)}>
@@ -316,6 +357,15 @@
     display: inline-flex;
     gap: 0.375rem;
     align-items: center;
+  }
+  .images[aria-disabled] {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
+  .images[aria-pressed="true"] {
+    background: var(--c-text);
+    border-color: var(--c-text);
+    color: var(--c-surface);
   }
   .toggle[aria-expanded="true"] :global(svg) {
     transform: rotate(180deg);
@@ -405,6 +455,20 @@
   }
   .cell {
     min-width: 0;
+  }
+  .sized {
+    display: flex;
+    gap: 0.5rem;
+    align-items: start;
+  }
+  .sized > :global(:first-child) {
+    flex: 1;
+    min-width: 0;
+  }
+  .unit {
+    padding-top: 0.5rem;
+    color: var(--c-muted);
+    font-size: 0.875rem;
   }
   .row label {
     margin: 0;
