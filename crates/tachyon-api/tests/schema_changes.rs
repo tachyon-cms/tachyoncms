@@ -575,14 +575,23 @@ async fn saves_during_another_build_share_one_waiting_connection(pool: PgPool) {
     }
     // One reconcile waits, on one connection, however many saves to however many
     // collections asked for one. The saves' own tries end with their sessions, which
-    // Postgres may take a moment to let go.
+    // Postgres may take a moment to let go. Only sessions holding one of the collections'
+    // locks count: startup's time index check waits for the build lock too, holding none.
+    let keys: Vec<i64> = [posts.id, events.id]
+        .iter()
+        .map(|id| i64::from_le_bytes(id.as_bytes()[..8].try_into().unwrap()))
+        .collect();
     let mut waiting = 0_i64;
     for _ in 0..100 {
         waiting = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity
-             WHERE datname = current_database() AND pid <> pg_backend_pid()
-               AND query LIKE 'SELECT pg_try_advisory_lock%'",
+            "SELECT count(DISTINCT a.pid) FROM pg_stat_activity a
+             JOIN pg_locks l ON l.pid = a.pid
+             WHERE a.datname = current_database() AND a.pid <> pg_backend_pid()
+               AND a.query LIKE 'SELECT pg_try_advisory_lock%'
+               AND l.locktype = 'advisory' AND l.granted
+               AND ((l.classid::bigint << 32) | l.objid::bigint) = ANY($1)",
         )
+        .bind(&keys)
         .fetch_one(&pool)
         .await
         .unwrap();
