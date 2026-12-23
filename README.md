@@ -104,6 +104,8 @@ The `npm` line builds the admin, which then goes into the binary. Skip it and ev
 
 The server listens on `127.0.0.1:3000`. Until someone runs setup it logs `setup needed`, and nothing can be changed.
 
+Every request gets one log line with its method, path, status, time in milliseconds and `requestId`, the same ID an error answer carries, so a `403` someone pastes you can be found. The query string is left out, since it can hold what someone searched for. `RUST_LOG=info,tachyon_api::request_id=warn` turns the lines off.
+
 ### First run
 
 Open [localhost:3000/admin/](http://localhost:3000/admin/). The setup wizard makes your Admin account, then offers to start you with a Blog, a Business site or Docs. Or start with nothing and build your own content types under Content types, or over the API, as below.
