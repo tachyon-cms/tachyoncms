@@ -13,6 +13,12 @@ use serde_json::{Value, json};
 
 use crate::uploads::{Incoming, UploadBody};
 
+/// This thread's CPU time, which other work on a busy machine doesn't add to.
+fn cpu_time() -> std::time::Duration {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    std::time::Duration::try_from(t).expect("CPU time is never negative")
+}
+
 /// xorshift64: the same cases every run.
 struct Rng(u64);
 
@@ -203,7 +209,7 @@ async fn multipart_fuzz() {
         std::env::temp_dir().join(format!("tachyon-multipart-fuzz-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&temp).unwrap();
     let mut r = Rng(0x7AC4_1E55_0B0D_1E5D);
-    let started = std::time::Instant::now();
+    let started = cpu_time();
     let (mut json, mut files, mut bad, mut big, mut twice) = (0, 0, 0, 0, 0);
     for case in 0..5_000 {
         let (kind, bytes, expected) = body(&mut r);
@@ -267,8 +273,10 @@ async fn multipart_fuzz() {
         }
         assert!(is_empty(&temp), "case {case} left a spool file");
     }
-    // Seconds, not minutes, in a debug build on CI (W1-R35).
-    let took = started.elapsed();
+    // Seconds, not minutes, in a debug build on CI (W1-R35). CPU time on this thread, where
+    // the single-threaded test runtime parses every body, so the tests running beside it on
+    // a busy machine don't count against it.
+    let took = cpu_time() - started;
     assert!(took.as_secs() < 10, "the fuzz took {took:?}");
     // Every outcome is reached often enough to mean something.
     let outcomes = [
