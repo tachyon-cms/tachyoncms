@@ -3,7 +3,7 @@ import { expect, test } from "vitest";
 import { encodeQuery, type Where } from "#lib/api/where.ts";
 import type { LinkCache } from "#lib/form/values.ts";
 import type { Schema } from "#lib/session.svelte.ts";
-import { describe as describeRow, editorField, hasImagesOnly, IMAGES_ONLY, isFileSize, toggleImagesOnly, filterableFields, forServer, fromEditor, fromWhere, operatorsFor, problem, afterRefusal, toEditor, toWhere, type Row } from "./filters.ts";
+import { applied, describe as describeRow, draftOf, editorField, hasImagesOnly, IMAGES_ONLY, imagesOnlyBlocked, isFileSize, MAX_FILTERS, setImagesOnly, filterableFields, forServer, fromEditor, fromWhere, operatorsFor, problem, afterRefusal, toEditor, toWhere, type Row } from "./filters.ts";
 
 const T1 = "0193a5b2-7c1d-7000-8000-000000000001";
 const T2 = "0193a5b2-7c1d-7000-8000-000000000002";
@@ -304,28 +304,98 @@ test("an upload collection filters by file type and size, which the server store
   expect(operatorsFor(m("filesize"))).toEqual(["lt", "gt"]);
 });
 
-test("a file size is typed in MB and sent in whole bytes", () => {
+test("a file size is typed in MB, kept as typed, and applied in whole bytes", () => {
   const size = m("filesize");
+  const links = new SvelteMap() as LinkCache;
   expect(isFileSize(size)).toBe(true);
   expect(isFileSize(f("views"))).toBe(false);
-  expect(fromEditor(size, "lt", 1.1)).toBe(1_100_000);
-  expect(fromEditor(size, "lt", 0.0000015)).toBe(2);
-  expect(fromEditor(size, "lt", undefined)).toBeUndefined();
-  expect(toEditor(size, "lt", 2_500_000, new SvelteMap())).toBe(2.5);
+  expect(size.integer).toBeUndefined();
+  // The box holds what's typed; only applying rounds it to bytes.
+  expect(fromEditor(size, "lt", 1.2345678)).toBe(1.2345678);
+  expect(toEditor(size, "lt", 1.2345678, links)).toBe(1.2345678);
+  expect(applied({ field: "filesize", op: "lt", value: 1.1 }, size)).toEqual({ field: "filesize", op: "lt", value: 1_100_000 });
+  expect(applied({ field: "filesize", op: "lt", value: 0.0000015 }, size).value).toBe(2);
+  expect(draftOf({ field: "filesize", op: "lt", value: 2_500_000 }, size)).toEqual({ field: "filesize", op: "lt", value: 2.5 });
   // Every whole byte count comes back as itself.
-  for (const b of [1, 999, 1_234_567, 987_654_321_123]) expect(fromEditor(size, "lt", toEditor(size, "lt", b, new SvelteMap()))).toBe(b);
-  expect(describeRow({ field: "filesize", op: "lt", value: 2_500_000 }, size, new SvelteMap())).toBe("Size is less than 2.5 MB");
-  expect(describeRow({ field: "mimeType", op: "like", value: "image/" }, m("mimeType"), new SvelteMap())).toBe("Type contains “image/”");
+  for (const b of [1, 999, 1_234_567, 987_654_321_123]) expect(applied(draftOf({ field: "filesize", op: "gt", value: b }, size), size).value).toBe(b);
+  // The chip says the MB typed, to the byte, never in bytes.
+  expect(describeRow({ field: "filesize", op: "lt", value: 2_500_000 }, size, links)).toBe("Size is less than 2.5 MB");
+  expect(describeRow({ field: "filesize", op: "lt", value: 1_234_568 }, size, links)).toBe("Size is less than 1.234568 MB");
+  expect(describeRow({ field: "filesize", op: "gt", value: 500 }, size, links)).toBe("Size is more than 0.0005 MB");
+  expect(describeRow({ field: "mimeType", op: "like", value: "image/" }, m("mimeType"), links)).toBe("Type contains “image/”");
+});
+
+test("a size can't be negative, less than 0 bytes, or past what a number holds", () => {
+  const size = m("filesize");
+  const at = (op: "lt" | "gt", mb: number) => problem(applied({ field: "filesize", op, value: mb }, size), size);
+  expect(at("gt", -1)).toBe("can’t be negative.");
+  expect(at("lt", -1)).toBe("can’t be negative.");
+  expect(at("lt", 0)).toBe("must be more than 0.");
+  expect(at("lt", 0.0000004)).toBe("must be more than 0.");
+  expect(at("gt", 0)).toBeNull();
+  expect(at("lt", 0.000001)).toBeNull();
+  expect(at("lt", 1e305)).toBe("expected a number");
+  expect(problem({ field: "views", op: "lt", value: Infinity }, f("views"))).toBe("expected a number");
+  // From the address too.
+  expect(fromWhere({ filesize: { lt: 0 } }, files).rows).toEqual([]);
+  expect(fromWhere({ filesize: { gt: -5 } }, files).rows).toEqual([]);
+});
+
+test("a type is applied in lower case, as the server compares it exactly", () => {
+  const type = m("mimeType");
+  expect(applied({ field: "mimeType", op: "equals", value: " Application/PDF " }, type).value).toBe("application/pdf");
+  expect(applied({ field: "mimeType", op: "not_equals", value: "IMAGE/PNG" }, type).value).toBe("image/png");
+});
+
+test("a declared mimeType or filesize is offered once, by its label, and only when readable and shown", () => {
+  const declared: Schema = {
+    slug: "media",
+    upload: {},
+    fields: [
+      { name: "filesize", type: "number", label: "Weight" },
+      { name: "mimeType", type: "text" },
+    ],
+  };
+  const all = filterableFields(declared, () => true);
+  expect(all.map((x) => x.name)).toEqual(["mimeType", "filesize", "createdAt", "updatedAt"]);
+  const size = all.find((x) => x.name === "filesize")!;
+  expect(size.label).toBe("Weight");
+  expect(isFileSize(size)).toBe(true);
+  expect(all.find((x) => x.name === "mimeType")!.label).toBe("Type");
+  expect(filterableFields(declared, (n) => n !== "mimeType").map((x) => x.name)).toEqual(["filesize", "createdAt", "updatedAt"]);
+  const hidden: Schema = { ...declared, fields: [{ name: "filesize", type: "number", admin: { hidden: true } }] };
+  expect(filterableFields(hidden, () => true).map((x) => x.name)).toEqual(["mimeType", "createdAt", "updatedAt"]);
 });
 
 test("images only is one filter on the file type, toggled on and off", () => {
   const other: Row = { field: "alt", op: "like", value: "cat" };
   expect(hasImagesOnly([other])).toBe(false);
-  const on = toggleImagesOnly([other]);
+  const on = setImagesOnly([other], true);
   expect(on).toEqual([other, IMAGES_ONLY]);
+  expect(Object.isFrozen(IMAGES_ONLY)).toBe(true);
   expect(hasImagesOnly(on)).toBe(true);
-  expect(toggleImagesOnly(on)).toEqual([other]);
+  expect(setImagesOnly(on, false)).toEqual([other]);
   expect(toWhere([IMAGES_ONLY])).toEqual({ and: [{ mimeType: { like: "image/" } }] });
   // As the address brings it back.
   expect(fromWhere({ mimeType: { like: "image/" } }, files).rows).toEqual([IMAGES_ONLY]);
+  // An upload field's filter options written before it, `image` alone, count too.
+  for (const value of ["image", " Image/ ", "IMAGE"]) {
+    const legacy: Row = { field: "mimeType", op: "like", value };
+    expect(hasImagesOnly([legacy])).toBe(true);
+    expect(setImagesOnly([other, legacy], false)).toEqual([other]);
+  }
+  expect(hasImagesOnly([{ field: "mimeType", op: "like", value: "imagex" }])).toBe(false);
+  // Turned on, it replaces another type filter, which would leave nothing to show.
+  const pdf: Row = { field: "mimeType", op: "equals", value: "application/pdf" };
+  expect(setImagesOnly([pdf, other], true)).toEqual([other, IMAGES_ONLY]);
+  // The other filters keep their extra keys (the builder's drafts).
+  expect(setImagesOnly([{ ...other, key: 1 }], true, () => ({ ...IMAGES_ONLY, key: 2 }))).toEqual([{ ...other, key: 1 }, { ...IMAGES_ONLY, key: 2 }]);
+});
+
+test("images only can't be added past the most filters a list takes, unless it replaces one", () => {
+  const full: Row[] = Array.from({ length: MAX_FILTERS }, () => ({ field: "alt", op: "like", value: "x" }));
+  expect(imagesOnlyBlocked(full)).toBe(true);
+  expect(imagesOnlyBlocked(full.slice(1))).toBe(false);
+  expect(imagesOnlyBlocked([...full.slice(1), { field: "mimeType", op: "equals", value: "image/png" }])).toBe(false);
+  expect(imagesOnlyBlocked([...full.slice(1), IMAGES_ONLY])).toBe(false);
 });

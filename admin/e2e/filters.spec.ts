@@ -343,7 +343,7 @@ test.describe("list filters", { tag: "@cross" }, () => {
     await apply(page).click();
     await expect(tiles).toHaveCount(1);
     await expect(tiles.filter({ hasText: "small.png" })).toHaveCount(1);
-    await expect(page).toHaveURL(new RegExp(`filesize.*lt.*${mid}`));
+    await expect(page).toHaveURL((u) => decodeURIComponent(u.search).includes(`{"filesize":{"lt":${mid}}}`));
 
     await images.click();
     await expect(images).toHaveAttribute("aria-pressed", "false");

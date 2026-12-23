@@ -209,3 +209,65 @@ test("images only is a pressed-or-not button on an upload collection alone", asy
   show([]);
   expect(screen.queryByRole("button", { name: "Images only" })).toBeNull();
 });
+
+test("images only pressed while the builder is open changes its rows too, so Apply keeps it", async () => {
+  const media = filterableFields({ slug: "media", upload: {}, fields: [] }, () => true);
+  const onapply = vi.fn(async () => {});
+  const props = { fields: media, rows: [] as Row[], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply };
+  const r = render(Filter, { props });
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  const first = screen.getByRole("group", { name: "Filter 1" });
+  await fireEvent.change(within(first).getByLabelText("Field"), { target: { value: "filesize" } });
+  await fireEvent.input(within(first).getByLabelText("Value in MB"), { target: { value: "1.2345678" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Images only" }));
+  expect(onapply).toHaveBeenLastCalledWith([{ field: "mimeType", op: "like", value: "image/" }]);
+  await r.rerender({ ...props, rows: [{ field: "mimeType", op: "like", value: "image/" }] });
+  // What's typed isn't rounded while typing.
+  expect((within(first).getByLabelText("Value in MB") as HTMLInputElement).value).toBe("1.2345678");
+  await fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+  expect(onapply).toHaveBeenLastCalledWith([
+    { field: "filesize", op: "lt", value: 1_234_568 },
+    { field: "mimeType", op: "like", value: "image/" },
+  ]);
+  // And off again with the builder open: Apply doesn't bring it back.
+  await r.rerender({ ...props, rows: [{ field: "filesize", op: "lt", value: 1_234_568 }, { field: "mimeType", op: "like", value: "image/" }] });
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  expect((within(screen.getByRole("group", { name: "Filter 1" })).getByLabelText("Value in MB") as HTMLInputElement).value).toBe("1.234568");
+  await fireEvent.click(screen.getByRole("button", { name: "Images only" }));
+  expect(onapply).toHaveBeenLastCalledWith([{ field: "filesize", op: "lt", value: 1_234_568 }]);
+  await fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+  expect(onapply).toHaveBeenLastCalledWith([{ field: "filesize", op: "lt", value: 1_234_568 }]);
+});
+
+test("a size below 0, or less than 0 bytes, isn't applied", async () => {
+  const media = filterableFields({ slug: "media", upload: {}, fields: [] }, () => true);
+  const onapply = vi.fn(async () => {});
+  render(Filter, { props: { fields: media, rows: [], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply } });
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  const row = screen.getByRole("group", { name: "Filter 1" });
+  await fireEvent.change(within(row).getByLabelText("Field"), { target: { value: "filesize" } });
+  const box = within(row).getByLabelText("Value in MB");
+  await fireEvent.input(box, { target: { value: "0" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+  expect(row.textContent).toContain("must be more than 0.");
+  await fireEvent.change(within(row).getByLabelText("Condition"), { target: { value: "gt" } });
+  await fireEvent.input(box, { target: { value: "-2" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+  expect(row.textContent).toContain("can’t be negative.");
+  expect(onapply).not.toHaveBeenCalled();
+});
+
+test("images only says why it can't be pressed with every filter in use", () => {
+  const media = filterableFields({ slug: "media", upload: {}, fields: [] }, () => true);
+  const full: Row[] = Array.from({ length: 20 }, () => ({ field: "createdAt", op: "lt", value: "2026-01-01T00:00:00.000Z" }));
+  render(Filter, { props: { fields: media, rows: full, links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply: vi.fn(async () => {}) } });
+  const button = screen.getByRole("button", { name: "Images only" }) as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  expect(document.getElementById(button.getAttribute("aria-describedby")!)?.textContent).toBe("That’s as many filters as a list takes (20).");
+});
+
+test("no Images only where the file type can't be filtered", () => {
+  const media = filterableFields({ slug: "media", upload: {}, fields: [] }, (n) => n !== "mimeType");
+  render(Filter, { props: { fields: media, rows: [], links: new SvelteMap() as LinkCache, schemas: session.schemas, onapply: vi.fn(async () => {}) } });
+  expect(screen.queryByRole("button", { name: "Images only" })).toBeNull();
+});

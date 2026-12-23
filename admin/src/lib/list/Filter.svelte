@@ -11,7 +11,7 @@
   import { titleOf } from "#lib/schema/title.ts";
   import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
-  import { describe, editorField, fromEditor, hasImagesOnly, IMAGES_ONLY, isFileSize, toggleImagesOnly, MAX_FILTERS, MAX_PICKS, operatorLabel, operatorsFor, overPicks, problem, toEditor, type Operator, type Row } from "./filters.ts";
+  import { applied, describe, draftOf, editorField, fromEditor, hasImagesOnly, IMAGES_ONLY, imagesOnlyBlocked, isFileSize, setImagesOnly, MAX_FILTERS, MAX_PICKS, operatorLabel, operatorsFor, overPicks, problem, toEditor, type Operator, type Row } from "./filters.ts";
 
   // The Filter button, the applied filters as chips, and the builder it opens (D11): one row
   // per condition, all of them ANDed, each value in the field's own editor.
@@ -109,7 +109,7 @@
 
   async function show() {
     if (open) return close();
-    drafts = rows.length ? rows.map((r) => ({ ...r, key: next++ })) : [fresh()];
+    drafts = rows.length ? rows.map((r) => ({ ...draftOf(r, fieldOf(r.field)), key: next++ })) : [fresh()];
     invalid.clear();
     open = true;
     await tick();
@@ -155,7 +155,7 @@
     e.preventDefault();
     for (const d of drafts) {
       const f = fieldOf(d.field);
-      d.error = f ? (invalid.get(path(d))?.message ?? problem(d, f) ?? undefined) : undefined;
+      d.error = f ? (invalid.get(path(d))?.message ?? problem(applied(d, f), f) ?? undefined) : undefined;
     }
     const over = overPicks(drafts);
     if (over >= 0) drafts[over].error ??= t("filters.tooMany", { count: MAX_PICKS });
@@ -165,9 +165,9 @@
       rowEl(wrong)?.querySelector<HTMLElement>(".value :is(input, select, textarea)")?.focus();
       return;
     }
-    const applied = drafts.filter((d) => fieldOf(d.field)).map(plain);
+    const done = drafts.filter((d) => fieldOf(d.field)).map((d) => applied(plain(d), fieldOf(d.field)));
     open = false;
-    await onapply(applied);
+    await onapply(done);
     await tick();
     toggle?.focus();
   }
@@ -178,6 +178,13 @@
     // The chip that took its place, else the one before, else the button.
     const left = chips?.querySelectorAll<HTMLElement>(".chip") ?? [];
     (left[Math.min(i, left.length - 1)] ?? toggle)?.focus();
+  }
+
+  // Applied at once; an open builder's rows follow, so Apply doesn't undo it.
+  function imagesOnly() {
+    const on = !hasImagesOnly(rows);
+    if (open) drafts = setImagesOnly(drafts, on, () => ({ ...IMAGES_ONLY, key: next++ }));
+    void onapply(setImagesOnly(rows, on));
   }
 
   async function clear() {
@@ -202,12 +209,16 @@
       <Icon name="chevron" />
     </button>
     {#if images}
+      {@const blocked = !hasImagesOnly(rows) && imagesOnlyBlocked(rows)}
       <button
         type="button"
+        class="images"
         aria-pressed={hasImagesOnly(rows)}
-        disabled={!hasImagesOnly(rows) && rows.length >= MAX_FILTERS}
-        onclick={() => onapply(toggleImagesOnly(rows))}>{t("filters.imagesOnly")}</button
+        disabled={blocked}
+        aria-describedby={blocked ? `${id}-images-max` : undefined}
+        onclick={imagesOnly}>{t("filters.imagesOnly")}</button
       >
+      {#if blocked}<span id="{id}-images-max" class="vh">{t("filters.max", { count: MAX_FILTERS })}</span>{/if}
     {/if}
     {#if rows.length}
       <ul class="chips" aria-label={t("filters.applied")} bind:this={chips}>
@@ -329,7 +340,7 @@
     gap: 0.375rem;
     align-items: center;
   }
-  button[aria-pressed="true"] {
+  .images[aria-pressed="true"] {
     background: var(--c-text);
     border-color: var(--c-text);
     color: var(--c-surface);
