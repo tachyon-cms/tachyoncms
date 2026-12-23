@@ -34,7 +34,7 @@ use crate::collections::Collection;
 use crate::documents::{DocCopy, Relation, sync_relations};
 use crate::indexes::{Wanted, concurrently, existing_indexes, wanted_indexes};
 use crate::query::get_many_matching;
-use crate::{DEFAULT_TENANT, DbError};
+use crate::{DEFAULT_TENANT, DbError, End, in_tx};
 
 const BATCH: i64 = 500;
 const MAX_EXAMPLES: usize = 5;
@@ -578,8 +578,12 @@ async fn run(
     write: Option<bool>,
 ) -> Result<Vec<Outcome>, ChangeError> {
     if write.is_none() {
-        let mut tx = pool.begin().await?;
-        return run_in(&mut tx, saves, None, &HashMap::new()).await;
+        return in_tx(pool, async |tx| {
+            Ok(End::Rollback(
+                run_in(tx, saves, None, &HashMap::new()).await?,
+            ))
+        })
+        .await;
     }
     let owned: Vec<(String, CollectionSchema, Renames, bool, Option<i32>)> = saves
         .iter()
@@ -607,13 +611,11 @@ async fn run(
             .collect();
         let built = prebuild(&pool, &saves).await?;
         let mut committing = false;
-        let out = async {
-            let mut tx = pool.begin().await?;
-            let out = run_in(&mut tx, &saves, write, &built.ids).await?;
+        let out = in_tx(&pool, async |tx| {
+            let out = run_in(tx, &saves, write, &built.ids).await?;
             committing = true;
-            tx.commit().await?;
-            Ok(out)
-        }
+            Ok(End::Commit(out))
+        })
         .await;
         match out {
             Ok(_) => built.keep(),

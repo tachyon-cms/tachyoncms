@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import { encodeQuery, type Where } from "#lib/api/where.ts";
 import type { Schema } from "#lib/session.svelte.ts";
-import { forSchema, listQuery, listState, listUrl, pageSizes, searchFields, type ListState } from "./query.ts";
+import { countKey, forSchema, listQuery, listState, listUrl, pageSizes, searchFields, type ListState } from "./query.ts";
 
 const posts: Schema = {
   slug: "posts",
@@ -85,6 +85,21 @@ test("the GET: depth 1, a count, the columns selected, drafts where allowed, new
     select: { title: true, summary: true, status: true, updatedAt: true },
   });
   expect(listQuery(posts, { ...empty, sort: "title" }, false)).toMatchObject({ sort: "title", draft: undefined });
+});
+
+test("the total is counted once per set of matches, not per page or order", () => {
+  const first = listQuery(posts, { ...empty, search: "x" }, true);
+  expect(first.count).toBe(true);
+  const key = countKey(first);
+  expect(countKey(listQuery(posts, { ...empty, search: "x", page: 3, sort: "title", limit: 50 }, true))).toBe(key);
+  // Another page, order or size reuses the total it has.
+  expect(listQuery(posts, { ...empty, search: "x", page: 2 }, true, undefined, key).count).toBeUndefined();
+  expect(listQuery(posts, { ...empty, search: "x", sort: "-title" }, true, undefined, key).count).toBeUndefined();
+  // Another search, filter, tab or draft reading counts again.
+  expect(listQuery(posts, { ...empty, search: "y" }, true, undefined, key).count).toBe(true);
+  expect(listQuery(posts, { ...empty, search: "x", status: "draft" }, true, undefined, key).count).toBe(true);
+  expect(listQuery(posts, { ...empty, search: "x", where: { and: [{ title: { equals: "a" } }] } }, true, undefined, key).count).toBe(true);
+  expect(listQuery(posts, { ...empty, search: "x" }, false, undefined, key).count).toBe(true);
 });
 
 test("a where that isn't a filter is dropped, never thrown", () => {

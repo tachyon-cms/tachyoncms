@@ -13,12 +13,12 @@ use tachyon_core::access::Compiled;
 use tachyon_core::auth::Action;
 use tachyon_core::query::Filter;
 use tachyon_core::{FieldError, FieldKind, merged};
-use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::auth::USERS;
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Actor};
 use tachyon_db::folders::{self, Content};
+use tachyon_db::{End, in_tx};
 use uuid::Uuid;
 
 use crate::access::{Access, both};
@@ -108,55 +108,56 @@ pub(crate) async fn delete_moving(
             targets.insert(dc.id, link_targets(state, &dc).await?);
         }
     }
-    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    lock(&mut tx).await?;
-    if let Some(t) = to
-        && folders::ancestors_in(&mut tx, t).await?.contains(&id)
-    {
-        return Err(bad_move(
-            "can't be the folder being deleted or one inside it",
-        ));
-    }
-    for item in folders::contents_in(&mut tx, id).await? {
-        let (dc, links) = match (
-            state.schemas.get_by_id(item.collection_id),
-            targets.get(&item.collection_id),
-        ) {
-            (Some(dc), Some(links)) => (dc, links),
-            _ => return Err(ApiError::Conflict(crate::error::TRY_AGAIN.into())),
-        };
-        move_one(&mut tx, access, &dc, links, &item, to)
+    in_tx::<_, ApiError>(&state.pool, async |tx| {
+        lock(tx).await?;
+        if let Some(t) = to
+            && folders::ancestors_in(tx, t).await?.contains(&id)
+        {
+            return Err(bad_move(
+                "can't be the folder being deleted or one inside it",
+            ));
+        }
+        for item in folders::contents_in(tx, id).await? {
+            let (dc, links) = match (
+                state.schemas.get_by_id(item.collection_id),
+                targets.get(&item.collection_id),
+            ) {
+                (Some(dc), Some(links)) => (dc, links),
+                _ => return Err(ApiError::Conflict(crate::error::TRY_AGAIN.into())),
+            };
+            move_one(tx, access, &dc, links, &item, to)
+                .await
+                .map_err(|e| match e {
+                    // Hidden from them is still a document they may not change.
+                    ApiError::NotFound => access.refuse(),
+                    // Named by the document that can't move, at the parameter that moved it.
+                    ApiError::Validation(errors) => ApiError::Validation(
+                        errors
+                            .into_iter()
+                            .map(|f| FieldError {
+                                path: "moveContentsTo".into(),
+                                message: format!(
+                                    "{} {} can't be moved: {}{}",
+                                    dc.schema.slug,
+                                    item.id,
+                                    match f.path.is_empty() {
+                                        true => String::new(),
+                                        false => format!("{} ", f.path),
+                                    },
+                                    f.message
+                                ),
+                            })
+                            .collect(),
+                    ),
+                    e => e,
+                })?;
+        }
+        documents::delete_in(tx, c.id, id, actor, guard, copy)
             .await
-            .map_err(|e| match e {
-                // Hidden from them is still a document they may not change.
-                ApiError::NotFound => access.refuse(),
-                // Named by the document that can't move, at the parameter that moved it.
-                ApiError::Validation(errors) => ApiError::Validation(
-                    errors
-                        .into_iter()
-                        .map(|f| FieldError {
-                            path: "moveContentsTo".into(),
-                            message: format!(
-                                "{} {} can't be moved: {}{}",
-                                dc.schema.slug,
-                                item.id,
-                                match f.path.is_empty() {
-                                    true => String::new(),
-                                    false => format!("{} ", f.path),
-                                },
-                                f.message
-                            ),
-                        })
-                        .collect(),
-                ),
-                e => e,
-            })?;
-    }
-    documents::delete_in(&mut tx, c.id, id, actor, guard, copy)
-        .await
-        .map_err(|e| delete_error(access, e))?;
-    tx.commit().await.map_err(DbError::from)?;
-    Ok(())
+            .map_err(|e| delete_error(access, e))?;
+        Ok(End::Commit(()))
+    })
+    .await
 }
 
 /// Rewrites `item`'s copy, of a document of `dc`, to sit in `to`, as an update by the
