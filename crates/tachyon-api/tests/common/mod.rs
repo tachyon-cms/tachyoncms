@@ -1,6 +1,8 @@
 #![allow(dead_code)] // each test binary uses a different subset of these helpers
 
 pub mod fixtures;
+#[path = "../../../tachyon-db/tests/common/slow.rs"]
+pub mod slow;
 
 use axum::Router;
 use axum::body::Body;
@@ -260,4 +262,18 @@ pub fn png(w: u32, h: u32) -> Vec<u8> {
     chunk(&mut out, b"IDAT", &z);
     chunk(&mut out, b"IEND", &[]);
     out
+}
+
+/// Sessions waiting to lock a file's holder documents, as a size write or the hash walk
+/// does first (`lock_for_size_in`). Only those: another wait, such as an index build at a
+/// worker's start waiting out an open transaction, says nothing about where the job is.
+pub async fn holder_lock_waiters(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'
+           AND query LIKE '%(published_file = $2 OR draft_file = $2)%FOR NO KEY UPDATE%'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }

@@ -383,6 +383,16 @@ async fn holding(pool: &PgPool, c: &Collection, file: Uuid) -> Uuid {
     doc
 }
 
+/// Gives `file` hashes, so the API queues no hash walk for it. The walk locks the file to
+/// write them, which a test checking that nothing holds the file would catch.
+async fn hashed(pool: &PgPool, file: Uuid) {
+    sqlx::query("UPDATE files SET sha256 = 'x', stored_sha256 = 'x' WHERE id = $1")
+        .bind(file)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 async fn set_file(pool: &PgPool, c: &Collection, doc: Uuid, file: Uuid) {
     let mut tx = pool.begin().await.unwrap();
     documents::update_in::<DbError>(
@@ -841,6 +851,63 @@ async fn a_pending_file_taken_before_its_cleanup_is_kept(pool: PgPool) {
     for path in objects(&root, &p) {
         assert!(path.exists(), "{} kept", path.display());
     }
+}
+
+/// A key still in use is skipped with the file's lock let go there and then. Left to the
+/// connection's trip back to the pool, the rollback waits for that trip, and a size write
+/// waits on the file until it lands.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_in_use_lets_its_files_lock_go_at_once(pool: PgPool) {
+    let (storage, root) = storage(0);
+    let c = seed(&pool).await;
+    let b = stored(&pool, &c, &storage, "b.png").await;
+    holding(&pool, &c, b.id).await;
+    hashed(&pool, b.id).await;
+    let size = sibling(&b.key, &b.names[1]);
+    let slow = common::slow::slow_pool(&pool).await;
+    let job = queue_cleanup(&pool, json!({"keys": [size], "storage": "default"}), None).await;
+    let _app = serve(&slow, storage).await;
+    until("the cleanup is done", async || {
+        job_state(&pool, job).await.0 == "done"
+    })
+    .await;
+    let lock = sqlx::query("SELECT 1 FROM files WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(b.id)
+        .execute(&pool)
+        .await;
+    slow.close().await;
+    assert!(root.join(&size).exists(), "the key in use is kept");
+    assert!(lock.is_ok(), "the file is still locked: {lock:?}");
+}
+
+/// A delete storage refuses lets the lock on its directory's files go before the job is
+/// retried, as a skipped key does.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_refused_delete_lets_its_files_lock_go_at_once(pool: PgPool) {
+    let (storage, _root) = storage(usize::MAX);
+    let c = seed(&pool).await;
+    let b = stored(&pool, &c, &storage, "b.png").await;
+    holding(&pool, &c, b.id).await;
+    hashed(&pool, b.id).await;
+    let slow = common::slow::slow_pool(&pool).await;
+    let stale = sibling(&b.key, "stale.png");
+    let job = queue_cleanup(&pool, json!({"keys": [stale], "storage": "default"}), None).await;
+    let _app = serve(&slow, storage).await;
+    until("the delete is refused", async || {
+        let why: Option<String> = sqlx::query_scalar("SELECT last_error FROM jobs WHERE id = $1")
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        why.is_some()
+    })
+    .await;
+    let lock = sqlx::query("SELECT 1 FROM files WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(b.id)
+        .execute(&pool)
+        .await;
+    slow.close().await;
+    assert!(lock.is_ok(), "the file is still locked: {lock:?}");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -2994,16 +3061,6 @@ mod hash_walk {
         );
     }
 
-    /// Sessions of this test's database waiting on a lock.
-    async fn lock_waiters(pool: &PgPool) -> i64 {
-        count(
-            pool,
-            "SELECT count(*) FROM pg_stat_activity
-             WHERE datname = current_database() AND wait_event_type = 'Lock'",
-        )
-        .await
-    }
-
     /// Holds document `id` and starts a walk, which reads its batch, hashes the file and
     /// waits on the document to patch it. The hold, and the walk's ID.
     async fn walk_held_at(
@@ -3019,7 +3076,10 @@ mod hash_walk {
             .unwrap();
         let w = worker(pool, d).await;
         let job = walk(pool).await;
-        until("the walk waits", async || lock_waiters(pool).await >= 1).await;
+        until("the walk waits", async || {
+            common::holder_lock_waiters(pool).await >= 1
+        })
+        .await;
         (hold, job, w)
     }
 

@@ -1,9 +1,12 @@
 <script lang="ts">
+  import { getContext, setContext } from "svelte";
+  import { SvelteMap } from "svelte/reactivity";
   import { ApiError } from "#lib/api/errors.ts";
+  import { FORM, type FormContext } from "#lib/fields/props.ts";
   import { editorFor } from "#lib/fields/registry.ts";
   import { clientCheck } from "#lib/form/checks.ts";
   import { t } from "#lib/i18n/t.ts";
-  import type { Schema } from "#lib/session.svelte.ts";
+  import { type Schema, session } from "#lib/session.svelte.ts";
   import Dialog from "#lib/ui/Dialog.svelte";
   import DropZone from "./DropZone.svelte";
   import RequiredFields, { type Pending } from "./RequiredFields.svelte";
@@ -28,6 +31,27 @@
     /** After each upload, the new document when it was stored. */
     onuploaded: (doc?: { id: string } & Record<string, unknown>) => void;
   } = $props();
+
+  // The fields asked for here are the file's, not those of a form the library opened from: a
+  // form of their own, so a picker names its field in the file's collection (`linkedFrom`).
+  // What they ask for never sits in a list, so no row is read from `doc`.
+  const outer = getContext<FormContext | undefined>(FORM);
+  setContext<FormContext>(FORM, {
+    mode: "create",
+    links: new SvelteMap(),
+    get fields() {
+      return schema.fields;
+    },
+    get schemas() {
+      return outer?.schemas ?? session.schemas;
+    },
+    invalid: new SvelteMap(),
+    get source() {
+      return schema.slug;
+    },
+    doc: () => ({}),
+    sample: outer?.sample,
+  });
 
   const upload = $derived(uploadOf(schema) ?? {});
   const asked = $derived(askedFields(schema));

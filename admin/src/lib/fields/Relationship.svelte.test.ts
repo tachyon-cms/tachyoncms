@@ -3,7 +3,7 @@ import { cleanup, fireEvent, screen, within } from "@testing-library/svelte";
 import { SvelteMap } from "svelte/reactivity";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { type Access, type Field, type SchemaEntry, session } from "#lib/session.svelte.ts";
-import { searchableTitle, searchQuery } from "./relationship.ts";
+import { linkedFromOf, searchableTitle, searchQuery } from "./relationship.ts";
 import { renderField } from "./test-utils.svelte.ts";
 
 const T1 = "0193a5b2-7c1d-7000-8000-000000000001";
@@ -121,6 +121,46 @@ test("filterOptions is ANDed", () => {
   expect(searchQuery(articles, "articles", "x", session.schemas)).toMatchObject({ draft: true, select: { title: true } });
   session.access!.collections.articles.fields = {};
   expect(searchQuery(articles, "articles", "x", session.schemas)).toEqual({ limit: 10, depth: 0, draft: true, sort: "-createdAt" });
+});
+
+test("with linkedFrom the server narrows the search, and drafts follow the saving form", () => {
+  // An Editor is shown no filterOptions; one sent alongside would be the schema's anyway.
+  const field: Field = { name: "f", type: "relationship", relationTo: "articles", filterOptions: { title: { like: "live" } } };
+  const into = (drafts: boolean) => searchQuery(field, "articles", "x", session.schemas, { field: "posts.meta.f", drafts });
+  expect(into(true)).toEqual({ where: { title: { like: "x" } }, limit: 10, depth: 0, linkedFrom: "posts.meta.f", draft: true, select: { title: true } });
+  // A form without drafts saves links to what's published, so it's offered only that.
+  expect(into(false)).not.toHaveProperty("draft");
+});
+
+test("linkedFrom names the field as the server does: no row numbers, each block's type", () => {
+  const tag: Field = { name: "tag", type: "relationship", relationTo: "topics" };
+  const fields: Field[] = [
+    { name: "meta", type: "group", fields: [tag] },
+    { name: "rows", type: "array", fields: [tag] },
+    { name: "layout", type: "blocks", blocks: [{ slug: "pick", fields: [tag] }] },
+    { type: "tabs", tabs: [{ name: "seo", label: "SEO", fields: [tag] }, { label: "Plain", fields: [{ ...tag, name: "flat" }] }] },
+  ];
+  const doc = { rows: [{}, {}], layout: [{ blockType: "pick" }] };
+  const of = (path: string, f = tag) => linkedFromOf(f, path, "topics", fields, doc, session.schemas)?.field;
+  expect(of("meta.tag")).toBe("topics.meta.tag");
+  expect(of("rows.1.tag")).toBe("topics.rows.tag");
+  expect(of("layout.0.tag")).toBe("topics.layout.pick.tag");
+  expect(of("seo.tag")).toBe("topics.seo.tag");
+  expect(of("flat", { ...tag, name: "flat" })).toBe("topics.flat");
+  // A picker that isn't the form's field at that path (a rich text link's) sends none.
+  expect(of("meta.tag", { ...tag, name: "doc" })).toBeUndefined();
+  expect(of("body.content.0.attrs")).toBeUndefined();
+  // Nor does a form that saves nothing.
+  expect(linkedFromOf(tag, "meta.tag", undefined, fields, doc, session.schemas)).toBeUndefined();
+  expect(linkedFromOf(tag, "meta.tag", "topics", fields, doc, session.schemas)?.drafts).toBe(false);
+});
+
+test("a picker in a form sends linkedFrom", async () => {
+  const fields: Field[] = [{ name: "f", type: "relationship", relationTo: "topics" }];
+  renderField("relationship", { relationTo: "topics" }, null, { doc: true, fields, context: { source: "articles" } });
+  await typeIn(box(), "ap");
+  await screen.findByRole("listbox");
+  expect(urls.at(-1)).toBe("/api/topics?where[name][like]=ap&limit=10&depth=0&linkedFrom=articles.f&select[name]=true");
 });
 
 test("users link read-only without manage-users", async () => {

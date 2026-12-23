@@ -1,5 +1,7 @@
 #![allow(dead_code)] // each test binary uses a different subset of these helpers
 
+pub mod slow;
+
 use std::time::Duration;
 
 use sqlx::PgPool;
