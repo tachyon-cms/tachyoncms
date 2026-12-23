@@ -101,13 +101,22 @@ async fn filters_by_every_operator(pool: PgPool) {
         ("where[at][gte]=2026-01-15T00:00:00Z", vec!["banana"]),
         ("where[tags][contains]=b", vec!["banana"]),
         // An empty list isn't set, any more than a missing one.
-        ("where[tags][exists]=false", vec!["Cherry 100%", "date_fruit"]),
+        (
+            "where[tags][exists]=false",
+            vec!["Cherry 100%", "date_fruit"],
+        ),
         ("where[tags][exists]=true", vec!["Apple", "banana"]),
         // A stored `null` isn't set either.
         ("where[body][exists]=true", vec!["Apple"]),
-        ("where[body][exists]=false", vec!["banana", "Cherry 100%", "date_fruit"]),
+        (
+            "where[body][exists]=false",
+            vec!["banana", "Cherry 100%", "date_fruit"],
+        ),
         ("where[spot][exists]=true", vec!["Apple"]),
-        ("where[spot][exists]=false", vec!["banana", "Cherry 100%", "date_fruit"]),
+        (
+            "where[spot][exists]=false",
+            vec!["banana", "Cherry 100%", "date_fruit"],
+        ),
         ("where[seo.title][equals]=Red fruit", vec!["Apple"]),
         (
             "where[or][0][price][lt]=2&where[or][1][title][equals]=Apple",
