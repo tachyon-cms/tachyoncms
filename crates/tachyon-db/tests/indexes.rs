@@ -419,6 +419,46 @@ async fn a_filterable_hash_field_gets_no_second_equality_index(pool: PgPool) {
     assert!(has(IndexKind::EqualDraft).await);
 }
 
+/// A filterable field's draft copy gets both sort indexes while drafts are on, and loses
+/// them when drafts go off, leaving the published copy's alone. No kind shares a name.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn draft_sort_indexes_follow_drafts(pool: PgPool) {
+    let mut schema = filterable_price();
+    schema.versions = serde_json::from_value(json!({"drafts": true})).unwrap();
+    let c = collections::create(&pool, &schema).await.unwrap();
+    let name = |kind| index_name(c.id, "price", kind, ValueKind::Number);
+    let kinds = [
+        IndexKind::Unique,
+        IndexKind::Filter,
+        IndexKind::FilterDesc,
+        IndexKind::Equal,
+        IndexKind::EqualDraft,
+        IndexKind::FilterDraft,
+        IndexKind::FilterDraftDesc,
+    ];
+    let names: std::collections::HashSet<_> = kinds.map(name).into_iter().collect();
+    assert_eq!(names.len(), kinds.len());
+    let (draft, draft_desc) = (
+        name(IndexKind::FilterDraft),
+        name(IndexKind::FilterDraftDesc),
+    );
+    for drafts in [true, false, true] {
+        schema.versions = serde_json::from_value(json!({"drafts": drafts})).unwrap();
+        set_schema(&pool, c.id, &schema).await;
+        reconcile_indexes(&pool, c.id).await.unwrap();
+        let want = drafts.then_some(true);
+        assert_eq!(index_state(&pool, &draft).await, want, "{drafts}");
+        assert_eq!(index_state(&pool, &draft_desc).await, want, "{drafts}");
+        for kind in [IndexKind::Filter, IndexKind::FilterDesc] {
+            assert_eq!(
+                index_state(&pool, &name(kind)).await,
+                Some(true),
+                "{drafts}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_existing_index_name_never_changes() {
     let id = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
@@ -534,6 +574,8 @@ async fn a_mixed_list_limits_each_copy_through_its_index(pool: PgPool) {
 
     // A cursor page, resuming from a number or from the rows with none, reads the same
     // indexes as the first page, read as published, as drafts, or each in its own copy.
+    // From a number, the rows with none are a second, limited scan of each copy, run only
+    // if the first doesn't fill the page; what's sorted then is those few rows.
     let used = |lines: &[String]| -> std::collections::BTreeSet<String> {
         (lines.iter())
             .filter_map(|l| l.split("using ").nth(1))
@@ -559,7 +601,7 @@ async fn a_mixed_list_limits_each_copy_through_its_index(pool: PgPool) {
         }
         for value in [Some(Scalar::Text("2".into())), None] {
             let after = Cursor {
-                value,
+                value: value.clone(),
                 id: uuid::Uuid::from_u128(9),
                 sort: Some(desc.key()),
             };
@@ -567,15 +609,158 @@ async fn a_mixed_list_limits_each_copy_through_its_index(pool: PgPool) {
                 after: Some(&after),
                 ..first
             };
+            let tail = value.is_some();
             let lines = query::explain_list(&mut conn, c.id, &next).await.unwrap();
             assert_eq!(used(&lines), used(&plain), "{:?}: {lines:#?}", read.copy);
+            if !tail {
+                assert_eq!(
+                    lines.iter().any(is_sort),
+                    plain.iter().any(is_sort),
+                    "{:?}: {lines:#?}",
+                    read.copy
+                );
+            }
+            let expected = if tail { copies + 2 } else { copies };
+            assert_eq!(limits(&lines), expected, "{:?}: {lines:#?}", read.copy);
             assert_eq!(
-                lines.iter().any(is_sort),
-                plain.iter().any(is_sort),
+                lines.iter().any(|l| l.contains("One-Time Filter")),
+                tail,
                 "{:?}: {lines:#?}",
                 read.copy
             );
-            assert_eq!(limits(&lines), copies, "{:?}: {lines:#?}", read.copy);
         }
     }
+}
+
+/// A late cursor page starts its scan at the cursor: the sort value is an index condition,
+/// not a filter that throws away every row before it (#567). Both ways, on a number, text
+/// and checkbox field, from a value or from the rows with none, read as published, as
+/// drafts or by an Author (each copy), and the default order by id.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_late_cursor_page_seeks_to_the_cursor(pool: PgPool) {
+    let schema: CollectionSchema = serde_json::from_value(json!({
+        "slug": "items", "versions": {"drafts": true}, "fields": [
+            {"name": "title", "type": "text", "filterable": true},
+            {"name": "price", "type": "number", "filterable": true},
+            {"name": "live", "type": "checkbox", "filterable": true}
+        ]
+    }))
+    .unwrap();
+    let c = collections::create(&pool, &schema).await.unwrap();
+    reconcile_indexes(&pool, c.id).await.unwrap();
+    // Every 50th without a price, so there's a tail of rows with none. The draft copy
+    // holds the same, so its pages have the same ties and tail.
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published, draft)
+         SELECT gen_random_uuid(), $1, $2, 'published', d, d
+         FROM generate_series(1, 20000) i, LATERAL (SELECT jsonb_strip_nulls(jsonb_build_object(
+             'title', 't' || lpad(i::text, 5, '0'),
+             'price', CASE WHEN i % 50 <> 0 THEN i % 1000 END,
+             'live', i % 2 = 0)) AS d) AS doc",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(c.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE documents")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let published = Readable::published(None);
+    let drafts = Readable {
+        copy: DocCopy::Draft,
+        ..Readable::published(None)
+    };
+    let authors = Readable {
+        filter: None,
+        copy: DocCopy::Draft,
+        owner: Some(uuid::Uuid::from_u128(7)),
+        otherwise: Some(Box::new(Readable::published(None))),
+    };
+    let id = uuid::Uuid::from_u128(u128::MAX / 3);
+    let mut conn = pool.acquire().await.unwrap();
+    // Ascending, the cursor's tie run (`= … AND id <`) and the values after it (`>`) are
+    // each their own seek, so even a checkbox's long run of one value isn't filtered. The
+    // comparison follows the sort value itself: a guarded cast's `END`, or a text path.
+    let cast: &[&str] = &["END = ", "id <", "END > "];
+    let text: &[&str] = &["::text[]) = ", "id <", "::text[]) > "];
+    for (sort, value, needles) in [
+        ("-price", Some(Scalar::Text("3".into())), &["ROW("][..]),
+        ("price", Some(Scalar::Text("990".into())), cast),
+        ("-price", None, &["IS NULL"][..]),
+        ("price", None, &["IS NULL"][..]),
+        ("-title", Some(Scalar::Text("t00100".into())), &["ROW("][..]),
+        ("title", Some(Scalar::Text("t19900".into())), text),
+        ("-live", Some(Scalar::Bool(false)), &["ROW("][..]),
+        ("live", Some(Scalar::Bool(true)), cast),
+        ("live", Some(Scalar::Bool(false)), cast),
+    ] {
+        let s = tachyon_core::query::parse_sort(&schema.fields, sort).unwrap();
+        let after = Cursor {
+            value,
+            id,
+            sort: Some(s.key()),
+        };
+        let reads: [(&Readable, &[&str]); 3] = [
+            (&published, &["published"]),
+            (&drafts, &["draft"]),
+            (&authors, &["published", "draft"]),
+        ];
+        for (read, copies) in reads {
+            let q = ListQuery {
+                filter: None,
+                sort: Some(&s),
+                limit: 20,
+                offset: 0,
+                after: Some(&after),
+                count: false,
+                read,
+            };
+            let lines = query::explain_list(&mut conn, c.id, &q).await.unwrap();
+            let field = s.key();
+            let field = format!("'{{{}}}'", field.trim_start_matches('-'));
+            for copy in copies {
+                let on = |l: &String| l.contains(&format!("{copy} #>")) && l.contains(&field);
+                // Each copy's scans start at the cursor, on the sort value…
+                for needle in needles {
+                    assert!(
+                        (lines.iter())
+                            .any(|l| l.contains("Index Cond:") && on(l) && l.contains(needle)),
+                        "{sort} {needle} {copy} {:?}: {lines:#?}",
+                        read.copy
+                    );
+                }
+                // …and never filter on it.
+                assert!(
+                    !(lines.iter())
+                        .any(|l| l.contains("Filter:") && !l.contains("One-Time") && on(l)),
+                    "{sort} {copy} {:?}: {lines:#?}",
+                    read.copy
+                );
+            }
+        }
+    }
+
+    // The default order, newest first, resumes on the id.
+    let after = Cursor {
+        value: None,
+        id,
+        sort: Some(String::new()),
+    };
+    let q = ListQuery {
+        filter: None,
+        sort: None,
+        limit: 20,
+        offset: 0,
+        after: Some(&after),
+        count: false,
+        read: &published,
+    };
+    let lines = query::explain_list(&mut conn, c.id, &q).await.unwrap();
+    assert!(
+        (lines.iter()).any(|l| l.contains("Index Cond:") && l.contains("id <")),
+        "{lines:#?}"
+    );
 }

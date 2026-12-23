@@ -450,6 +450,12 @@ impl Access {
         manages_users(&self.principal)
     }
 
+    /// Whether the caller could write a profile with `action` through the users routes:
+    /// making one takes managing users; changing one, their own will do (`self_or_admin`).
+    pub(crate) fn writes_users(&self, action: Action) -> bool {
+        self.principal.require().is_ok() && (self.manages_users() || action == Action::Update)
+    }
+
     /// Whether the caller may do `action` to some document of `c`, if only where a filter
     /// matches.
     pub(crate) fn permits_any(&self, action: Action, c: &Collection) -> bool {

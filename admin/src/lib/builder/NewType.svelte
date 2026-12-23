@@ -61,8 +61,4 @@
   button {
     margin-top: 1.5rem;
   }
-  button:disabled {
-    cursor: not-allowed;
-    opacity: 0.55;
-  }
 </style>

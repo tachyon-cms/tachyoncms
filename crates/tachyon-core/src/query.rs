@@ -1190,6 +1190,10 @@ fn scalar(target: &Target, field: Option<&Field>, v: &Value) -> Result<Scalar, S
 pub struct Sort {
     pub target: Target,
     pub descending: bool,
+    /// Whether the copy read has an index in this order: a filterable top-level field,
+    /// whose draft copy is indexed too where drafts are on, the only place a draft is
+    /// read (see `tachyon_db::indexes`). Never part of what a query or cursor writes.
+    pub indexed: bool,
 }
 
 impl Sort {
@@ -1264,7 +1268,13 @@ pub fn parse_sort(fields: &[Field], input: &str) -> Result<Sort, FilterError> {
             format!("`{name}` holds rich text and can't be sorted"),
         ));
     }
-    Ok(Sort { target, descending })
+    let indexed = matches!(&target, Target::Field { path, .. } if path.len() == 1)
+        && crate::schema::find_field(&fields, name).is_some_and(|f| f.filterable);
+    Ok(Sort {
+        target,
+        descending,
+        indexed,
+    })
 }
 
 /// Where the previous page ended: the last document's sort value and ID.
@@ -1723,14 +1733,16 @@ mod tests {
             parse_sort(&fields(), "-price").unwrap(),
             Sort {
                 target: field("price", ValueKind::Number),
-                descending: true
+                descending: true,
+                indexed: false
             }
         );
         assert_eq!(
             parse_sort(&fields(), "createdAt").unwrap(),
             Sort {
                 target: Target::CreatedAt,
-                descending: false
+                descending: false,
+                indexed: false
             }
         );
         assert_eq!(
@@ -1750,6 +1762,7 @@ mod tests {
         let asc = |target: Target| Sort {
             target,
             descending: false,
+            indexed: false,
         };
         let price = asc(field("price", ValueKind::Number));
         let title = asc(field("title", ValueKind::Text));

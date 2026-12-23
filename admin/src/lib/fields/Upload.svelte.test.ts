@@ -107,6 +107,23 @@ test("the search goes by filename when the collection has no title of its own", 
   expect(q.select).toBeUndefined();
 });
 
+test("the library asks the server for what the field takes, drafts only where the form saves them", async () => {
+  // Pictures have drafts the caller may read, but a post (no drafts) links only to what's published.
+  session.schemas[0].schema.versions = { drafts: true };
+  (session.access!.collections.pics as { readDrafts?: boolean }).readDrafts = true;
+  session.schemas = [...session.schemas, { id: "posts", schemaVersion: 1, builtin: false, schema: { slug: "posts", fields: [] }, dataOnly: [] }];
+  const cover = { name: "cover", type: "upload", relationTo: "pics" };
+  renderField("upload", { ...cover, filterOptions: { alt: { exists: true } } }, null, { path: "cover", doc: true, fields: [cover], context: { source: "posts" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Choose from library" }));
+  await screen.findByRole("dialog", { name: "Choose from pictures" });
+  await vi.waitFor(() => expect(urls.find((u) => u.startsWith("/api/pics"))).toBeTruthy());
+  const url = urls.find((u) => u.startsWith("/api/pics"))!;
+  expect(url).toContain("linkedFrom=posts.cover");
+  // The server applies the filter; the client's copy (an Editor has none) isn't sent.
+  expect(url).not.toContain("alt][exists]");
+  expect(url).not.toContain("draft=true");
+});
+
 test("Choose from library: a modal grid of files by name and alt; picking one closes it and focus returns", async () => {
   const { emitted } = renderField("upload", { relationTo: "pics", filterOptions: { alt: { exists: true } } }, null);
   const open = screen.getByRole("button", { name: "Choose from library" });

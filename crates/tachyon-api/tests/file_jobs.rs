@@ -411,6 +411,16 @@ async fn holding(pool: &PgPool, c: &Collection, file: Uuid) -> Uuid {
     doc
 }
 
+/// Gives `file` hashes, so the API queues no hash walk for it. The walk locks the file to
+/// write them, which a test checking that nothing holds the file would catch.
+async fn hashed(pool: &PgPool, file: Uuid) {
+    sqlx::query("UPDATE files SET sha256 = 'x', stored_sha256 = 'x' WHERE id = $1")
+        .bind(file)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 async fn set_file(pool: &PgPool, c: &Collection, doc: Uuid, file: Uuid) {
     let mut tx = pool.begin().await.unwrap();
     documents::update_in::<DbError>(
@@ -880,6 +890,7 @@ async fn a_key_in_use_lets_its_files_lock_go_at_once(pool: PgPool) {
     let c = seed(&pool).await;
     let b = stored(&pool, &c, &storage, "b.png").await;
     holding(&pool, &c, b.id).await;
+    hashed(&pool, b.id).await;
     let size = sibling(&b.key, &b.names[1]);
     let slow = common::slow::slow_pool(&pool).await;
     let job = queue_cleanup(&pool, json!({"keys": [size], "storage": "default"}), None).await;
@@ -905,6 +916,7 @@ async fn a_refused_delete_lets_its_files_lock_go_at_once(pool: PgPool) {
     let c = seed(&pool).await;
     let b = stored(&pool, &c, &storage, "b.png").await;
     holding(&pool, &c, b.id).await;
+    hashed(&pool, b.id).await;
     let slow = common::slow::slow_pool(&pool).await;
     let stale = sibling(&b.key, "stale.png");
     let job = queue_cleanup(&pool, json!({"keys": [stale], "storage": "default"}), None).await;

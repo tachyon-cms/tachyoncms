@@ -1043,3 +1043,42 @@ async fn an_upload_saved_over_the_budget_keeps_its_urls(pool: PgPool) {
     assert!(saved.get("bios").is_none(), "{}", saved["bios"]);
     assert_eq!(saved["url"], url.as_str());
 }
+
+/// `?linkedFrom=` narrows a library to the files an upload field's `filterOptions` takes.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn linked_from_lists_only_the_files_a_field_takes(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    schema(&app, json!({"slug": "media", "upload": true, "fields": []})).await;
+    schema(
+        &app,
+        json!({"slug": "posts", "fields": [
+            {"name": "cover", "type": "upload", "relationTo": "media",
+             "filterOptions": {"mimeType": {"like": "image"}}}
+        ]}),
+    )
+    .await;
+    let image = put(&app, "media", &png(4, 4), "cat.png").await;
+    let doc = put(&app, "media", &pdf(), "a.pdf").await;
+    add_user(&pool, "ed@example.com", "editor").await;
+    let editor = signed_in(router(&pool, &d).await, "ed@example.com").await;
+    let listed = ok(
+        &editor,
+        "GET",
+        "/api/media?linkedFrom=posts.cover",
+        json!(null),
+    )
+    .await;
+    let ids: Vec<&Value> = listed["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| &d["id"])
+        .collect();
+    assert_eq!(ids, [&image["id"]], "{listed}");
+    for (file, status) in [(&image, 201), (&doc, 422)] {
+        let body = json!({"cover": file["id"]}).to_string();
+        let res = send(&editor, "POST", "/api/posts", Some(&body)).await;
+        assert_eq!(res.status, status, "{}", res.json);
+    }
+}
