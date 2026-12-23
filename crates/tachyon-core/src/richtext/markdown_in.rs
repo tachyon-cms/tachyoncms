@@ -164,7 +164,8 @@ fn read_at(
     // any `path` for validation to refuse.
     if files {
         local_files_mut(&mut check, kind, &mut |_, file| {
-            file.retain(|k, _| k == "relationTo");
+            // A directive's fields are checked as any upload node's.
+            file.retain(|k, _| k == "relationTo" || k == "fields");
             file.insert("value".into(), Uuid::nil().to_string().into());
         });
         local_files_mut(&mut doc, kind, &mut |_, file| {
@@ -975,6 +976,32 @@ impl<'s, 'k> Reader<'s, 'k> {
         Ok(())
     }
 
+    /// Whether `dest` (after `media:`) names a file this field holds by ID: `<id>`, or
+    /// `<collection>/<id>` with one of its collections, an ID being a UUID.
+    fn names_file(&self, dest: &str) -> bool {
+        let uuid = |s: &str| uuid::Uuid::try_parse(s).is_ok();
+        match dest.split_once('/') {
+            Some((to, id)) => self.kind().upload_targets().contains(&to) && uuid(id),
+            None => uuid(dest),
+        }
+    }
+
+    /// The collection a local file at `path` is read as going to, for its fields' kinds:
+    /// the one its folder is named for (`../photos/b.png`), as content push picks, else the
+    /// field's first. Content push settles the real one.
+    fn folder_target(&self, path: &str, line: usize) -> Result<String, Refusal> {
+        let targets = self.kind().upload_targets();
+        let folder = path.rsplit('/').nth(1);
+        match targets
+            .iter()
+            .find(|t| Some(**t) == folder)
+            .or(targets.first())
+        {
+            Some(t) => Ok((*t).to_owned()),
+            None => Err((line, "this field can't hold files".into())),
+        }
+    }
+
     /// The file `dest` names, `media:<collection>/<id>` or `media:<id>` where the field
     /// holds files from one collection only: its collection and ID.
     fn file(&self, dest: &str, line: usize) -> Result<(String, String), Refusal> {
@@ -1053,9 +1080,20 @@ impl<'s, 'k> Reader<'s, 'k> {
             );
             return self.push(n);
         }
-        let file = match name.starts_with("media:") {
-            true => Some(self.file(name, line)?),
-            false => None,
+        // In files mode, a directive naming a local file (`::media:../media/a.png{…}`) is
+        // read as an image naming one is, its path's bytes kept for content push to write
+        // the upload over: anything after `media:` that isn't a file this field holds.
+        let local = match name.strip_prefix("media:") {
+            Some(dest) if self.files && !self.names_file(dest) => {
+                let start = at + colons + "media:".len();
+                Some((dest.to_owned(), [start, start + dest.len()]))
+            }
+            _ => None,
+        };
+        let file = match (name.starts_with("media:"), &local) {
+            (true, Some((dest, _))) => Some((self.folder_target(dest, line)?, String::new())),
+            (true, None) => Some(self.file(name, line)?),
+            (false, _) => None,
         };
         // A collection the field holds no files from is the validator's to refuse, as for
         // an image; its attributes are read as text meanwhile.
@@ -1112,7 +1150,22 @@ impl<'s, 'k> Reader<'s, 'k> {
             fields.insert(key, value);
         }
         if colons == 2 {
-            return self.push(field_node(name, file, fields, line));
+            let mut n = field_node(name, file, fields, line);
+            if let (Some((path, span)), Some(Value::Object(a))) = (local, n.get_mut("attrs")) {
+                a.remove("value");
+                a.insert("path".into(), path.into());
+                a.insert("alt".into(), "".into());
+                a.insert("line".into(), line.into());
+                a.insert("span".into(), json!(span));
+                a.insert("directive".into(), true.into());
+            }
+            return self.push(n);
+        }
+        if local.is_some() {
+            return Err((
+                line,
+                "a local file's directive stands alone: `::media:<path>{…}`".into(),
+            ));
         }
         let texts: Vec<&Field> = defs
             .iter()
@@ -2027,6 +2080,41 @@ mod tests {
                  write it as an image, ![alt](path)",
                 ""
             )
+        );
+    }
+
+    #[test]
+    fn a_media_directive_naming_a_path_is_a_local_file_in_files_mode() {
+        use super::super::tests::M1;
+        let body = json!({"name": "body", "type": "richText", "relationTo": ["media", "photos"],
+        "upload": {"collections": {
+            "media": {"fields": [{"name": "caption", "type": "text"}]},
+            "photos": {"fields": [{"name": "caption", "type": "text"}, {"name": "w", "type": "number"}]}
+        }}});
+        let kind = serde_json::from_value::<Field>(body).unwrap().kind;
+        let src = "Intro.\n\n::media:../photos/b.png{caption=\"C\" w=\"3\"}\n";
+        let doc = from_markdown_with_files(src, &kind).unwrap();
+        let start = src.find("../photos").unwrap();
+        assert_eq!(
+            doc["content"][1],
+            json!({"type": "upload", "attrs": {"path": "../photos/b.png", "alt": "", "line": 3,
+                "span": [start, start + "../photos/b.png".len()], "directive": true,
+                // Typed by the collection its folder names: `w` is a number in photos.
+                "fields": {"caption": "C", "w": 3}}})
+        );
+        // A file this field holds by ID stays a reference, files mode or not.
+        let by_id = format!("::media:media/{M1}{{caption=\"C\"}}\n");
+        let held = from_markdown_with_files(&by_id, &kind).unwrap();
+        assert_eq!(held, from_markdown(&by_id, &kind).unwrap());
+        assert_eq!(held["content"][0]["attrs"]["value"], M1);
+        // Only a directive of its own: a block form can't hold a local file.
+        let block = ":::media:../photos/b.png\ntext\n:::\n";
+        let refused = from_markdown_with_files(block, &kind).unwrap_err();
+        assert!(
+            refused[0]
+                .message
+                .contains("a local file's directive stands alone"),
+            "{refused:?}"
         );
     }
 

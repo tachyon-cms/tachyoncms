@@ -712,7 +712,9 @@ fn markdown_image_input_fuzz() {
         if let Ok(doc) = &with_files {
             let mut local = 0;
             local_files_mut(&mut doc.clone(), &kind, &mut |_, _| local += 1);
-            assert!(local <= src.matches("![").count(), "{src:?} read as {doc}");
+            // An image, or a `::media:` directive naming a path.
+            let named = src.matches("![").count() + src.matches("::media:").count();
+            assert!(local <= named, "{src:?} read as {doc}");
         }
         written += usize::from(with_files.as_ref().is_err_and(|e| {
             e.iter()
