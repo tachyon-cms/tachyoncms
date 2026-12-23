@@ -38,7 +38,7 @@ export const searchable = (slug: string): boolean => (slug === "users" ? session
 
 // The kinds `like` takes (`tachyon-core` query.rs, `Op::allowed` on a text value).
 const LIKE = ["text", "textarea", "email", "url", "select", "radio", "code", "slug"];
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The field `name` names at `slug`'s top level (rows, collapsibles and unnamed tabs only lay
  * fields out), followed through a virtual field to the field it reads, as the server filters

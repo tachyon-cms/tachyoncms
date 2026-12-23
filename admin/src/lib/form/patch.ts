@@ -9,7 +9,7 @@ const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !
 
 /** Whether a field's value is ever part of a write: not one the server works out (computed,
  * join, virtual) or sets itself (a read-only built-in such as `filename`). */
-const sendable = (f: Field): boolean =>
+export const sendable = (f: Field): boolean =>
   !!f.name && !f.computed && f.type !== "join" && f.virtual == null && !(f.builtin && (f.admin as { readOnly?: boolean } | undefined)?.readOnly);
 
 /** What a save sends (D13): the fields that changed from `baseline` to `current`, each whole,
