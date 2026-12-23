@@ -1,5 +1,6 @@
 import type { APIRequestContext, Locator, Page } from "@playwright/test";
 import { expect, expectAccessible, signIn, tab, test, uniqueTitle } from "./fixtures.ts";
+import { bigPng, pics, stored } from "./media.ts";
 
 type Doc = { id: string } & Record<string, unknown>;
 
@@ -306,5 +307,47 @@ test.describe("list filters", { tag: "@cross" }, () => {
     await apply(page).click();
     await expect(titles(page)).toHaveText(["None"]);
     await expect(chip(page, "Topic is not set")).toBeVisible();
+  });
+
+  test("the library: images only, and a size in MB", async ({ page, admin }) => {
+    const slug = await pics(admin);
+    const small = await stored(admin, slug, "small.png");
+    const big = await stored(admin, slug, "big.png", {}, bigPng(600, 600));
+    const res = await admin.post(`/api/${slug}?wait=true`, {
+      multipart: { file: { name: "menu.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\n%%EOF\n") }, _data: "{}" },
+    });
+    expect(res.status(), await res.text()).toBe(201);
+    const size = async (id: string) => ((await (await admin.get(`/api/${slug}/${id}?depth=0`)).json()) as { filesize: number }).filesize;
+    const [a, b] = [await size(small.id), await size(big.id)];
+    expect(b).toBeGreaterThan(a + 2);
+    const tiles = page.getByRole("list", { name: "Pictures" }).getByRole("link");
+
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/`);
+    await expect(tiles).toHaveCount(3);
+    const images = page.getByRole("button", { name: "Images only" });
+    await images.click();
+    await expect(images).toHaveAttribute("aria-pressed", "true");
+    await expect(chip(page, "Type contains “image/”")).toBeVisible();
+    await expect(tiles).toHaveCount(2);
+    await expect(tiles.filter({ hasText: "menu.pdf" })).toHaveCount(0);
+
+    // Between the two pictures' sizes, typed in MB and sent in bytes.
+    const mid = Math.round((a + b) / 2);
+    await toggle(page).click();
+    await page.getByRole("button", { name: "Add filter" }).click();
+    await row(page, 2).getByLabel("Field").selectOption({ label: "Size" });
+    await row(page, 2).getByLabel("Condition").selectOption({ label: "is less than" });
+    await row(page, 2).getByLabel("Value in MB").fill(String(mid / 1_000_000));
+    await expectAccessible(page);
+    await apply(page).click();
+    await expect(tiles).toHaveCount(1);
+    await expect(tiles.filter({ hasText: "small.png" })).toHaveCount(1);
+    await expect(page).toHaveURL((u) => decodeURIComponent(u.search).includes(`{"filesize":{"lt":${mid}}}`));
+
+    await images.click();
+    await expect(images).toHaveAttribute("aria-pressed", "false");
+    await expect(tiles).toHaveCount(2);
+    await expectAccessible(page);
   });
 });
