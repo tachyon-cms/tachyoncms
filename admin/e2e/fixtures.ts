@@ -112,7 +112,8 @@ export async function withoutAutosave(page: Page): Promise<void> {
     const json = (await response.json()) as { docs: { schema: { versions?: { drafts?: unknown } } }[] };
     let changed = 0;
     for (const { schema } of json?.docs ?? []) {
-      if (typeof schema?.versions?.drafts !== "object") continue;
+      const drafts = schema?.versions?.drafts as { autosave?: unknown } | null | undefined;
+      if (typeof drafts !== "object" || !drafts?.autosave) continue;
       schema.versions.drafts = true;
       changed++;
     }
