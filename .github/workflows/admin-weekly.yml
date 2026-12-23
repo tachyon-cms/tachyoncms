@@ -1,7 +1,7 @@
 name: Admin weekly
 
-# Each pull request runs the admin's e2e suite on Chromium and the @cross tests on Firefox.
-# Once a week, and on demand, every test runs on Firefox and WebKit too.
+# Each pull request runs the admin's e2e suite on Chromium and WebKit, and the @cross tests on
+# Firefox. Once a week, and on demand, every test runs on Firefox too.
 on:
   schedule:
     - cron: "0 6 * * 1"
@@ -59,10 +59,10 @@ jobs:
       # rav1d, the AVIF decoder, assembles its x86 kernels with nasm.
       - run: sudo apt-get update && sudo apt-get install -y nasm
       - run: cargo build -p tachyon
-      # Chromium too: the setup and seed projects both of these depend on run in it.
-      - run: npx --no-install playwright install --with-deps chromium firefox webkit
+      # Chromium too: the setup and seed projects firefox-full depends on run in it.
+      - run: npx --no-install playwright install --with-deps chromium firefox
         working-directory: admin
-      - run: npm run e2e -- --project=firefox-full --project=webkit
+      - run: npm run e2e -- --project=firefox-full
         working-directory: admin
       - name: Keep the Playwright traces when a test fails
         if: failure()

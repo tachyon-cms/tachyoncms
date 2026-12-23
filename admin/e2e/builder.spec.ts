@@ -356,7 +356,7 @@ test.describe("the builder", { tag: "@cross" }, () => {
     const edit = types.getByRole("link", { name: "Edit it" });
     await expect(edit).toHaveAttribute("href", "/admin/content-types/edit/callout/?tab=fields");
     await expect(edit).toBeFocused();
-    // WebKit's Tab skips links, so the next control is focused directly.
+    // macOS WebKit's Tab skips links, so the next control is focused directly.
     await types.getByRole("button", { name: "Remove from here" }).focus();
     await page.keyboard.press("Enter");
     await expect(types.getByRole("button", { name: "Add block type" })).toBeFocused();

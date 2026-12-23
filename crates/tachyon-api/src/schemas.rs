@@ -1,7 +1,7 @@
 //! Compiled collection schemas, held in memory so requests never wait on a lookup.
 //! Every server reloads when any server changes a schema, via Postgres LISTEN/NOTIFY.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -23,6 +23,8 @@ pub struct Schemas {
     reloading: tokio::sync::Mutex<()>,
     /// Room for this server's schema saves run inside a request (see `Schemas::write`).
     writes: Arc<tokio::sync::Semaphore>,
+    /// Index builds a saved change left to the background.
+    pub(crate) indexing: Arc<Indexing>,
     /// Full reads of every schema so far, for tests of `catch_up`.
     reloads: AtomicUsize,
 }
@@ -79,23 +81,128 @@ fn expand_in(raw: &HashMap<String, Arc<Collection>>, c: &Arc<Collection>) -> Arc
     }
 }
 
+/// Collections whose indexes a saved change left to the background, and the one task that
+/// builds them. One, on one connection, as builds on `documents` take turns anyway: a task
+/// per collection would each hold a connection while it waits.
+pub(crate) struct Indexing {
+    pool: PgPool,
+    queue: std::sync::Mutex<IndexQueue>,
+}
+
+#[derive(Default)]
+struct IndexQueue {
+    waiting: HashSet<Uuid>,
+    /// The one being reconciled, which read its schema when it started.
+    current: Option<Uuid>,
+    running: bool,
+}
+
+impl Indexing {
+    fn queue(&self) -> std::sync::MutexGuard<'_, IndexQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `id` is waiting or being reconciled, so a change to it would wait in vain.
+    pub(crate) fn has(&self, id: Uuid) -> bool {
+        let q = self.queue();
+        q.waiting.contains(&id) || q.current == Some(id)
+    }
+
+    /// Reconciles `id`'s indexes in the background. Queued again if it's being reconciled
+    /// now, as that reconcile may have read the schema before this change.
+    pub(crate) fn later(self: &Arc<Self>, id: Uuid) {
+        self.queue().waiting.insert(id);
+        self.wake();
+    }
+
+    fn wake(self: &Arc<Self>) {
+        let mut q = self.queue();
+        if !q.running && !q.waiting.is_empty() {
+            q.running = true;
+            tokio::spawn(self.clone().drain());
+        }
+    }
+
+    async fn drain(self: Arc<Self>) {
+        let mut running = Running(Some(self.clone()));
+        loop {
+            let next = {
+                let mut q = self.queue();
+                let next = q.waiting.iter().next().copied();
+                if let Some(id) = next {
+                    q.waiting.remove(&id);
+                }
+                q.current = next;
+                next
+            };
+            let Some(id) = next else {
+                // A delete outside the write room may have skipped an index built for it.
+                if let Err(error) = tachyon_db::indexes::drop_orphans(&self.pool).await {
+                    tracing::warn!(%error, "couldn't drop indexes left by a deleted collection");
+                }
+                let mut q = self.queue();
+                if q.waiting.is_empty() {
+                    q.running = false;
+                    running.0 = None;
+                    return;
+                }
+                continue;
+            };
+            // Reads the schema under the collection's lock, so the newest wins.
+            match tachyon_db::indexes::reconcile_indexes(&self.pool, id).await {
+                Ok(()) | Err(DbError::NotFound) => {}
+                Err(error) => tracing::warn!(
+                    %error,
+                    collection = %id,
+                    "couldn't build indexes; startup will retry"
+                ),
+            }
+        }
+    }
+}
+
+/// Lets go of `Indexing` if its task ends early, by a panic, starting another for what's
+/// left; set to `None` when it ends as it should.
+struct Running(Option<Arc<Indexing>>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let Some(indexing) = self.0.take() else {
+            return;
+        };
+        {
+            let mut q = indexing.queue();
+            q.running = false;
+            q.current = None;
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            indexing.wake();
+        }
+    }
+}
+
 impl Schemas {
     pub async fn load(pool: &PgPool) -> Result<Self, DbError> {
         let schemas = Self {
             current: ArcSwap::from_pointee(Snapshot::default()),
             reloading: tokio::sync::Mutex::new(()),
             writes: Arc::new(tokio::sync::Semaphore::new(1)),
+            indexing: Arc::new(Indexing {
+                pool: pool.clone(),
+                queue: std::sync::Mutex::default(),
+            }),
             reloads: AtomicUsize::new(0),
         };
         schemas.reload(pool).await?;
         Ok(schemas)
     }
 
-    /// Lets `pool_size` connections, less what `workers` job workers can hold (three each)
-    /// and one for requests, go to schema saves inside requests: two each, as one building
-    /// a unique index holds its index session and its transaction. One at least.
+    /// Lets `pool_size` connections, less what `workers` job workers can hold (three each),
+    /// one for requests and one for `Indexing`, go to schema saves inside requests: two
+    /// each, as one building a unique index holds its index session and its transaction.
+    /// One at least.
     pub(crate) fn fit_writes(&self, pool_size: u32, workers: usize) {
-        let spare = (pool_size as usize).saturating_sub(3 * workers + 1);
+        let spare = (pool_size as usize).saturating_sub(3 * workers + 2);
         self.writes.add_permits((spare / 2).saturating_sub(1));
     }
 

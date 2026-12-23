@@ -124,18 +124,19 @@ export async function withoutAutosave(page: Page): Promise<void> {
   });
 }
 
-/** Moves focus back one stop. macOS WebKit skips links on a plain Tab unless Safari's "Press
- * Tab to highlight each item" is on; Alt (Option) with Tab reaches them either way. */
+/** Moves focus back one stop. macOS WebKit skips links and buttons on a plain Tab unless Safari's
+ * "Press Tab to highlight each item" is on; Alt (Option) with Tab reaches them either way. Linux
+ * WebKit stops on every control, as Chromium and Firefox do, so it gets the plain key. */
 export async function shiftTab(page: Page): Promise<void> {
-  const webkit = page.context().browser()?.browserType().name() === "webkit";
-  await page.keyboard.press(webkit ? "Alt+Shift+Tab" : "Shift+Tab");
+  await page.keyboard.press(macWebKit(page) ? "Alt+Shift+Tab" : "Shift+Tab");
 }
 
 /** Moves focus on one stop, reaching every control on macOS WebKit too (see `shiftTab`). */
 export async function tab(page: Page): Promise<void> {
-  const webkit = page.context().browser()?.browserType().name() === "webkit";
-  await page.keyboard.press(webkit ? "Alt+Tab" : "Tab");
+  await page.keyboard.press(macWebKit(page) ? "Alt+Tab" : "Tab");
 }
+
+const macWebKit = (page: Page) => process.platform === "darwin" && page.context().browser()?.browserType().name() === "webkit";
 
 /** The top bar's account menu button, "Name (Role)", there whenever someone is signed in. */
 export const accountMenu = (page: Page) => page.getByRole("banner").getByRole("button", { name: /\(\w+\)$/ });

@@ -203,6 +203,17 @@ test("a save says what it did and closes", async () => {
   expect(onclose).toHaveBeenCalled();
 });
 
+test("a save whose indexes are still being built says lists may be slower", async () => {
+  const saved = { ...posts(5, [{ name: "title", type: "text", label: "Title" }]), indexesPending: true };
+  on(PREVIEW, removal(3));
+  on(PUT, { collection: saved, preview: removal(3) });
+  const { onsaved } = open();
+  await fireEvent.click(await screen.findByRole("button", { name: "Delete Excerpt from 3 posts and save" }));
+  await vi.waitFor(() =>
+    expect(onsaved).toHaveBeenCalledWith("Saved. Posts now has 1 field. Lists may be slower for a while: its indexes are still being built."),
+  );
+});
+
 test("a 422 hands its errors to the builder and closes", async () => {
   const errors = [{ path: "fields.0.maxLength", message: "must be at least 1" }];
   on(PREVIEW, refuse(422, { errors }));

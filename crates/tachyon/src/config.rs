@@ -432,7 +432,8 @@ fn trusted_proxy(text: &str) -> Result<IpNet, String> {
 const MAX_POOL: u32 = 1000;
 
 /// A schema change building a unique index holds two connections, its index session and its
-/// transaction, and requests need one more meanwhile.
+/// transaction, and requests need one more meanwhile. At this size the background index build
+/// can briefly take that one while it waits its turn, so requests wait for the change to end.
 const MIN_POOL: u32 = 3;
 
 /// The longest any duration setting may be. Each is added to the time now, in Rust or in
