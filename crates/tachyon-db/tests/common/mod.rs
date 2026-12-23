@@ -42,3 +42,12 @@ pub async fn account(pool: &PgPool, email: &str, role: &str) -> Uuid {
     .await
     .unwrap()
 }
+
+/// When `user_id`'s password last changed, as a login reads it before starting a session.
+pub async fn changed_at(pool: &PgPool, user_id: Uuid) -> time::OffsetDateTime {
+    sqlx::query_scalar("SELECT password_changed_at FROM accounts WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
