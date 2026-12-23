@@ -212,6 +212,25 @@ mod tests {
     }
 
     #[test]
+    fn a_join_to_uploads_sorts_and_filters_by_file_type_and_size() {
+        // The admin's join options offer an upload's Type and Size, as its list filters do.
+        let media = || {
+            schema(json!({"slug": "media", "upload": true, "fields": [
+                {"name": "category", "type": "relationship", "relationTo": "categories"}
+            ]}))
+        };
+        let lookup = |slug: &str| (slug == "media").then(media);
+        for sort in ["filesize", "-filesize", "mimeType"] {
+            let s = categories(
+                json!({"name": "files", "type": "join", "collection": "media",
+                "on": "category", "defaultSort": sort,
+                "where": {"and": [{"mimeType": {"like": "image/"}}, {"filesize": {"lt": 2_000_000}}]}}),
+            );
+            assert_eq!(s.check_join_targets(lookup), Ok(()), "{sort}");
+        }
+    }
+
+    #[test]
     fn on_patterns_match_the_paths_relations_store() {
         let p = posts();
         for (on, pattern) in [
