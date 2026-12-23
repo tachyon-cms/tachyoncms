@@ -814,18 +814,31 @@ fn is_list(f: &Field) -> bool {
     )
 }
 
+/// Whether the caller may update every field in `level`, at any depth.
+fn updatable(level: &[&[Field]], caller: &Caller) -> bool {
+    level
+        .iter()
+        .flat_map(|fields| fields.iter())
+        .all(|f| field_allows(f, Action::Update, caller) && updatable(&inside(f), caller))
+}
+
+/// Whether an update may replace `f` whole, as it replaces a list (an array, blocks or rich
+/// text): the caller may update `f` and every field inside it, of every type, at any depth.
+pub fn replaceable(f: &Field, caller: &Caller) -> bool {
+    field_allows(f, Action::Update, caller) && updatable(&inside(f), caller)
+}
+
+/// Whether `f` holds rows or nodes, which an update replaces whole.
+pub fn replaced_whole(f: &Field) -> bool {
+    is_list(f)
+}
+
 /// What the caller may do with each of `fields` (data fields), at any depth, by dotted path
 /// (a list's fields without a row index): `[read, create, update]`. A field inside one the
 /// caller can't read, create or update can't be either. An update replaces a list whole
 /// (as `unwritable` counts it), so a list and everything in it can be updated only when all
 /// of it can. Join and virtual fields are filled on read, so they're never written.
 pub fn field_answers(fields: &[Field], caller: &Caller) -> Vec<(String, [bool; 3])> {
-    fn updatable(level: &[&[Field]], caller: &Caller) -> bool {
-        level
-            .iter()
-            .flat_map(|fields| fields.iter())
-            .all(|f| field_allows(f, Action::Update, caller) && updatable(&inside(f), caller))
-    }
     fn walk(
         level: &[&[Field]],
         prefix: &str,
