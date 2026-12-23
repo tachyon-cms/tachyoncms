@@ -319,10 +319,11 @@ async fn the_sweep_passes_over_a_count_an_attempt_holds(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_session_needs_the_password_that_was_checked(pool: PgPool) {
     let id = account(&pool, "a@b.co", "author").await;
-    // A change committed between the check and the session.
-    auth::set_password(&pool, id, "new hash").await.unwrap();
+    let checked = common::changed_at(&pool, id).await;
+    // A change committed between the check and the session, even back to the same hash.
+    auth::set_password(&pool, id, "hash").await.unwrap();
     assert!(matches!(
-        auth::create_session(&pool, id, "hash", b"old", &limits(), None, None).await,
+        auth::create_session(&pool, id, checked, b"old", &limits(), None, None).await,
         Err(DbError::NotFound)
     ));
     let none: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
@@ -330,9 +331,51 @@ async fn a_session_needs_the_password_that_was_checked(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(none, 0);
-    auth::create_session(&pool, id, "new hash", b"new", &limits(), None, None)
+    let now = common::changed_at(&pool, id).await;
+    assert!(now > checked);
+    auth::create_session(&pool, id, now, b"new", &limits(), None, None)
         .await
         .unwrap();
+    // Two changes inside one clock tick still move it.
+    let mut tx = pool.begin().await.unwrap();
+    auth::set_password(&mut *tx, id, "a").await.unwrap();
+    let first: time::OffsetDateTime =
+        sqlx::query_scalar("SELECT password_changed_at FROM accounts WHERE user_id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    auth::set_password(&mut *tx, id, "b").await.unwrap();
+    let second: time::OffsetDateTime =
+        sqlx::query_scalar("SELECT password_changed_at FROM accounts WHERE user_id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert!(second > first);
+}
+
+/// Two logins on an outdated hash: the first rehashes it before the second starts its
+/// session. The second checked the same password, so it still gets in.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rehash_between_check_and_session_isnt_a_change(pool: PgPool) {
+    let id = account(&pool, "a@b.co", "author").await;
+    let checked = common::changed_at(&pool, id).await;
+    assert!(
+        auth::replace_hash(&pool, id, "hash", "rehashed")
+            .await
+            .unwrap()
+    );
+    assert_eq!(common::changed_at(&pool, id).await, checked);
+    auth::create_session(&pool, id, checked, b"second", &limits(), None, None)
+        .await
+        .unwrap();
+    // The hash it was told to replace is gone: nothing is stored.
+    assert!(
+        !auth::replace_hash(&pool, id, "hash", "stale")
+            .await
+            .unwrap()
+    );
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -341,7 +384,7 @@ async fn sessions_expire_idle_and_absolute(pool: PgPool) {
     let s = auth::create_session(
         &pool,
         id,
-        "hash",
+        common::changed_at(&pool, id).await,
         b"token-1",
         &limits(),
         Some("ua"),
@@ -378,9 +421,17 @@ async fn sessions_expire_idle_and_absolute(pool: PgPool) {
         "idle"
     );
 
-    let s2 = auth::create_session(&pool, id, "hash", b"token-2", &limits(), None, None)
-        .await
-        .unwrap();
+    let s2 = auth::create_session(
+        &pool,
+        id,
+        common::changed_at(&pool, id).await,
+        b"token-2",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 second' WHERE id = $1")
         .bind(s2)
         .execute(&pool)
@@ -401,9 +452,17 @@ async fn sessions_expire_idle_and_absolute(pool: PgPool) {
     );
 
     // Both are gone for good once the sweep deletes them; a live one stays.
-    auth::create_session(&pool, id, "hash", b"token-3", &limits(), None, None)
-        .await
-        .unwrap();
+    auth::create_session(
+        &pool,
+        id,
+        common::changed_at(&pool, id).await,
+        b"token-3",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         auth::delete_dead_sessions(&pool, &limits()).await.unwrap(),
         2
@@ -419,9 +478,17 @@ async fn sessions_expire_idle_and_absolute(pool: PgPool) {
 async fn preview_tokens_are_swept_once_expired_and_go_with_keys(pool: PgPool) {
     let id = account(&pool, "ada@example.com", "admin").await;
     let users = auth::ensure_users_collection(&pool).await.unwrap();
-    let s = auth::create_session(&pool, id, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        id,
+        common::changed_at(&pool, id).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let ttl = Duration::from_secs(300);
     let mint = |prefix: &'static str| {
         let pool = pool.clone();
@@ -499,9 +566,17 @@ async fn preview_tokens_are_swept_once_expired_and_go_with_keys(pool: PgPool) {
 async fn a_preview_mint_keeps_a_session_to_its_newest_200(pool: PgPool) {
     let id = account(&pool, "ada@example.com", "admin").await;
     let users = auth::ensure_users_collection(&pool).await.unwrap();
-    let s = auth::create_session(&pool, id, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        id,
+        common::changed_at(&pool, id).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     for n in 0..201 {
         auth::create_preview_token(
             &pool,
@@ -530,9 +605,17 @@ async fn a_preview_mint_keeps_a_session_to_its_newest_200(pool: PgPool) {
 async fn a_preview_mint_for_an_ended_session_is_not_found(pool: PgPool) {
     let id = account(&pool, "ada@example.com", "admin").await;
     let users = auth::ensure_users_collection(&pool).await.unwrap();
-    let s = auth::create_session(&pool, id, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        id,
+        common::changed_at(&pool, id).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mint = |session: Uuid, collection: Uuid| {
         let pool = pool.clone();
         async move {
@@ -554,9 +637,17 @@ async fn a_preview_mint_for_an_ended_session_is_not_found(pool: PgPool) {
     assert!(auth::revoke_session(&pool, id, s).await.unwrap());
     assert!(matches!(mint(s, users.id).await, Err(DbError::NotFound)));
     // A collection that went meanwhile is left for the API to answer as missing.
-    let s = auth::create_session(&pool, id, "hash", b"token2", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        id,
+        common::changed_at(&pool, id).await,
+        b"token2",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let err = mint(s, Uuid::now_v7()).await.unwrap_err();
     let DbError::Sqlx(sqlx::Error::Database(e)) = err else {
         panic!("{err:?}")
@@ -568,9 +659,17 @@ async fn a_preview_mint_for_an_ended_session_is_not_found(pool: PgPool) {
 async fn the_preview_sweep_passes_over_a_token_a_mint_holds(pool: PgPool) {
     let id = account(&pool, "ada@example.com", "admin").await;
     let users = auth::ensure_users_collection(&pool).await.unwrap();
-    let s = auth::create_session(&pool, id, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        id,
+        common::changed_at(&pool, id).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     for prefix in ["a", "b"] {
         auth::create_preview_token(
             &pool,
@@ -655,9 +754,17 @@ async fn share_row_in(
 async fn share_rows_have_no_session_and_others_need_one(pool: PgPool) {
     let id = account(&pool, "ada@example.com", "admin").await;
     let users = auth::ensure_users_collection(&pool).await.unwrap();
-    let s = auth::create_session(&pool, id, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        id,
+        common::changed_at(&pool, id).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let insert =
         |prefix: &'static str, scope: &'static str, session: Option<Uuid>, note: String| {
             let pool = pool.clone();
@@ -771,9 +878,17 @@ async fn a_share_link_is_found_only_while_everything_behind_it_is_live(pool: PgP
     assert!(found("elsecoll").await.is_none());
 
     // Neither lookup finds the other's rows.
-    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        ada,
+        common::changed_at(&pool, ada).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     auth::create_preview_token(
         &pool,
         s,
@@ -865,9 +980,17 @@ async fn a_share_mint_inserts_only_past_every_guard(pool: PgPool) {
     // The shared document is Bob's user document, so it can be trashed apart from Ada's.
     let bob = account(&pool, "bob@example.com", "editor").await;
     let c = auth::ensure_users_collection(&pool).await.unwrap().id;
-    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        ada,
+        common::changed_at(&pool, ada).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let exec = |sql: &'static str| {
         let pool = pool.clone();
         async move { sqlx::query(sql).execute(&pool).await.unwrap() }
@@ -950,9 +1073,17 @@ async fn a_share_mint_inserts_only_past_every_guard(pool: PgPool) {
         Minted::Stale
     ));
     // Stale: someone else's session, or one that ended by age or idleness.
-    let bs = auth::create_session(&pool, bob, "hash", b"bob", &limits(), None, None)
-        .await
-        .unwrap();
+    let bs = auth::create_session(
+        &pool,
+        bob,
+        common::changed_at(&pool, bob).await,
+        b"bob",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         mint_share(
             &pool,
@@ -1164,9 +1295,17 @@ async fn a_share_mint_inserts_only_past_every_guard(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_share_mint_waits_for_a_role_change_and_then_refuses(pool: PgPool) {
     let ada = account(&pool, "ada@example.com", "editor").await;
-    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        ada,
+        common::changed_at(&pool, ada).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     // The demotion is under way, uncommitted, when the mint starts.
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("UPDATE accounts SET role = 'author' WHERE user_id = $1")
@@ -1234,12 +1373,28 @@ async fn the_session_sweep_finds_ended_sessions_by_index(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn revoking_other_sessions_keeps_the_current_one(pool: PgPool) {
     let id = account(&pool, "a@b.co", "author").await;
-    let keep = auth::create_session(&pool, id, "hash", b"keep", &limits(), None, None)
-        .await
-        .unwrap();
-    auth::create_session(&pool, id, "hash", b"other", &limits(), None, None)
-        .await
-        .unwrap();
+    let keep = auth::create_session(
+        &pool,
+        id,
+        common::changed_at(&pool, id).await,
+        b"keep",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    auth::create_session(
+        &pool,
+        id,
+        common::changed_at(&pool, id).await,
+        b"other",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     auth::revoke_other_sessions(&pool, id, Some(keep))
         .await
         .unwrap();
@@ -1482,9 +1637,17 @@ async fn a_role_change_deletes_the_users_share_links(pool: PgPool) {
     let ada = account(&pool, "ada@example.com", "editor").await;
     let bob = account(&pool, "bob@example.com", "editor").await;
     let c = auth::ensure_users_collection(&pool).await.unwrap().id;
-    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        ada,
+        common::changed_at(&pool, ada).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     session_rows(&pool, s, ada, c, bob, "ada").await;
     share_row(&pool, ada, None, bob, c, "adashare", "1 hour").await;
     share_row(&pool, bob, None, bob, c, "bobshare", "1 hour").await;
@@ -1513,9 +1676,17 @@ async fn an_email_change_deletes_the_users_share_links(pool: PgPool) {
     let ada = account(&pool, "ada@example.com", "editor").await;
     let bob = account(&pool, "bob@example.com", "editor").await;
     let c = auth::ensure_users_collection(&pool).await.unwrap().id;
-    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        ada,
+        common::changed_at(&pool, ada).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     session_rows(&pool, s, ada, c, bob, "ada").await;
     share_row(&pool, ada, None, bob, c, "adashare", "1 hour").await;
     share_row(&pool, bob, None, bob, c, "bobshare", "1 hour").await;
@@ -1531,9 +1702,17 @@ async fn an_email_change_deletes_the_users_share_links(pool: PgPool) {
 async fn revoking_or_rotating_a_key_deletes_its_share_links(pool: PgPool) {
     let ada = account(&pool, "ada@example.com", "editor").await;
     let c = auth::ensure_users_collection(&pool).await.unwrap().id;
-    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        ada,
+        common::changed_at(&pool, ada).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let scopes = vec!["users:share".to_owned()];
     let mut keys = Vec::new();
     for prefix in ["keyone01", "keytwo01", "keythr01"] {
@@ -1695,9 +1874,17 @@ async fn revoking_shares_matches_the_document_and_the_scope(pool: PgPool) {
     let ada = account(&pool, "ada@example.com", "editor").await;
     let bob = account(&pool, "bob@example.com", "editor").await;
     let c = auth::ensure_users_collection(&pool).await.unwrap().id;
-    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        ada,
+        common::changed_at(&pool, ada).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     session_rows(&pool, s, ada, c, bob, "ada").await;
     share_row(&pool, ada, None, bob, c, "adashare", "1 hour").await;
     share_row(&pool, bob, None, bob, c, "bobshare", "1 hour").await;
@@ -1766,9 +1953,17 @@ async fn a_list_holds_only_live_links_newest_first(pool: PgPool) {
     share_row(&pool, ada, None, y, c, "a6", "1 hour").await;
     share_row(&pool, ada, None, x, c, "aold", "-1 hour").await;
     share_row(&pool, bob, None, x, c, "b1", "1 hour").await;
-    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        ada,
+        common::changed_at(&pool, ada).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     session_rows(&pool, s, ada, c, x, "ada").await;
     // Minutes ago, so the newest-first order is known.
     for (prefix, ago) in [
@@ -1865,9 +2060,17 @@ async fn one_users_links_are_revoked_only_where_asked(pool: PgPool) {
     share_row(&pool, ada, None, x, c, "adax", "1 hour").await;
     share_row(&pool, ada, None, y, c, "aday", "1 hour").await;
     share_row(&pool, bob, None, x, c, "bobx", "1 hour").await;
-    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        ada,
+        common::changed_at(&pool, ada).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     session_rows(&pool, s, ada, c, x, "ada").await;
     let all = ["adap", "adar", "adax", "aday", "bobx"];
     let (posts, users) = (["posts".to_owned()], ["users".to_owned()]);
@@ -1942,9 +2145,17 @@ async fn another_tenants_links_are_out_of_reach(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_share_mint_waits_for_a_collection_being_deleted_before_its_document(pool: PgPool) {
     let ada = account(&pool, "ada@example.com", "editor").await;
-    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
-        .await
-        .unwrap();
+    let s = auth::create_session(
+        &pool,
+        ada,
+        common::changed_at(&pool, ada).await,
+        b"token",
+        &limits(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let schema =
         serde_json::from_value(serde_json::json!({"slug": "posts", "fields": []})).unwrap();
     let posts = tachyon_db::collections::create(&pool, &schema)

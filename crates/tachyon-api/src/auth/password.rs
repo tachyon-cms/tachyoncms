@@ -112,6 +112,23 @@ impl Hasher {
         .unwrap_or(false)
     }
 
+    /// Whether `hash` was made with other settings than today's (variant, version, m/t/p or
+    /// output length), so checking it costs other than a fresh hash does. The dummy is made
+    /// with today's, so it's the yardstick.
+    pub(crate) fn outdated(&self, hash: &str) -> bool {
+        let cost = |phc: &str| {
+            PasswordHash::new(phc).ok().map(|p| {
+                (
+                    p.algorithm.to_string(),
+                    p.version,
+                    p.params.to_string(),
+                    p.hash.map(|h| h.len()),
+                )
+            })
+        };
+        cost(hash) != cost(&self.dummy)
+    }
+
     /// Spends the time a real check takes, for logins with an unknown email.
     #[cfg(test)]
     pub(crate) async fn dummy_verify(&self) -> Result<(), ApiError> {
@@ -265,6 +282,21 @@ mod tests {
                 h.dummy
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_hash_at_other_settings_is_outdated() {
+        let h = hasher();
+        assert!(!h.outdated(&h.hash("correct horse battery").await.unwrap()));
+        let old = Hasher::new(2048).unwrap();
+        assert!(h.outdated(&old.hash("correct horse battery").await.unwrap()));
+        let argon2i = Argon2::new(
+            Algorithm::Argon2i,
+            Version::V0x13,
+            Params::new(1024, 2, 1, None).unwrap(),
+        );
+        let argon2i = argon2i.hash_password(b"correct horse battery").unwrap();
+        assert!(h.outdated(&argon2i.to_string()));
     }
 
     /// The dummy check runs Argon2 on a hash it can parse, as a real check does: counted,
