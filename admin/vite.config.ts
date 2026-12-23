@@ -1,4 +1,5 @@
 import { execSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import adapter from "@sveltejs/adapter-static";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { svelteTesting } from "@testing-library/svelte/vite";
@@ -36,10 +37,15 @@ export default defineConfig({
     // Focus, Selection, ListKit) shipped anyway. Marked pure, they drop when nothing uses them.
     rolldownOptions: { treeshake: { manualPureFunctions: ["Extension.create", "Node.create", "Mark.create"] } },
   },
+  // TipTap's link extension finds addresses with linkifyjs; ours only links `http(s)://` ones, which
+  // this much smaller finder covers.
+  resolve: { alias: { linkifyjs: fileURLToPath(new URL("src/lib/richtext/linkify.ts", import.meta.url)) } },
   server: { proxy: { "/api": "http://localhost:3000" } },
   // e2e/ is Playwright's, against a real server.
   test: {
     exclude: [...configDefaults.exclude, "e2e/**"],
+    // Bundled, not loaded by Node, so the linkifyjs alias above reaches it as it does in the build.
+    server: { deps: { inline: ["@tiptap/extension-link"] } },
     // Styles stay out of the DOM in tests, except where a test reads what they compute: the
     // style module Svelte makes of `Row.svelte`, whose id ends in this query.
     css: { include: [/\/lib\/fields\/Row\.svelte\?svelte&type=style&lang\.css$/] },
