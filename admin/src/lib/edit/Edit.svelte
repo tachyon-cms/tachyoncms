@@ -483,6 +483,9 @@
   let staleAsk = $state<{ changed: { theirs: string[]; both: string[] }; answer: (c: StaleChoice) => void; returnTo: HTMLElement | null; publishing: boolean }>();
   // What had focus when a box action began, before its buttons were disabled.
   let actionFocus: HTMLElement | null = null;
+  // A click doesn't focus a button in Safari: the button last clicked stands in for focus.
+  let clicked: HTMLElement | null = null;
+  const focused = () => (document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : clicked);
   /** Runs `act`; a stale answer (409 `stale`) reads the document again and retries silently when
    * only the time moved, else asks whose version stays (D15). Undefined when kept or reloaded. */
   async function withStale<T>(act: () => Promise<T>, publishing = false): Promise<T | undefined> {
@@ -537,7 +540,7 @@
   /** Runs `act` as the box's `button`, after any write before it, showing what the server says
    * if it refuses. */
   async function run<T>(button: Button, act: () => Promise<T>): Promise<T | undefined> {
-    actionFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    actionFocus = focused();
     saving = true;
     busy = button;
     try {
@@ -651,7 +654,7 @@
    * stale question, carrying any unsaved changes with it. False when it wasn't sent. */
   async function onreplace(f: File, opts: { onProgress: (loaded: number, total: number) => void; signal?: AbortSignal; onHold?: () => void }) {
     if (!begin(drafts)) return false;
-    actionFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    actionFocus = focused();
     saving = true;
     try {
       const answer = await serial(() => withStale(() => replaceFile(form!, { slug, id, draft: drafts && can(slug, "readDrafts") }, f, opts)));
@@ -673,7 +676,7 @@
    * unsaved changes. False when it wasn't sent; a refusal of the edit itself is the dialog's. */
   async function onedit(edits: Obj, opts: { onHold: () => void }) {
     if (!begin(drafts)) return false;
-    actionFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    actionFocus = focused();
     saving = true;
     try {
       const answer = await serial(() => withStale(() => editImage(form!, { slug, id, draft: drafts && can(slug, "readDrafts") }, edits, opts)));
@@ -955,7 +958,7 @@
   }
 </script>
 
-<svelte:window {onkeydown} />
+<svelte:window {onkeydown} onclickcapture={(e) => (clicked = e.target instanceof Element ? e.target.closest("button") : null)} />
 
 <svelte:head>
   <!-- Your account's layout titles the page instead. -->

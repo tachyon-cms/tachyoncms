@@ -483,6 +483,7 @@
     field={{ name: "file", type: "upload", relationTo: slug }}
     chosen={[]}
     many={false}
+    opener={editor.view.dom}
     onpick={(d) => {
       const title = typeof d.filename === "string" ? d.filename : d.id;
       form.links.set(`${slug}:${d.id}`, typeof d.thumbnailURL === "string" ? { title, thumbnail: d.thumbnailURL } : { title });
