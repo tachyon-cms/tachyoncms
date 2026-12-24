@@ -93,7 +93,7 @@
       <label for={id} class:vh={compact}>{@render name()}</label>
     </div>
   {:else}
-    <label for={id} class:vh={compact}>{@render name()}</label>
+    <label id="{id}-label" for={id} class:vh={compact}>{@render name()}</label>
     <div class="control">
       {@render children(attrs)}
       {@render after?.()}
