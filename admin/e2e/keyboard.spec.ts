@@ -545,6 +545,18 @@ test("the users test runs by keyboard alone", { tag: "@cross" }, async ({ page }
     await press(page);
     expect((await changed).status()).toBe(200);
   };
+  let annUrl = "";
+  /** Back to Ann from the sidebar: Users, a search for her name, then her row's link. */
+  const openAnn = async () => {
+    await go("Users");
+    await tabTo(page, main.getByRole("searchbox"));
+    await page.keyboard.type(name);
+    await press(page);
+    await tabTo(page, main.getByRole("table").getByRole("link", { name, exact: true }));
+    await press(page);
+    await expect(page).toHaveURL(annUrl);
+    await expect(role).toBeVisible();
+  };
 
   await keyedSignIn(page, ADMIN.email);
   await go("Users");
@@ -567,7 +579,7 @@ test("the users test runs by keyboard alone", { tag: "@cross" }, async ({ page }
   await press(page);
   expect((await created).status()).toBe(201);
   await expect(page).toHaveURL(/\/admin\/collections\/users\/(?!new\/)[^/]+\/$/);
-  const annUrl = page.url();
+  annUrl = page.url();
   await (await apiAs(email, password)).dispose();
 
   // An Editor now, with one Save.
@@ -605,7 +617,7 @@ test("the users test runs by keyboard alone", { tag: "@cross" }, async ({ page }
   await expect(edit).toBeFocused();
 
   // Ann moves to it, and the count follows.
-  await page.goto(annUrl);
+  await openAnn();
   await tabTo(page, role);
   await page.keyboard.type(reviewer);
   await expect(role.locator("option:checked")).toHaveText(reviewer);
@@ -615,7 +627,7 @@ test("the users test runs by keyboard alone", { tag: "@cross" }, async ({ page }
   await expect(row.getByRole("button", { name: `Delete ${reviewer}`, exact: true })).toHaveCount(0);
 
   // Ann is deleted from her box. The confirm's heading takes the focus; Cancel gives it back.
-  await page.goto(annUrl);
+  await openAnn();
   const remove = box.getByRole("button", { name: "Delete user", exact: true });
   await tabTo(page, remove);
   await press(page);
@@ -630,75 +642,200 @@ test("the users test runs by keyboard alone", { tag: "@cross" }, async ({ page }
   await press(page);
   await expect(page).toHaveURL(/\/admin\/collections\/users\/$/);
   await expect(main.getByRole("status").filter({ hasText: `Deleted ${name}.` })).toHaveCount(1);
+
+  // Nobody holds the role now, so it can go. Its confirm's Cancel gives the focus back; after
+  // the delete it's on the next row's first action, else the heading (D22).
+  await go("Roles");
+  const del = row.getByRole("button", { name: `Delete ${reviewer}`, exact: true });
+  await tabTo(page, del);
+  await press(page);
+  const confirmRole = page.getByRole("dialog", { name: `Delete the ${reviewer} role?` });
+  await expect(confirmRole.getByRole("heading")).toBeFocused();
+  await tabTo(page, confirmRole.getByRole("button", { name: "Cancel" }));
+  await press(page);
+  await expect(confirmRole).toBeHidden();
+  await expect(del).toBeFocused();
+  await press(page);
+  const deleted = page.waitForResponse((r) => r.request().method() === "DELETE" && new URL(r.url()).pathname.startsWith("/api/admin/roles/"));
+  await tabTo(page, confirmRole.getByRole("button", { name: `Delete ${reviewer}`, exact: true }));
+  await press(page);
+  expect((await deleted).status()).toBe(204);
+  await expect(row).toHaveCount(0);
+  expect(await page.evaluate(() => !!document.activeElement?.matches("main [data-role], main h1"))).toBe(true);
 });
 
-// Your account by keyboard alone (D13-D18): its tabs, a key added, copied and revoked. The key
-// form refuses Escape, and so does the secret until it's copied; then Escape shuts it.
-test("Your account runs by keyboard alone", { tag: "@cross" }, async ({ page, admin }) => {
-  const user = await newUser(admin, "author");
+// D8's bulk delete by keyboard: rows picked with Space, the confirm's Cancel gives the focus
+// back to the bar's button, and the summary takes it after.
+test("a bulk delete of users runs by keyboard alone", { tag: "@cross" }, async ({ page, admin }) => {
+  const tag = uniqueTitle("Keybulk");
+  const people = [await newUser(admin, "viewer", `${tag} One`), await newUser(admin, "viewer", `${tag} Two`)];
   const main = page.getByRole("main");
-  await keyedSignIn(page, user.email);
-  await tabTo(page, page.getByRole("banner").getByRole("button", { name: /\(\w+\)$/ }));
+  const bar = page.getByRole("region", { name: "Bulk actions" });
+  await keyedSignIn(page, ADMIN.email);
+  await tabTo(page, page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Users", exact: true }));
   await press(page);
-  await tabTo(page, page.getByRole("link", { name: "Your account" }));
+  await tabTo(page, main.getByRole("searchbox"));
+  await page.keyboard.type(tag);
   await press(page);
-  await expect(page).toHaveURL(/\/admin\/account\/$/);
-  for (const [tabName, url] of [
-    ["Password and sessions", /\/admin\/account\/security\/$/],
-    ["API keys", /\/admin\/account\/keys\/$/],
-  ] as const) {
+  for (const p of people) {
+    const box = main.getByRole("checkbox", { name: `Select ${p.name}`, exact: true });
+    await tabTo(page, box);
+    await press(page, "Space");
+    await expect(box).toBeChecked();
+  }
+  const opener = bar.getByRole("button", { name: "Delete permanently" });
+  await tabTo(page, opener);
+  await press(page);
+  const dialog = page.getByRole("dialog", { name: "Delete 2 users?" });
+  await expect(dialog.getByRole("heading")).toBeFocused();
+  await tabTo(page, dialog.getByRole("button", { name: "Cancel" }));
+  await press(page);
+  await expect(dialog).toBeHidden();
+  await expect(opener).toBeFocused();
+  await press(page);
+  await tabTo(page, dialog.getByRole("button", { name: "Delete permanently" }));
+  await press(page);
+  await expect(dialog).toBeHidden();
+  const said = bar.getByRole("status");
+  await expect(said).toHaveText("Deleted 2 users.");
+  await expect(said).toBeFocused();
+});
+
+// Your account by keyboard alone (D13-D18): its tabs, two sessions ended, a password changed
+// after a wrong try, and a key added, copied, rotated and revoked. Each confirm's Cancel gives
+// the focus back to its opener. The key form refuses Escape, and so does the secret until it's
+// copied; then Escape shuts it.
+test("Your account runs by keyboard alone", { tag: "@cross" }, async ({ page, admin }) => {
+  test.setTimeout(120_000);
+  const user = await newUser(admin, "author");
+  // Two other sessions, to end one and then all others.
+  const others = [await apiAs(user.email), await apiAs(user.email)];
+  const main = page.getByRole("main");
+  const choose = async (tabName: string, url: RegExp) => {
     await tabTo(page, page.getByRole("link", { name: tabName }));
     await press(page);
     await expect(page).toHaveURL(url);
     await expect(page.getByRole("link", { name: tabName })).toHaveAttribute("aria-current", "page");
+  };
+  /** Opens a confirm from `opener`, checks Cancel gives the focus back, then opens it again. */
+  const cancelThenReopen = async (opener: Locator, confirm: Locator) => {
+    await tabTo(page, opener);
+    await press(page);
+    await expect(confirm.getByRole("heading")).toBeFocused();
+    await tabTo(page, confirm.getByRole("button", { name: "Cancel" }));
+    await press(page);
+    await expect(confirm).toBeHidden();
+    await expect(opener).toBeFocused();
+    await press(page);
+    await expect(confirm.getByRole("heading")).toBeFocused();
+  };
+  try {
+    await keyedSignIn(page, user.email);
+    await tabTo(page, page.getByRole("banner").getByRole("button", { name: /\(\w+\)$/ }));
+    await press(page);
+    await tabTo(page, page.getByRole("link", { name: "Your account" }));
+    await press(page);
+    await expect(page).toHaveURL(/\/admin\/account\/$/);
+    await choose("Password and sessions", /\/admin\/account\/security\/$/);
+
+    // One other session ended: the next row's button takes the focus, else the heading.
+    const sessions = page.getByRole("region", { name: "Where you're signed in" });
+    await expect(sessions.getByRole("row")).toHaveCount(4);
+    const endOne = page.getByRole("dialog", { name: /^End the session on / });
+    await cancelThenReopen(sessions.getByRole("button", { name: /^End session / }).first(), endOne);
+    await tabTo(page, endOne.getByRole("button", { name: "End session" }));
+    await press(page);
+    await expect(endOne).toBeHidden();
+    await expect(sessions.getByRole("row")).toHaveCount(3);
+    expect(await page.evaluate(() => !!document.activeElement?.matches("main [data-session], main h2"))).toBe(true);
+
+    // The rest: the heading takes the focus.
+    const endAll = page.getByRole("dialog", { name: "End your other session?" });
+    await cancelThenReopen(main.getByRole("button", { name: "End all other sessions" }), endAll);
+    await tabTo(page, endAll.getByRole("button", { name: "End all other sessions" }));
+    await press(page);
+    await expect(endAll).toBeHidden();
+    await expect(sessions.getByRole("row")).toHaveCount(2);
+    await expect(page.getByRole("heading", { name: "Where you're signed in" })).toBeFocused();
+
+    // A wrong current password: the summary takes the focus, and its link goes to the field.
+    const current = page.getByLabel("Current password", { exact: true });
+    await tabTo(page, current);
+    await page.keyboard.type("not-the-password");
+    await tabTo(page, page.getByLabel("New password", { exact: true }));
+    await page.keyboard.type("a-brand-new-passphrase");
+    await press(page);
+    await expect(current).toHaveAttribute("aria-invalid", "true");
+    const summary = main.locator(".summary");
+    await expect(summary).toBeFocused();
+    await tabTo(page, summary.getByRole("link").first());
+    await press(page);
+    await expect(current).toBeFocused();
+    await page.keyboard.press("ControlOrMeta+A");
+    await page.keyboard.type(PASSWORD);
+    const changed = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/auth/password");
+    await press(page);
+    expect((await changed).status()).toBe(204);
+    await expect(current).toHaveValue("");
+
+    await choose("API keys", /\/admin\/account\/keys\/$/);
+    const opener = main.getByRole("button", { name: "Add key" });
+    await tabTo(page, opener);
+    await press(page);
+    const form = page.getByRole("dialog", { name: "Add an API key" });
+    await expect(form.getByRole("textbox", { name: "Name" })).toBeFocused();
+    await press(page, "Escape");
+    await expect(form).toBeVisible();
+    await page.keyboard.type("Keyboard key");
+    const read = form.getByRole("checkbox", { name: "All content (and any added later) Read", exact: true });
+    await tabTo(page, read);
+    await press(page, "Space");
+    await expect(read).toBeChecked();
+    const created = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/auth/keys");
+    await tabTo(page, form.getByRole("button", { name: "Add key" }));
+    await press(page);
+    expect((await created).status()).toBe(201);
+
+    const shown = page.getByRole("dialog", { name: "Copy your new key" });
+    /** The secret: Escape refused until Copy, then Escape shuts it. */
+    const copyAndClose = async () => {
+      await expect(shown.getByRole("textbox", { name: "Your new key" })).toBeFocused();
+      await press(page, "Escape");
+      await expect(shown).toBeVisible();
+      await tabTo(page, shown.getByRole("button", { name: "Copy" }));
+      await press(page);
+      await expect(shown.getByRole("status")).toHaveText("Copied");
+      await press(page, "Escape");
+      await expect(shown).toBeHidden();
+    };
+    // A browser's clipboard needs a permission the test can't give every engine; this stands in.
+    await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: { writeText: async () => {} }, configurable: true }));
+    await copyAndClose();
+    await expect(opener).toBeFocused();
+
+    // Rotate: a new secret, then the row's Rotate has the focus again.
+    const rotate = main.getByRole("button", { name: "Rotate Keyboard key", exact: true });
+    const confirmRotate = page.getByRole("dialog", { name: "Rotate Keyboard key?" });
+    await cancelThenReopen(rotate, confirmRotate);
+    const rotated = page.waitForResponse((r) => r.request().method() === "POST" && /^\/api\/auth\/keys\/[^/]+\/rotate$/.test(new URL(r.url()).pathname));
+    await tabTo(page, confirmRotate.getByRole("button", { name: "Rotate key" }));
+    await press(page);
+    expect((await rotated).status()).toBe(201);
+    await copyAndClose();
+    await expect(rotate).toBeFocused();
+
+    // Revoke: with no row after it, the section's heading takes the focus (D22).
+    const revoke = main.getByRole("button", { name: "Revoke Keyboard key", exact: true });
+    const confirm = page.getByRole("dialog", { name: "Revoke Keyboard key?" });
+    await cancelThenReopen(revoke, confirm);
+    const revoked = page.waitForResponse((r) => r.request().method() === "DELETE" && new URL(r.url()).pathname.startsWith("/api/auth/keys/"));
+    await tabTo(page, confirm.getByRole("button", { name: "Revoke key" }));
+    await press(page);
+    expect((await revoked).status()).toBe(204);
+    await expect(revoke).toHaveCount(0);
+    await expect(main.getByRole("heading", { level: 2, name: "API keys" })).toBeFocused();
+    await expectAccessible(page);
+  } finally {
+    for (const o of others) await o.dispose();
   }
-
-  const opener = main.getByRole("button", { name: "Add key" });
-  await tabTo(page, opener);
-  await press(page);
-  const form = page.getByRole("dialog", { name: "Add an API key" });
-  await expect(form.getByRole("textbox", { name: "Name" })).toBeFocused();
-  await press(page, "Escape");
-  await expect(form).toBeVisible();
-  await page.keyboard.type("Keyboard key");
-  const read = form.getByRole("checkbox", { name: "All content (and any added later) Read", exact: true });
-  await tabTo(page, read);
-  await press(page, "Space");
-  await expect(read).toBeChecked();
-  const created = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/auth/keys");
-  await tabTo(page, form.getByRole("button", { name: "Add key" }));
-  await press(page);
-  expect((await created).status()).toBe(201);
-
-  const shown = page.getByRole("dialog", { name: "Copy your new key" });
-  await expect(shown.getByRole("textbox", { name: "Your new key" })).toBeFocused();
-  await press(page, "Escape");
-  await expect(shown).toBeVisible();
-  // A browser's clipboard needs a permission the test can't give every engine; this stands in.
-  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: { writeText: async () => {} }, configurable: true }));
-  await tabTo(page, shown.getByRole("button", { name: "Copy" }));
-  await press(page);
-  await expect(shown.getByRole("status")).toHaveText("Copied");
-  await press(page, "Escape");
-  await expect(shown).toBeHidden();
-  await expect(opener).toBeFocused();
-
-  const revoke = main.getByRole("button", { name: "Revoke Keyboard key", exact: true });
-  await tabTo(page, revoke);
-  await press(page);
-  const confirm = page.getByRole("dialog", { name: "Revoke Keyboard key?" });
-  await expect(confirm.getByRole("heading")).toBeFocused();
-  await tabTo(page, confirm.getByRole("button", { name: "Cancel" }));
-  await press(page);
-  await expect(confirm).toBeHidden();
-  await expect(revoke).toBeFocused();
-  await press(page);
-  const revoked = page.waitForResponse((r) => r.request().method() === "DELETE" && new URL(r.url()).pathname.startsWith("/api/auth/keys/"));
-  await tabTo(page, confirm.getByRole("button", { name: "Revoke key" }));
-  await press(page);
-  expect((await revoked).status()).toBe(204);
-  await expect(revoke).toHaveCount(0);
-  // D22: with no next row, the section's heading has the focus, not the page.
-  expect(await page.evaluate(() => document.activeElement !== document.body)).toBe(true);
-  await expectAccessible(page);
 });

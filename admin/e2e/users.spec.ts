@@ -199,7 +199,7 @@ test.describe("adding and changing users (D5, D6)", () => {
     const created = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/users");
     await box.getByRole("button", { name: "Create user" }).click();
     expect((await created).status()).toBe(201);
-    await expect(page).toHaveURL(/\/admin\/collections\/users\/[^/]+\/$/);
+    await expect(page).toHaveURL(/\/admin\/collections\/users\/(?!new\/)[^/]+\/$/);
     await expect(main.locator(".banner.info")).toHaveText(`${name} can sign in now with ${email}.`);
     // Gone from the screen, and never put in the history entry or storage (C13).
     expect(await leaks(page, password)).toBe(false);
