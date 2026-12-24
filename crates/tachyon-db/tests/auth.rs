@@ -1449,7 +1449,7 @@ async fn roles_in_use_and_builtin_roles_cant_be_deleted(pool: PgPool) {
         schemas: false,
         users: false,
     };
-    auth::role_upsert(&pool, "reviewer", "Reviewer", &abilities)
+    auth::role_create(&pool, "reviewer", "Reviewer", &abilities)
         .await
         .unwrap();
     assert!(
@@ -1460,7 +1460,7 @@ async fn roles_in_use_and_builtin_roles_cant_be_deleted(pool: PgPool) {
             .any(|r| r.slug == "reviewer")
     );
     assert!(matches!(
-        auth::role_upsert(&pool, "admin", "Boss", &abilities).await,
+        auth::role_update(&pool, "admin", "Boss", &abilities).await,
         Err(DbError::Refused(_))
     ));
     assert!(matches!(
@@ -1543,7 +1543,7 @@ async fn rules_and_the_roles_they_name_stay_in_step(pool: PgPool) {
         schemas: false,
         users: false,
     };
-    auth::role_upsert(&pool, "reviewer", "Reviewer", &abilities)
+    auth::role_create(&pool, "reviewer", "Reviewer", &abilities)
         .await
         .unwrap();
     let schema = |slug: &str, role: &str| {

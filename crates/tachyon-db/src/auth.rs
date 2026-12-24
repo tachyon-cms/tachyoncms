@@ -1049,8 +1049,33 @@ pub async fn role_holders(pool: &PgPool) -> Result<HashMap<String, i64>, DbError
     .collect())
 }
 
-/// Adds or changes a custom role. Built-in roles can't be changed.
-pub async fn role_upsert(
+/// Adds a custom role. A slug that's taken, by a built-in role or a custom one, is a
+/// conflict: a create never changes a role that exists.
+pub async fn role_create(
+    pool: &PgPool,
+    slug: &str,
+    name: &str,
+    abilities: &Abilities,
+) -> Result<(), DbError> {
+    let value = serde_json::to_value(abilities).expect("abilities serialize");
+    let done = sqlx::query!(
+        r#"INSERT INTO roles (tenant_id, slug, name, abilities) VALUES ($1, $2, $3, $4)
+           ON CONFLICT (tenant_id, slug) DO NOTHING"#,
+        DEFAULT_TENANT,
+        slug,
+        name,
+        value,
+    )
+    .execute(pool)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(DbError::Conflict(format!("role `{slug}`")));
+    }
+    Ok(())
+}
+
+/// Changes a custom role. Built-in roles can't be changed.
+pub async fn role_update(
     pool: &PgPool,
     slug: &str,
     name: &str,

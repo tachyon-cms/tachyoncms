@@ -1013,7 +1013,7 @@ mod tests {
         let abilities =
             serde_json::from_value(json!({"content": "read", "schemas": false, "users": false}))
                 .unwrap();
-        tachyon_db::auth::role_upsert(&pool, "reviewer", "Reviewer", &abilities)
+        tachyon_db::auth::role_create(&pool, "reviewer", "Reviewer", &abilities)
             .await
             .unwrap();
         let posts = |read: Value| {

@@ -1864,3 +1864,81 @@ async fn your_own_taken_email_answers_with_its_code(pool: PgPool) {
     assert_problem(&res, 409);
     assert_eq!(res.json["code"], "email_taken", "{}", res.json);
 }
+
+/// The stored abilities of `slug`.
+async fn abilities_of(pool: &PgPool, slug: &str) -> serde_json::Value {
+    sqlx::query_scalar("SELECT abilities FROM roles WHERE slug = $1")
+        .bind(slug)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn creating_a_role_that_exists_changes_nothing(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let lead = json!({"slug": "lead", "name": "Lead",
+                      "abilities": {"content": "all", "schemas": false, "users": true}});
+    let res = send(&admin, "POST", "/api/admin/roles", Some(&lead.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let again = json!({"slug": "lead", "name": "Lesser",
+                       "abilities": {"content": "read", "schemas": false, "users": false}});
+    let res = send(&admin, "POST", "/api/admin/roles", Some(&again.to_string())).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], "role `lead` already exists");
+    assert_eq!(abilities_of(&pool, "lead").await, lead["abilities"]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_create_racing_another_for_the_same_slug_doesnt_overwrite_it(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let helper = json!({"slug": "helper", "name": "Helper",
+                        "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/roles",
+        Some(&helper.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    // An Admin's create of `lead`, not committed yet: Hal's create sees the slug free.
+    let strong = json!({"content": "all", "schemas": false, "users": true});
+    let mut creating = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO roles (tenant_id, slug, name, abilities) VALUES ($1, 'lead', 'Lead', $2)",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(&strong)
+    .execute(&mut *creating)
+    .await
+    .unwrap();
+    let racing = tokio::spawn({
+        let hal = hal.clone();
+        async move {
+            let body = json!({"slug": "lead", "name": "Lead",
+                              "abilities": {"content": "read", "schemas": false, "users": false}});
+            send(&hal, "POST", "/api/admin/roles", Some(&body.to_string())).await
+        }
+    });
+    // Commit once Hal's create waits on the slug, or has already answered without waiting.
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting || racing.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    creating.commit().await.unwrap();
+    let res = racing.await.unwrap();
+    assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], "role `lead` already exists");
+    assert_eq!(abilities_of(&pool, "lead").await, strong);
+}
