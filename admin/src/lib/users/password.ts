@@ -7,8 +7,8 @@ export const ALPHABET = "23456789abcdefghijkmnopqrstuvwxyz";
 // Bytes from here up would favour the first symbols, so they're thrown away.
 const LIMIT = 256 - (256 % ALPHABET.length);
 
-/** 16 symbols, about 80 bits, in fours: "kq7m-x2pd-9fhw-3ntb". */
 // The cast is safe: the only array passed in is a plain new Uint8Array, never a shared buffer.
+/** 16 symbols, about 80 bits, in fours: "kq7m-x2pd-9fhw-3ntb". */
 export function generatePassword(fill: (a: Uint8Array) => Uint8Array = (a) => crypto.getRandomValues(a as Uint8Array<ArrayBuffer>)): string {
   let out = "";
   while (out.length < 16) for (const b of fill(new Uint8Array(32))) if (b < LIMIT && out.length < 16) out += ALPHABET[b % ALPHABET.length];
@@ -23,7 +23,8 @@ export function checkPassword(p: string, email: string): PasswordProblem | null 
   if (chars.length < 12) return "short";
   if (chars.length > 256) return "long";
   if (chars.every((c) => c === chars[0])) return "repeated";
-  if (p.toLowerCase() === email.trim().toLowerCase()) return "email";
+  // Rust's trim strips Unicode White_Space: U+0085 yes, U+FEFF no, unlike JS trim().
+  if (p.toLowerCase() === email.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "").toLowerCase()) return "email";
   return null;
 }
 

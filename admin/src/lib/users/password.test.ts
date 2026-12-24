@@ -15,13 +15,14 @@ test("bytes past the last whole alphabet are rejected", () => {
   let first = true;
   const fill = (a: Uint8Array) => {
     a.fill(0);
-    if (first) a.set([231, 255]);
+    if (first) a.set([231, 230]);
     first = false;
     return a;
   };
+  // 231 is the first byte rejected; 230 % 33 = 32 is the last symbol.
   const p = generatePassword(fill);
-  expect(p[0]).toBe(ALPHABET[0]);
-  expect(p).toBe("2222-2222-2222-2222");
+  expect(p.startsWith("z2")).toBe(true);
+  expect(p).toBe(`z${ALPHABET[0].repeat(3)}-2222-2222-2222`);
 });
 
 test("the check agrees with the server on every fixture", () => {
