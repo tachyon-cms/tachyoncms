@@ -2,11 +2,11 @@
 // The Account page mounts the edit screen for your own profile (U7): no route params to read.
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { goto } from "$app/navigation";
+import { beforeNavigate, goto } from "$app/navigation";
 import { page } from "$app/state";
 import { t } from "#lib/i18n/t.ts";
 import { accountHref, docHref } from "#lib/nav.ts";
-import { type Access, session, type SchemaEntry } from "#lib/session.svelte.ts";
+import { type Access, reSignIn, session, type SchemaEntry } from "#lib/session.svelte.ts";
 import Edit from "./Edit.svelte";
 import source from "./Edit.svelte?raw";
 
@@ -33,7 +33,9 @@ const problem = (status: number, body: object) => new Response(JSON.stringify({ 
 // The PATCH's answers, in order; once used up, each PATCH is answered with what it sent.
 const patches: (Response | Promise<Response>)[] = [];
 // The create POST's answers, in order; once used up, the new user u9.
-const posts: Response[] = [];
+const posts: (Response | Promise<Response>)[] = [];
+// Whether `me` answers 401: a write refused then is held for re-sign-in.
+let signedOut = false;
 let rolesFail = false;
 const author_ = { slug: "author", name: "Author", builtin: true, abilities: { content: "own", schemas: false, users: false } };
 const editor = { slug: "editor", name: "Editor", builtin: true, abilities: { content: "all", schemas: false, users: false } };
@@ -52,7 +54,8 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   }
   if (init?.method === "PATCH") return patches.shift() ?? answer({ id: "u1", name: "Ann", email: "ann@example.com", role: "author", updatedAt: "2026-12-02T00:00:00.000Z", ...(JSON.parse(String(init.body)) as object) });
   if (path === "/api/admin/roles") return rolesFail ? problem(500, { title: "Server error" }) : answer({ docs: roles });
-  if (path === "/api/auth/me") return answer(session.me);
+  if (path === "/api/auth/me") return signedOut ? problem(401, { title: "Unauthorized" }) : answer(session.me);
+  if (path === "/api/auth/login") return answer({ user: session.me });
   if (path === "/api/access") return answer(session.access);
   if (path === "/api/admin/collections") return answer({ docs: session.schemas });
   if (path === "/api/users/u1/access") return answer({ update: true, delete: true, fields: fieldAnswers });
@@ -80,6 +83,8 @@ afterEach(() => {
   patches.length = 0;
   posts.length = 0;
   page.state = {};
+  signedOut = false;
+  session.expired = false;
   rolesFail = false;
   roles = [author_];
   bobRole = "author";
@@ -385,21 +390,23 @@ const GENERATED = /^[2-9a-km-z]{4}(-[2-9a-km-z]{4}){3}$/;
 const holding = (secret: string) => screen.queryAllByRole("textbox").filter((i) => (i as HTMLInputElement).value === secret);
 
 /** The Add new user screen, with Ann Lee's name and email typed. */
-async function invite() {
+async function invite(email = "ann@example.com") {
   roles = [viewer, author_, editor];
   render(Edit, { mode: "create", slug: "users" });
   expect(await screen.findByRole("heading", { level: 1, name: "Add new user" })).toBeTruthy();
   await fireEvent.input(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Ann Lee" } });
-  await fireEvent.input(await screen.findByRole("textbox", { name: /^Email/ }), { target: { value: "ann@example.com" } });
+  await fireEvent.input(await screen.findByRole("textbox", { name: /^Email/ }), { target: { value: email } });
   return (screen.getByRole("textbox", { name: "Temporary password" }) as HTMLInputElement).value;
 }
 
 test("create posts email, role and password once and clears the password", async () => {
-  const password = await invite();
+  // The server stores the address lowercased; the banner says it as stored.
+  posts.push(answer({ id: "u9", name: "Ann Lee", email: "ann@example.com", role: "viewer", updatedAt: "2026-12-02T00:00:00.000Z" }));
+  const password = await invite("Ann@Example.com");
   expect(password).toMatch(GENERATED);
   await fireEvent.click(screen.getByRole("button", { name: "Create user" }));
   await vi.waitFor(() => expect(goto).toHaveBeenCalled());
-  expect(posted()).toEqual([{ name: "Ann Lee", email: "ann@example.com", role: "viewer", password }]);
+  expect(posted()).toEqual([{ name: "Ann Lee", email: "Ann@Example.com", role: "viewer", password }]);
   // C13: who was invited goes to the new screen; the password never does.
   const [to, opts] = vi.mocked(goto).mock.calls[0]!;
   expect(to).toBe(docHref("users", "u9"));
@@ -468,4 +475,79 @@ test("a password the same as the new email is refused before sending", async () 
   await fireEvent.click(screen.getByRole("button", { name: "Save and set password" }));
   await vi.waitFor(() => expect(saidOf(field)).toContain("A password can't be the account's email."));
   expect(sent()).toEqual([]);
+});
+
+// A write carrying a password, held for re-sign-in, is never sent once its screen has gone.
+const releaseHeld = async () => {
+  signedOut = false;
+  expect(await reSignIn("ann@example.com", "pw")).toBe("same");
+  await new Promise((r) => setTimeout(r, 20));
+};
+const posts_ = () => fetchMock.mock.calls.filter(([u, init]) => init?.method === "POST" && new URL(u, "https://cms.test").pathname === "/api/users").length;
+
+test("a held create is aborted when you leave", async () => {
+  posts.push(problem(401, { title: "Unauthorized" }));
+  signedOut = true;
+  await invite();
+  await fireEvent.click(screen.getByRole("button", { name: "Create user" }));
+  await vi.waitFor(() => expect(session.expired).toBe(true));
+  cleanup();
+  await releaseHeld();
+  expect(posts_()).toBe(1);
+  expect(goto).not.toHaveBeenCalled();
+});
+
+test("a held new password is aborted when you leave", async () => {
+  patches.push(problem(401, { title: "Unauthorized" }));
+  await openBob();
+  signedOut = true;
+  await fireEvent.click(screen.getByRole("button", { name: "Set a new password" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Save and set password" }));
+  await vi.waitFor(() => expect(session.expired).toBe(true));
+  cleanup();
+  await releaseHeld();
+  expect(sent()).toHaveLength(1);
+});
+
+test("leaving while a new password is on its way asks first", async () => {
+  let answerNow: (r: Response) => void = () => {};
+  patches.push(new Promise<Response>((resolve) => (answerNow = resolve)));
+  await openBob();
+  await fireEvent.click(screen.getByRole("button", { name: "Set a new password" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Save and set password" }));
+  await vi.waitFor(() => expect(sent()).toHaveLength(1));
+  const ask = vi.fn(() => false);
+  vi.stubGlobal("confirm", ask);
+  const cancel = vi.fn();
+  vi.mocked(beforeNavigate).mock.calls.at(-1)![0]({ type: "link", to: { url: new URL("https://cms.test/admin/") }, cancel } as never);
+  expect(ask).toHaveBeenCalled();
+  expect(cancel).toHaveBeenCalled();
+  answerNow(answer({ id: "u2", name: "Bob", email: "bob@example.com", role: "author", updatedAt: "2026-12-02T00:00:00.000Z" }));
+});
+
+test("a box gone with the take-Admin confirm open leaves Save working", async () => {
+  bobRole = "admin";
+  roles = [admin, author_];
+  const { rerender } = render(Edit, { mode: "edit", slug: "users", id: "u2" });
+  await fireEvent.change(await screen.findByRole("combobox", { name: "Role" }), { target: { value: "author" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save and change role" }));
+  await screen.findByRole("dialog", { name: "Take Admin away from Bob?" });
+  // Another user opens under it (Back, say): the box and its question go.
+  await rerender({ mode: "edit", slug: "users", id: "u1", account: true });
+  const name = (await screen.findByRole("textbox", { name: "Name" })) as HTMLInputElement;
+  await vi.waitFor(() => expect(name.value).toBe("Ann"));
+  await fireEvent.input(name, { target: { value: "Ann Lee" } });
+  await fireEvent.click(save());
+  await vi.waitFor(() => expect(sent()).toEqual([{ name: "Ann Lee" }]));
+});
+
+test("a create whose answer never came says they may have been added, and a retry's 409 says why", async () => {
+  posts.push(Promise.reject(new TypeError("Failed to fetch")), taken());
+  await invite();
+  await fireEvent.click(screen.getByRole("button", { name: "Create user" }));
+  await vi.waitFor(() => expect(document.querySelector(".banner")?.textContent).toContain("They may have been added anyway. Check the Users list before you try again"));
+  expect(goto).not.toHaveBeenCalled();
+  await fireEvent.click(screen.getByRole("button", { name: "Create user" }));
+  const email = screen.getByRole("textbox", { name: /^Email/ });
+  await vi.waitFor(() => expect(saidOf(email)).toContain("There's an account with this email now, maybe the one you just added. Check the Users list: if it's theirs, set a new password on their screen."));
 });

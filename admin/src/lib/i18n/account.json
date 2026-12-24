@@ -159,5 +159,7 @@
   "account.user.passwordNote": "When you save, {name} is signed out everywhere, their API keys stop working, and every preview and share link they made ends. Send them the new password yourself.",
   "account.user.passwordSet": "New password set. {name} has been signed out everywhere.",
   "account.user.invited": "{name} can sign in now with {email}.",
-  "account.user.emailTaken": "There's already an account with this email."
+  "account.user.emailTaken": "There's already an account with this email.",
+  "account.user.lost": "They may have been added anyway. Check the Users list before you try again: if they're there, set a new password on their screen.",
+  "account.user.lostTaken": "There's an account with this email now, maybe the one you just added. Check the Users list: if it's theirs, set a new password on their screen."
 }

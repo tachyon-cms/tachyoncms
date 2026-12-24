@@ -74,7 +74,7 @@
   // A users holder isn't asked: the server doesn't check it, so the field would take anything.
   const asked = $derived(self && emailChanged && session.access?.users !== true);
   // Yours: the session's role, which follows a role change (D19); what was loaded doesn't.
-  const mine = $derived((self ? session.me?.role : loaded?.role) ?? loaded?.role ?? "");
+  const mine = $derived((self ? session.me?.role : loaded?.role) ?? loaded?.role ?? changes.role ?? "");
   const role = $derived(roles.find((r) => r.slug === mine)?.name ?? mine);
   // Without the roles list the Admin count is unknown, so neither Admin sentence can be said.
   const admins = $derived(adminCount(roles));
@@ -90,11 +90,13 @@
   const pickedRole = $derived(roles.find((r) => r.slug === picked));
   // roleWords' text is roles.json's, loaded with it (C12).
   let words = $state(false);
+  let checks = false;
   // svelte-ignore state_referenced_locally (a box keeps its mode)
   if (!self) {
     rolesText().then(() => (words = true), () => {});
-    // The password checks' words (C11); a failed load leaves the server to say them.
-    usersText().catch(() => {});
+    // The password checks' words (C11). Until they're in, or if they can't load, the server
+    // checks alone: a save is never stopped by a message that can't be read.
+    usersText().then(() => (checks = true), () => {});
   }
   const roleErrors = $derived(errors.get("role") ?? []);
   // D5: Save names the costliest change; a new account is created.
@@ -108,7 +110,7 @@
   /** What the client check says of the password (D6), against the email it's saved with: a new
    * one, when that changes in the same save, as the server checks it. */
   export function problems(): { path: string; message: string }[] {
-    if (changes.password === undefined) return [];
+    if (!checks || changes.password === undefined) return [];
     const found = checkPassword(changes.password, changes.email ?? loaded?.email ?? "");
     return found ? [{ path: "password", message: problemText(found) }] : [];
   }
@@ -153,6 +155,8 @@
     ask?.answer(ok);
     ask = undefined;
   };
+  // Gone with the dialog open: the save that asked is cancelled, not left waiting.
+  $effect(() => () => ask?.answer(false));
   const roleLine = $derived(
     mine !== "admin" ? t("account.profile.adminOnly") : admins === undefined ? "" : admins === 1 ? t("account.profile.onlyAdmin") : t("account.profile.otherAdmin"),
   );
@@ -173,6 +177,7 @@
         id="{id}-email"
         type="email"
         autocomplete="email"
+        required={!loaded}
         spellcheck="false"
         aria-invalid={emailErrors.length ? "true" : undefined}
         aria-describedby={ids(emailChanged && `${id}-note`, emailErrors.length > 0 && `${id}-email-err`)}

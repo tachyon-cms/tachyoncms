@@ -256,13 +256,13 @@ test("Save names a role change, the costliest one here (D5)", async () => {
 // D6 and D7: a temporary password, made here and shown once, for someone else's account.
 const temporary = () => screen.getByRole("textbox", { name: "Temporary password" }) as HTMLInputElement;
 const GENERATED = /^[2-9a-km-z]{4}(-[2-9a-km-z]{4}){3}$/;
-function invite(opts: { changes?: AccountChanges; errors?: Map<string, string[]> } = {}) {
+function invite(opts: { changes?: AccountChanges; errors?: Map<string, string[]>; roles?: Role[] } = {}) {
   session.me = { id: "u1", email: "ann@example.com", role: "admin", abilities };
   as(true);
   const onedit = vi.fn();
   return {
     onedit,
-    ...render(AccountBox, { loaded: null, roles: others(2), readOnly: false, saving: false, disabled: false, status: "", errors: opts.errors ?? new Map(), changes: opts.changes ?? {}, onedit, self: false, name: "Add new user" }),
+    ...render(AccountBox, { loaded: null, roles: opts.roles ?? others(2), readOnly: false, saving: false, disabled: false, status: "", errors: opts.errors ?? new Map(), changes: opts.changes ?? {}, onedit, self: false, name: "Add new user" }),
   };
 }
 
@@ -274,6 +274,7 @@ test("create prefills a generated password in a plain text input", async () => {
   expect(temporary().getAttribute("spellcheck")).toBe("false");
   expect(temporary().value).toMatch(GENERATED);
   expect((screen.getByRole("textbox", { name: /^Email/ }) as HTMLInputElement).value).toBe("");
+  expect((screen.getByRole("textbox", { name: /^Email/ }) as HTMLInputElement).required).toBe(true);
   expect(screen.getByText("TachyonCMS can't send email yet. Send them this address and password yourself, and ask them to change it on Your account.")).toBeTruthy();
   // Viewer, the server's default and the least it can give; nothing about a change of role.
   expect(select().value).toBe("viewer");
@@ -345,5 +346,10 @@ test("the password is checked against the new email when both change", async () 
   await usersText();
   const { component } = bob("author", { changes: { email: "bob@new.example", password: "bob@new.example" } });
   const problems = (component as unknown as { problems: () => { path: string; message: string }[] }).problems;
-  expect(problems()).toEqual([{ path: "password", message: "A password can't be the account's email." }]);
+  await vi.waitFor(() => expect(problems()).toEqual([{ path: "password", message: "A password can't be the account's email." }]));
+});
+
+test("without the roles list a new account's role is said as its slug", () => {
+  invite({ roles: [] });
+  expect(screen.getByText("Role: viewer")).toBeTruthy();
 });

@@ -119,6 +119,16 @@
   let status = $state("");
   // What a save did that stays on screen as well as being read out: a user invited or a new password set.
   let notice = $state("");
+  // A create of a user whose answer never came: they may have been added.
+  let lost = false;
+  // Said once the Account box's live region is there to say it.
+  let pending = "";
+  $effect(() => {
+    if (!accountBox || !pending) return;
+    const text = pending;
+    pending = "";
+    void tick().then(() => (status = text));
+  });
   // The publish box's view of the document (D15): the latest read or write answer, whether the
   // draft differs from the published copy, what's scheduled, and whether a save came since.
   let stored = $state.raw<Obj | null>(null);
@@ -215,10 +225,12 @@
     waiting = schedUnknown = diffUnknown = false;
     file = sending = null;
     scheduleErrors = {};
-    status = notice = "";
+    status = notice = pending = "";
     failures = [];
     fieldErrors.clear();
     changes = {};
+    // A confirm left open by a box that went with the last document can't hold Save shut.
+    asking = lost = false;
     loaded = null;
     if (!e) return;
     // What the create screen handed over, taken off the history entry at once, so leaving
@@ -313,7 +325,10 @@
     }
     // The create screen loaded the Account box, and with it the words (D6).
     notice = invited ? t("account.user.invited", invited) : "";
-    status = notice || (published ? t("publish.published") : t("edit.saved"));
+    status = invited ? "" : published ? t("publish.published") : t("edit.saved");
+    // Into the box's live region once it's mounted, so it's read out rather than already there.
+    if (invited && accountBox) void tick().then(() => (status = notice));
+    else if (invited) pending = notice;
     await tick();
     title?.focus();
   }
@@ -323,12 +338,22 @@
    * fit every reason the server gives that answer: a draft, the Trash, gone, or outside the
    * field's `filterOptions`. */
   async function refused(err: unknown) {
+    // Left while it was held: nothing was sent, and there's nowhere to say so.
+    if (err instanceof DOMException && err.name === "AbortError") return;
+    // A new user whose answer never came may exist (D20 Network): said so, and a retry's 409
+    // isn't taken for someone else's account. Nothing is sent again by itself.
+    if (users && mode === "create" && err instanceof ApiError && (err.status === 0 || err.status >= 500)) {
+      lost = true;
+      const p = errorText(err);
+      problem = { ...p, text: `${p.text} ${t("account.user.lost")}` };
+      return;
+    }
     // S19 [Q5]: matched by its code, never its sentence; any other 403 is the server's to word.
     if (accountMode && err instanceof ApiError && err.status === 403 && err.code === "current_password")
       return showErrors([{ path: "currentPassword", message: t("account.profile.wrongPassword") }]);
     // The address is in use: said under Email (D5), whatever else went with it.
     if (users && err instanceof ApiError && err.status === 409 && err.code === "email_taken")
-      return showErrors([{ path: "email", message: mode === "create" ? t("account.user.emailTaken") : errorText(err).text }]);
+      return showErrors([{ path: "email", message: mode !== "create" ? errorText(err).text : lost ? t("account.user.lostTaken") : t("account.user.emailTaken") }]);
     // A role deleted elsewhere: the list is read again, so the select stops offering it (D5).
     if (users && err instanceof ApiError && err.errors.some((e) => e.path === "role")) void readRoles();
     problem = err instanceof ApiError && err.status === 0 ? { text: t("save.failed") } : errorText(err);
@@ -520,8 +545,12 @@
   // This screen was taken away (a create handed over to the new document's screen): what's
   // still queued here must not write.
   let gone = false;
+  // The save carrying the account keys: leaving aborts one held for re-sign-in, so a password
+  // is never sent after its screen has gone (as a new key's create, D17).
+  let keysCtl: AbortController | undefined;
   $effect(() => () => {
     gone = true;
+    keysCtl?.abort();
   });
   // Create or Publish by hand on a new document, which makes it; the autosave doesn't as well.
   let creating = false;
@@ -694,16 +723,24 @@
     if (asking || !begin(drafts)) return;
     // D5: moving someone off Admin asks first. A click doesn't focus a button in Safari.
     asking = true;
-    const ok = await (accountBox?.confirmed(e.submitter instanceof HTMLElement ? e.submitter : undefined) ?? true);
-    asking = false;
+    let ok: boolean;
+    try {
+      ok = await (accountBox?.confirmed(e.submitter instanceof HTMLElement ? e.submitter : undefined) ?? true);
+    } finally {
+      asking = false;
+    }
     if (!ok) return;
     await run("saveDraft", async () => {
       if (mode === "create") creating = true;
       const sent = changes;
-      // D6: the new user's screen says who can sign in now; never with the password (C13).
-      const state = users && mode === "create" ? { invited: { name: titleOf(schema!, { ...form!.values, id: "" }), email: accountKeys.email ?? "" } } : undefined;
+      // D6: the new user's screen says who can sign in now, by the name sent and the email as
+      // stored; never with the password (C13).
+      const name = titleOf(schema!, { ...form!.values, id: "" });
+      const state = users && mode === "create" ? (doc: Obj) => ({ invited: { name, email: typeof doc.email === "string" ? doc.email : "" } }) : undefined;
+      const extra = users ? accountKeys : undefined;
+      keysCtl = extra && Object.keys(extra).length ? new AbortController() : undefined;
       // The account keys go with this first write only, and again if a stale answer retries it.
-      const answer = await saveForm(form!, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global, extra: users ? accountKeys : undefined, state, ...withFile() }).finally(() => {
+      const answer = await saveForm(form!, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global, extra, state, signal: keysCtl?.signal, ...withFile() }).finally(() => {
         if (!gone) creating = false;
         sending = null;
       });
