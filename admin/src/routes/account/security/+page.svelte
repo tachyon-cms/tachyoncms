@@ -82,6 +82,11 @@
     summary?.focus();
   }
 
+  // Leaving the page aborts a change held for re-sign-in, so it's never sent after you've gone:
+  // it would end your other sessions and every key with no one here to say so.
+  let ctl: AbortController | undefined;
+  $effect(() => () => ctl?.abort());
+
   async function submit(e: SubmitEvent) {
     e.preventDefault();
     if (sending) return;
@@ -93,7 +98,8 @@
     errors = {};
     sending = true;
     try {
-      await heldRequest("POST", "/api/auth/password", { json: { current, new: next } });
+      ctl = new AbortController();
+      await heldRequest("POST", "/api/auth/password", { json: { current, new: next }, signal: ctl.signal });
       current = next = "";
       changed = true;
       said = t("account.password.changed");
