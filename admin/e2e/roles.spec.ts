@@ -1,5 +1,5 @@
 import type { APIRequestContext, Page } from "@playwright/test";
-import { expect, expectAccessible, newUser, signIn, test, uniqueTitle } from "./fixtures.ts";
+import { apiAs, expect, expectAccessible, managerRole, newUser, signIn, test, uniqueTitle } from "./fixtures.ts";
 
 // The Roles screen (spec D10-D12). Each test makes the roles it changes, named for itself, since
 // other specs add roles too.
@@ -101,4 +101,69 @@ test("abilities changed under the same role show the banner at next focus", asyn
   await theirs.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(theirs.getByText("What your role can do has changed. The admin shows what you can do now.")).toBeVisible();
   await expect(main(theirs).getByRole("link", { name: /^Add new/ }).first()).toBeVisible();
+});
+
+test("a manager who isn't an Admin gives no more than their own role, and views a bigger one", async ({ page, admin }) => {
+  const manager = await newUser(admin, await managerRole(admin));
+  const big = uniqueTitle("Big");
+  const bigSlug = await newRole(admin, big, { content: "all", schemas: true, users: false });
+  await signIn(page, manager);
+  await page.goto("/admin/settings/roles/");
+  await expect(main(page).getByRole("table", { name: "Built in" })).toBeVisible();
+  await expectAccessible(page);
+
+  // Add role: what their role can't do is disabled, with why.
+  await main(page).getByRole("button", { name: "Add role" }).first().click();
+  const add = page.getByRole("dialog", { name: "Add role" });
+  const why = /You can't give more than your own role can do\./;
+  for (const past of [add.getByRole("radio", { name: "Write and publish anything" }), add.getByRole("checkbox", { name: "Change content types" })]) {
+    await expect(past).toBeDisabled();
+    await expect(past).toHaveAccessibleDescription(why);
+  }
+  await expect(add.getByRole("radio", { name: "Write their own" })).toBeEnabled();
+  await add.getByRole("button", { name: "Cancel" }).click();
+  await expect(add).toBeHidden();
+
+  // A role that does more than theirs: View only, read-only, and the server agrees.
+  const row = rowOf(page, big);
+  await expect(row.getByRole("button", { name: `Edit ${big}`, exact: true })).toHaveCount(0);
+  await expect(row.getByRole("button", { name: `Delete ${big}`, exact: true })).toHaveCount(0);
+  await row.getByRole("button", { name: `View ${big}`, exact: true }).click();
+  const view = page.getByRole("dialog", { name: "View role" });
+  await expect(view).toContainText("Only an Admin can change this role.");
+  await expect(view.getByRole("textbox", { name: "Name" })).not.toBeEditable();
+  await expect(view.getByRole("button", { name: "Save" })).toHaveCount(0);
+  await expectAccessible(page);
+  const theirs = await apiAs(manager.email);
+  try {
+    const forced = await theirs.put(`/api/admin/roles/${bigSlug}`, { data: { name: big, abilities: { content: "read", schemas: false, users: false } } });
+    expect(forced.status()).toBe(403);
+  } finally {
+    await theirs.dispose();
+  }
+});
+
+test("a manager who takes Users from their own role is warned, then loses the screen", async ({ page, admin }) => {
+  const role = await managerRole(admin);
+  const manager = await newUser(admin, role);
+  await signIn(page, manager);
+  const nav = page.getByRole("navigation", { name: "Main" });
+  await expect(nav.getByRole("link", { name: "Users", exact: true })).toHaveCount(1);
+  await page.goto("/admin/settings/roles/");
+  const name = `People manager ${role}`;
+  await rowOf(page, name).getByRole("button", { name: `Edit ${name}`, exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Edit role" });
+  const users = dialog.getByRole("checkbox", { name: "Manage people and roles" });
+  await users.uncheck();
+  await expect(users).toHaveAccessibleDescription(/This is your own role\. Without this, you lose this screen/);
+  const saved = page.waitForResponse((r) => r.request().method() === "PUT" && new URL(r.url()).pathname === `/api/admin/roles/${role}`);
+  await dialog.getByRole("button", { name: "Save" }).click();
+  expect((await saved).status()).toBe(200);
+
+  // D19 at once: the permission text, its heading focused, and no Users or Roles to go to.
+  await expect(main(page)).toContainText("You don't have permission to manage users.");
+  await expect(main(page).getByRole("heading", { level: 1, name: "Roles" })).toBeFocused();
+  await expect(main(page).getByRole("table")).toHaveCount(0);
+  await expect(nav.getByRole("link", { name: "Users", exact: true })).toHaveCount(0);
+  await expect(nav.getByRole("link", { name: "Roles", exact: true })).toHaveCount(0);
 });

@@ -157,6 +157,14 @@ export async function signIn(page: Page, role: Role | { email: string }, base = 
   await expect(page).toHaveURL(/\/admin\/$/);
 }
 
+/** A role of its own that manages people but may only touch its own content. */
+export async function managerRole(admin: APIRequestContext) {
+  const role = `people_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 4)}`;
+  const made = await admin.post("/api/admin/roles", { data: { slug: role, name: `People manager ${role}`, abilities: { content: "own", schemas: false, users: true } } });
+  expect(made.status(), await made.text()).toBe(201);
+  return role;
+}
+
 /** A new account of `role` (built in or custom) that no other test uses, made through `/api/users`. */
 export async function newUser(admin: APIRequestContext, role: string, name = uniqueTitle(role)) {
   const email = `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}@e2e.test`;

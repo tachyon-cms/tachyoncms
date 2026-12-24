@@ -1,5 +1,5 @@
 import { type APIRequestContext, type Page, request as newRequest } from "@playwright/test";
-import { ADMIN, BASE, PASSWORD, accountMenu, apiAs, expect, expectAccessible, newUser, ownInstall, signIn, test, uniqueTitle } from "./fixtures.ts";
+import { ADMIN, BASE, PASSWORD, accountMenu, apiAs, expect, expectAccessible, managerRole, newUser, ownInstall, signIn, test, uniqueTitle } from "./fixtures.ts";
 
 // The Users screens (spec step 3). Each test makes the people it changes, and finds them by a
 // search for its own tag, since every other spec adds users too.
@@ -42,14 +42,6 @@ async function fresh(page: Page, env?: Record<string, string>) {
   const api = await apiAs(ADMIN.email, PASSWORD, own.base);
   await signIn(page, { email: ADMIN.email }, own.base);
   return { base: own.base, api, stop: async () => (await api.dispose(), await own.stop()) };
-}
-
-/** A role of its own that manages people but may only touch its own content. */
-async function managerRole(admin: APIRequestContext) {
-  const role = `people_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 4)}`;
-  const made = await admin.post("/api/admin/roles", { data: { slug: role, name: `People manager ${role}`, abilities: { content: "own", schemas: false, users: true } } });
-  expect(made.status(), await made.text()).toBe(201);
-  return role;
 }
 
 /** Two new users named after `tag`, and the Users list open on just them. */
