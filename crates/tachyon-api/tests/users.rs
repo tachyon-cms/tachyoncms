@@ -1824,3 +1824,43 @@ async fn a_linked_user_is_refused_with_a_code_and_a_count_for_an_admin_only(pool
         "Other documents link to this one; remove those links first"
     );
 }
+
+/// A new account with a taken email answers with a code the admin can put under the Email
+/// field, whatever the sentence.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_new_account_with_a_taken_email_answers_with_its_code(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    add_user(&pool, "ed@example.com", "editor").await;
+    let body =
+        json!({"email": "ED@example.com", "name": "Ed", "password": PASSWORD, "role": "editor"});
+    let res = send(&admin, "POST", "/api/users", Some(&body.to_string())).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "email_taken", "{}", res.json);
+}
+
+/// An Admin moving someone onto a taken email gets the same code.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_admin_giving_a_taken_email_answers_with_its_code(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let ed = add_user(&pool, "ed@example.com", "editor").await;
+    let body = json!({"email": ADMIN}).to_string();
+    let res = send(&admin, "PATCH", &format!("/api/users/{ed}"), Some(&body)).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "email_taken", "{}", res.json);
+}
+
+/// So does changing your own email to one that's taken.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn your_own_taken_email_answers_with_its_code(pool: PgPool) {
+    let _admin = admin_app(pool.clone()).await;
+    let ed = add_user(&pool, "ed@example.com", "editor").await;
+    let own = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "ed@example.com",
+    )
+    .await;
+    let body = json!({"email": ADMIN, "currentPassword": PASSWORD}).to_string();
+    let res = send(&own, "PATCH", &format!("/api/users/{ed}"), Some(&body)).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "email_taken", "{}", res.json);
+}
