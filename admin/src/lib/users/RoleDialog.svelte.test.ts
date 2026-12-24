@@ -139,6 +139,7 @@ test("a manager can't add a role with the admin slug", async () => {
 
 test("a built-in role opens read-only, even for an Admin", () => {
   const { dialog } = open({ role: { ...reviewer, slug: "editor", name: "Editor", builtin: true, abilities: { content: "all", schemas: false, users: false } } });
+  expect(screen.getByRole("dialog", { name: "View role" })).toBe(dialog);
   expect(describedBy(dialog)).toEqual(["Built-in roles can't be changed."]);
   expect((within(dialog).getByRole("textbox", { name: "Name" }) as HTMLInputElement).disabled).toBe(true);
   expect(within(dialog).queryByRole("button", { name: "Save" })).toBeNull();
@@ -163,6 +164,7 @@ test("a manager's choices past their own are disabled", async () => {
   const beyond = open({ role: { ...reviewer, slug: "chief", name: "Chief", abilities: { content: "all", schemas: false, users: true } }, me: manager });
   // Read with the title, so it's heard on opening.
   expect(describedBy(beyond.dialog)).toEqual(["Only an Admin can change this role."]);
+  expect(screen.getByRole("dialog", { name: "View role" })).toBe(beyond.dialog);
   expect((within(beyond.dialog).getByRole("textbox", { name: "Name" }) as HTMLInputElement).disabled).toBe(true);
   for (const box of [...within(beyond.dialog).getAllByRole("radio"), ...within(beyond.dialog).getAllByRole("checkbox")] as HTMLInputElement[]) expect(box.disabled).toBe(true);
   expect(within(beyond.dialog).queryByRole("button", { name: "Save" })).toBeNull();

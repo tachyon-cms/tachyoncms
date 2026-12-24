@@ -245,7 +245,7 @@ test("Edit opens the dialog on that role, and a role past your reach gets View",
   expect(within(table).queryByRole("button", { name: "Delete Big" })).toBeNull();
   const view = within(table).getByRole("button", { name: "View Big" });
   await fireEvent.click(view);
-  let dialog = screen.getByRole("dialog", { name: "Edit role" });
+  let dialog = screen.getByRole("dialog", { name: "View role" });
   expect(within(dialog).getByText("Only an Admin can change this role.")).toBeTruthy();
   await fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
   await vi.waitFor(() => expect(document.activeElement).toBe(view));
@@ -276,6 +276,10 @@ test("taking Users from your own role ends on the permission text, with no banne
   const mine: Role = { ...unused, slug: "lead", name: "Lead", abilities: { content: "own", schemas: false, users: true }, holders: 1 };
   session.me = { id: "u1", email: "a@example.com", role: "lead", abilities: mine.abilities };
   let lost = false;
+  // Any alert at any moment, not just at the end: a refused read's banner must never flash.
+  let alerted = false;
+  const seen = new MutationObserver(() => (alerted ||= !!document.querySelector('[role="alert"]')));
+  seen.observe(document.body, { childList: true, subtree: true });
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
@@ -285,7 +289,8 @@ test("taking Users from your own role ends on the permission text, with no banne
         return answer({ ...mine, ...(JSON.parse(String(init.body)) as object) });
       }
       if (path === "/api/auth/me") return answer({ ...session.me, abilities: { ...mine.abilities, users: !lost } });
-      if (path === "/api/access") return answer({ collections: {}, globals: {}, schemas: false, users: !lost });
+      // Slow, so a list read sent at once would be refused before access says why.
+      if (path === "/api/access") return new Promise<Response>((done) => setTimeout(() => done(answer({ collections: {}, globals: {}, schemas: false, users: !lost })), 50));
       if (path === "/api/admin/collections") return answer({ docs: [] });
       return lost ? problem(403, "You don't have permission to do that.") : answer({ docs: [...builtIn, mine] });
     }),
@@ -299,4 +304,21 @@ test("taking Users from your own role ends on the permission text, with no banne
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.queryByRole("table")).toBeNull();
+  seen.disconnect();
+  expect(alerted).toBe(false);
+  // Nothing read the list after the save: there was nothing it could show.
+  expect(vi.mocked(fetch).mock.calls.filter((c) => String(c[0]) === "/api/admin/roles")).toHaveLength(1);
+});
+
+test("a refused read's banner doesn't outlive the access it was refused under", async () => {
+  let calls = 0;
+  // The first read fails; any later one never answers, so only the clear can take the banner away.
+  vi.stubGlobal("fetch", vi.fn(() => (++calls === 1 ? Promise.resolve(problem(500, "Server error")) : new Promise<Response>(() => {}))));
+  render(Roles);
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  session.access = { collections: {}, globals: {}, schemas: false, users: false };
+  await screen.findByText("You don't have permission to manage users.");
+  session.access = { collections: {}, globals: {}, schemas: false, users: true };
+  await vi.waitFor(() => expect(calls).toBe(2));
+  expect(screen.queryByRole("alert")).toBeNull();
 });

@@ -20,7 +20,8 @@
     /** The custom role to edit; null to add one. */
     role: Role | null;
     me: Me;
-    onsaved: () => void;
+    /** `refreshed` settles once your own role's new access is in (D19): a list read before then would be refused. */
+    onsaved: (refreshed?: Promise<void>) => void;
     oncancel: () => void;
     /** What gets focus back on close; else whatever had focus when it opened (D22). */
     opener?: HTMLElement;
@@ -96,8 +97,7 @@
       if (editing) await changeRole(editing.slug, body, ctl.signal);
       else await addRole({ slug, ...body }, ctl.signal);
       // D19: your own role changed under you. The answer isn't `me`: the session reloads it.
-      if (editing?.slug === me.role) void refreshAccess().catch(() => {});
-      onsaved();
+      onsaved(editing?.slug === me.role ? refreshAccess().catch(() => {}) : undefined);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
       // D20: a role deleted meanwhile goes from the list, which reloads.
@@ -119,7 +119,7 @@
   const ids = (...list: (string | false)[]) => list.filter(Boolean).join(" ") || undefined;
 </script>
 
-<Dialog title={editing ? t("roles.edit") : t("roles.add")} wide describedby={fixed ? `${id}-fixed` : undefined} ondismiss={busy ? undefined : oncancel}>
+<Dialog title={fixed ? t("roles.viewTitle") : editing ? t("roles.edit") : t("roles.add")} wide describedby={fixed ? `${id}-fixed` : undefined} ondismiss={busy ? undefined : oncancel}>
   <form novalidate onsubmit={save}>
     <label for="{id}-name">{t("roles.dialog.name")}</label>
     <input

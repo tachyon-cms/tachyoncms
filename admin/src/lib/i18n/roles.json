@@ -22,6 +22,7 @@
   "roles.none": "No custom roles yet. {add} when the four built-in ones don't fit.",
   "roles.add": "Add role",
   "roles.edit": "Edit role",
+  "roles.viewTitle": "View role",
   "roles.dialog.name": "Name",
   "roles.dialog.slug": "Slug",
   "roles.dialog.change": "Change",

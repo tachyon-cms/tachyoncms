@@ -266,7 +266,8 @@ test.describe("adding and changing users (D5, D6)", () => {
 
     // Ann can only read now: her list offers no Add new.
     await theirs.goto("/admin/collections/articles/");
-    await expect(theirs.getByRole("main").getByRole("heading", { level: 1 })).toBeVisible();
+    // The h1 is named from the schemas, set together with access (loadFor): named, access is known.
+    await expect(theirs.getByRole("main").getByRole("heading", { level: 1, name: "Articles" })).toBeVisible();
     await expect(theirs.getByRole("main").getByRole("link", { name: /^Add new/ })).toHaveCount(0);
   });
 });

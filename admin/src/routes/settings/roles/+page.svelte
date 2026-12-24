@@ -33,6 +33,8 @@
   // Bumped by a save, so the list is read again.
   let reads = $state(0);
   $effect(() => {
+    // A refusal from before the access changed says nothing about the access now.
+    failed = undefined;
     if (!allowed) return;
     void reads;
     const ctl = new AbortController();
@@ -41,7 +43,6 @@
       ([r]) => {
         const again = !!roles;
         roles = r;
-        failed = undefined;
         // A re-read can take the focused control with it (an access change swaps the page);
         // focus then lands on the heading rather than the whole page (WCAG 2.4.3), as on the list.
         if (again) void tick().then(() => document.activeElement === document.body && heading?.focus({ preventScroll: true }));
@@ -153,9 +154,11 @@
     role={open.role}
     {me}
     opener={open.opener}
-    onsaved={() => {
+    onsaved={(refreshed) => {
       open = undefined;
-      reads++;
+      // Your own role: read the list once its new access is in, so a lost Users ability shows
+      // the permission text, never a refused read's banner first.
+      void (refreshed ?? Promise.resolve()).then(() => reads++);
     }}
     oncancel={() => (open = undefined)}
   />

@@ -84,7 +84,8 @@ test("abilities changed under the same role show the banner at next focus", asyn
   const theirs = await (await newContext()).newPage();
   await signIn(theirs, user);
   await theirs.goto("/admin/collections/articles/");
-  await expect(main(theirs).getByRole("heading", { level: 1 })).toBeVisible();
+  // The h1 is named from the schemas, set together with access (loadFor): named, access is known.
+  await expect(main(theirs).getByRole("heading", { level: 1, name: "Articles" })).toBeVisible();
   await expect(main(theirs).getByRole("link", { name: /^Add new/ })).toHaveCount(0);
 
   // An Admin lets the role write: same role, more it can do.
