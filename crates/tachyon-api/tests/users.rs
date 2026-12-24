@@ -1718,3 +1718,17 @@ async fn an_editor_gets_the_roles_without_holders(pool: PgPool) {
     assert_eq!(got.len(), 4, "{got:?}");
     assert!(got.iter().all(|(_, h)| h.is_none()), "{got:?}");
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_custom_user_manager_sees_holders(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let role = json!({"slug": "people", "name": "People",
+                      "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let manager = app_as(&pool, "pm@example.com", "people").await;
+    let got = holders(&manager).await;
+    assert!(got.contains(&("admin".into(), Some(1))), "{got:?}");
+    assert!(got.contains(&("people".into(), Some(1))), "{got:?}");
+    assert!(got.iter().all(|(_, h)| h.is_some()), "{got:?}");
+}

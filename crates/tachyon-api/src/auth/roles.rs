@@ -77,8 +77,9 @@ pub(crate) async fn list(
         .into_iter()
         .map(|r| {
             let n = holders.get(&r.slug).copied().unwrap_or(0);
-            json!({"slug": r.slug, "name": r.name, "builtin": r.builtin,
-                   "abilities": r.abilities, "holders": n})
+            let mut v = json!(r);
+            v["holders"] = n.into();
+            v
         })
         .collect();
     Ok(Json(json!({ "docs": docs })))
