@@ -213,6 +213,8 @@
       if (e instanceof ApiError && e.status === 404) {
         gone = true;
         await drop();
+        // The banner arrives already filled, which a screen reader may not read out.
+        await announce(t("account.keys.gone"));
       } else if (mayHave(e)) {
         const p = errorText(e);
         lost = { ...p, text: `${p.text} ${t("account.keys.rotateLost")}` };
@@ -229,7 +231,8 @@
 <p>{t("account.keys.intro")}</p>
 <p><button type="button" class="primary" bind:this={opener} disabled={!rows && !listProblem} onclick={open}>{t("account.keys.add")}</button></p>
 {#if lost}<Banner text={lost.text} requestId={lost.requestId} />{/if}
-{#if gone}<Banner tone="info" text={t("account.keys.gone")} />{/if}
+<!-- Said by the page's live region, so not read out twice. -->
+{#if gone}<Banner tone="info" live={false} text={t("account.keys.gone")} />{/if}
 {#if listProblem}<Banner text={listProblem.text} requestId={listProblem.requestId} />{/if}
 {#if !rows}
   {#if !listProblem}<p>{t("account.keys.loading")}</p>{/if}
@@ -250,7 +253,7 @@
     key={(k) => k.id}
   >
     {#snippet row(k: KeyInfo)}
-      <td>{k.name}</td>
+      <th scope="row">{k.name}</th>
       <td><code>tcy_{k.prefix}_…</code></td>
       <td>{scopeWords(k.scopes, session.schemas)}</td>
       <td>

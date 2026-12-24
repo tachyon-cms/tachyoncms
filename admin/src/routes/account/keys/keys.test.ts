@@ -135,7 +135,7 @@ test("the list shows scopes in words, expired rows keep only Revoke", async () =
   render(Page);
   const table = await screen.findByRole("region", { name: "API keys" });
   // The name cell, not the buttons' hidden words.
-  const row = (name: string) => within(table).getByText(name, { selector: "td" }).closest("tr")!;
+  const row = (name: string) => within(table).getByRole("rowheader", { name }).closest("tr")!;
   expect(within(row("Website build")).getByText("Posts: read · Pages: read")).toBeTruthy();
   expect(within(row("Website build")).getByText("tcy_websiteb_…")).toBeTruthy();
   expect(within(row("Old deploy")).getByText("All content: write")).toBeTruthy();
@@ -282,6 +282,27 @@ test("a date that has passed is refused before sending", async () => {
   expect(sent()).toEqual([]);
 });
 
+test("a blank date asks for one, not for a later one", async () => {
+  const dialog = await openForm();
+  await fireEvent.input(within(dialog).getByRole("textbox", { name: "Name" }), { target: { value: "Old" } });
+  await fireEvent.click(box(dialog, "Pages Read"));
+  await fireEvent.change(within(dialog).getByRole("combobox", { name: "Expires" }), { target: { value: "date" } });
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Add key" }));
+  const said = describedBy(within(dialog).getByLabelText("Date"));
+  expect(said).toContain("Pick a date, or choose Never.");
+  expect(said).not.toContain("hasn't passed");
+  expect(sent()).toEqual([]);
+});
+
+test("the admin choice's radios are one group, so arrow keys move between them", async () => {
+  session.access = access(true);
+  const dialog = await openForm();
+  const radios = within(dialog).getAllByRole("radio") as HTMLInputElement[];
+  expect(radios).toHaveLength(2);
+  expect(radios[0]!.name).toBeTruthy();
+  expect(radios[1]!.name).toBe(radios[0]!.name);
+});
+
 test("a refused admin key says the server's sentence in the dialog", async () => {
   session.access = access(true);
   create = () => problem(403, { detail: "Only a role that can manage users can make a key with the admin scope." });
@@ -353,6 +374,9 @@ test("closing empties and unmounts the input", async () => {
   const secret = await screen.findByRole("dialog", { name: "Copy your new key" });
   const input = within(secret).getByRole("textbox", { name: "Your new key" }) as HTMLInputElement;
   expect(input.value === SECRET).toBe(true);
+  // Nothing offers to remember it, or underlines it as a misspelling.
+  expect(input.getAttribute("autocomplete")).toBe("off");
+  expect(input.getAttribute("spellcheck")).toBe("false");
   // The page behind is inert: what happened is said once the dialog has closed.
   const pageSaid = container.querySelector("p.vh[role=status]")!;
   expect(pageSaid.textContent).toBe("");
@@ -485,7 +509,8 @@ for (const [what, answer] of [
 }
 
 const table = () => screen.findByRole("region", { name: "API keys" });
-const rowOf = async (name: string) => (await within(await table()).findByText(name, { selector: "td" })).closest("tr")!;
+// The row's name is its header cell, as in the scope grid.
+const rowOf = async (name: string) => (await within(await table()).findByRole("rowheader", { name })).closest("tr")!;
 
 test("Rotate confirms with the spec's sentence and shows the new key", async () => {
   keys = [key("Website build", ["posts:read"]), key("Deploy", ["pages:read"])];
@@ -535,7 +560,7 @@ for (const status of [204, 404]) {
     expect(ok.className).toContain("danger");
     await fireEvent.click(ok);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(within(await table()).queryByText("Website build", { selector: "td" })).toBeNull();
+    expect(within(await table()).queryByRole("rowheader", { name: "Website build" })).toBeNull();
     expect(ofOne("DELETE")).toBe(1);
     // The list reads the server again, and the next row's Revoke takes the focus.
     await waitFor(() => expect(lists()).toBe(before + 2));
@@ -562,7 +587,7 @@ test("a refused revoke says why in its dialog and keeps the row", async () => {
   const confirm = screen.getByRole("dialog", { name: "Revoke Deploy?" });
   await fireEvent.click(within(confirm).getByRole("button", { name: "Revoke key" }));
   expect(await within(confirm).findByText("Manage API keys from a signed-in session, not with another key.")).toBeTruthy();
-  expect(within(await table()).getByText("Deploy", { selector: "td" })).toBeTruthy();
+  expect(within(await table()).getByRole("rowheader", { name: "Deploy" })).toBeTruthy();
 });
 
 test("two keys with the same name are told apart by how they start", async () => {
@@ -590,6 +615,8 @@ test("a rotate of a key revoked elsewhere reloads the list and says so", async (
   await fireEvent.click(within(await rowOf("Deploy")).getByRole("button", { name: "Rotate Deploy" }));
   await fireEvent.click(within(screen.getByRole("dialog", { name: "Rotate Deploy?" })).getByRole("button", { name: "Rotate key" }));
   expect(await screen.findByText("That key was already revoked.", { selector: ".banner p" })).toBeTruthy();
+  // A banner that arrives already filled may not be read out, so the page's live region says it too.
+  await waitFor(() => expect(document.querySelector("p.vh[role=status]")!.textContent).toBe("That key was already revoked."));
   expect(screen.queryByRole("dialog")).toBeNull();
   await waitFor(() => expect(lists()).toBe(before + 2));
   expect(await screen.findByText("No API keys yet. Add one for a build script or a server that reads your content.")).toBeTruthy();

@@ -91,6 +91,13 @@ fieldset.bare {
   font-weight: 400;
 }
 
+/* A checkbox in a grid cell, as large as a field's (Field.svelte), so it's easy to hit. */
+.bare td > input[type="checkbox"] {
+  width: 1.5rem;
+  height: 1.5rem;
+  margin: 0;
+}
+
 /* Text for screen readers only, such as the title a row's Trash button acts on. */
 .vh {
   position: absolute;

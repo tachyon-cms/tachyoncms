@@ -108,11 +108,13 @@
     if (!name.trim()) found.push(["name", [t("account.keys.nameRequired")]]);
     if (!scopes.length) found.push(["scopes", [t("account.keys.pick")]]);
     let at: string | undefined;
-    try {
-      at = expiresAt(expiry === "never" ? "never" : expiry === "date" ? { date } : (Number(expiry) as Expiry));
-    } catch {
-      found.push(["expiresAt", [t("account.keys.datePast")]]);
-    }
+    if (expiry === "date" && !date) found.push(["expiresAt", [t("account.keys.dateRequired")]]);
+    else
+      try {
+        at = expiresAt(expiry === "never" ? "never" : expiry === "date" ? { date } : (Number(expiry) as Expiry));
+      } catch {
+        found.push(["expiresAt", [t("account.keys.datePast")]]);
+      }
     local = found.length ? new Map(found) : undefined;
     if (found.length) return;
     // Never means no expiresAt at all: the server reads "" as a bad date.
@@ -138,8 +140,8 @@
       <legend>{t("account.keys.what")}</legend>
       {#if err("scopes")}<p id="{id}-scopes-err" class="field-error">{err("scopes")}</p>{/if}
       {#if session.access?.users}
-        <label><input type="radio" bind:group={mode} value="ticks" /> {t("account.keys.ticksOnly")}</label>
-        <label><input id="{id}-admin" type="radio" bind:group={mode} value="admin" aria-describedby="{id}-admin-note" /> {t("account.keys.adminChoice")}</label>
+        <label><input type="radio" name="{id}-mode" bind:group={mode} value="ticks" /> {t("account.keys.ticksOnly")}</label>
+        <label><input id="{id}-admin" type="radio" name="{id}-mode" bind:group={mode} value="admin" aria-describedby="{id}-admin-note" /> {t("account.keys.adminChoice")}</label>
         <p id="{id}-admin-note" class="hint">{t("account.keys.adminWarning")}</p>
       {/if}
       {#if !admin}

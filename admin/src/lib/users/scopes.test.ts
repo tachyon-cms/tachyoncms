@@ -70,6 +70,8 @@ test("scope words for every form and an unknown slug", () => {
   expect(scopeWords(["posts:read:drafts", "posts:share"], schemas)).toBe("Posts: read drafts, share links");
   expect(scopeWords(["posts:read", "pages:read"], schemas)).toBe("Posts: read · Pages: read");
   expect(scopeWords(["gone:write"], schemas)).toBe("gone: write");
+  // A global is one thing: its singular, as the form's rows and the sidebar say it.
+  expect(scopeWords(["site:read"], [{ ...entry("site", "Site settings"), schema: { slug: "site", kind: "global", labels: { singular: "Site", plural: "Site settings" }, fields: [] } }])).toBe("Site: read");
 });
 
 test("expiry across a DST change", () => {

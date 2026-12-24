@@ -54,6 +54,8 @@
     class="key"
     type="text"
     readonly
+    autocomplete="off"
+    spellcheck="false"
     autofocus
     value={secret}
     bind:this={input}

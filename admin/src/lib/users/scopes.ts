@@ -50,7 +50,7 @@ export function scopeWords(scopes: string[], schemas: SchemaEntry[]): string {
   return Object.entries(ticksFrom(scopes))
     .map(([row, cols]) => {
       const entry = schemas.find((s) => s.schema.slug === row);
-      const what = row === "*" ? t("account.keys.allContent") : entry ? labelOf(entry.schema).plural : row;
+      const what = row === "*" ? t("account.keys.allContent") : entry ? labelOf(entry.schema)[entry.schema.kind === "global" ? "singular" : "plural"] : row;
       return t("account.keys.words", { what, verbs: COLUMNS.filter((c) => cols[c]).map((c) => verbs[c]).join(", ") });
     })
     .join(" · ");
