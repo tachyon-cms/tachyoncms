@@ -119,3 +119,10 @@ test("rules naming a role are found in collection and field access", () => {
   expect(rulesNaming(schemas, "x")).toBeUndefined();
   expect(rulesNaming([entry("drafts", { access: { publish: { role: "editor_2" }, readDrafts: false } })], "editor_2")?.id).toBe("drafts");
 });
+
+test("only the seven rule keys under access are read, as the server's all_rules reads them", () => {
+  const odd = entry("odd", { access: { note: { role: "ghost" }, read: true } });
+  expect(rulesNaming([odd], "ghost")).toBeUndefined();
+  const seven = ["read", "create", "update", "delete", "readDrafts", "readVersions", "publish"].map((k) => entry(k, { access: { [k]: { role: "seen" } } }));
+  for (const e of seven) expect(rulesNaming([e], "seen")).toBe(e);
+});

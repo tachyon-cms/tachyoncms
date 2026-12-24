@@ -96,8 +96,14 @@ const fieldNames = (fields: Field[], role: string): boolean =>
   });
 
 /** The first schema whose access rules name `role`, on it or on a field at any depth, as the server's named_roles finds them (D12). */
-export const rulesNaming = (schemas: SchemaEntry[], role: string): SchemaEntry | undefined =>
-  schemas.find(({ schema }) => Object.values((schema.access as Obj | undefined) ?? {}).some((r) => names(r, role)) || fieldNames(dataFields(schema.fields), role));
+export function rulesNaming(schemas: SchemaEntry[], role: string): SchemaEntry | undefined {
+  // The seven keys all_rules reads; anything else under access isn't a rule.
+  const keys = ["read", "create", "update", "delete", "readDrafts", "readVersions", "publish"] as const;
+  return schemas.find(({ schema }) => {
+    const a = (schema.access ?? {}) as Obj;
+    return keys.some((k) => names(a[k], role)) || fieldNames(dataFields(schema.fields), role);
+  });
+}
 
 const path = (slug: string) => `/api/admin/roles/${encodeURIComponent(slug)}`;
 
