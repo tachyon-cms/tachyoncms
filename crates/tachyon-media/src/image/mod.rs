@@ -794,16 +794,12 @@ fn process_unguarded(
     let first = decoded.as_ref().and_then(|d| d.frames.first());
     // Worked out before the file is written, so nothing after it can fail and leave it.
     let hash = first.and_then(|f| blurhash(&f.image));
-    let (width, height) = first.map_or_else(
-        || {
-            if probe.orientation >= 5 {
-                (probe.height, probe.width)
-            } else {
-                (probe.width, probe.height)
-            }
-        },
-        |f| (f.image.width(), f.image.height()),
-    );
+    let upright = if probe.orientation >= 5 {
+        (probe.height, probe.width)
+    } else {
+        (probe.width, probe.height)
+    };
+    let (width, height) = first.map_or(upright, |f| (f.image.width(), f.image.height()));
     let new = match &stripped {
         Some(b) => Some(&b[..]),
         None if changed => Some(&bytes[..]),
