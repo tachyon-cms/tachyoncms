@@ -130,6 +130,21 @@ pub async fn list(
         .collect())
 }
 
+/// How many versions `list` pages through: the same rows, uncut.
+pub async fn count(pool: &PgPool, doc: Uuid, drafts: bool) -> Result<i64, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM versions v
+           JOIN documents d ON d.id = v.document_id AND d.collection_id = v.collection_id
+           WHERE v.tenant_id = $1 AND v.document_id = $2 AND d.deleted_at IS NULL
+             AND ($3 OR v.kind = 'published')"#,
+        DEFAULT_TENANT,
+        doc,
+        drafts,
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Version `id` of live document `doc`, with its data.
 pub async fn get(pool: &PgPool, doc: Uuid, id: Uuid) -> Result<Version, DbError> {
     let r = sqlx::query!(

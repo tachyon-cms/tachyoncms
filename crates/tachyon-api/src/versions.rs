@@ -35,7 +35,7 @@ use crate::documents::{
 use crate::files::{direct_urls, fill_upload_urls};
 use crate::globals::global;
 use crate::names::names;
-use crate::params::{diff_params, no_params, page_params};
+use crate::params::{diff_params, no_params, version_page_params};
 use crate::populate::{
     LinkTargets, Sent, check_links, filtered_links, link_ids, link_targets, prepare,
     published_links, vouched_links,
@@ -686,7 +686,7 @@ async fn list_versions(
     raw: Option<String>,
 ) -> Result<Json<Value>, ApiError> {
     let drafts = access.versions_of(&state.pool, &d.c, d.id).await?;
-    let (limit, page) = page_params(raw.as_deref())?;
+    let (limit, page, count) = version_page_params(raw.as_deref())?;
     let offset = (page - 1)
         .checked_mul(limit)
         .ok_or_else(|| ApiError::BadRequest("page is too large".into()))?;
@@ -694,12 +694,16 @@ async fn list_versions(
     let more = docs.len() as i64 > limit;
     docs.truncate(limit as usize);
     authors(state, access, &mut docs).await?;
-    Ok(Json(json!({
+    let mut body = json!({
         "docs": docs,
         "limit": limit,
         "page": page,
         "hasNextPage": more,
-    })))
+    });
+    if count {
+        body["totalDocs"] = versions::count(&state.pool, d.id, drafts).await?.into();
+    }
+    Ok(Json(body))
 }
 
 /// Version `vid` of the document, as stored: a 404 when it was a draft and `drafts` (from

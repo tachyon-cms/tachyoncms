@@ -193,6 +193,20 @@ pub(crate) fn page_params(raw: Option<&str>) -> Result<(i64, i64), ApiError> {
     Ok((limit.min(MAX_LIMIT), page))
 }
 
+/// `?limit&page&count` for a document's versions: `(limit, page, count)`.
+pub(crate) fn version_page_params(raw: Option<&str>) -> Result<(i64, i64, bool), ApiError> {
+    let params = params(raw, &["limit", "page", "count"])?;
+    let limit = number(&params, "limit")?.unwrap_or(DEFAULT_LIMIT);
+    if limit < 1 {
+        return Err(bad("limit must be at least 1"));
+    }
+    let page = number(&params, "page")?.unwrap_or(1);
+    if page < 1 {
+        return Err(bad("page must be at least 1"));
+    }
+    Ok((limit.min(MAX_LIMIT), page, flag(&params, "count")?))
+}
+
 /// `?limit&page` for a list of share links: `(limit, page, offset)`. Never clamped: a
 /// `limit` past 200 is refused, as is a `page` whose offset overflows.
 pub(crate) fn share_page(raw: Option<&str>) -> Result<(i64, i64, i64), ApiError> {

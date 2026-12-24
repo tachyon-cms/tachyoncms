@@ -1191,3 +1191,107 @@ async fn a_global_version_names_its_author_too(pool: PgPool) {
     .await;
     assert_eq!(one["createdByName"], "Ada", "{one}");
 }
+
+async fn pages_with_history(admin: &Router, access: Value) -> String {
+    ok(
+        admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "pages", "versions": {"drafts": true, "maxVersions": 3},
+                    "access": access,
+                    "fields": [{"name": "title", "type": "text"}]}),
+        ),
+    )
+    .await;
+    let id = id_of(&ok(admin, "POST", "/api/pages", Some(json!({"title": "0"}))).await);
+    let one = format!("/api/pages/{id}");
+    for n in 1..=4 {
+        ok(admin, "PATCH", &one, Some(json!({"title": n.to_string()}))).await;
+    }
+    one
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn count_true_gives_total_docs(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let one = pages_with_history(&admin, json!({})).await;
+    let list = ok(
+        &admin,
+        "GET",
+        &format!("{one}/versions?count=true&limit=1"),
+        None,
+    )
+    .await;
+    assert_eq!(list["totalDocs"], 3, "maxVersions: 3 keeps 3: {list}");
+    assert_eq!(list["docs"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["hasNextPage"], true, "{list}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_count_leaves_out_drafts_a_caller_cant_read(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let one = pages_with_history(
+        &admin,
+        json!({"readVersions": true, "readDrafts": {"title": "never"}}),
+    )
+    .await;
+    ok(&admin, "POST", &format!("{one}/publish"), None).await;
+    let editor = app_as(&pool, "editor@example.com", "editor").await;
+    let uri = format!("{one}/versions?count=true");
+    let seen = ok(&editor, "GET", &uri, None).await;
+    let all = ok(&admin, "GET", &uri, None).await;
+    assert_eq!(seen["totalDocs"], 1, "{seen}");
+    assert_eq!(all["totalDocs"], 3, "{all}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn without_count_there_is_no_total(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let one = pages_with_history(&admin, json!({})).await;
+    for q in ["", "?count=false"] {
+        let list = ok(&admin, "GET", &format!("{one}/versions{q}"), None).await;
+        assert!(list.get("totalDocs").is_none(), "{list}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_bad_count_is_a_400(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let one = pages_with_history(&admin, json!({})).await;
+    let res = call(&admin, "GET", &format!("{one}/versions?count=maybe"), None).await;
+    assert_problem(&res, 400);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_global_versions_count(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "site", "kind": "global", "versions": {"drafts": true},
+                    "fields": [{"name": "title", "type": "text"}]}),
+        ),
+    )
+    .await;
+    for n in ["a", "b"] {
+        ok(
+            &admin,
+            "PATCH",
+            "/api/globals/site",
+            Some(json!({"title": n})),
+        )
+        .await;
+    }
+    let list = ok(
+        &admin,
+        "GET",
+        "/api/globals/site/versions?count=true&limit=1",
+        None,
+    )
+    .await;
+    assert_eq!(list["totalDocs"], 2, "{list}");
+    assert_eq!(list["docs"].as_array().unwrap().len(), 1, "{list}");
+}
