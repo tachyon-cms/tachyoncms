@@ -75,6 +75,7 @@ export function measure(buildDir) {
     if (builderFiles) builderFiles = builderFiles.filter((f) => !signInFiles.includes(f));
   }
   return {
+    startStray: startStray(buildDir, files),
     signIn: sum(signInFiles),
     largest: Math.max(0, ...app.filter((f) => f.endsWith(".js")).map(size)),
     total: sum(app),
@@ -85,6 +86,19 @@ export function measure(buildDir) {
     noSignInNode,
     noBuilderNode,
   };
+}
+
+/** What entry/start.*.js imports statically besides entry/payload.* and the one preload-helper
+ * chunk (the one that mentions modulepreload). Anything else means the shell group swallowed
+ * Kit's payload.js, and a missing chunk would reload the page instead of offering to. */
+function startStray(buildDir, files) {
+  const start = files.find((f) => /^_app\/immutable\/entry\/start\.[^/]+\.js$/.test(f));
+  if (!start) return []; // not a SvelteKit build (a test fixture)
+  let helpers = 0;
+  return [...readFileSync(join(buildDir, start), "utf8").matchAll(/\bfrom\s*["']([^"']+\.js)["']/g)]
+    .map((m) => posix.join(posix.dirname(start), m[1]))
+    .filter((f) => !/^_app\/immutable\/entry\/payload\.[^/]+\.js$/.test(f))
+    .filter((f) => !(files.includes(f) && readFileSync(join(buildDir, f), "utf8").includes("modulepreload") && !helpers++));
 }
 
 const EDIT = "/content-types/edit/[slug]";
@@ -132,6 +146,8 @@ export function overBudget(m) {
   if (m.noPreload) out.push("index.html has no modulepreload links, so the sign-in JS could not be measured.");
   if (m.noSignInNode) out.push("app.js names no /sign-in route, so the sign-in JS could not be measured.");
   if (m.noBuilderNode) out.push(`app.js names no ${EDIT} route, so the builder route could not be measured.`);
+  if (m.startStray?.length)
+    out.push(`entry/start.js imports ${m.startStray.join(", ")} statically; only entry/payload.js and the preload helper may load before init sets the payload, or a missing chunk reloads the page instead of offering to. Check the codeSplitting groups in vite.config.ts.`);
   for (const f of m.maps) out.push(`${f} is a source map, and build/ must not ship one.`);
   return out;
 }

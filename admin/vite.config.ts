@@ -16,10 +16,12 @@ function versionName(): string {
 }
 
 const PAYLOAD = /@sveltejs[\\/]kit[\\/]src[\\/]runtime[\\/]client[\\/]payload\.js$/;
+// A group takes whole module trees: over-capture loads code at startup, and the sign-in budget
+// (scripts/size.mjs) is the backstop.
 const SHELL =
-  /node_modules[\\/](svelte[\\/]src[\\/](?!reactivity[\\/])|@sveltejs[\\/]kit[\\/]src[\\/](?!runtime[\\/]client[\\/]entry\.js|exports[\\/])|devalue[\\/]|clsx[\\/])/;
+  /node_modules[\\/](svelte[\\/]src[\\/](?!reactivity[\\/]|transition[\\/]|motion[\\/]|animate[\\/]|easing[\\/])|@sveltejs[\\/]kit[\\/]src[\\/](?!runtime[\\/]client[\\/]entry\.js|exports[\\/])|devalue[\\/]|clsx[\\/])/;
 const SHELL_LIB =
-  /[\\/]src[\\/]lib[\\/](ui[\\/](Dialog|Password|Banner|ErrorScreen|icons[\\/]Icon)\.svelte|next\.ts|api[\\/](errors|watch|where|client)\.ts|form[\\/]canonical\.ts|session\.svelte\.ts|i18n[\\/](en\.json|t\.ts)|schema[\\/]labels\.ts|nav\.ts)$/;
+  /^(?!.*node_modules).*[\\/]src[\\/]lib[\\/](ui[\\/](Dialog|Password|Banner|ErrorScreen|icons[\\/]Icon)\.svelte|next\.ts|api[\\/](errors|watch|where|client)\.ts|form[\\/]canonical\.ts|session\.svelte\.ts|i18n[\\/](en\.json|t\.ts)|schema[\\/]labels\.ts|nav\.ts)$/;
 
 export default defineConfig({
   plugins: [
