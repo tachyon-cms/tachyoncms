@@ -369,6 +369,18 @@ test("the same role and abilities change nothing", async () => {
   expect(s.session.accessNotice).toBeNull();
 });
 
+test("a new email or name under the same id follows, with no reload and no notice", async () => {
+  await signedInWithAbilities();
+  on("GET /api/auth/me", json(200, { ...ann, email: "ann@new.example", name: "Ann Lee", role: "editor", abilities: editorAbilities }));
+  await checkMe();
+  expect(s.session.me?.email).toBe("ann@new.example");
+  expect(s.session.me?.name).toBe("Ann Lee");
+  expect(s.session.me?.abilities).toEqual(editorAbilities);
+  await new Promise((r) => setTimeout(r, 0)); // room for a wrong refresh to start
+  expect(sent("GET /api/access")).toBe(1);
+  expect(s.session.accessNotice).toBeNull();
+});
+
 test("a role change found by a re-sign-in reloads access before the held write goes", async () => {
   await signedInWithAbilities();
   on("PATCH /api/posts/1", problem(401), json(200, { id: "1" }));

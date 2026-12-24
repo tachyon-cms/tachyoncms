@@ -110,6 +110,8 @@ function onAnswer(id: string | null, me?: MeSummary) {
   else if (id !== session.me.id) switchedAway();
   else if (me && accessChanged(session.me, me))
     void refreshAccess().catch(() => {}); // A failed reload leaves the old access; the server still refuses.
+  // A new email or name (yours, saved here or elsewhere) just follows: nothing to reload or say.
+  else if (me && (me.email !== session.me.email || me.name !== session.me.name)) session.me = { ...session.me, email: me.email ?? session.me.email, name: me.name };
 }
 
 // Every key of Abilities, so one added later can't be left out of the compare.
