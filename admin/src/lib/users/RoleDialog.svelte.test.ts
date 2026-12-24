@@ -102,9 +102,46 @@ test("a blank name is said on Name before anything is sent", async () => {
   await waitFor(() => expect(document.activeElement).toBe(name));
   expect(name.getAttribute("aria-invalid")).toBe("true");
   expect(describedBy(name)).toEqual(["Give the role a name."]);
-  // The slug isn't blamed for a name that isn't there.
+  // The slug isn't blamed for a name that isn't there, and still follows the name typed next.
   expect(within(dialog).queryByRole("textbox", { name: "Slug" })).toBeNull();
   expect(writes()).toEqual([]);
+  await fireEvent.input(name, { target: { value: "Night shift" } });
+  expect(within(dialog).getByText("night_shift")).toBeTruthy();
+});
+
+test("Name has the first focus, and the slug note shows only when adding", async () => {
+  const { dialog } = open();
+  await waitFor(() => expect(document.activeElement).toBe(within(dialog).getByRole("textbox", { name: "Name" })));
+  expect(within(dialog).getByText("The slug can't change once the role is saved.")).toBeTruthy();
+  cleanup();
+  const edit = open({ role: reviewer });
+  await waitFor(() => expect(document.activeElement).toBe(within(edit.dialog).getByRole("textbox", { name: "Name" })));
+  expect(within(edit.dialog).queryByText("The slug can't change once the role is saved.")).toBeNull();
+});
+
+test("an Admin can give every ability", () => {
+  const { dialog } = open();
+  const choices = [...within(dialog).getAllByRole("radio"), ...within(dialog).getAllByRole("checkbox")] as HTMLInputElement[];
+  expect(choices).toHaveLength(5);
+  for (const c of choices) expect(c.disabled).toBe(false);
+  expect(within(dialog).queryByText("You can't give more than your own role can do.")).toBeNull();
+});
+
+test("a manager can't add a role with the admin slug", async () => {
+  const { dialog } = open({ me: manager });
+  await fireEvent.input(within(dialog).getByRole("textbox", { name: "Name" }), { target: { value: "Admin" } });
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
+  const slug = (await within(dialog).findByRole("textbox", { name: "Slug" })) as HTMLInputElement;
+  expect(slug.getAttribute("aria-invalid")).toBe("true");
+  expect(describedBy(slug)).toContain("Only an Admin can use the slug admin.");
+  expect(writes()).toEqual([]);
+});
+
+test("a built-in role opens read-only, even for an Admin", () => {
+  const { dialog } = open({ role: { ...reviewer, slug: "editor", name: "Editor", builtin: true, abilities: { content: "all", schemas: false, users: false } } });
+  expect(describedBy(dialog)).toEqual(["Built-in roles can't be changed."]);
+  expect((within(dialog).getByRole("textbox", { name: "Name" }) as HTMLInputElement).disabled).toBe(true);
+  expect(within(dialog).queryByRole("button", { name: "Save" })).toBeNull();
 });
 
 test("a manager's choices past their own are disabled", async () => {
@@ -149,6 +186,10 @@ test("a taken slug lands on Slug", async () => {
   await fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
   const name = within(dialog).getByRole("textbox", { name: "Name" });
   await waitFor(() => expect(describedBy(name)).toEqual(["is required"]));
+  write = () => problem(422, { errors: [{ path: "slug", message: "use lowercase letters" }] });
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
+  await waitFor(() => expect(describedBy(slug)).toContain("use lowercase letters"));
+  expect(slug.getAttribute("aria-invalid")).toBe("true");
   write = () => problem(403, { detail: "Only an Admin can give out abilities you don't have yourself." });
   await fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
   expect((await within(dialog).findByRole("alert")).textContent).toContain("Only an Admin can give out abilities you don't have yourself.");

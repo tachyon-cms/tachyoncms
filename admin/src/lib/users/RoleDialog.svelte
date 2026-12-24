@@ -2,7 +2,7 @@
   // Add or edit a role (D11): a name, its slug (fixed once saved: there's no rename) and what it
   // can do. A manager gives no more than their own role can (may_grant); a role that does more
   // opens read-only. Its words are roles.json's: the caller awaits rolesText() first (C12).
-  import { tick } from "svelte";
+  import { onMount, tick } from "svelte";
   import { ApiError } from "#lib/api/errors.ts";
   import { t } from "#lib/i18n/t.ts";
   import { errorText, refreshAccess } from "#lib/session.svelte.ts";
@@ -40,7 +40,8 @@
   // D9: past what the manager's own role can do, as covers (and the server) decide.
   const NONE: Abilities = { content: "read", schemas: false, users: false };
   const allowed = (more: Partial<Abilities>) => me.role === "admin" || covers(me.abilities, { ...NONE, ...more });
-  const fixed = $derived(!!editing && !grantable(me, editing));
+  // Built-in roles are never changed (D10); one past your reach only by an Admin.
+  const fixed = $derived(!!editing && (editing.builtin || !grantable(me, editing)));
   const CONTENT = [
     ["read", t("roles.dialog.read"), t("roles.dialog.readAbout")],
     ["own", t("roles.dialog.own"), t("roles.dialog.ownAbout")],
@@ -60,6 +61,10 @@
     ctl?.abort();
     if (back?.isConnected) back.focus();
   });
+  // D22: the first field takes the first focus, not the dialog's [×].
+  onMount(() => {
+    if (!fixed) void show("name");
+  });
 
   async function show(what: "name" | "slug" | "other") {
     if (what === "slug") slugInput = true;
@@ -75,11 +80,14 @@
   async function save(e: SubmitEvent) {
     e.preventDefault();
     if (busy || fixed) return;
-    if (!editing) typed = slug;
     // A missing name, not the empty slug it makes, is what's wrong.
     const found = checkRole(slug, name).filter((x) => x.path === "name" || slugInput || !!name.trim());
+    // may_grant: only an Admin gives the admin role, so only one may name a role that.
+    if (!editing && slug === "admin" && me.role !== "admin") found.push({ path: "slug", message: t("roles.dialog.adminSlug") });
     errors = Object.fromEntries(found.map((x) => [x.path, x.message]));
     if (found.length) return void show(found[0]!.path);
+    // Sent: the name no longer moves the slug.
+    if (!editing) typed = slug;
     busy = true;
     ctl?.abort();
     ctl = new AbortController();
@@ -140,7 +148,7 @@
       <p><strong>{t("roles.dialog.slug")}</strong> <code>{slug}</code>
         {#if !editing}<button type="button" aria-label={t("roles.dialog.changeSlug")} onclick={change}>{t("roles.dialog.change")}</button>{/if}</p>
     {/if}
-    <p id="{id}-slug-note" class="hint">{t("roles.dialog.slugNote")}</p>
+    {#if !editing}<p id="{id}-slug-note" class="hint">{t("roles.dialog.slugNote")}</p>{/if}
     {#if errors.slug}<p id="{id}-slug-err" class="field-error">{errors.slug}</p>{/if}
 
     <fieldset class="bare">
@@ -165,7 +173,7 @@
       {/each}
     </fieldset>
     {#if limited}<p id="{id}-limit" class="hint">{t("roles.dialog.limit")}</p>{/if}
-    {#if fixed}<p id="{id}-fixed" class="hint">{t("roles.dialog.adminOnly")}</p>{/if}
+    {#if fixed}<p id="{id}-fixed" class="hint">{editing?.builtin ? t("roles.dialog.builtin") : t("roles.dialog.adminOnly")}</p>{/if}
     <p class="hint">{t("roles.dialog.rules")}</p>
 
     {#if errors.other}

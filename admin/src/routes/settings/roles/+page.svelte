@@ -17,7 +17,8 @@
   let failed = $state<Problem>();
   // Add role's dialog (D11), and the button that opened it: a click doesn't focus one in Safari.
   let adding = $state<{ opener: HTMLElement }>();
-  const me = $derived(session.me?.abilities && { role: session.me.role, abilities: session.me.abilities });
+  // Abilities not known: none beyond reading, so the dialog offers only what anyone may give.
+  const me = $derived(session.me && { role: session.me.role, abilities: session.me.abilities ?? { content: "read" as const, schemas: false, users: false } });
   // Bumped by a save, so the list is read again.
   let reads = $state(0);
   $effect(() => {

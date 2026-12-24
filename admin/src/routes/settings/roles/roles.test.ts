@@ -110,6 +110,20 @@ test("Add role opens the dialog, and a saved role shows in Custom", async () => 
   await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1, name: "Roles" })));
 });
 
+test("without your abilities known, Add role still opens and gives only what anyone may", async () => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  session.me = { id: "u1", email: "a@example.com", role: "reviewer" };
+  serve(builtIn);
+  render(Roles);
+  await screen.findByRole("table", { name: "Built in" });
+  await fireEvent.click(screen.getAllByRole("button", { name: "Add role" })[0]!);
+  const dialog = screen.getByRole("dialog", { name: "Add role" });
+  expect((within(dialog).getByRole("radio", { name: /Write their own/ }) as HTMLInputElement).disabled).toBe(true);
+  expect(within(dialog).getByText("You can't give more than your own role can do.")).toBeTruthy();
+});
+
 test("a failed load shows the server's sentence, not empty tables", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ title: "Server error" }), { status: 500, headers: { "content-type": "application/problem+json" } })));
   render(Roles);

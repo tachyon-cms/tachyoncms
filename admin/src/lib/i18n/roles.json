@@ -41,6 +41,8 @@
   "roles.dialog.rules": "Access rules on a content type can give this role more or less there.",
   "roles.dialog.limit": "You can't give more than your own role can do.",
   "roles.dialog.adminOnly": "Only an Admin can change this role.",
+  "roles.dialog.builtin": "Built-in roles can't be changed.",
+  "roles.dialog.adminSlug": "Only an Admin can use the slug admin.",
   "roles.dialog.changes_one": "Changes what {count} person can do, from their next click.",
   "roles.dialog.changes_other": "Changes what {count} people can do, from their next click."
 }
