@@ -354,9 +354,10 @@ async fn logout(State(state): State<AppState>, principal: Principal) -> Result<R
 
 async fn me(State(state): State<AppState>, principal: Principal) -> Result<Json<Value>, ApiError> {
     let identity = principal.require()?;
-    Ok(Json(
-        user_json(&state, identity.user_id, &caller_of(&principal)).await?,
-    ))
+    let mut value = user_json(&state, identity.user_id, &caller_of(&principal)).await?;
+    // Only here: the admin compares them to notice a change to the caller's own role.
+    value["abilities"] = json!(identity.abilities);
+    Ok(Json(value))
 }
 
 async fn sessions(
