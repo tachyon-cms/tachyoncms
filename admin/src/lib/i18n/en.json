@@ -87,6 +87,7 @@
   "nav.menu": "Menu",
   "nav.contentTypes": "Content types",
   "account.label": "{name} ({role})",
+  "account.menu": "Your account",
   "dashboard.heading": "Dashboard",
   "dashboard.glance": "At a glance",
   "dashboard.recent": "Recently edited",

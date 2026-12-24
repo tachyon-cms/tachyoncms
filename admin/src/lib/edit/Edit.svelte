@@ -832,7 +832,7 @@
 <svelte:window {onkeydown} />
 
 <svelte:head>
-  <title>{schema ? heading || label.singular : t("errors.notFound")} · {t("app.title")}</title>
+  <title>{account ? t("account.menu") : schema ? heading || label.singular : t("errors.notFound")} · {t("app.title")}</title>
 </svelte:head>
 
 <main>
@@ -852,7 +852,8 @@
       </p>
     {/if}
     <div class="head">
-      <h1 tabindex="-1" bind:this={title}>{heading}</h1>
+      <!-- Under Your account's own h1, the profile's name is the next level down. -->
+      <svelte:element this={account ? "h2" : "h1"} class="title" tabindex="-1" bind:this={title}>{heading}</svelte:element>
       {#if global && session.access?.schemas}
         <a class="button" href={builderHref(slug, { tab: "fields" })}>{t("types.editFields")}</a>
       {/if}
@@ -1030,7 +1031,8 @@
     box-sizing: border-box;
     text-decoration: none;
   }
-  h1 {
+  h1,
+  .title {
     margin: 0;
     font-size: 1.5rem;
     overflow-wrap: anywhere;

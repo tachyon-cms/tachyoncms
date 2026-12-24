@@ -22,6 +22,10 @@ export const globalHref = (slug: string): ResolvedPathname => {
   return resolve(`globals/${encodeURIComponent(slug)}/`);
 };
 
+/** Your account (D13), on its Profile tab. Each other tab gains its `tab` value here with its
+ * route: `resolve` only takes paths that exist, and nothing links to a screen still to come. */
+export const accountHref = (): ResolvedPathname => resolve("account/");
+
 /** The Content types list (D4). */
 export const typesHref = (): ResolvedPathname => resolve("content-types/");
 /** The Content types screen with its template dialog open (D4). */

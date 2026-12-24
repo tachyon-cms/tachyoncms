@@ -1,4 +1,6 @@
 {
+  "account.tab.profile": "Profile",
+  "account.profile.hidden": "Your profile has fields you can't see here. Ask an Admin if something needs changing.",
   "account.box.heading": "Account",
   "account.email": "Email",
   "account.currentPassword": "Current password",

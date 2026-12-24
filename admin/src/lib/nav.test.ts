@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { builderHref, docHref, globalHref, navItems, newTypeHref, typesHref } from "./nav.ts";
+import { accountHref, builderHref, docHref, globalHref, navItems, newTypeHref, typesHref } from "./nav.ts";
 import type { Access, Schema, SchemaEntry } from "./session.svelte.ts";
 
 const entry = (schema: Partial<Schema> & { slug: string }, builtin = false): SchemaEntry => ({
@@ -114,4 +114,8 @@ test("builderHref puts the builder under edit/", () => {
   );
   for (const bad of ["..", "."]) expect(() => builderHref(bad)).toThrow("not a content type");
   expect(newTypeHref("block")).toBe("/admin/content-types/new/?kind=block");
+});
+
+test("accountHref is Your account's Profile tab", () => {
+  expect(accountHref()).toBe("/admin/account/");
 });
