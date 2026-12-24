@@ -208,12 +208,10 @@ impl Known {
     }
 
     /// Markdown `md`, of a rich text field of `kind`, with each image of an upload pulled
-    /// this run named by its path from folder `from`, where the field takes uploads from
-    /// that collection alone: push can't pick among several for a path.
+    /// this run named by its path from folder `from`. Where the field takes uploads from
+    /// several collections, push picks the one whose folder holds the file, as it's pulled.
     fn with_paths(&self, md: String, kind: &FieldKind, from: &Path) -> String {
-        let [only] = kind.upload_targets()[..] else {
-            return md;
-        };
+        let targets = kind.upload_targets();
         let (mut out, mut rest) = (String::with_capacity(md.len()), md.as_str());
         while let Some(i) = rest.find("](media:") {
             let (head, tail) = rest.split_at(i + 2);
@@ -222,7 +220,7 @@ impl Known {
             let dest = &tail[..end];
             let path = (dest.strip_prefix("media:"))
                 .and_then(|d| d.split_once('/'))
-                .filter(|(c, _)| *c == only)
+                .filter(|(c, _)| targets.contains(c))
                 .and_then(|(c, id)| self.path(from, c, as_id(id)?));
             out.push_str(path.as_deref().unwrap_or(dest));
             rest = &tail[end..];
@@ -516,9 +514,8 @@ fn write_and_check(
             } => {
                 for v in items(v, *has_many) {
                     if let Some((c, id)) = target(v, relation_to) {
-                        let path = (!relation_to.is_polymorphic())
-                            .then(|| known.path(from, &c, id))
-                            .flatten();
+                        // In its collection's folder, so push finds which, among several.
+                        let path = known.path(from, &c, id);
                         *v = path.unwrap_or_else(|| format!("media:{c}/{id}")).into();
                     }
                 }
@@ -600,14 +597,23 @@ fn write_and_check(
             ));
         }
         let named = known.named(from, &l.path, !matches!(l.spot, Spot::Field(_)));
-        let Some((c, id)) = named.filter(|(c, _)| l.targets == [c.clone()]) else {
+        // As push picks: the field's only collection, or the one whose folder holds it.
+        let pick = |c: &str, file: &Path| {
+            super::super::push::target_for(&l.targets, file, None).is_ok_and(|t| t == c)
+        };
+        let Some((c, id)) = named.filter(|(c, id)| {
+            (known.files.get(&(c.clone(), *id))).is_some_and(|file| pick(c, file))
+        }) else {
             return Err(format!(
                 "the upload {} in {}, which push wouldn't find",
                 l.path, l.at
             ));
         };
         match &l.spot {
-            Spot::Field(false) => match value_at(&mut back.fields, &l.at) {
+            // As push places it: an id, or `{relationTo, value}` where the field takes
+            // several collections.
+            Spot::Field(many) => match value_at(&mut back.fields, &l.at) {
+                Some(v) if *many => *v = json!({"relationTo": c, "value": id.to_string()}),
                 Some(v) => *v = id.to_string().into(),
                 None => return Err(format!("a difference at {}", l.at)),
             },

@@ -6080,7 +6080,7 @@ mod round_trip {
     /// A push of `dir` that writes nothing to `pool`, says nothing on stderr, and reports
     /// every document `=`: after a `~` line naming a match by slug or hash, where the
     /// file's id isn't this server's.
-    async fn nothing(pool: &PgPool, port: u16, key: &str, dir: &Path) -> Run {
+    pub(super) async fn nothing(pool: &PgPool, port: u16, key: &str, dir: &Path) -> Run {
         let before = writes(pool).await;
         let run = push(port, key, dir, &[]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
@@ -7429,6 +7429,7 @@ mod round_trip {
 mod image {
     use super::*;
     use pull_files::upload;
+    use round_trip::nothing;
     use tachyon_media::fixtures;
 
     fn png() -> Vec<u8> {
@@ -8079,7 +8080,7 @@ mod image {
         assert_eq!(run.code, Some(1), "{run:?}");
         assert!(
             run.stderr.contains(
-                "✗ boards/x.md: body: line 3: `a.png` could go to media or photos; choose one with --upload-to"
+                "✗ boards/x.md: body: line 3: `a.png` could go to media or photos; choose one with --upload-to, or put it in that collection's folder"
             ),
             "{run:?}"
         );
@@ -8107,6 +8108,58 @@ mod image {
             board["body"]["content"][1]["attrs"],
             json!({"relationTo": "media", "value": media["docs"][0]["id"]})
         );
+
+        // In one target's folder, as pull writes uploads, a file goes there unasked.
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "media/b.png", &png());
+        put(dir.path(), "boards/y.md", "![](../media/b.png)\n");
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let board = by_slug(&admin, "boards", "y").await;
+        assert_eq!(
+            board["body"]["content"][0]["attrs"]["relationTo"], "media",
+            "{board}"
+        );
+        admin.close().await;
+    }
+
+    /// Uploads in a field or body taking several collections pull as paths in their own
+    /// collection's folder, which push reads back to the same collection.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn uploads_from_several_collections_pull_as_paths(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "boards", "versions": {"drafts": true}, "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "cover", "type": "upload", "relationTo": ["media", "photos"]},
+                {"name": "body", "type": "richText", "relationTo": ["media", "photos"],
+                    "upload": {"collections": {"media": {}, "photos": {}}}},
+            ]}),
+        )
+        .await;
+        let wide = fixtures::encoded(&fixtures::gradient(8, 16), ::image::ImageFormat::Png);
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "media/a.png", &png());
+        put_bytes(dir.path(), "photos/b.png", &wide);
+        put(
+            dir.path(),
+            "boards/z.md",
+            "---\ncover: ../photos/b.png\n---\n![](../media/a.png)\n\n![](../photos/b.png)\n",
+        );
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let board = by_slug(&admin, "boards", "z").await;
+        assert_eq!(board["cover"]["relationTo"], "photos", "{board}");
+
+        let out = tempfile::tempdir().unwrap();
+        let run = pull(port, &key, out.path(), &["--markdown", "--files"]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        let md = std::fs::read_to_string(out.path().join("boards/z.md")).unwrap();
+        assert!(!md.contains("media:"), "{md}");
+        assert!(md.contains("../photos/"), "{md}");
+        assert!(md.contains("../media/"), "{md}");
+        nothing(&pool, port, &key, out.path()).await;
         admin.close().await;
     }
 
