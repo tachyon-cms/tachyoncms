@@ -62,7 +62,9 @@
 </div>
 
 <style>
+  /* Positioned, so a row's hidden words (.vh, absolute) scroll with it, not widen the page. */
   .scroll {
+    position: relative;
     overflow-x: auto;
     background: var(--c-surface);
     border: 1px solid var(--c-line);
