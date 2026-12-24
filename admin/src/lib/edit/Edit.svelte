@@ -132,6 +132,8 @@
   const accountMode = $derived(account && isUsers(slug));
   let AccountBox = $state<typeof import("#lib/users/AccountBox.svelte").default>();
   let boxError = $state<Problem>();
+  // Some browsers keep a failed import, so after a second failure only a reload can load it.
+  let boxFailures = $state(0);
   let roles = $state.raw<Role[]>([]);
   let loaded = $state.raw<Loaded | null>(null);
   let changes = $state.raw<AccountChanges>({});
@@ -147,7 +149,10 @@
       import("#lib/users/roles.ts").then((m) => m.listRoles()).then((r) => (roles = r), () => {}),
     ]).then(
       ([m]) => (AccountBox = m.default),
-      (err: unknown) => (boxError = errorText(err)),
+      (err: unknown) => {
+        boxError = errorText(err);
+        boxFailures++;
+      },
     );
   }
   $effect(() => {
@@ -937,7 +942,12 @@
                 />
               {:else if boxError}
                 <Banner text={boxError.text} requestId={boxError.requestId}>
-                  <button type="button" onclick={loadBox}>{t("errors.retry")}</button>
+                  <!-- A reload asks first while anything is unsaved (the leave guard). -->
+                  {#if boxFailures > 1}
+                    <button type="button" onclick={() => location.reload()}>{t("session.reload")}</button>
+                  {:else}
+                    <button type="button" onclick={loadBox}>{t("errors.retry")}</button>
+                  {/if}
                 </Banner>
               {/if}
             {:else}

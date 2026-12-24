@@ -381,6 +381,24 @@ test("a new email or name under the same id follows, with no reload and no notic
   expect(s.session.accessNotice).toBeNull();
 });
 
+test("an access reload that ends after a newer me answer keeps that answer's email", async () => {
+  await signedInWithAbilities();
+  const editor = { ...ann, role: "editor", abilities: editorAbilities };
+  const slow = later(json(200, access));
+  on("GET /api/auth/me", json(200, editor)); // the reload's, read first: the old email
+  on("GET /api/access", slow.route);
+  on("GET /api/admin/collections", json(200, { docs: [posts] }));
+  const reloading = s.refreshAccess();
+  await vi.waitFor(() => expect(sent("GET /api/access")).toBe(2));
+  on("GET /api/auth/me", json(200, { ...editor, email: "ann@new.example", name: "Ann Lee" }));
+  await checkMe(); // newer, and the same role: the email follows at once
+  expect(s.session.me?.email).toBe("ann@new.example");
+  slow.release();
+  await reloading;
+  expect(s.session.me?.email).toBe("ann@new.example");
+  expect(s.session.me?.name).toBe("Ann Lee");
+});
+
 test("a role change found by a re-sign-in reloads access before the held write goes", async () => {
   await signedInWithAbilities();
   on("PATCH /api/posts/1", problem(401), json(200, { id: "1" }));

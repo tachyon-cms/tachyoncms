@@ -59,6 +59,15 @@ afterEach(() => {
 });
 
 // First in the file: once the box has loaded, the module is kept and can't fail again.
+test("a box that fails to load twice offers a reload instead of Try again", async () => {
+  boxFails = 2;
+  render(Edit, { mode: "edit", slug: "users", id: "u1", account: true });
+  await fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+  expect(await screen.findByRole("button", { name: "Reload" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  expect(screen.getByRole("alert").textContent).toContain(t("errors.network"));
+});
+
 test("a box that fails to load says so with Try again, which loads it", async () => {
   boxFails = 1;
   render(Edit, { mode: "edit", slug: "users", id: "u1", account: true });

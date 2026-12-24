@@ -106,6 +106,7 @@ export function announceSchemas(): void {
 /** What `me` said after a hint, a focus or another tab's sign-in or sign-out. */
 function onAnswer(id: string | null, me?: MeSummary) {
   if (!session.me || switched) return;
+  if (id === session.me.id) meSeq++;
   if (id === null) session.expired = true;
   else if (id !== session.me.id) switchedAway();
   else if (me && accessChanged(session.me, me))
@@ -121,23 +122,27 @@ const accessChanged = (a: Pick<User, "role" | "abilities">, b: Pick<User, "role"
 
 // Bumped by each access reload, so only the latest one's answers are applied.
 let reloads = 0;
+// Bumped by each `me` answer the watcher hears for this user: a reload's `me` read before it
+// is older, so it mustn't put back the email or name that answer brought.
+let meSeq = 0;
 
 /** Reloads the session, then says what changed about your role. Steps 8 and 9 call it after
  * their own changes. A dead session opens the re-sign-in dialog rather than clearing what's held. */
 export async function refreshAccess(): Promise<void> {
   const n = ++reloads;
+  const seq = meSeq;
   const before = session.me;
   const me = await fetchMe();
   if (!before || switched || n !== reloads) return;
   if (!me) session.expired = true;
   else if (me.id !== before.id) switchedAway(me);
-  else await reload(before, me);
+  else await reload(before, me, seq);
 }
 
 /** Loads access and schemas for `me`, then says how its role differs from `before`'s. The
  * schemas are pruned to what the role can read, so they change with it; the role banner says
  * so, not the model-changed one. */
-async function reload(before: User, me: User) {
+async function reload(before: User, me: User, seq = meSeq) {
   const n = ++reloads;
   const [access, schemas] = await fetchAccess();
   if (switched || n !== reloads) return;
@@ -146,7 +151,8 @@ async function reload(before: User, me: User) {
   const next = schemas.docs.map((e) => old.get(canonicalJson(e)) ?? e);
   if (next.length !== session.schemas.length || next.some((e, i) => e !== session.schemas[i])) session.schemas = next;
   if (canonicalJson(access) !== canonicalJson(session.access)) session.access = access;
-  session.me = me;
+  // A newer answer's email and name win over this older `me`'s.
+  session.me = seq === meSeq || !session.me ? me : { ...me, email: session.me.email, name: session.me.name };
   if (me.role !== before.role) session.accessNotice = { role: humanise(me.role) };
   else if (accessChanged(before, me)) session.accessNotice = "abilities";
 }
