@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { render, screen, within } from "@testing-library/svelte";
 import { expect, test, vi } from "vitest";
+import { page } from "$app/state";
 import Sidebar from "./Sidebar.svelte";
 
 vi.mock("$app/navigation", () => ({ afterNavigate: vi.fn() }));
@@ -26,4 +27,16 @@ test("an empty-string group draws no heading and doesn't join the top group", ()
     ["Site"],
     ["Content types"],
   ]);
+});
+
+test("Users stays the current page on a user's own screen", () => {
+  page.url = new URL("https://cms.test/admin/collections/users/u1/");
+  render(Sidebar, {
+    items: [
+      { href: "/admin/collections/posts/", label: "Posts", icon: "collection", group: null },
+      { href: "/admin/collections/users/", label: "Users", icon: "users", group: "" },
+    ],
+  });
+  expect(screen.getByRole("link", { name: "Users", hidden: true }).getAttribute("aria-current")).toBe("page");
+  expect(screen.getByRole("link", { name: "Posts", hidden: true }).getAttribute("aria-current")).toBeNull();
 });

@@ -87,6 +87,7 @@
   "nav.settings": "Settings",
   "nav.menu": "Menu",
   "nav.contentTypes": "Content types",
+  "nav.users": "Users",
   "account.label": "{name} ({role})",
   "account.menu": "Your account",
   "dashboard.heading": "Dashboard",

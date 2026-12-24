@@ -39,9 +39,9 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   if (path === "/api/auth/me") return answer(session.me);
   if (path === "/api/access") return answer(session.access);
   if (path === "/api/admin/collections") return answer({ docs: session.schemas });
-  if (path === "/api/users/u1/access") return answer({ update: true, fields: fieldAnswers });
+  if (path === "/api/users/u1/access") return answer({ update: true, delete: true, fields: fieldAnswers });
   if (path === "/api/users/u1") return answer({ id: "u1", name: "Ann", email: "ann@example.com", role: "author", updatedAt: "2026-12-01T00:00:00.000Z" });
-  if (path === "/api/users/u2/access") return answer({ update: true, fields: fieldAnswers });
+  if (path === "/api/users/u2/access") return answer({ update: true, delete: true, fields: fieldAnswers });
   if (path === "/api/users/u2") return answer({ id: "u2", name: "Bob", updatedAt: "2026-12-01T00:00:00.000Z" });
   throw new Error(`unexpected ${url}`);
 });
@@ -168,6 +168,16 @@ test("someone else's users edit keeps the publish box (C9)", async () => {
   expect(screen.queryByRole("textbox", { name: "Email" })).toBeNull();
 });
 
+test.each([
+  ["someone else's", { id: "u2" }],
+  ["your own, from the list", { id: "u1" }],
+  ["your own, on Your account", { id: "u1", account: true }],
+])("%s users edit offers no Move to Trash: a user's delete is for good (D8)", async (_, props) => {
+  render(Edit, { mode: "edit", slug: "users", ...props });
+  await screen.findByRole("textbox", { name: "Name" });
+  expect(screen.queryByRole("button", { name: /Trash/ })).toBeNull();
+});
+
 test("typing in the box during a save stays, still to save", async () => {
   let answerNow: (r: Response) => void = () => {};
   patches.push(new Promise<Response>((resolve) => (answerNow = resolve)));
@@ -231,6 +241,8 @@ test("C12: roles.ts comes with the Account box, never in the edit screen's own c
 });
 
 test("C11: the account path loads no users.json, since it shows no users.* key", () => {
+  // Only the D2 gate's NoUsers loads it, and the gate is never open on Your account (C8).
   expect(source).not.toMatch(/usersText/);
+  expect(source).toMatch(/const denied = \$derived\(users && !account && !session\.access\?\.users\);/);
   expect(source).not.toMatch(/t\("users\./);
 });

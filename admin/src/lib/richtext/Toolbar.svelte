@@ -456,7 +456,7 @@
     {:else}
       <span class="where">{link.href ?? ""}</span>
       {#if web(link.href)}
-        <a href={link.href} target="_blank" rel="noopener noreferrer">{t("richtext.link.open")}<span class="vh"> {t("richtext.link.openIn", { href: link.href })}</span></a>
+        <a href={link.href} target="_blank" rel="noopener noreferrer">{t("richtext.link.open")} <span class="vh">{t("richtext.link.openIn", { href: link.href })}</span></a>
       {/if}
     {/if}
     <button type="button" class="link" onclick={openLink}>{t("richtext.link.edit")}</button>

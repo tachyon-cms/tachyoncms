@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeNavigate } from "$app/navigation";
+import { page } from "$app/state";
 import { session } from "#lib/session.svelte.ts";
+import Edit from "#lib/edit/Edit.svelte";
 import Library from "#lib/media/Library.svelte";
 import ListPage from "./collections/[slug]/+page.svelte";
 import Dashboard from "./+page.svelte";
@@ -206,4 +209,337 @@ test("the media grid offers no checkbox or Trash on a file the caller can't chan
   expect(tile("theirs.png").getByText("View only")).toBeTruthy();
   expect(tile("mine.png").getByRole("checkbox")).toBeTruthy();
   expect(tile("mine.png").getByRole("button", { name: /Trash/ })).toBeTruthy();
+});
+
+// The users collection as an Author's session has it: readable, as everyone's own account is.
+const usersEntry = { id: "users", schemaVersion: 1, builtin: true, dataOnly: [], schema: { slug: "users", fields: [{ name: "name", type: "text" }] } };
+const usersRead = { read: true, create: true, update: "conditional", delete: false, fields: { name: { read: true } } } as never;
+const onUsers = (users: boolean) => {
+  session.schemas = [...session.schemas, usersEntry] as typeof session.schemas;
+  session.access = { collections: { posts: { read: true, update: true, delete: true, fields: title }, users: usersRead }, globals: {}, schemas: false, users };
+  page.params.slug = "users";
+};
+afterEach(() => {
+  page.params.slug = "posts";
+  page.url = new URL("https://cms.test/admin/collections/posts/");
+});
+
+test.each([
+  ["list", () => render(ListPage)],
+  ["edit screen", () => render(Edit, { mode: "edit", slug: "users", id: "u2" })],
+])("without the ability the users %s says so and fetches nothing", async (_, open) => {
+  onUsers(false);
+  open();
+  expect(await screen.findByText("You don't have permission to manage users.")).toBeTruthy();
+  expect(screen.getByRole("heading", { level: 1, name: "Users" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Dashboard" }).getAttribute("href")).toBe("/admin/");
+  const own = screen.getByRole("link", { name: "Your account" });
+  expect(own.getAttribute("href")).toBe("/admin/account/");
+  expect(own.closest("p")!.textContent).toBe("Change your own account on Your account.");
+  expect(sent().filter((u) => u.includes("/api/users"))).toEqual([]);
+});
+
+test("a user manager's users list offers no Add new until adding a user has its own screen", async () => {
+  onUsers(true);
+  vi.mocked(fetch).mockImplementation(async () => answer({ docs: [{ id: "u1", name: "Aubrey" }], totalDocs: 1 }));
+  render(ListPage);
+  expect(await screen.findByRole("link", { name: "Aubrey" })).toBeTruthy();
+  expect(screen.queryByText(/permission/)).toBeNull();
+  expect(screen.queryByRole("link", { name: "Add new" })).toBeNull();
+});
+
+test("the dashboard gives the users collection no panel of its own", async () => {
+  onUsers(true);
+  render(Dashboard);
+  await screen.findByRole("link", { name: "Mine" });
+  expect(sent().filter((u) => u.includes("/api/users"))).toEqual([]);
+  expect(screen.queryByRole("heading", { name: "Users" })).toBeNull();
+});
+
+test("until adding a user has its own screen, its address is Not found and asks for nothing", async () => {
+  onUsers(true);
+  render(Edit, { mode: "create", slug: "users" });
+  expect(await screen.findByRole("heading", { level: 1, name: "There's no admin page at this address." })).toBeTruthy();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(sent().filter((u) => u.includes("/api/users"))).toEqual([]);
+});
+
+// U2-U4: the users list as a manager sees it. Ada is the Admin, Ann an Author, Pat manages people.
+const people = [
+  { id: "u1", name: "Ada", email: "ada@example.com", role: "admin", updatedAt: "2026-12-14T10:00:00.000Z" },
+  { id: "u2", name: "Ann", email: "ann@example.com", role: "author", updatedAt: "2026-12-14T09:00:00.000Z" },
+  { id: "u3", name: "Pat", email: "pat@example.com", role: "people", updatedAt: "2026-12-14T08:00:00.000Z" },
+];
+const managing = { content: "own", schemas: false, users: true } as const;
+const roleList = (admins: number) => [
+  { slug: "admin", name: "Admin", builtin: true, abilities: { content: "all", schemas: true, users: true }, holders: admins },
+  { slug: "author", name: "Author", builtin: true, abilities: { content: "own", schemas: false, users: false }, holders: 1 },
+  { slug: "people", name: "People manager", builtin: false, abilities: managing, holders: 1 },
+];
+const usersAs = (me: { id: string; role: string; abilities: object }, admins = 2) => {
+  onUsers(true);
+  session.access!.collections.users = { read: true, create: true, update: true, delete: true, fields: { name: { read: true } } } as never;
+  session.me = { email: "", ...me } as typeof session.me;
+  vi.mocked(fetch).mockImplementation(async (url) => {
+    const u = String(url);
+    if (u === "/api/admin/roles") return answer({ docs: roleList(admins) });
+    return answer(u.includes("zed") ? { docs: [], totalDocs: 0 } : { docs: people, totalDocs: 3 });
+  });
+};
+const asAdmin = (admins = 2) => usersAs({ id: "u1", role: "admin", abilities: { content: "all", schemas: true, users: true } }, admins);
+afterEach(() => {
+  session.me = null;
+});
+
+test("users rows show email and role names after the title", async () => {
+  asAdmin();
+  render(ListPage);
+  const ann = await row("Ann");
+  expect(screen.getAllByRole("columnheader").map((h) => h.textContent!.trim())).toEqual(["Select all on this page", "Name", "Email", "Role", expect.stringMatching(/^Updated/)]);
+  expect(ann.getByText("ann@example.com")).toBeTruthy();
+  expect(ann.getByText("Author")).toBeTruthy();
+  expect((await row("Pat")).getByText("People manager")).toBeTruthy();
+  expect((screen.getByRole("searchbox") as HTMLInputElement).placeholder).toBe("Search users by name");
+  expect(sent().filter((u) => u === "/api/admin/roles")).toHaveLength(1);
+});
+
+test("email and role are neither sortable nor filters", async () => {
+  asAdmin();
+  render(ListPage);
+  await row("Ann");
+  const head = (name: string) => within(screen.getAllByRole("columnheader").find((h) => h.textContent!.trim() === name)!);
+  expect(head("Name").queryByRole("link")).toBeTruthy();
+  expect(head("Email").queryByRole("link")).toBeNull();
+  expect(head("Role").queryByRole("link")).toBeNull();
+  screen.getByRole("button", { name: "Filter" }).click();
+  const field = (await screen.findAllByRole("combobox"))[0]!;
+  const offered = within(field).getAllByRole("option").map((o) => o.textContent);
+  expect(offered).not.toContain("Email");
+  expect(offered).not.toContain("Role");
+});
+
+test("your own row has no checkbox and edits on Your account", async () => {
+  asAdmin();
+  render(ListPage);
+  const own = await row("Ada (you)");
+  expect(own.getByRole("link", { name: "Ada (you)" }).getAttribute("href")).toBe("/admin/account/");
+  expect(own.getByRole("link", { name: "Edit Ada" }).getAttribute("href")).toBe("/admin/account/");
+  expect(own.queryByRole("checkbox")).toBeNull();
+  expect(own.queryByRole("button", { name: /Trash|Delete/ })).toBeNull();
+  const ann = await row("Ann");
+  expect(ann.getByRole("checkbox", { name: /Ann/ })).toBeTruthy();
+  expect(ann.getByRole("button", { name: /Trash|Delete/ })).toBeTruthy();
+});
+
+test("a manager sees Admin rows as View with no Delete", async () => {
+  usersAs({ id: "u3", role: "people", abilities: managing });
+  render(ListPage);
+  const ada = await row("Ada");
+  expect(ada.getByRole("link", { name: "View Ada" }).getAttribute("href")).toBe("/admin/collections/users/u1/");
+  expect(ada.queryByRole("link", { name: /^Edit/ })).toBeNull();
+  expect(ada.queryByRole("button", { name: /Trash|Delete/ })).toBeNull();
+  expect(ada.queryByRole("checkbox")).toBeNull();
+  // An Author is in a people manager's reach.
+  const ann = await row("Ann");
+  expect(ann.getByRole("link", { name: "Edit Ann" })).toBeTruthy();
+  expect(ann.getByRole("checkbox", { name: /Ann/ })).toBeTruthy();
+});
+
+test("the only Admin's row can't be picked or deleted", async () => {
+  // Another Admin, signed in, whose count is out of date: the rule follows the count.
+  usersAs({ id: "u9", role: "admin", abilities: { content: "all", schemas: true, users: true } }, 1);
+  render(ListPage);
+  const ada = await row("Ada");
+  expect(ada.getByRole("link", { name: "Edit Ada" })).toBeTruthy();
+  expect(ada.queryByRole("button", { name: /Trash|Delete/ })).toBeNull();
+  expect(ada.queryByRole("checkbox")).toBeNull();
+  expect((await row("Ann")).getByRole("checkbox", { name: /Ann/ })).toBeTruthy();
+});
+
+test("a search that finds no users says so and offers to clear it", async () => {
+  asAdmin();
+  page.url = new URL("https://cms.test/admin/collections/users/?search=zed");
+  render(ListPage);
+  const empty = (await screen.findByText("No users match.")).closest("div")!;
+  expect(within(empty).getByRole("link", { name: "Clear search and filters" })).toBeTruthy();
+});
+
+test("a users page offers no Select all that would reach rows it can't pick", async () => {
+  // Another Admin, so every row on this page can be picked; rows on other pages may not be.
+  usersAs({ id: "u9", role: "admin", abilities: { content: "all", schemas: true, users: true } });
+  const fetched = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) =>
+    String(url).startsWith("/api/users?") ? answer({ docs: people, totalDocs: 30, hasNextPage: true }) : fetched(url, init),
+  );
+  render(ListPage);
+  await (await row("Ann")).findByRole("checkbox", { name: /Ann/ });
+  pageBox().click();
+  await vi.waitFor(() => expect(pageBox().checked).toBe(true));
+  expect(screen.getByText("3 selected")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^Select all \d/ })).toBeNull();
+});
+
+test("the users search hint waits for its text, whatever loaded it before", async () => {
+  // Fresh modules: users.json not yet loaded, as on a direct visit.
+  vi.resetModules();
+  // The library too, so it mounts with the same fresh Svelte the page compiles against.
+  const [lib, { session: fresh }, { page: freshPage }, { default: Fresh }] = await Promise.all([
+    import("@testing-library/svelte"),
+    import("#lib/session.svelte.ts"),
+    import("$app/state"),
+    import("./collections/[slug]/+page.svelte"),
+  ]);
+  fresh.schemas = [usersEntry] as typeof fresh.schemas;
+  fresh.access = { collections: { users: { read: true, create: true, update: true, delete: true, fields: { name: { read: true } } } }, globals: {}, schemas: false, users: true } as never;
+  fresh.me = { id: "u1", email: "", role: "admin", abilities: { content: "all", schemas: true, users: true } } as typeof fresh.me;
+  freshPage.params.slug = "users";
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  vi.mocked(fetch).mockImplementation(async (url) => {
+    if (String(url) !== "/api/admin/roles") return answer({ docs: people, totalDocs: 3 });
+    await held;
+    return answer({ docs: roleList(2) });
+  });
+  try {
+    lib.render(Fresh);
+    const box = (await lib.screen.findByRole("searchbox")) as HTMLInputElement;
+    expect(box.placeholder).toBe("");
+    release();
+    await vi.waitFor(() => expect(box.placeholder).toBe("Search users by name"));
+  } finally {
+    lib.cleanup();
+    freshPage.params.slug = "posts";
+  }
+});
+
+// D8: deleting users from the list.
+const deletes = () => vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "DELETE").map(([url]) => String(url));
+/** As `asAdmin`, with each DELETE answered by `reply` for the user's ID. */
+const deletingAs = (reply: (id: string) => Response) => {
+  asAdmin();
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+  const fetched = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) => (init?.method === "DELETE" ? reply(String(url).split("/").pop()!) : fetched(url, init)));
+};
+const problem = (status: number, detail: string, more: Record<string, string> = {}) =>
+  new Response(JSON.stringify({ title: "No", status, detail, ...more }), { status, headers: { "content-type": "application/problem+json" } });
+
+test("the single delete names what it ends", async () => {
+  deletingAs(() => new Response(null, { status: 204 }));
+  render(ListPage);
+  const ann = await row("Ann");
+  (await ann.findByRole("button", { name: "Delete Ann" })).click();
+  expect(ann.queryByRole("button", { name: /Trash/ })).toBeNull();
+  let dialog = within(await screen.findByRole("dialog", { name: "Delete Ann?" }));
+  expect(dialog.getByText(/This can't be undone/)).toBeTruthy();
+  expect(dialog.getByText(/ann@example.com is free again/)).toBeTruthy();
+  dialog.getByRole("button", { name: "Cancel" }).click();
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(deletes()).toEqual([]);
+
+  ann.getByRole("button", { name: "Delete Ann" }).click();
+  dialog = within(await screen.findByRole("dialog", { name: "Delete Ann?" }));
+  dialog.getByRole("button", { name: "Delete Ann" }).click();
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(deletes()).toEqual(["/api/users/u2"]);
+  // Gone for good: said once, and no Undo.
+  expect(await screen.findByText("Deleted Ann.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+});
+
+test("a linked refusal shows the server's sentence inside the spec's", async () => {
+  let answer = problem(409, "2 other documents link to this one; remove those links first", { code: "linked", requestId: "req-7" });
+  deletingAs(() => answer);
+  render(ListPage);
+  (await (await row("Ann")).findByRole("button", { name: "Delete Ann" })).click();
+  const dialog = within(await screen.findByRole("dialog", { name: "Delete Ann?" }));
+  dialog.getByRole("button", { name: "Delete Ann" }).click();
+  const alert = within(await dialog.findByRole("alert"));
+  expect(alert.getByText("Ann can't be deleted yet: 2 other documents link to this one; remove those links first.")).toBeTruthy();
+  expect(alert.getByText("Request ID: req-7")).toBeTruthy();
+  // It's the code that says so, not the words: a 409 without it is shown as sent.
+  answer = problem(409, "Other documents link to this one; remove those links first");
+  dialog.getByRole("button", { name: "Delete Ann" }).click();
+  await vi.waitFor(() => expect(dialog.getByRole("alert").textContent!.trim()).toBe("Other documents link to this one; remove those links first"));
+  // Any other refusal is the server's own sentence; the dialog stays for another go or Cancel.
+  answer = problem(403, "Only an Admin can change or delete an account able to do more than yours.");
+  dialog.getByRole("button", { name: "Delete Ann" }).click();
+  await vi.waitFor(() => expect(dialog.getByRole("alert").textContent!.trim()).toBe("Only an Admin can change or delete an account able to do more than yours."));
+  expect(screen.queryByText("Deleted Ann.")).toBeNull();
+});
+
+test("bulk delete asks first, then names each one it couldn't delete", async () => {
+  deletingAs((id) => (id === "u3" ? problem(409, "This is the last Admin. Make someone else an Admin first.") : new Response(null, { status: 204 })));
+  render(ListPage);
+  (await (await row("Ann")).findByRole("checkbox", { name: /Ann/ })).click();
+  (await row("Pat")).getByRole("checkbox", { name: /Pat/ }).click();
+  const bar = within(screen.getByRole("region", { name: "Bulk actions" }));
+  expect(bar.queryByRole("button", { name: "Move to Trash" })).toBeNull();
+  await vi.waitFor(() => expect(bar.getByText("2 selected")).toBeTruthy());
+  bar.getByRole("button", { name: "Delete permanently" }).click();
+  const dialog = within(await screen.findByRole("dialog", { name: "Delete 2 users?" }));
+  expect(dialog.getByText(/can't be restored/)).toBeTruthy();
+  expect(deletes()).toEqual([]);
+  dialog.getByRole("button", { name: "Delete permanently" }).click();
+  await vi.waitFor(() =>
+    expect(bar.getByRole("status").textContent).toBe("Deleted 1 user. 1 couldn't be deleted: Pat (this is the last Admin. Make someone else an Admin first)."),
+  );
+  expect(deletes().sort()).toEqual(["/api/users/u2", "/api/users/u3"]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+});
+
+test("Cancel gives focus back to the Delete clicked, though Safari left it on the body", async () => {
+  deletingAs(() => new Response(null, { status: 204 }));
+  render(ListPage);
+  const opener = await (await row("Ann")).findByRole("button", { name: "Delete Ann" });
+  expect(document.activeElement).toBe(document.body);
+  opener.click();
+  within(await screen.findByRole("dialog", { name: "Delete Ann?" })).getByRole("button", { name: "Cancel" }).click();
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(document.activeElement).toBe(opener);
+
+  // The bulk button too.
+  (await row("Ann")).getByRole("checkbox", { name: /Ann/ }).click();
+  const bar = within(screen.getByRole("region", { name: "Bulk actions" }));
+  await vi.waitFor(() => expect(bar.getByText("1 selected")).toBeTruthy());
+  (document.activeElement as HTMLElement).blur();
+  const bulk = bar.getByRole("button", { name: "Delete permanently" });
+  bulk.click();
+  within(await screen.findByRole("dialog", { name: "Delete Ann?" })).getByRole("button", { name: "Cancel" }).click();
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(document.activeElement).toBe(bulk);
+});
+
+test("no leaving while a bulk delete runs, so the ones deleted are always reported", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  deletingAs(() => new Response(null, { status: 204 }));
+  const fetched = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) => (init?.method === "DELETE" ? held.then(() => fetched(url, init)) : fetched(url, init)));
+  render(ListPage);
+  (await (await row("Ann")).findByRole("checkbox", { name: /Ann/ })).click();
+  (await row("Pat")).getByRole("checkbox", { name: /Pat/ }).click();
+  const bar = within(screen.getByRole("region", { name: "Bulk actions" }));
+  await vi.waitFor(() => expect(bar.getByText("2 selected")).toBeTruthy());
+  bar.getByRole("button", { name: "Delete permanently" }).click();
+  const dialog = within(await screen.findByRole("dialog", { name: "Delete 2 users?" }));
+  const guard = vi.mocked(beforeNavigate).mock.lastCall![0];
+  const nav = () => ({ type: "popstate", cancel: vi.fn() }) as unknown as Parameters<typeof guard>[0];
+  // Still asking: a navigation may go, and the page cancels the ask.
+  const asking = nav();
+  guard(asking);
+  expect(asking.cancel).not.toHaveBeenCalled();
+  dialog.getByRole("button", { name: "Delete permanently" }).click();
+  await vi.waitFor(() => expect(deletes()).toHaveLength(2));
+  const running = nav();
+  guard(running);
+  expect(running.cancel).toHaveBeenCalled();
+  release();
+  await vi.waitFor(() => expect(bar.getByRole("status").textContent).toBe("Deleted 2 users."));
 });

@@ -59,6 +59,9 @@ export function screenOf(expr, file) {
   if (/\/content-types\/new\//.test(text)) return "content type create";
   if (/\/content-types\//.test(text)) return "content types";
   const upload = UPLOAD_SLUGS.test(text) || (/\$\{slug\}/.test(text) && /\bslug\s*=\s*await\s+pics\(/.test(file));
+  // Its own kind: without the users ability it's D2's permission text, not a list. `$/` ends
+  // a regular expression's text.
+  if (/\/collections\/users\/(?:\?|`|"|'|\$\/$|$)/.test(text)) return "users list";
   if (/\/collections\/[^/`"']+\/new\//.test(text)) return upload ? "file create screen" : "create screen";
   if (/\/collections\/[^/`"']+\/(?!new\/)[^/?`"']+\//.test(text)) return upload ? "file edit screen" : "edit screen";
   if (/\/collections\/[^/`"']+\/(?:\?|`|"|'|$)/.test(text)) return upload ? "media library" : "list";

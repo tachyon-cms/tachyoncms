@@ -19,7 +19,8 @@
   // Derived, so the panels follow the session as its schemas change.
   const shown = $derived(
     navItems(session.schemas, session.access)
-      .map((item) => session.schemas.find((e) => listHref(e.schema.slug) === item.href)?.schema)
+      // Users is a sidebar item too, but the users collection gets no panel.
+      .map((item) => session.schemas.find((e) => !e.builtin && listHref(e.schema.slug) === item.href)?.schema)
       .filter((s): s is Schema => !!s && can(s.slug, "read"))
       .slice(0, 8),
   );
