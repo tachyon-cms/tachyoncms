@@ -1125,7 +1125,10 @@ async fn a_deleted_authors_version_says_gone(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_field_rule_on_users_name_withholds_it(pool: PgPool) {
-    let (admin, _, versions) = edited_post(&pool).await;
+    let (admin, editor, versions) = edited_post(&pool).await;
+    // Readable until the rule: it's the rule that withholds it.
+    let list = ok(&editor, "GET", &versions, None).await;
+    assert_eq!(list["docs"][0]["createdByName"], "editor", "{list}");
     let mut schema =
         ok(&admin, "GET", "/api/admin/collections/users", None).await["schema"].clone();
     for f in schema["fields"].as_array_mut().unwrap() {
