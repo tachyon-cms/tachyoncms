@@ -262,7 +262,8 @@ test("you add an API key from Your account, and the form passes axe", async ({ p
   const field = shown.getByRole("textbox", { name: "Your new key" });
   await expect(field).toBeFocused();
   expect((await field.inputValue()) === key, "the dialog shows the key the server made").toBe(true);
-  expect(await field.evaluate((el: HTMLInputElement) => el.selectionStart === 0 && el.selectionEnd === el.value.length)).toBe(true);
+  // Safari selects a frame after focus, so wait for it rather than read it once.
+  await expect.poll(() => field.evaluate((el: HTMLInputElement) => el.selectionStart === 0 && el.selectionEnd === el.value.length)).toBe(true);
   await expect(shown.getByText("This is the only time you'll see it.", { exact: false })).toBeVisible();
   await expect(shown.getByRole("button", { name: "Close" })).toHaveCount(0);
   await expectAccessible(page);
