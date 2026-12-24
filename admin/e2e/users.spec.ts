@@ -98,3 +98,46 @@ test.describe("deleting users (D8)", () => {
     await expectAccessible(page);
   });
 });
+
+test.describe("adding users (D6)", () => {
+  test("an Admin adds someone with a temporary password, who signs in with it", async ({ page, newContext }) => {
+    const name = uniqueTitle("Invited");
+    const email = `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}@e2e.test`;
+    await signIn(page, "admin");
+    await page.goto("/admin/collections/users/");
+    const main = page.getByRole("main");
+    await main.getByRole("link", { name: "Add new user", exact: true }).click();
+    await expect(main.getByRole("heading", { level: 1, name: "Add new user" })).toBeVisible();
+
+    await main.getByRole("textbox", { name: "Name" }).fill(name);
+    const box = main.getByRole("group", { name: "Account" });
+    await box.getByRole("textbox", { name: /^Email/ }).fill(email);
+    await expect(box.getByRole("combobox", { name: "Role" })).toHaveValue("viewer");
+    const field = box.getByRole("textbox", { name: "Temporary password" });
+    // T1: plain text, which the browser won't offer to save as the Admin's own login.
+    await expect(field).toHaveAttribute("type", "text");
+    await expect(field).toHaveAttribute("autocomplete", "off");
+    // Read once and never printed: a failing match says only true or false.
+    const password = await field.inputValue();
+    expect(/^[2-9a-km-z]{4}(-[2-9a-km-z]{4}){3}$/.test(password)).toBe(true);
+    await expectAccessible(page);
+
+    const created = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/users");
+    await box.getByRole("button", { name: "Create user" }).click();
+    expect((await created).status()).toBe(201);
+    await expect(page).toHaveURL(/\/admin\/collections\/users\/[^/]+\/$/);
+    await expect(main.locator(".banner.info")).toHaveText(`${name} can sign in now with ${email}.`);
+    // Gone from the screen and never put in the history entry (C13).
+    expect(await main.locator("input").evaluateAll((inputs, p) => inputs.some((i) => (i as HTMLInputElement).value === p), password)).toBe(false);
+    expect(await page.evaluate((p) => JSON.stringify(history.state ?? {}).includes(p), password)).toBe(false);
+
+    // The new person signs in with what the Admin sent them.
+    const theirs = await (await newContext()).newPage();
+    await theirs.goto("/admin/sign-in/");
+    const form = theirs.getByRole("main");
+    await form.getByLabel("Email").fill(email);
+    await form.getByLabel("Password", { exact: true }).fill(password);
+    await form.getByRole("button", { name: "Sign in" }).click();
+    await expect(theirs).toHaveURL(/\/admin\/$/);
+  });
+});

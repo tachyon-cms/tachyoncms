@@ -6,7 +6,7 @@ import { tick } from "svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import { type Access, session } from "#lib/session.svelte.ts";
 import type { Role } from "./roles.ts";
-import type { AccountChanges } from "./users.ts";
+import { type AccountChanges, usersText } from "./users.ts";
 import AccountBox from "./AccountBox.svelte";
 
 afterEach(cleanup);
@@ -144,7 +144,8 @@ test("the role follows the session after a role change (D19), not what was loade
 // Someone else's box (D5): Bob, seen by `me`.
 const manager = { content: "all", schemas: false, users: true } as const;
 const editor: Role = { slug: "editor", name: "Editor", builtin: true, abilities: { content: "all", schemas: false, users: false } };
-const others = (admins: number): Role[] => [...roles(admins), editor];
+const viewer: Role = { slug: "viewer", name: "Viewer", builtin: true, abilities: { content: "read", schemas: false, users: false } };
+const others = (admins: number): Role[] => [...roles(admins), editor, viewer];
 function bob(role: string, opts: { me?: { role: string; abilities: typeof abilities | typeof manager }; admins?: number; changes?: AccountChanges; errors?: Map<string, string[]> } = {}) {
   const me = opts.me ?? { role: "admin", abilities };
   session.me = { id: "u1", email: "ann@example.com", ...me };
@@ -250,4 +251,99 @@ test("Save names a role change, the costliest one here (D5)", async () => {
   expect(screen.getByRole("button", { name: "Save and change role" })).toBeTruthy();
   await fireEvent.change(select(), { target: { value: "author" } });
   expect(screen.getByRole("button", { name: "Save" })).toBeTruthy();
+});
+
+// D6 and D7: a temporary password, made here and shown once, for someone else's account.
+const temporary = () => screen.getByRole("textbox", { name: "Temporary password" }) as HTMLInputElement;
+const GENERATED = /^[2-9a-km-z]{4}(-[2-9a-km-z]{4}){3}$/;
+function invite(opts: { changes?: AccountChanges; errors?: Map<string, string[]> } = {}) {
+  session.me = { id: "u1", email: "ann@example.com", role: "admin", abilities };
+  as(true);
+  const onedit = vi.fn();
+  return {
+    onedit,
+    ...render(AccountBox, { loaded: null, roles: others(2), readOnly: false, saving: false, disabled: false, status: "", errors: opts.errors ?? new Map(), changes: opts.changes ?? {}, onedit, self: false, name: "Add new user" }),
+  };
+}
+
+test("create prefills a generated password in a plain text input", async () => {
+  invite();
+  // T1: a text input the browser won't offer to save as the Admin's own login.
+  expect(temporary().type).toBe("text");
+  expect(temporary().getAttribute("autocomplete")).toBe("off");
+  expect(temporary().getAttribute("spellcheck")).toBe("false");
+  expect(temporary().value).toMatch(GENERATED);
+  expect((screen.getByRole("textbox", { name: /^Email/ }) as HTMLInputElement).value).toBe("");
+  expect(screen.getByText("TachyonCMS can't send email yet. Send them this address and password yourself, and ask them to change it on Your account.")).toBeTruthy();
+  // Viewer, the server's default and the least it can give; nothing about a change of role.
+  expect(select().value).toBe("viewer");
+  expect(screen.queryByText(/next click|signed out/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Create user" })).toBeTruthy();
+  const first = temporary().value;
+  await fireEvent.click(screen.getByRole("button", { name: "Make another" }));
+  expect(temporary().value).toMatch(GENERATED);
+  expect(temporary().value).not.toBe(first);
+});
+
+test("Copy copies the password and says so once", async () => {
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  invite();
+  await fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+  expect(writeText).toHaveBeenCalledWith(temporary().value);
+  await vi.waitFor(() => expect(screen.getAllByRole("status").map((s) => s.textContent)).toContain("Copied"));
+  // Refused: the password is selected for copying by hand, and the field says why.
+  writeText.mockRejectedValueOnce(new Error("denied"));
+  await fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+  await vi.waitFor(() => expect(document.activeElement).toBe(temporary()));
+  expect(described(temporary())).toContain("Your browser didn't allow the copy. The password is selected in the box: copy it with Ctrl+C (⌘C on a Mac).");
+  // "Copied" was of the last password, not the next.
+  await fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+  await vi.waitFor(() => expect(screen.getAllByRole("status").map((s) => s.textContent)).toContain("Copied"));
+  await fireEvent.click(screen.getByRole("button", { name: "Make another" }));
+  expect(screen.getAllByRole("status").map((s) => s.textContent)).not.toContain("Copied");
+});
+
+test("Set a new password warns what it ends", async () => {
+  bob("author");
+  expect(screen.queryByRole("textbox", { name: "Temporary password" })).toBeNull();
+  await fireEvent.click(screen.getByRole("button", { name: "Set a new password" }));
+  expect(temporary().value).toMatch(GENERATED);
+  expect(temporary().getAttribute("autocomplete")).toBe("off");
+  expect(document.activeElement).toBe(temporary());
+  expect(described(temporary())).toContain(
+    "When you save, Bob is signed out everywhere, their API keys stop working, and every preview and share link they made ends. Send them the new password yourself.",
+  );
+  // D5: the costliest change names Save, above a role change.
+  await fireEvent.change(select(), { target: { value: "editor" } });
+  expect(screen.getByRole("button", { name: "Save and set password" })).toBeTruthy();
+  await fireEvent.click(screen.getByRole("button", { name: "Don't change it" }));
+  expect(screen.queryByRole("textbox", { name: "Temporary password" })).toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Set a new password" }));
+  expect(screen.getByRole("button", { name: "Save and change role" })).toBeTruthy();
+});
+
+test("your own box offers no temporary password", () => {
+  as(true);
+  box("admin");
+  expect(screen.queryByRole("button", { name: "Set a new password" })).toBeNull();
+  expect(screen.queryByRole("textbox", { name: "Temporary password" })).toBeNull();
+});
+
+test("a breached password lands under it with Make another", async () => {
+  const breached = "That password has appeared in a data breach. Choose another.";
+  const { onedit } = invite({ changes: { role: "viewer", password: "hunter2-hunter2" }, errors: new Map([["password", [breached]]]) });
+  expect(temporary().value).toBe("hunter2-hunter2");
+  expect(described(temporary())).toContain(breached);
+  expect(temporary().getAttribute("aria-invalid")).toBe("true");
+  await fireEvent.click(screen.getByRole("button", { name: "Make another" }));
+  expect(temporary().value).toMatch(GENERATED);
+  expect(onedit).toHaveBeenCalledWith("password");
+});
+
+test("the password is checked against the new email when both change", async () => {
+  await usersText();
+  const { component } = bob("author", { changes: { email: "bob@new.example", password: "bob@new.example" } });
+  const problems = (component as unknown as { problems: () => { path: string; message: string }[] }).problems;
+  expect(problems()).toEqual([{ path: "password", message: "A password can't be the account's email." }]);
 });

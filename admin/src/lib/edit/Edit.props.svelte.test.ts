@@ -3,8 +3,9 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { goto } from "$app/navigation";
+import { page } from "$app/state";
 import { t } from "#lib/i18n/t.ts";
-import { accountHref } from "#lib/nav.ts";
+import { accountHref, docHref } from "#lib/nav.ts";
 import { type Access, session, type SchemaEntry } from "#lib/session.svelte.ts";
 import Edit from "./Edit.svelte";
 import source from "./Edit.svelte?raw";
@@ -31,6 +32,8 @@ const ann = { id: "u1", email: "ann@example.com", role: "admin" };
 const problem = (status: number, body: object) => new Response(JSON.stringify({ status, title: "Forbidden", ...body }), { status, headers: { "content-type": "application/problem+json" } });
 // The PATCH's answers, in order; once used up, each PATCH is answered with what it sent.
 const patches: (Response | Promise<Response>)[] = [];
+// The create POST's answers, in order; once used up, the new user u9.
+const posts: Response[] = [];
 let rolesFail = false;
 const author_ = { slug: "author", name: "Author", builtin: true, abilities: { content: "own", schemas: false, users: false } };
 const editor = { slug: "editor", name: "Editor", builtin: true, abilities: { content: "all", schemas: false, users: false } };
@@ -42,6 +45,11 @@ let roles: object[] = [author_];
 
 const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   const path = new URL(url, "https://cms.test").pathname;
+  if (init?.method === "POST" && path === "/api/users") {
+    const stored = JSON.parse(String(init.body)) as Record<string, unknown>;
+    delete stored.password;
+    return posts.shift() ?? answer({ id: "u9", ...stored, updatedAt: "2026-12-02T00:00:00.000Z" });
+  }
   if (init?.method === "PATCH") return patches.shift() ?? answer({ id: "u1", name: "Ann", email: "ann@example.com", role: "author", updatedAt: "2026-12-02T00:00:00.000Z", ...(JSON.parse(String(init.body)) as object) });
   if (path === "/api/admin/roles") return rolesFail ? problem(500, { title: "Server error" }) : answer({ docs: roles });
   if (path === "/api/auth/me") return answer(session.me);
@@ -70,6 +78,8 @@ afterEach(() => {
   cleanup();
   fetchMock.mockClear();
   patches.length = 0;
+  posts.length = 0;
+  page.state = {};
   rolesFail = false;
   roles = [author_];
   bobRole = "author";
@@ -366,4 +376,96 @@ test("C11: the account path loads no users.json, since it shows no users.* key",
   expect(source).not.toMatch(/usersText/);
   expect(source).toMatch(/const denied = \$derived\(users && !account && !session\.access\?\.users\);/);
   expect(source).not.toMatch(/t\("users\./);
+});
+
+// D6: Add new user, with a temporary password; D7: a new one for someone else.
+const viewer = { slug: "viewer", name: "Viewer", builtin: true, abilities: { content: "read", schemas: false, users: false } };
+const posted = () => fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").map(([, init]) => JSON.parse(String(init!.body)) as Record<string, string>);
+const GENERATED = /^[2-9a-km-z]{4}(-[2-9a-km-z]{4}){3}$/;
+const holding = (secret: string) => screen.queryAllByRole("textbox").filter((i) => (i as HTMLInputElement).value === secret);
+
+/** The Add new user screen, with Ann Lee's name and email typed. */
+async function invite() {
+  roles = [viewer, author_, editor];
+  render(Edit, { mode: "create", slug: "users" });
+  expect(await screen.findByRole("heading", { level: 1, name: "Add new user" })).toBeTruthy();
+  await fireEvent.input(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Ann Lee" } });
+  await fireEvent.input(await screen.findByRole("textbox", { name: /^Email/ }), { target: { value: "ann@example.com" } });
+  return (screen.getByRole("textbox", { name: "Temporary password" }) as HTMLInputElement).value;
+}
+
+test("create posts email, role and password once and clears the password", async () => {
+  const password = await invite();
+  expect(password).toMatch(GENERATED);
+  await fireEvent.click(screen.getByRole("button", { name: "Create user" }));
+  await vi.waitFor(() => expect(goto).toHaveBeenCalled());
+  expect(posted()).toEqual([{ name: "Ann Lee", email: "ann@example.com", role: "viewer", password }]);
+  // C13: who was invited goes to the new screen; the password never does.
+  const [to, opts] = vi.mocked(goto).mock.calls[0]!;
+  expect(to).toBe(docHref("users", "u9"));
+  expect(opts?.state).toEqual({ invited: { name: "Ann Lee", email: "ann@example.com" }, created: true });
+  expect(JSON.stringify(opts)).not.toContain(password);
+  await vi.waitFor(() => expect(holding(password)).toEqual([]));
+});
+
+test("Create user sends once on a double click", async () => {
+  await invite();
+  const create = screen.getByRole("button", { name: "Create user" });
+  await Promise.all([fireEvent.click(create), fireEvent.click(create)]);
+  await vi.waitFor(() => expect(goto).toHaveBeenCalled());
+  expect(posted()).toHaveLength(1);
+});
+
+test("a taken email on create lands under Email, and the password stays to try again", async () => {
+  posts.push(problem(409, { title: "Conflict", detail: "That email can't be used. Choose another.", code: "email_taken" }));
+  const password = await invite();
+  await fireEvent.click(screen.getByRole("button", { name: "Create user" }));
+  const email = screen.getByRole("textbox", { name: /^Email/ });
+  await vi.waitFor(() => expect(email.getAttribute("aria-invalid")).toBe("true"));
+  expect(saidOf(email)).toContain("There's already an account with this email.");
+  expect(holding(password)).toHaveLength(1);
+  expect(goto).not.toHaveBeenCalled();
+});
+
+test("a password the client check refuses is said under it and nothing is sent", async () => {
+  await invite();
+  const field = screen.getByRole("textbox", { name: "Temporary password" });
+  await fireEvent.input(field, { target: { value: "short" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Create user" }));
+  await vi.waitFor(() => expect(field.getAttribute("aria-invalid")).toBe("true"));
+  expect(saidOf(field)).toContain("A password needs at least 12 characters.");
+  expect(posted()).toEqual([]);
+});
+
+test("the new user's screen says they can sign in now", async () => {
+  page.state = { created: true, invited: { name: "Ann Lee", email: "ann@example.com" } };
+  render(Edit, { mode: "edit", slug: "users", id: "u2" });
+  // Shown in a banner, and read out.
+  await vi.waitFor(() => expect(document.querySelector(".banner.info")?.textContent?.trim()).toBe("Ann Lee can sign in now with ann@example.com."));
+  await vi.waitFor(() => expect(screen.getAllByRole("status").map((s) => s.textContent)).toContain("Ann Lee can sign in now with ann@example.com."));
+});
+
+test("a new password for Bob goes in the PATCH and leaves no trace on screen", async () => {
+  patches.push(answer({ id: "u2", name: "Bob", email: "bob@example.com", role: "author", updatedAt: "2026-12-02T00:00:00.000Z" }));
+  await openBob();
+  await fireEvent.click(screen.getByRole("button", { name: "Set a new password" }));
+  const password = (screen.getByRole("textbox", { name: "Temporary password" }) as HTMLInputElement).value;
+  await fireEvent.click(screen.getByRole("button", { name: "Save and set password" }));
+  await vi.waitFor(() => expect(sent()).toEqual([{ password }]));
+  // Shown in a banner, and read out.
+  await vi.waitFor(() => expect(document.querySelector(".banner.info")?.textContent?.trim()).toBe("New password set. Bob has been signed out everywhere."));
+  await vi.waitFor(() => expect(screen.getAllByRole("status").map((s) => s.textContent)).toContain("New password set. Bob has been signed out everywhere."));
+  expect(holding(password)).toEqual([]);
+  expect(screen.getByRole("button", { name: "Set a new password" })).toBeTruthy();
+});
+
+test("a password the same as the new email is refused before sending", async () => {
+  await openBob();
+  await fireEvent.input(screen.getByRole("textbox", { name: "Email" }), { target: { value: "bob@new.example" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Set a new password" }));
+  const field = screen.getByRole("textbox", { name: "Temporary password" });
+  await fireEvent.input(field, { target: { value: "BOB@new.example" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save and set password" }));
+  await vi.waitFor(() => expect(saidOf(field)).toContain("A password can't be the account's email."));
+  expect(sent()).toEqual([]);
 });

@@ -147,5 +147,17 @@
   "account.user.takeAdmin": "Take Admin away from {name}?",
   "account.user.takeAdminBody": "They can no longer manage people or content types.",
   "account.user.changeRole": "Change role",
-  "account.user.saveAndChangeRole": "Save and change role"
+  "account.user.saveAndChangeRole": "Save and change role",
+  "account.user.saveAndSetPassword": "Save and set password",
+  "account.user.create": "Create user",
+  "account.user.password": "Temporary password",
+  "account.user.another": "Make another",
+  "account.user.copyFailed": "Your browser didn't allow the copy. The password is selected in the box: copy it with Ctrl+C (⌘C on a Mac).",
+  "account.user.invite": "TachyonCMS can't send email yet. Send them this address and password yourself, and ask them to change it on Your account.",
+  "account.user.setPassword": "Set a new password",
+  "account.user.keepPassword": "Don't change it",
+  "account.user.passwordNote": "When you save, {name} is signed out everywhere, their API keys stop working, and every preview and share link they made ends. Send them the new password yourself.",
+  "account.user.passwordSet": "New password set. {name} has been signed out everywhere.",
+  "account.user.invited": "{name} can sign in now with {email}.",
+  "account.user.emailTaken": "There's already an account with this email."
 }

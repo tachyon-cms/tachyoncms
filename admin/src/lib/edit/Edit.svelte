@@ -81,8 +81,7 @@
   const denied = $derived(users && !account && !session.access?.users);
   // Hidden collections still open by address; globals, blocks and unknown slugs don't.
   const entry = $derived(
-    // C10: adding a user gets its own screen in step 8; until then its address is Not found.
-    denied || (users && opened === "create")
+    denied
       ? undefined
       : session.schemas.find(
       (e) =>
@@ -118,6 +117,8 @@
   // Set on the way out after a trash, which the leave guard has no reason to stop.
   let leaving = false;
   let status = $state("");
+  // What a save did that stays on screen as well as being read out: a user invited or a new password set.
+  let notice = $state("");
   // The publish box's view of the document (D15): the latest read or write answer, whether the
   // draft differs from the published copy, what's scheduled, and whether a save came since.
   let stored = $state.raw<Obj | null>(null);
@@ -146,7 +147,7 @@
   // Every users edit (U5): the Account box's email and role live outside the profile, so
   // they're kept here and go in the one Save, in place of the publish box (C9).
   let AccountBox = $state<typeof import("#lib/users/AccountBox.svelte").default>();
-  let accountBox = $state<{ confirmed: (opener?: HTMLElement) => Promise<boolean> }>();
+  let accountBox = $state<{ confirmed: (opener?: HTMLElement) => Promise<boolean>; problems: () => { path: string; message: string }[] }>();
   let boxError = $state<Problem>();
   // Some browsers keep a failed import, so after a second failure only a reload can load it.
   let boxFailures = $state(0);
@@ -154,7 +155,8 @@
   let loaded = $state.raw<Loaded | null>(null);
   let changes = $state.raw<AccountChanges>({});
   const accountKeys = $derived(users ? accountBody(loaded, changes) : {});
-  const dirty = $derived(!!form?.dirty || Object.keys(accountKeys).length > 0);
+  // A new account's role and password start filled in (D6): of the box, only an email typed is a change.
+  const dirty = $derived(!!form?.dirty || (loaded ? Object.keys(accountKeys).length > 0 : !!changes.email));
   const accountOf = (doc: Obj): Loaded => ({ email: typeof doc.email === "string" ? doc.email : "", role: typeof doc.role === "string" ? doc.role : "" });
   /** The Account box and the roles, lazily (C12: roles.ts stays out of this screen's chunk).
    * Without the roles the role is its slug; without the box, the banner offers to try again. */
@@ -213,7 +215,7 @@
     waiting = schedUnknown = diffUnknown = false;
     file = sending = null;
     scheduleErrors = {};
-    status = "";
+    status = notice = "";
     failures = [];
     fieldErrors.clear();
     changes = {};
@@ -224,6 +226,7 @@
     const created = m === "edit" && !!page.state.created;
     const published = !!page.state.published;
     const left = created ? page.state.unsaved : undefined;
+    const invited = created ? page.state.invited : undefined;
     // eslint-disable-next-line svelte/no-navigation-without-resolve
     if (created) void goto(page.url.href, { shallow: true, replace: true, state: {} });
     const start = (doc: Obj | null, a: DocAccess) => {
@@ -240,7 +243,7 @@
         if (!form.dirty) form = createForm(e, doc, m, () => context.schemas, a.fields);
       }
       Object.assign(context, { mode: m, links: form.links, fields: e.schema.fields, source: e.schema.slug });
-      if (created) void arrived(left, published);
+      if (created) void arrived(left, published, invited);
     };
     if (m === "create") {
       // Nothing is stored yet for a document's own answer to judge.
@@ -299,7 +302,7 @@
 
   /** Just made on the create screen, which this one replaced. Says so and starts focus here,
    * rather than on the page itself; or shows why what was typed meanwhile wasn't saved. */
-  async function arrived(left: Unsaved, published: boolean) {
+  async function arrived(left: Unsaved, published: boolean, invited?: { name: string; email: string }) {
     if (left) {
       await refused(new ApiError(left.error));
       // The publish went through; only what was typed after it wasn't stored.
@@ -308,7 +311,9 @@
       if (!failures.length) title?.focus();
       return;
     }
-    status = published ? t("publish.published") : t("edit.saved");
+    // The create screen loaded the Account box, and with it the words (D6).
+    notice = invited ? t("account.user.invited", invited) : "";
+    status = notice || (published ? t("publish.published") : t("edit.saved"));
     await tick();
     title?.focus();
   }
@@ -322,7 +327,8 @@
     if (accountMode && err instanceof ApiError && err.status === 403 && err.code === "current_password")
       return showErrors([{ path: "currentPassword", message: t("account.profile.wrongPassword") }]);
     // The address is in use: said under Email (D5), whatever else went with it.
-    if (users && err instanceof ApiError && err.status === 409 && err.code === "email_taken") return showErrors([{ path: "email", message: errorText(err).text }]);
+    if (users && err instanceof ApiError && err.status === 409 && err.code === "email_taken")
+      return showErrors([{ path: "email", message: mode === "create" ? t("account.user.emailTaken") : errorText(err).text }]);
     // A role deleted elsewhere: the list is read again, so the select stops offering it (D5).
     if (users && err instanceof ApiError && err.errors.some((e) => e.path === "role")) void readRoles();
     problem = err instanceof ApiError && err.status === 0 ? { text: t("save.failed") } : errorText(err);
@@ -341,7 +347,7 @@
     // What's said of the account keys shows in the Account box, and of the file in its panel;
     // the summary links to both.
     // Safe in fieldErrors: the users schema can't have a field named after an account key.
-    const box = users ? errors.filter((e) => e.path === "email" || e.path === "currentPassword" || e.path === "role") : [];
+    const box = users ? errors.filter((e) => ["email", "currentPassword", "role", "password"].includes(e.path)) : [];
     for (const e of box) fieldErrors.set(e.path, [...(fieldErrors.get(e.path) ?? []), e.message]);
     const own = errors.filter((e) => isFile(e.path));
     const mapped = mapErrors(errors.filter((e) => !isFile(e.path) && !box.includes(e)), fields, { doc: form?.values ?? {}, schema: schema?.fields ?? [] }, context.schemas);
@@ -349,7 +355,7 @@
     if (own.length) fieldErrors.set("file", own.map((e) => e.message));
     openAll(mapped.open);
     failures = [
-      ...box.map((e) => ({ label: { email: t("account.email"), role: t("account.user.role") }[e.path] ?? t("account.currentPassword"), message: e.message, target: e.path })),
+      ...box.map((e) => ({ label: { email: t("account.email"), role: t("account.user.role"), password: t("account.user.password") }[e.path] ?? t("account.currentPassword"), message: e.message, target: e.path })),
       ...own.map((e) => ({ label: t("media.file"), message: e.message, ...(filePanel && { target: "file" }) })),
       ...mapped.summary,
     ];
@@ -375,9 +381,11 @@
   // Neither a `$user.id` field nor a slug made from another field holds anything until the
   // server fills it on create.
   const filledByServer = (f: Field) => mode === "create" && (defaultsToCaller(f) || (f.type === "slug" && !!f.from));
+  // A users schema needn't have labels, which would read "Add new users".
+  const addNew = $derived(users ? t("edit.addUser") : t("edit.addNew", { label: inline }));
   const heading = $derived(
     mode === "create"
-      ? t("edit.addNew", { label: inline })
+      ? addNew
       : schema && form && !global
         ? titleOf(schema, { ...form.baseline, id })
         : label.singular,
@@ -417,6 +425,7 @@
     if (needsFile && !file) found.unshift({ path: "file", message: t("media.fileRequired") });
     // D14: a new email needs your current password, unless you manage users.
     if (accountKeys.email && session.access?.users !== true && !accountKeys.currentPassword) found.unshift({ path: "currentPassword", message: t("account.currentRequired") });
+    found.push(...(accountBox?.problems() ?? []));
     if (!found.length) return true;
     void showErrors(found);
     return false;
@@ -424,7 +433,7 @@
 
   /** Clears what the last action said: its message, the summary and each field's errors. */
   function reset() {
-    status = "";
+    status = notice = "";
     problem = undefined;
     scheduleErrors = {};
     fieldErrors.clear();
@@ -678,22 +687,32 @@
     }
   }
 
+  // Asking the Account box whether to save: a second click meanwhile is the same save.
+  let asking = false;
   async function save(e: SubmitEvent) {
     e.preventDefault();
-    if (!begin(drafts)) return;
+    if (asking || !begin(drafts)) return;
     // D5: moving someone off Admin asks first. A click doesn't focus a button in Safari.
-    if (accountBox && !(await accountBox.confirmed(e.submitter instanceof HTMLElement ? e.submitter : undefined))) return;
+    asking = true;
+    const ok = await (accountBox?.confirmed(e.submitter instanceof HTMLElement ? e.submitter : undefined) ?? true);
+    asking = false;
+    if (!ok) return;
     await run("saveDraft", async () => {
       if (mode === "create") creating = true;
       const sent = changes;
+      // D6: the new user's screen says who can sign in now; never with the password (C13).
+      const state = users && mode === "create" ? { invited: { name: titleOf(schema!, { ...form!.values, id: "" }), email: accountKeys.email ?? "" } } : undefined;
       // The account keys go with this first write only, and again if a stale answer retries it.
-      const answer = await saveForm(form!, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global, extra: users ? accountKeys : undefined, ...withFile() }).finally(() => {
+      const answer = await saveForm(form!, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global, extra: users ? accountKeys : undefined, state, ...withFile() }).finally(() => {
         if (!gone) creating = false;
         sending = null;
       });
-      if (mode !== "edit") return;
+      // Sent: the temporary password goes from memory (D6).
+      if (mode !== "edit") return void (changes = {});
       status = t("edit.saved");
       if (users) accountSaved(answer, sent);
+      // D7: said where it's seen, and read out.
+      if (sent.password) status = notice = t("account.user.passwordSet", { name: heading });
       await saved(answer);
     });
   }
@@ -828,7 +847,8 @@
 
   const editable = $derived(!!form && (mode === "create" || access?.update === true));
   // A boolean, so an access reload (D19) that leaves the answer as it was keeps the autosaver.
-  const mayAutosave = $derived(editable && (mode !== "create" || (!upload && session.access?.collections[slug]?.update === true)));
+  // A new user is made with its account keys, which only Create user sends (D6).
+  const mayAutosave = $derived(editable && (mode !== "create" || (!upload && !users && session.access?.collections[slug]?.update === true)));
   // On create nothing is stored for a document's own answer to judge, so the collection's says.
   const mayPublish = $derived(mode === "create" ? can(slug, "publish") : access?.publish === true);
   const where = $derived(schema ? publishState(mode === "create" ? null : stored, diff, schema, legacy ? null : sched) : "new");
@@ -896,7 +916,7 @@
         <span aria-hidden="true">›</span>
         <!-- View where the caller can't change it: known from the collection, else once loaded. -->
         {mode === "create"
-          ? t("edit.addNew", { label: inline })
+          ? addNew
           : !can(slug, "update") || (access && access.update !== true)
             ? t("edit.view", { label: inline })
             : t("edit.heading", { label: inline })}
@@ -911,6 +931,7 @@
     </div>
     {#if loadError}<Banner text={loadError.text} requestId={loadError.requestId} />{/if}
     {#if liveCopy}<Banner tone="info" text={t("edit.liveCopy")} />{/if}
+    {#if notice}<Banner tone="info" live={false} text={notice} />{/if}
     {#if form}
       {#if failures.length}<ErrorSummary items={failures} onreveal={reveal} bind:element={summary} />{/if}
       <form onsubmit={save} novalidate bind:this={formEl}>

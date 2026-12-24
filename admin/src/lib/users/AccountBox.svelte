@@ -9,15 +9,18 @@
 <script lang="ts">
   // The Account box (U5): the account keys, which live outside the profile, and the one Save.
   // `self` is your own Profile (D14); otherwise someone else's account (D5), within what you
-  // may give and reach (D9).
+  // may give and reach (D9). With nothing `loaded`, a new account (D6).
+  import { tick } from "svelte";
   import { t } from "#lib/i18n/t.ts";
   import { session, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import LiveRegion from "#lib/ui/LiveRegion.svelte";
   import Password from "#lib/ui/Password.svelte";
+  import { selectAll } from "#lib/ui/selectAll.ts";
   import Confirm from "./Confirm.svelte";
+  import { checkPassword, generatePassword, problemText } from "./password.ts";
   import { adminCount, grantable, inReach, type Me, type Role, roleWords, rolesText } from "./roles.ts";
-  import { accountBody, type AccountChanges, type Loaded, saveLabel } from "./users.ts";
+  import { accountBody, type AccountChanges, type Loaded, saveLabel, usersText } from "./users.ts";
 
   let {
     loaded,
@@ -55,12 +58,19 @@
     const next = { ...changes, [key]: v };
     // The current password goes with its field: an email changed back needs none.
     if (!accountBody(loaded, next).email) delete next.currentPassword;
+    // What Copy said was of the password before.
+    if (key === "password") [said, refused] = ["", false];
     changes = next;
     onedit(key);
   };
 
   const id = $props.id();
-  const emailChanged = $derived(!!accountBody(loaded, changes).email);
+  // D6: a new account starts as a Viewer, the server's default and the least it can give, with
+  // a temporary password made here. It lives only in `changes`, which the screen empties once
+  // it's sent and drops when you leave: never a URL, page state, storage or a log.
+  // svelte-ignore state_referenced_locally (a box keeps its mode)
+  if (!loaded && !self && changes.password === undefined) changes = { role: "viewer", ...changes, password: generatePassword() };
+  const emailChanged = $derived(!!loaded && !!accountBody(loaded, changes).email);
   // A users holder isn't asked: the server doesn't check it, so the field would take anything.
   const asked = $derived(self && emailChanged && session.access?.users !== true);
   // Yours: the session's role, which follows a role change (D19); what was loaded doesn't.
@@ -71,20 +81,67 @@
   // Without your abilities the server is left to judge, as the users list does.
   const me = $derived<Me | undefined>(session.me?.abilities && { role: session.me.role, abilities: session.me.abilities });
   // D9: an account you can't reach shows as text; its profile still follows its access.
-  const outOfReach = $derived(!self && !!me && !inReach(me, roles.find((r) => r.slug === loaded?.role)));
+  const outOfReach = $derived(!self && !!me && !!loaded && !inReach(me, roles.find((r) => r.slug === loaded.role)));
   const fixed = $derived(readOnly || outOfReach);
   // R2 keeps your own role off these screens, and the last Admin keeps theirs (guard_last_admin).
   const onlyAdmin = $derived(loaded?.role === "admin" && admins === 1);
   const picked = $derived(changes.role ?? loaded?.role ?? "");
-  const roleChanged = $derived(!!accountBody(loaded, changes).role);
+  const roleChanged = $derived(!!loaded && !!accountBody(loaded, changes).role);
   const pickedRole = $derived(roles.find((r) => r.slug === picked));
   // roleWords' text is roles.json's, loaded with it (C12).
   let words = $state(false);
   // svelte-ignore state_referenced_locally (a box keeps its mode)
-  if (!self) rolesText().then(() => (words = true), () => {});
+  if (!self) {
+    rolesText().then(() => (words = true), () => {});
+    // The password checks' words (C11); a failed load leaves the server to say them.
+    usersText().catch(() => {});
+  }
   const roleErrors = $derived(errors.get("role") ?? []);
-  // D5: Save names the costliest change; D7's password adds its own words here.
-  const label = $derived(saveLabel(loaded, changes) === "saveAndChangeRole" ? t("account.user.saveAndChangeRole") : t("edit.save"));
+  // D5: Save names the costliest change; a new account is created.
+  const label = $derived(!loaded ? t("account.user.create") : { save: t("edit.save"), saveAndSetPassword: t("account.user.saveAndSetPassword"), saveAndChangeRole: t("account.user.saveAndChangeRole") }[saveLabel(loaded, changes)]);
+
+  // D6 and D7: someone else's temporary password, offered on a new account and on request.
+  const offered = $derived(!self && !fixed);
+  const passwordErrors = $derived(errors.get("password") ?? []);
+  let passwordInput = $state<HTMLInputElement>();
+  let setButton = $state<HTMLButtonElement>();
+  /** What the client check says of the password (D6), against the email it's saved with: a new
+   * one, when that changes in the same save, as the server checks it. */
+  export function problems(): { path: string; message: string }[] {
+    if (changes.password === undefined) return [];
+    const found = checkPassword(changes.password, changes.email ?? loaded?.email ?? "");
+    return found ? [{ path: "password", message: problemText(found) }] : [];
+  }
+  async function reveal() {
+    set("password", generatePassword());
+    await tick();
+    passwordInput?.focus();
+  }
+  async function keep() {
+    const rest = { ...changes };
+    delete rest.password;
+    changes = rest;
+    onedit("password");
+    await tick();
+    setButton?.focus();
+  }
+  // As a new key's Copy (D17): the result said once, in words, inside the box.
+  let said = $state("");
+  let refused = $state(false);
+  async function copy() {
+    said = "";
+    refused = false;
+    try {
+      await navigator.clipboard.writeText(changes.password ?? "");
+      await tick();
+      said = t("account.keys.secret.copied");
+    } catch {
+      // No permission, or the page wasn't focused: the password, focused, is all selected.
+      refused = true;
+      await tick();
+      passwordInput?.focus();
+    }
+  }
 
   let ask = $state<{ opener?: HTMLElement; answer: (ok: boolean) => void }>();
   /** Saving may go on: true unless it moves someone off Admin and you cancel (D5). */
@@ -111,7 +168,7 @@
     <p>{t("account.emailIs", { email: loaded?.email ?? "" })}</p>
   {:else}
     <div class="field" data-path="email">
-      <label for="{id}-email">{t("account.email")}</label>
+      <label for="{id}-email">{t("account.email")}{#if !loaded}&nbsp;<span class="required">{t("fields.required")}</span>{/if}</label>
       <input
         id="{id}-email"
         type="email"
@@ -139,7 +196,7 @@
       </div>
     {/if}
   {/if}
-  {#if self || fixed || !roles.some((r) => r.slug === loaded?.role)}
+  {#if self || fixed || !roles.some((r) => r.slug === picked)}
     <!-- A roles list that's missing, or doesn't know their role, can't offer a choice: the role is text. -->
     <p class="role">{t("account.role", { role })}</p>
     {#if self && roleLine}<p class="hint">{roleLine}</p>{/if}
@@ -168,6 +225,39 @@
       {#if roleChanged}<p id="{id}-role-note" class="hint">{t("account.user.roleNote", { name })}</p>{/if}
       {#if onlyAdmin}<p id="{id}-only" class="hint">{t("account.user.onlyAdmin", { name })}</p>{/if}
       {#if roleErrors.length}<div id="{id}-role-err">{#each roleErrors as m (m)}<p class="field-error">{m}</p>{/each}</div>{/if}
+    </div>
+  {/if}
+  {#if offered && changes.password !== undefined}
+    <div class="field" data-path="password">
+      <label for="{id}-password">{t("account.user.password")}</label>
+      <!-- T1: plain text with autocomplete off, so the browser neither offers the Admin's own
+           password here nor saves this one as theirs. Shown on purpose: it's read off this
+           screen and sent by hand. -->
+      <input
+        id="{id}-password"
+        class="key"
+        type="text"
+        autocomplete="off"
+        spellcheck="false"
+        bind:this={passwordInput}
+        {@attach selectAll}
+        aria-invalid={passwordErrors.length ? "true" : undefined}
+        aria-describedby={ids(`${id}-password-note`, refused && `${id}-refused`, passwordErrors.length > 0 && `${id}-password-err`)}
+        bind:value={() => changes.password ?? "", (v) => set("password", v)}
+      />
+      <p id="{id}-password-note" class="hint">{loaded ? t("account.user.passwordNote", { name }) : t("account.user.invite")}</p>
+      {#if refused}<p id="{id}-refused" class="field-error">{t("account.user.copyFailed")}</p>{/if}
+      {#if passwordErrors.length}<div id="{id}-password-err">{#each passwordErrors as m (m)}<p class="field-error">{m}</p>{/each}</div>{/if}
+      <div class="buttons">
+        <button type="button" onclick={copy}>{t("account.keys.secret.copy")}</button>
+        <button type="button" onclick={() => set("password", generatePassword())}>{t("account.user.another")}</button>
+        {#if loaded}<button type="button" onclick={keep}>{t("account.user.keepPassword")}</button>{/if}
+      </div>
+      <LiveRegion text={said} />
+    </div>
+  {:else if offered && loaded}
+    <div class="field">
+      <button type="button" bind:this={setButton} onclick={reveal}>{t("account.user.setPassword")}</button>
     </div>
   {/if}
   {#if !readOnly}
@@ -213,6 +303,12 @@
   select {
     width: 100%;
     box-sizing: border-box;
+  }
+  .buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin: 0.5rem 0 0;
   }
   .role {
     margin: 0;
