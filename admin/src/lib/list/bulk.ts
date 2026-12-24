@@ -8,8 +8,9 @@ import { limited } from "./folders.ts";
 /** A document a bulk action works on, and the title a summary names it by. */
 export type Item = { id: string; title: string };
 export type Result<T> = { ok: true; value: T } | { ok: false; error: unknown };
-/** What a bulk action did: the ones it changed, and each one it couldn't with the reason. */
-export type Outcome = { done: Item[]; failed: { item: Item; reason: string }[] };
+/** What a bulk action did: the ones it changed, and each one it couldn't with the reason (and
+ * the server's `code` and request ID, when it answered). */
+export type Outcome = { done: Item[]; failed: { item: Item; reason: string; code?: string; requestId?: string }[] };
 export type Kind = "trash" | "restore" | "publish" | "unpublish" | "move" | "delete";
 
 /** At most this many writes at once (D16), so a big selection doesn't swamp the server. */
@@ -47,12 +48,13 @@ function sort(items: Item[], results: Result<unknown>[]): Outcome {
   const out: Outcome = { done: [], failed: [] };
   results.forEach((r, k) => {
     if (r.ok) out.done.push(items[k]);
-    else out.failed.push({ item: items[k], reason: reason(r.error) });
+    else out.failed.push({ item: items[k], ...why(r.error) });
   });
   return out;
 }
 
 const reason = (e: unknown) => (e instanceof DOMException && e.name === "AbortError" ? t("bulk.stopped") : errorText(e).text);
+const why = (e: unknown) => ({ reason: reason(e), code: e instanceof ApiError ? e.code : undefined, requestId: e instanceof ApiError ? e.requestId : undefined });
 
 const doc = (slug: string, id: string) => `/api/${slug}/${encodeURIComponent(id)}`;
 
@@ -109,7 +111,7 @@ export async function publish(slug: string, items: Item[], onProgress?: Progress
         ![401, 408, 429].includes(e.status) &&
         (e.status !== 403 || !!e.documents);
       if (!forContent) {
-        out.failed.push(...chunk.map((item) => ({ item, reason: reason(e) })));
+        out.failed.push(...chunk.map((item) => ({ item, ...why(e) })));
         onProgress?.(at + chunk.length);
         continue;
       }
@@ -146,11 +148,13 @@ export async function allMatching(slug: string, query: Query, max = MAX_MATCHING
 }
 
 /** "Spring sale (you can only trash your own posts)": the reason made to sit in a sentence. */
-export function failure({ item, reason }: Outcome["failed"][number]): string {
-  let r = reason.trim().replace(/\.$/, "");
-  // Lowercased only where the next letter is too, so "API keys" stays as it is.
-  if (/^[A-Z][a-z]/.test(r)) r = r[0].toLowerCase() + r.slice(1);
-  return t("bulk.failure", { title: item.title, reason: r });
+export const failure = ({ item, reason }: Outcome["failed"][number]): string => t("bulk.failure", { title: item.title, reason: inSentence(reason) });
+
+/** A server sentence made to sit inside another: no full stop, and lowercased only where the
+ * next letter is too, so "API keys" stays as it is. */
+export function inSentence(reason: string): string {
+  const r = reason.trim().replace(/\.$/, "");
+  return /^[A-Z][a-z]/.test(r) ? r[0].toLowerCase() + r.slice(1) : r;
 }
 
 const inWords = new Intl.ListFormat("en", { type: "conjunction" });

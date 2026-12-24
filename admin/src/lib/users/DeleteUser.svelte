@@ -3,16 +3,24 @@
   // dialog, which stays open on a refusal to show why; several get the bulk one, and
   // `ondone` hears each refusal for the summary.
   import { t } from "#lib/i18n/t.ts";
-  import { running, trash, type Outcome } from "#lib/list/bulk.ts";
+  import { inSentence, running, trash, type Outcome } from "#lib/list/bulk.ts";
   import type { Problem } from "#lib/session.svelte.ts";
   import Confirm from "./Confirm.svelte";
   import { USERS } from "./users.ts";
 
   let {
     users,
+    opener,
     ondone,
     oncancel,
-  }: { users: { id: string; name: string; email: string }[]; ondone: (out: Outcome) => void; oncancel: () => void } = $props();
+  }: {
+    /** `email` may be "" when it isn't known: the dialog then says "the address". */
+    users: { id: string; name: string; email: string }[];
+    /** The button clicked, which gets focus back: Safari doesn't focus one on a click. */
+    opener?: HTMLElement;
+    ondone: (out: Outcome) => void;
+    oncancel: () => void;
+  } = $props();
   const one = $derived(users.length === 1 ? users[0] : undefined);
   let busy = $state(false);
   let done = $state(0);
@@ -28,18 +36,18 @@
     if (ctl.signal.aborted) return;
     busy = false;
     const no = out.failed[0];
-    // The server names the links (409) in its own words; spec D8 frames them.
-    if (one && no) problem = { text: /links? to this one/.test(no.reason) ? t("users.delete.linked", { name: one.name, reason: no.reason }) : no.reason };
+    // A 409 for links (`code: "linked"`) is framed as spec D8 says; any other refusal is the server's own.
+    if (one && no) problem = { text: no.code === "linked" ? t("users.delete.linked", { name: one.name, reason: inSentence(no.reason) }) : no.reason, requestId: no.requestId };
     else ondone(out);
   }
 </script>
 
 {#if one}
-  <Confirm title={t("users.delete.title", { name: one.name })} action={t("users.delete.button", { name: one.name })} danger {busy} {problem} onconfirm={go} {oncancel}>
+  <Confirm title={t("users.delete.title", { name: one.name })} action={t("users.delete.button", { name: one.name })} danger {busy} {problem} {opener} onconfirm={go} {oncancel}>
     <p>{t("users.delete.lead")}</p>
     <ul>
       <li>{t("users.delete.ends")}</li>
-      <li>{t("users.delete.freed", { email: one.email })}</li>
+      <li>{one.email ? t("users.delete.freed", { email: one.email }) : t("users.delete.freedAddress")}</li>
       <li>{t("users.delete.kept")}</li>
     </ul>
   </Confirm>
@@ -49,6 +57,7 @@
     action={busy ? running("delete", done, users.length) : t("users.bulk.delete")}
     danger
     {busy}
+    {opener}
     onconfirm={go}
     {oncancel}
   >

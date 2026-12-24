@@ -425,8 +425,8 @@ const deletingAs = (reply: (id: string) => Response) => {
   const fetched = vi.mocked(fetch).getMockImplementation()!;
   vi.mocked(fetch).mockImplementation(async (url, init) => (init?.method === "DELETE" ? reply(String(url).split("/").pop()!) : fetched(url, init)));
 };
-const problem = (status: number, detail: string) =>
-  new Response(JSON.stringify({ title: "No", status, detail }), { status, headers: { "content-type": "application/problem+json" } });
+const problem = (status: number, detail: string, more: Record<string, string> = {}) =>
+  new Response(JSON.stringify({ title: "No", status, detail, ...more }), { status, headers: { "content-type": "application/problem+json" } });
 
 test("the single delete names what it ends", async () => {
   deletingAs(() => new Response(null, { status: 204 }));
@@ -452,13 +452,19 @@ test("the single delete names what it ends", async () => {
 });
 
 test("a linked refusal shows the server's sentence inside the spec's", async () => {
-  let answer = problem(409, "2 other documents link to this one; remove those links first");
+  let answer = problem(409, "2 other documents link to this one; remove those links first", { code: "linked", requestId: "req-7" });
   deletingAs(() => answer);
   render(ListPage);
   (await (await row("Ann")).findByRole("button", { name: "Delete Ann" })).click();
   const dialog = within(await screen.findByRole("dialog", { name: "Delete Ann?" }));
   dialog.getByRole("button", { name: "Delete Ann" }).click();
-  expect((await dialog.findByRole("alert")).textContent!.trim()).toBe("Ann can't be deleted while other content links to them: 2 other documents link to this one; remove those links first. Change those links first.");
+  const alert = within(await dialog.findByRole("alert"));
+  expect(alert.getByText("Ann can't be deleted yet: 2 other documents link to this one; remove those links first.")).toBeTruthy();
+  expect(alert.getByText("Request ID: req-7")).toBeTruthy();
+  // It's the code that says so, not the words: a 409 without it is shown as sent.
+  answer = problem(409, "Other documents link to this one; remove those links first");
+  dialog.getByRole("button", { name: "Delete Ann" }).click();
+  await vi.waitFor(() => expect(dialog.getByRole("alert").textContent!.trim()).toBe("Other documents link to this one; remove those links first"));
   // Any other refusal is the server's own sentence; the dialog stays for another go or Cancel.
   answer = problem(403, "Only an Admin can change or delete an account able to do more than yours.");
   dialog.getByRole("button", { name: "Delete Ann" }).click();
@@ -485,4 +491,26 @@ test("bulk delete asks first, then names each one it couldn't delete", async () 
   expect(deletes().sort()).toEqual(["/api/users/u2", "/api/users/u3"]);
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+});
+
+test("Cancel gives focus back to the Delete clicked, though Safari left it on the body", async () => {
+  deletingAs(() => new Response(null, { status: 204 }));
+  render(ListPage);
+  const opener = await (await row("Ann")).findByRole("button", { name: "Delete Ann" });
+  expect(document.activeElement).toBe(document.body);
+  opener.click();
+  within(await screen.findByRole("dialog", { name: "Delete Ann?" })).getByRole("button", { name: "Cancel" }).click();
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(document.activeElement).toBe(opener);
+
+  // The bulk button too.
+  (await row("Ann")).getByRole("checkbox", { name: /Ann/ }).click();
+  const bar = within(screen.getByRole("region", { name: "Bulk actions" }));
+  await vi.waitFor(() => expect(bar.getByText("1 selected")).toBeTruthy());
+  (document.activeElement as HTMLElement).blur();
+  const bulk = bar.getByRole("button", { name: "Delete permanently" });
+  bulk.click();
+  within(await screen.findByRole("dialog", { name: "Delete Ann?" })).getByRole("button", { name: "Cancel" }).click();
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(document.activeElement).toBe(bulk);
 });

@@ -55,8 +55,9 @@
      * stops the action, since they'd be another list's. */
     listKey?: string;
     /** Set where there's no Trash (users): the trash button deletes for good instead, through
-     * this, which asks first and answers what it deleted, or nothing on Cancel. No Undo. */
-    remove?: (items: Item[]) => Promise<Outcome | undefined>;
+     * this, which asks first and answers what it deleted, or nothing on Cancel. No Undo.
+     * `opener` is the button, for focus to go back to. */
+    remove?: (items: Item[], opener?: HTMLElement) => Promise<Outcome | undefined>;
   } = $props();
 
   const uid = $props.id();
@@ -66,6 +67,7 @@
   // The last action's summary, and for a trash the ones Undo brings back.
   let said = $state<{ text: string; undo?: Item[] }>();
   let undoButton = $state<HTMLButtonElement>();
+  let trashButton = $state<HTMLButtonElement>();
   let saidBox = $state<HTMLElement>();
   let error = $state("");
   let moving = $state(false);
@@ -116,7 +118,7 @@
       return;
     }
     let out: Outcome | undefined;
-    if (kind === "delete") out = await remove?.(picked);
+    if (kind === "delete") out = await remove?.(picked, trashButton);
     else {
       running = { kind, done: 0, of: picked.length };
       const step = (n: number) => running && (running.done = n);
@@ -189,7 +191,7 @@
     <p class="count">{count ? t("bulk.selected", { count }) : t("bulk.none")}</p>
     <div class="actions">
       {#if actions.trash}
-        <button type="button" class="danger" disabled={!count || busy} onclick={() => act(remove ? "delete" : "trash")}>{remove ? t("users.bulk.delete") : t("bulk.trash")}</button>
+        <button type="button" class="danger" bind:this={trashButton} disabled={!count || busy} onclick={() => act(remove ? "delete" : "trash")}>{remove ? t("users.bulk.delete") : t("bulk.trash")}</button>
       {/if}
       {#if actions.publish}
         <button type="button" disabled={!count || busy} onclick={() => act("publish")}>{t("bulk.publish")}</button>

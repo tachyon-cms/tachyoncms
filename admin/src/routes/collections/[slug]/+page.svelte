@@ -142,6 +142,8 @@
       picks.clear();
       matching = false;
       acted = false;
+      // A Back past an open delete dialog: it asked about another list's people.
+      answered();
     });
   });
 
@@ -499,20 +501,20 @@
   }
 
   // D8: the users being asked about, and who hears the answer (nothing on Cancel).
-  let deleting = $state<{ users: { id: string; name: string; email: string }[]; then: (out?: Outcome) => void }>();
-  const ask = (items: Item[]) =>
+  let deleting = $state<{ users: { id: string; name: string; email: string }[]; opener?: HTMLElement; then: (out?: Outcome) => void }>();
+  const ask = (items: Item[], opener?: HTMLElement) =>
     new Promise<Outcome | undefined>((then) => {
       const email = (id: string) => String(rows?.docs.find((d) => d.id === id)?.email ?? "");
-      deleting = { users: items.map((i) => ({ id: i.id, name: i.title, email: email(i.id) })), then };
+      deleting = { users: items.map((i) => ({ id: i.id, name: i.title, email: email(i.id) })), opener, then };
     });
   const answered = (out?: Outcome) => {
     deleting?.then(out);
     deleting = undefined;
   };
 
-  async function remove(doc: Doc) {
+  async function remove(doc: Doc, opener: HTMLElement) {
     error = undefined;
-    const gone = (await ask([{ id: doc.id, title: titleOf(schema!, doc) }]))?.done[0];
+    const gone = (await ask([{ id: doc.id, title: titleOf(schema!, doc) }], opener))?.done[0];
     if (!gone) return;
     trashed = { slug, ...gone, deleted: true };
     recount();
@@ -798,7 +800,7 @@
                     <a href={hrefOf(doc)}>{edits(doc) ? t("list.edit") : t("list.view")} <span class="vh">{name}</span></a>
                     {#if may(slug, "delete", rows.own, doc.id) && !locked(doc)}
                       <span aria-hidden="true">|</span>
-                      <button type="button" class="link" disabled={busy} onclick={() => (users ? remove(doc) : trash(doc))}>
+                      <button type="button" class="link" disabled={busy} onclick={(e) => (users ? remove(doc, e.currentTarget) : trash(doc))}>
                         {users ? t("users.delete") : t("list.trash")} <span class="vh">{name}</span>
                       </button>
                     {/if}
@@ -820,7 +822,7 @@
       />
     {/if}
   {/if}
-  {#if deleting}<DeleteUser users={deleting.users} ondone={answered} oncancel={() => answered()} />{/if}
+  {#if deleting && users}<DeleteUser users={deleting.users} opener={deleting.opener} ondone={answered} oncancel={() => answered()} />{/if}
 </main>
 
 <style>
