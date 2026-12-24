@@ -296,6 +296,7 @@
   async function showErrors(errors: { path: string; message: string }[]) {
     // What's said of the account keys shows in the Account box, and of the file in its panel;
     // the summary links to both.
+    // Safe in fieldErrors: the users schema can't have a field named email or currentPassword.
     const box = accountMode ? errors.filter((e) => e.path === "email" || e.path === "currentPassword") : [];
     for (const e of box) fieldErrors.set(e.path, [...(fieldErrors.get(e.path) ?? []), e.message]);
     const own = errors.filter((e) => isFile(e.path));
@@ -595,7 +596,23 @@
   /** Saves the draft while anything is unsaved, typing during the save too, as Publish,
    * Unpublish and Schedule do first (D15): their answers replace the form's values. */
   async function saveFirst() {
-    while (form!.dirty) await saved(await saveForm(form!, { slug, id, draft: drafts, global }));
+    // The account keys go with the first write only, as with Save.
+    const sent = changes;
+    let extra = accountMode && Object.keys(accountKeys).length ? accountKeys : undefined;
+    while (form!.dirty || extra) {
+      const answer = await saveForm(form!, { slug, id, draft: drafts, global, extra });
+      if (extra) accountSaved(answer, sent);
+      extra = undefined;
+      await saved(answer);
+    }
+  }
+  /** After a write that carried the account keys: what was sent is now stored, so its box
+   * values clear; anything typed into the box during the save stays, still to save. */
+  function accountSaved(answer: Obj, sent: AccountChanges) {
+    loaded = accountOf(answer);
+    changes = Object.fromEntries(Object.entries(changes).filter(([k, v]) => v !== sent[k as keyof AccountChanges]));
+    // D14: the account menu follows a new name; a failed read leaves the old one.
+    void loadSession().catch(() => {});
   }
   /** Takes a draft save's answer: a published document's draft may now differ, and a scheduled
    * publish won't ship it. */
@@ -620,6 +637,7 @@
     if (!begin(drafts)) return;
     await run("saveDraft", async () => {
       if (mode === "create") creating = true;
+      const sent = changes;
       // The account keys go with this first write only, and again if a stale answer retries it.
       const answer = await saveForm(form!, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global, extra: accountMode ? accountKeys : undefined, ...withFile() }).finally(() => {
         if (!gone) creating = false;
@@ -627,12 +645,7 @@
       });
       if (mode !== "edit") return;
       status = t("edit.saved");
-      if (accountMode) {
-        loaded = accountOf(answer);
-        changes = {};
-        // D14: the account menu follows a new name; a failed read leaves the old one.
-        void loadSession().catch(() => {});
-      }
+      if (accountMode) accountSaved(answer, sent);
       await saved(answer);
     });
   }

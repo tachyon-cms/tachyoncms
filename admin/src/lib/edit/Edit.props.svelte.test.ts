@@ -17,7 +17,7 @@ const ann = { id: "u1", email: "ann@example.com", role: "admin" };
 
 const problem = (status: number, body: object) => new Response(JSON.stringify({ status, title: "Forbidden", ...body }), { status, headers: { "content-type": "application/problem+json" } });
 // The PATCH's answers, in order; once used up, each PATCH is answered with what it sent.
-const patches: Response[] = [];
+const patches: (Response | Promise<Response>)[] = [];
 const roles = [{ slug: "author", name: "Author", builtin: true, abilities: { content: "own", schemas: false, users: false } }];
 
 const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
@@ -132,4 +132,25 @@ test("someone else's users edit keeps the publish box (C9)", async () => {
   await screen.findByRole("textbox", { name: "Name" });
   expect(screen.getByRole("heading", { name: "Publish" })).toBeTruthy();
   expect(screen.queryByRole("textbox", { name: "Email" })).toBeNull();
+});
+
+test("typing in the box during a save stays, still to save", async () => {
+  let answerNow: (r: Response) => void = () => {};
+  patches.push(new Promise<Response>((resolve) => (answerNow = resolve)));
+  const email = await changeEmail();
+  await fireEvent.click(save());
+  await vi.waitFor(() => expect(sent()).toHaveLength(1));
+  await fireEvent.input(email, { target: { value: "ann@other.example" } });
+  answerNow(answer({ id: "u1", name: "Ann", email: "ann@new.example", role: "author", updatedAt: "2026-12-02T00:00:00.000Z" }));
+  // The sent password is cleared; the address typed since stays, and asks for it again.
+  await vi.waitFor(() => expect((screen.getByLabelText(/^Current password/) as HTMLInputElement).value).toBe(""));
+  expect(email.value).toBe("ann@other.example");
+  expect(save().disabled).toBe(false);
+});
+
+test("on a users collection with drafts, the account keys go with the save", async () => {
+  session.schemas = [{ ...users, schema: { ...users.schema, versions: { drafts: true } } }];
+  await changeEmail();
+  await fireEvent.click(save());
+  await vi.waitFor(() => expect(sent()).toEqual([{ email: "ann@new.example", currentPassword: "hunter2-hunter2" }]));
 });
