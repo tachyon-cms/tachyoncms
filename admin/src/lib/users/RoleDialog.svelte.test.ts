@@ -141,7 +141,9 @@ test("a built-in role opens read-only, even for an Admin", () => {
   const { dialog } = open({ role: { ...reviewer, slug: "editor", name: "Editor", builtin: true, abilities: { content: "all", schemas: false, users: false } } });
   expect(screen.getByRole("dialog", { name: "View role" })).toBe(dialog);
   expect(describedBy(dialog)).toEqual(["Built-in roles can't be changed."]);
-  expect((within(dialog).getByRole("textbox", { name: "Name" }) as HTMLInputElement).disabled).toBe(true);
+  // Read-only, not disabled, so the keyboard still reaches it.
+  const field = within(dialog).getByRole("textbox", { name: "Name" }) as HTMLInputElement;
+  expect([field.readOnly, field.disabled]).toEqual([true, false]);
   expect(within(dialog).queryByRole("button", { name: "Save" })).toBeNull();
 });
 
@@ -165,16 +167,16 @@ test("a manager's choices past their own are disabled", async () => {
   // Read with the title, so it's heard on opening.
   expect(describedBy(beyond.dialog)).toEqual(["Only an Admin can change this role."]);
   expect(screen.getByRole("dialog", { name: "View role" })).toBe(beyond.dialog);
-  expect((within(beyond.dialog).getByRole("textbox", { name: "Name" }) as HTMLInputElement).disabled).toBe(true);
+  expect((within(beyond.dialog).getByRole("textbox", { name: "Name" }) as HTMLInputElement).readOnly).toBe(true);
   for (const box of [...within(beyond.dialog).getAllByRole("radio"), ...within(beyond.dialog).getAllByRole("checkbox")] as HTMLInputElement[]) expect(box.disabled).toBe(true);
   expect(within(beyond.dialog).queryByRole("button", { name: "Save" })).toBeNull();
   await fireEvent.click(within(beyond.dialog).getByRole("button", { name: "Cancel" }));
-  expect(beyond.oncancel).toHaveBeenCalledTimes(1);
+  expect(beyond.oncancel).toHaveBeenCalledWith(false);
 });
 
 test("a taken slug lands on Slug", async () => {
   write = () => problem(409, { title: "Conflict", detail: "role `reviewer` already exists" });
-  const { dialog, onsaved } = open();
+  const { dialog, onsaved, oncancel } = open();
   await fireEvent.input(within(dialog).getByRole("textbox", { name: "Name" }), { target: { value: "Reviewer" } });
   await fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
   const slug = (await within(dialog).findByRole("textbox", { name: "Slug" })) as HTMLInputElement;
@@ -196,6 +198,28 @@ test("a taken slug lands on Slug", async () => {
   await fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
   expect((await within(dialog).findByRole("alert")).textContent).toContain("Only an Admin can give out abilities you don't have yourself.");
   expect(name.getAttribute("aria-invalid")).toBeNull();
+  // Cancel after a refusal tells the page, which reads the list again.
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  expect(oncancel).toHaveBeenCalledWith(true);
+});
+
+test("unticking Users on your own role warns that you'll lose this screen", async () => {
+  const lockout = "This is your own role. Without this, you lose this screen, and only someone who manages people can give it back.";
+  const { dialog, onsaved } = open({ role: reviewer, me: manager });
+  // The checkboxes are a group of their own, named for what they are.
+  expect(within(dialog).getByRole("group", { name: "People and content types" })).toBeTruthy();
+  const users = within(dialog).getByRole("checkbox", { name: /Manage people and roles/ });
+  expect(within(dialog).queryByText(lockout)).toBeNull();
+  await fireEvent.click(users);
+  expect(describedBy(users)).toContain(lockout);
+  expect(describedBy(within(dialog).getByRole("button", { name: "Save" }))).toContain(lockout);
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(onsaved).toHaveBeenCalledWith({ name: "Reviewer", refreshed: expect.any(Promise) }));
+  cleanup();
+  // Someone else's role: no warning.
+  const other = open({ role: { ...reviewer, slug: "night", name: "Night" }, me: manager });
+  await fireEvent.click(within(other.dialog).getByRole("checkbox", { name: /Manage people and roles/ }));
+  expect(within(other.dialog).queryByText(lockout)).toBeNull();
 });
 
 test("editing your own role reloads access", async () => {

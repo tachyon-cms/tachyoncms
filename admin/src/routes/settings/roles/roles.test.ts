@@ -106,6 +106,7 @@ test("Add role opens the dialog, and a saved role shows in Custom", async () => 
   const custom = await screen.findByRole("table", { name: "Custom" });
   expect(rowsOf(custom)).toEqual([["Reviewer", "Reads content; can't change anything", "0 people", "Edit Reviewer Delete Reviewer"]]);
   expect(screen.queryByRole("dialog")).toBeNull();
+  await vi.waitFor(() => expect(screen.getAllByRole("status").filter((s) => s.textContent === "Added the role Reviewer.")).toHaveLength(1));
   // The button that opened it went with the empty state: focus lands on the heading.
   await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1, name: "Roles" })));
 });
@@ -154,6 +155,7 @@ const dialogs = () => {
 };
 const problem = (status: number, detail: string) => new Response(JSON.stringify({ status, title: "Refused", detail }), { status, headers: { "content-type": "application/problem+json" } });
 const ALL = { content: "all", schemas: true, users: true } as const;
+const said = (text: string) => screen.getAllByRole("status").filter((s) => s.textContent === text);
 const custom = () => screen.findByRole("table", { name: "Custom" });
 const unused: Role = { ...reviewer, abilities: { content: "read", schemas: false, users: false }, holders: 0 };
 const asAdmin = () => (session.me = { id: "u1", email: "a@example.com", role: "admin", abilities: ALL });
@@ -207,6 +209,9 @@ test("a 409 for anyone else shows the server's sentence", async () => {
   // The Banner shows the server's backticks as code.
   await vi.waitFor(() => expect(within(dialog).getByRole("alert").textContent).toContain("access rules in Posts name the role reviewer; change them first"));
   expect(screen.getByRole("dialog")).toBe(dialog);
+  // Cancel after a refusal reads the list again: what it showed was out of date.
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await vi.waitFor(() => expect(vi.mocked(fetch).mock.calls.filter((c) => String(c[0]) === "/api/admin/roles")).toHaveLength(2));
 });
 
 for (const status of [204, 404]) {
@@ -254,7 +259,25 @@ test("Edit opens the dialog on that role, and a role past your reach gets View",
   await fireEvent.click(edit);
   dialog = screen.getByRole("dialog", { name: "Edit role" });
   expect((within(dialog).getByRole("textbox", { name: "Name" }) as HTMLInputElement).value).toBe("Reviewer");
-  expect(within(dialog).getByRole("button", { name: "Save" })).toBeTruthy();
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  await vi.waitFor(() => expect(said("Saved Reviewer.")).toHaveLength(1));
+  await vi.waitFor(() => expect(document.activeElement).toBe(edit));
+});
+
+test("after a delete, focus goes to the next row's first action", async () => {
+  dialogs();
+  asAdmin();
+  const night: Role = { ...unused, slug: "night", name: "Night" };
+  let docs = [...builtIn, unused, night];
+  serveDelete(
+    () => docs,
+    () => ((docs = [...builtIn, night]), new Response(null, { status: 204 })),
+  );
+  render(Roles);
+  await fireEvent.click(within(await custom()).getByRole("button", { name: "Delete Reviewer" }));
+  await fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete Reviewer" }));
+  await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit Night" })));
+  expect(said("Deleted the Reviewer role.")).toHaveLength(1);
 });
 
 test("an Admin whose abilities aren't known still changes any custom role", async () => {
@@ -304,6 +327,8 @@ test("taking Users from your own role ends on the permission text, with no banne
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.queryByRole("table")).toBeNull();
+  // The page swapped under the focused button: its heading takes focus, not the whole page.
+  await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1, name: "Roles" })));
   seen.disconnect();
   expect(alerted).toBe(false);
   // Nothing read the list after the save: there was nothing it could show.

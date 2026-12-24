@@ -20,9 +20,11 @@
     /** The custom role to edit; null to add one. */
     role: Role | null;
     me: Me;
-    /** `refreshed` settles once your own role's new access is in (D19): a list read before then would be refused. */
-    onsaved: (refreshed?: Promise<void>) => void;
-    oncancel: () => void;
+    /** The role saved, by its name; `refreshed` settles once your own role's new access is in
+     * (D19): a list read before then would be refused. Nothing when it had gone meanwhile. */
+    onsaved: (saved?: { name: string; refreshed?: Promise<void> }) => void;
+    /** `tried`: the server refused a save, so what the list shows may be out of date. */
+    oncancel: (tried: boolean) => void;
     /** What gets focus back on close; else whatever had focus when it opened (D22). */
     opener?: HTMLElement;
   } = $props();
@@ -56,6 +58,10 @@
 
   let errors = $state<{ name?: string; slug?: string; other?: string; requestId?: string }>({});
   let busy = $state(false);
+  let tried = false;
+  const cancel = () => oncancel(tried);
+  // Unticking Users on the role you hold: you'd be locked out of this screen (D19).
+  const lockout = $derived(!fixed && editing?.slug === me.role && !abilities.users);
   // The write held for re-sign-in: closing or leaving aborts it, so it's never sent after (step 8).
   let ctl: AbortController | undefined;
   $effect(() => () => {
@@ -97,9 +103,10 @@
       if (editing) await changeRole(editing.slug, body, ctl.signal);
       else await addRole({ slug, ...body }, ctl.signal);
       // D19: your own role changed under you. The answer isn't `me`: the session reloads it.
-      onsaved(editing?.slug === me.role ? refreshAccess().catch(() => {}) : undefined);
+      onsaved({ name: body.name, refreshed: editing?.slug === me.role ? refreshAccess().catch(() => {}) : undefined });
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
+      tried = true;
       // D20: a role deleted meanwhile goes from the list, which reloads.
       if (editing && err instanceof ApiError && err.status === 404) return onsaved();
       const fields = err instanceof ApiError && err.status === 422 ? err.errors.filter((x) => x.path === "name" || x.path === "slug") : [];
@@ -119,14 +126,14 @@
   const ids = (...list: (string | false)[]) => list.filter(Boolean).join(" ") || undefined;
 </script>
 
-<Dialog title={fixed ? t("roles.viewTitle") : editing ? t("roles.edit") : t("roles.add")} wide describedby={fixed ? `${id}-fixed` : undefined} ondismiss={busy ? undefined : oncancel}>
+<Dialog title={fixed ? t("roles.viewTitle") : editing ? t("roles.edit") : t("roles.add")} wide describedby={fixed ? `${id}-fixed` : undefined} ondismiss={busy ? undefined : cancel}>
   <form novalidate onsubmit={save}>
     <label for="{id}-name">{t("roles.dialog.name")}</label>
     <input
       id="{id}-name"
       type="text"
       autocomplete="off"
-      disabled={fixed}
+      readonly={fixed}
       bind:value={name}
       aria-invalid={errors.name ? "true" : undefined}
       aria-describedby={ids(!!errors.name && `${id}-name-err`)}
@@ -163,15 +170,17 @@
       {/each}
     </fieldset>
     <fieldset class="bare">
+      <legend class="vh">{t("roles.dialog.more")}</legend>
       {#each BOXES as [k, words, about] (k)}
         {@const past = !fixed && !allowed({ [k]: true })}
         <label
-          ><input type="checkbox" bind:checked={abilities[k]} disabled={fixed || past} aria-describedby={ids(`${id}-${k}`, past && `${id}-limit`)} />
+          ><input type="checkbox" bind:checked={abilities[k]} disabled={fixed || past} aria-describedby={ids(`${id}-${k}`, past && `${id}-limit`, k === "users" && lockout && `${id}-lockout`)} />
           {words}</label
         >
         <p id="{id}-{k}" class="hint">{about}</p>
       {/each}
     </fieldset>
+    {#if lockout}<p id="{id}-lockout" class="hint">{t("roles.dialog.lockout")}</p>{/if}
     {#if limited}<p id="{id}-limit" class="hint">{t("roles.dialog.limit")}</p>{/if}
     {#if fixed}<p id="{id}-fixed" class="hint">{editing?.builtin ? t("roles.dialog.builtin") : t("roles.dialog.adminOnly")}</p>{/if}
     <p class="hint">{t("roles.dialog.rules")}</p>
@@ -181,9 +190,9 @@
     {/if}
     {#if !fixed && editing?.holders}<p id="{id}-changes" class="hint">{t("roles.dialog.changes", { count: editing.holders })}</p>{/if}
     <div class="buttons">
-      <button type="button" disabled={busy} onclick={oncancel}>{t("session.cancel")}</button>
+      <button type="button" disabled={busy} onclick={cancel}>{t("session.cancel")}</button>
       {#if !fixed}
-        <button type="submit" class="primary" disabled={busy} aria-describedby={ids(!!editing?.holders && `${id}-changes`)}>{busy ? t("edit.saving") : editing ? t("edit.save") : t("roles.add")}</button>
+        <button type="submit" class="primary" disabled={busy} aria-describedby={ids(!!editing?.holders && `${id}-changes`, lockout && `${id}-lockout`)}>{busy ? t("edit.saving") : editing ? t("edit.save") : t("roles.add")}</button>
       {/if}
     </div>
   </form>

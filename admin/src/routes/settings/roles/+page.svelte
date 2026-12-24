@@ -17,6 +17,7 @@
   const allowed = $derived(!!session.access?.users);
   let roles = $state<Role[]>();
   let heading = $state<HTMLElement>();
+  let main = $state<HTMLElement>();
   let failed = $state<Problem>();
   // The role dialog (D11; null adds one) or the delete confirm (D12), and the button that opened
   // it: a click doesn't focus one in Safari.
@@ -25,6 +26,8 @@
   let busy = $state(false);
   let refused = $state<Problem>();
   let said = $state("");
+  // After a delete, the role whose first action takes focus: the next row's (D22).
+  let after: string | undefined;
   // The delete out, aborted when its confirm goes (a write held for re-sign-in is never sent after).
   let ctl: AbortController | undefined;
   $effect(() => () => ctl?.abort());
@@ -43,9 +46,16 @@
       ([r]) => {
         const again = !!roles;
         roles = r;
-        // A re-read can take the focused control with it (an access change swaps the page);
-        // focus then lands on the heading rather than the whole page (WCAG 2.4.3), as on the list.
-        if (again) void tick().then(() => document.activeElement === document.body && heading?.focus({ preventScroll: true }));
+        // A re-read can take the focused control with it (a delete, or an access change that swaps
+        // the page); focus then lands on the next row's first action, else the heading, rather
+        // than the whole page (WCAG 2.4.3, D22).
+        if (again)
+          void tick().then(() => {
+            const next = after && main?.querySelector<HTMLElement>(`[data-role="${after}"]`);
+            after = undefined;
+            if (next) next.focus();
+            else if (document.activeElement === document.body) heading?.focus({ preventScroll: true });
+          });
       },
       (e: unknown) => {
         if (!ctl.signal.aborted) failed = errorText(e);
@@ -53,6 +63,20 @@
     );
     return () => ctl.abort();
   });
+  // Access lost while here (your own role, D19) takes the focused control with the page: the
+  // permission text's heading gets it, not the whole page.
+  let had = false;
+  $effect(() => {
+    if (had && !allowed) void tick().then(() => document.activeElement === document.body && main?.querySelector<HTMLElement>("h1")?.focus());
+    had = allowed;
+  });
+
+  /** Emptied first, so the same sentence twice in a row is read out twice. */
+  async function announce(text: string) {
+    said = "";
+    await tick();
+    said = text;
+  }
   const custom = $derived(roles?.filter((r) => !r.builtin) ?? []);
   const columns = $derived(
     roles && [
@@ -78,12 +102,10 @@
         return;
       }
     }
+    after = custom[custom.findIndex((x) => x.slug === r.slug) + 1]?.slug;
     [busy, deleting] = [false, undefined];
     reads++;
-    // Emptied first, so the same sentence twice in a row is read out twice.
-    said = "";
-    await tick();
-    said = t("roles.deleted", { name: r.name });
+    await announce(t("roles.deleted", { name: r.name }));
   }
 </script>
 
@@ -103,7 +125,7 @@
         <td>
           {#if me && grantable(me, r)}
             <div class="row-actions">
-              <button type="button" onclick={(e) => (open = { role: r, opener: e.currentTarget })}>{t("roles.editRow")} <span class="vh">{r.name}</span></button>
+              <button type="button" data-role={r.slug} onclick={(e) => (open = { role: r, opener: e.currentTarget })}>{t("roles.editRow")} <span class="vh">{r.name}</span></button>
               {#if r.holders}
                 {t("roles.held", { count: r.holders })}
               {:else if rule}
@@ -117,7 +139,7 @@
             </div>
           {:else if me}
             <!-- Past your reach (D9): read-only, as the server would refuse a change. -->
-            <button type="button" onclick={(e) => (open = { role: r, opener: e.currentTarget })}>{t("roles.view")} <span class="vh">{r.name}</span></button>
+            <button type="button" data-role={r.slug} onclick={(e) => (open = { role: r, opener: e.currentTarget })}>{t("roles.view")} <span class="vh">{r.name}</span></button>
           {/if}
         </td>
       {/if}
@@ -125,7 +147,7 @@
   </Table>
 {/snippet}
 
-<main>
+<main bind:this={main}>
   {#if !allowed}
     <NoUsers ownAccount={false} heading={t("nav.roles")} />
   {:else}
@@ -154,13 +176,19 @@
     role={open.role}
     {me}
     opener={open.opener}
-    onsaved={(refreshed) => {
+    onsaved={(saved) => {
+      const added = !open?.role;
       open = undefined;
       // Your own role: read the list once its new access is in, so a lost Users ability shows
       // the permission text, never a refused read's banner first.
-      void (refreshed ?? Promise.resolve()).then(() => reads++);
+      void (saved?.refreshed ?? Promise.resolve()).then(() => reads++);
+      if (saved) void announce(added ? t("roles.added", { name: saved.name }) : t("roles.saved", { name: saved.name }));
     }}
-    oncancel={() => (open = undefined)}
+    oncancel={(tried) => {
+      open = undefined;
+      // A refused write may mean the list is out of date (a role gone or changed elsewhere).
+      if (tried) reads++;
+    }}
   />
 {/if}
 {#if deleting}
@@ -175,6 +203,8 @@
     onconfirm={remove}
     oncancel={() => {
       ctl?.abort();
+      // Refused (someone holds it now, say): the counts on screen were out of date.
+      if (refused) reads++;
       [busy, deleting] = [false, undefined];
     }}
   >

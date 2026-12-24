@@ -40,6 +40,8 @@
   "roles.dialog.users": "Manage people and roles",
   "roles.dialog.usersAbout": "Adds, changes and deletes users and roles, and makes admin API keys.",
   "roles.dialog.rules": "Access rules on a content type can give this role more or less there.",
+  "roles.dialog.more": "People and content types",
+  "roles.dialog.lockout": "This is your own role. Without this, you lose this screen, and only someone who manages people can give it back.",
   "roles.dialog.limit": "You can't give more than your own role can do.",
   "roles.dialog.adminOnly": "Only an Admin can change this role.",
   "roles.dialog.builtin": "Built-in roles can't be changed.",
@@ -55,5 +57,7 @@
   "roles.deleteTitle": "Delete the {name} role?",
   "roles.deleteBody": "Nobody has it, and it can't be undone.",
   "roles.deleteRole": "Delete {name}",
-  "roles.deleted": "Deleted the {name} role."
+  "roles.deleted": "Deleted the {name} role.",
+  "roles.added": "Added the role {name}.",
+  "roles.saved": "Saved {name}."
 }
