@@ -51,9 +51,25 @@ let keys: KeyInfo[] = [];
 // Made up here and never printed: assertions compare it, they don't show it.
 const SECRET = "tcy_deploy01_notarealsecretvalue";
 let create: (body: Record<string, unknown>) => Response | Promise<Response> = (b) => json({ ...key(String(b.name), b.scopes as string[]), key: SECRET }, 201);
+// Another made-up secret, for a rotated key; like SECRET, never printed.
+const ROTATED = "tcy_rotated1_notarealsecretvalue";
+// The rotate answers with a new id: the old key is revoked and a new one made in its place.
+const rotated = (id: string) => ({ ...keys.find((k) => k.id === id)!, id: `${id} 2`, prefix: "rotated1", key: ROTATED });
+let rotate: (id: string) => Response | Promise<Response> = (id) => {
+  const made = rotated(id);
+  keys = keys.map((k) => (k.id === id ? { ...made, key: undefined } : k)) as KeyInfo[];
+  return json(made, 201);
+};
+let revoke: (id: string) => Response | Promise<Response> = (id) => {
+  keys = keys.filter((k) => k.id !== id);
+  return new Response(null, { status: 204 });
+};
 const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   const path = new URL(url, "https://cms.test").pathname;
   if (path === "/api/auth/keys" && init?.method === "POST") return create(JSON.parse(String(init.body)));
+  const one = /^\/api\/auth\/keys\/([^/]+)(\/rotate)?$/.exec(path);
+  if (one && init?.method === "POST" && one[2]) return rotate(decodeURIComponent(one[1]!));
+  if (one && init?.method === "DELETE" && !one[2]) return revoke(decodeURIComponent(one[1]!));
   if (path === "/api/auth/keys") return json({ docs: keys });
   if (path === "/api/auth/me") return me();
   if (path === "/api/auth/login") return json({ user: session.me });
@@ -62,6 +78,7 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
 let me = () => json(session.me);
 const ofKeys = (url: string) => new URL(url, "https://cms.test").pathname === "/api/auth/keys";
 const lists = () => fetchMock.mock.calls.filter(([u, i]) => ofKeys(u) && i?.method !== "POST").length;
+const ofOne = (url: string, method: string) => fetchMock.mock.calls.filter(([u, i]) => i?.method === method && /^\/api\/auth\/keys\/./.test(new URL(u, "https://cms.test").pathname)).length;
 const sent = () => fetchMock.mock.calls.filter(([u, i]) => ofKeys(u) && i?.method === "POST").map(([, i]) => JSON.parse(String(i!.body)) as Record<string, unknown>);
 
 beforeEach(() => {
@@ -84,6 +101,15 @@ afterEach(() => {
   me = () => json(session.me);
   session.expired = false;
   create = (b) => json({ ...key(String(b.name), b.scopes as string[]), key: SECRET }, 201);
+  rotate = (id) => {
+    const made = rotated(id);
+    keys = keys.map((k) => (k.id === id ? { ...made, key: undefined } : k)) as KeyInfo[];
+    return json(made, 201);
+  };
+  revoke = (id) => {
+    keys = keys.filter((k) => k.id !== id);
+    return new Response(null, { status: 204 });
+  };
 });
 
 async function openForm() {
@@ -108,7 +134,8 @@ test("the list shows scopes in words, expired rows keep only Revoke", async () =
   ];
   render(Page);
   const table = await screen.findByRole("region", { name: "API keys" });
-  const row = (name: string) => within(table).getByText(name).closest("tr")!;
+  // The name cell, not the buttons' hidden words.
+  const row = (name: string) => within(table).getByText(name, { selector: "td" }).closest("tr")!;
   expect(within(row("Website build")).getByText("Posts: read · Pages: read")).toBeTruthy();
   expect(within(row("Website build")).getByText("tcy_websiteb_…")).toBeTruthy();
   expect(within(row("Old deploy")).getByText("All content: write")).toBeTruthy();
@@ -116,8 +143,11 @@ test("the list shows scopes in words, expired rows keep only Revoke", async () =
   expect(within(row("Root")).getByText("Everything you can do")).toBeTruthy();
   expect(within(row("Root")).getByText("Never")).toBeTruthy();
   expect(within(row("Root")).getByText("Never used")).toBeTruthy();
-  // Rotate and Revoke arrive with 6.4; an expired key never gets Rotate.
-  expect(within(table).queryByRole("button", { name: /Rotate/ })).toBeNull();
+  // An expired key can only be revoked; a live one can be rotated too.
+  expect(within(row("Old deploy")).getByRole("button", { name: "Revoke Old deploy" })).toBeTruthy();
+  expect(within(row("Old deploy")).queryByRole("button", { name: /Rotate/ })).toBeNull();
+  expect(within(row("Website build")).getByRole("button", { name: "Rotate Website build" })).toBeTruthy();
+  expect(within(row("Website build")).getByRole("button", { name: "Revoke Website build" })).toBeTruthy();
 });
 
 test("the empty list says what keys are for", async () => {
@@ -349,7 +379,7 @@ test("a lost create answer reloads the list and never resends", async () => {
   await fillAndAdd(dialog);
   const banner = await screen.findByRole("alert");
   expect(banner.textContent).toContain("The server didn't answer. Check your connection, then try again.");
-  expect(banner.textContent).toContain("Your key may have been added anyway. Check the list below before you add it again: if it's there, its secret is lost.");
+  expect(banner.textContent).toContain("Your key may have been added anyway. Check the list below before you add it again: if it's there, you'll never see its secret, so revoke it and add a new one.");
   await waitFor(() => expect(lists()).toBe(before + 1));
   expect(sent()).toHaveLength(1);
   // The form has gone, so the list it may be in can be read.
@@ -453,3 +483,174 @@ for (const [what, answer] of [
     expect(sent()).toHaveLength(1);
   });
 }
+
+const table = () => screen.findByRole("region", { name: "API keys" });
+const rowOf = async (name: string) => (await within(await table()).findByText(name, { selector: "td" })).closest("tr")!;
+
+test("Rotate confirms with the spec's sentence and shows the new key", async () => {
+  keys = [key("Website build", ["posts:read"]), key("Deploy", ["pages:read"])];
+  render(Page);
+  const opener = within(await rowOf("Website build")).getByRole("button", { name: "Rotate Website build" });
+  // Cancel first: nothing is sent, and focus goes back to the row's button.
+  opener.focus();
+  await fireEvent.click(opener);
+  let confirm = screen.getByRole("dialog", { name: "Rotate Website build?" });
+  await fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(document.activeElement).toBe(opener);
+  expect(ofOne("", "POST")).toBe(0);
+
+  await fireEvent.click(opener);
+  confirm = screen.getByRole("dialog", { name: "Rotate Website build?" });
+  expect(`${confirm.querySelector("h2")?.textContent} ${describedBy(confirm)}`).toBe(
+    "Rotate Website build? The key in use now stops working at once, and any share links it made end. Put the new one in place straight away.",
+  );
+  await fireEvent.click(within(confirm).getByRole("button", { name: "Rotate key" }));
+  const shown = await screen.findByRole("dialog", { name: "Copy your new key" });
+  expect((within(shown).getByRole("textbox", { name: "Your new key" }) as HTMLInputElement).value === ROTATED).toBe(true);
+  expect(screen.queryByRole("dialog", { name: "Rotate Website build?" })).toBeNull();
+  expect(ofOne("", "POST")).toBe(1);
+  // The answer's fields replace the row: the new key starts differently.
+  expect(within(await rowOf("Website build")).getByText("tcy_rotated1_…")).toBeTruthy();
+  const pageSaid = document.querySelector("p.vh[role=status]")!;
+  expect(pageSaid.textContent).toBe("");
+  await fireEvent.click(within(shown).getByRole("button", { name: "I've copied it" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  // The old row's button went with it; the new row's Rotate takes the focus.
+  await waitFor(() => expect(document.activeElement).toBe(within(document.querySelector("table")!).getByRole("button", { name: "Rotate Website build" })));
+  await waitFor(() => expect(pageSaid.textContent).toBe("Rotated the key Website build."));
+});
+
+for (const status of [204, 404]) {
+  test(`Revoke confirms and removes the row on ${status}`, async () => {
+    keys = [key("Website build", ["posts:read"]), key("Deploy", ["pages:read"])];
+    if (status === 404) revoke = () => problem(404, {});
+    const before = lists();
+    render(Page);
+    const opener = within(await rowOf("Website build")).getByRole("button", { name: "Revoke Website build" });
+    await fireEvent.click(opener);
+    const confirm = screen.getByRole("dialog", { name: "Revoke Website build?" });
+    expect(describedBy(confirm)).toBe("Anything using it stops working at once, and any share links it made end.");
+    const ok = within(confirm).getByRole("button", { name: "Revoke key" });
+    expect(ok.className).toContain("danger");
+    await fireEvent.click(ok);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(within(await table()).queryByText("Website build", { selector: "td" })).toBeNull();
+    expect(ofOne("", "DELETE")).toBe(1);
+    // The list reads the server again, and the next row's Revoke takes the focus.
+    await waitFor(() => expect(lists()).toBe(before + 2));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Revoke Deploy" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Revoked the key Website build."));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+}
+
+test("revoking the last row gives the focus to Add key", async () => {
+  keys = [key("Deploy", ["pages:read"])];
+  render(Page);
+  await fireEvent.click(within(await rowOf("Deploy")).getByRole("button", { name: "Revoke Deploy" }));
+  await fireEvent.click(within(screen.getByRole("dialog", { name: "Revoke Deploy?" })).getByRole("button", { name: "Revoke key" }));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Add key" })));
+  expect(await screen.findByText("No API keys yet. Add one for a build script or a server that reads your content.")).toBeTruthy();
+});
+
+test("a refused revoke says why in its dialog and keeps the row", async () => {
+  keys = [key("Deploy", ["pages:read"])];
+  revoke = () => problem(403, { detail: "Manage API keys from a signed-in session, not with another key." });
+  render(Page);
+  await fireEvent.click(within(await rowOf("Deploy")).getByRole("button", { name: "Revoke Deploy" }));
+  const confirm = screen.getByRole("dialog", { name: "Revoke Deploy?" });
+  await fireEvent.click(within(confirm).getByRole("button", { name: "Revoke key" }));
+  expect(await within(confirm).findByText("Manage API keys from a signed-in session, not with another key.")).toBeTruthy();
+  expect(within(await table()).getByText("Deploy", { selector: "td" })).toBeTruthy();
+});
+
+test("two keys with the same name are told apart by how they start", async () => {
+  keys = [
+    { ...key("Deploy", ["pages:read"]), id: "a", prefix: "aaaa1111" },
+    { ...key("Deploy", ["posts:read"]), id: "b", prefix: "bbbb2222" },
+    key("Build", ["pages:read"]),
+  ];
+  render(Page);
+  const t = await table();
+  await within(t).findByRole("button", { name: "Revoke Build" });
+  expect(within(t).getByRole("button", { name: "Rotate Deploy (tcy_aaaa1111_…)" })).toBeTruthy();
+  await fireEvent.click(within(t).getByRole("button", { name: "Revoke Deploy (tcy_bbbb2222_…)" }));
+  expect(screen.getByRole("dialog", { name: "Revoke Deploy (tcy_bbbb2222_…)?" })).toBeTruthy();
+});
+
+test("a rotate of a key revoked elsewhere reloads the list and says so", async () => {
+  keys = [key("Deploy", ["pages:read"])];
+  rotate = () => {
+    keys = [];
+    return problem(404, {});
+  };
+  const before = lists();
+  render(Page);
+  await fireEvent.click(within(await rowOf("Deploy")).getByRole("button", { name: "Rotate Deploy" }));
+  await fireEvent.click(within(screen.getByRole("dialog", { name: "Rotate Deploy?" })).getByRole("button", { name: "Rotate key" }));
+  expect(await screen.findByText("That key was already revoked.", { selector: ".banner p" })).toBeTruthy();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await waitFor(() => expect(lists()).toBe(before + 2));
+  expect(await screen.findByText("No API keys yet. Add one for a build script or a server that reads your content.")).toBeTruthy();
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Add key" })));
+});
+
+for (const [what, answer] of [
+  ["a lost", () => Promise.reject(new TypeError("Failed to fetch"))],
+  ["a garbled 201", () => new Response("{not json", { status: 201, headers: { "content-type": "application/json" } })],
+  ["a 201 without the key", () => json(key("Deploy", ["pages:read"]), 201)],
+] as const) {
+  test(`${what} rotate answer reloads the list, says the key may have been rotated and never resends`, async () => {
+    keys = [key("Deploy", ["pages:read"])];
+    rotate = answer;
+    const before = lists();
+    render(Page);
+    await fireEvent.click(within(await rowOf("Deploy")).getByRole("button", { name: "Rotate Deploy" }));
+    await fireEvent.click(within(screen.getByRole("dialog", { name: "Rotate Deploy?" })).getByRole("button", { name: "Rotate key" }));
+    const banner = await screen.findByRole("alert");
+    expect(banner.textContent).toContain("Your key may have been rotated anyway.");
+    await waitFor(() => expect(lists()).toBe(before + 2));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(ofOne("", "POST")).toBe(1);
+  });
+}
+
+test("leaving while a rotate is out asks first, but not while it's held, and a held one is never sent after you've gone", async () => {
+  type Nav = Parameters<Parameters<typeof beforeNavigate>[0]>[0];
+  const guard = () => vi.mocked(beforeNavigate).mock.calls.at(-1)![0];
+  keys = [key("Deploy", ["pages:read"])];
+  let answer!: () => void;
+  rotate = (id) => new Promise((r) => (answer = () => r(json(rotated(id), 201))));
+  render(Page);
+  await fireEvent.click(within(await rowOf("Deploy")).getByRole("button", { name: "Rotate Deploy" }));
+  await fireEvent.click(within(screen.getByRole("dialog", { name: "Rotate Deploy?" })).getByRole("button", { name: "Rotate key" }));
+  await waitFor(() => expect(ofOne("", "POST")).toBe(1));
+  const ask = vi.fn(() => false);
+  vi.stubGlobal("confirm", ask);
+  const cancel = vi.fn();
+  guard()({ type: "link", cancel } as unknown as Nav);
+  expect(ask).toHaveBeenCalledWith("Leave without copying your key? It won't be shown again.");
+  expect(cancel).toHaveBeenCalled();
+  answer();
+  await screen.findByRole("dialog", { name: "Copy your new key" });
+  cleanup();
+
+  // Held for re-sign-in: the server refused it, so leaving loses nothing, and it's never sent after.
+  keys = [key("Deploy", ["pages:read"])];
+  let posts = 0;
+  rotate = (id) => (++posts === 1 ? problem(401, {}) : json(rotated(id), 201));
+  me = () => problem(401, {});
+  const { unmount } = render(Page);
+  await fireEvent.click(within(await rowOf("Deploy")).getByRole("button", { name: "Rotate Deploy" }));
+  await fireEvent.click(within(screen.getByRole("dialog", { name: "Rotate Deploy?" })).getByRole("button", { name: "Rotate key" }));
+  await waitFor(() => expect(session.expired).toBe(true));
+  const held = vi.fn();
+  guard()({ type: "link", cancel: held } as unknown as Nav);
+  expect(held).not.toHaveBeenCalled();
+  unmount();
+  me = () => json(session.me);
+  expect(await reSignIn("a@example.com", "pw")).toBe("same");
+  await new Promise((r) => setTimeout(r, 20));
+  expect(posts).toBe(1);
+});

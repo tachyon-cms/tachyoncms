@@ -1,5 +1,5 @@
-import type { Page } from "@playwright/test";
-import { PASSWORD, accountMenu, expect, expectAccessible, newUser, signIn, test } from "./fixtures.ts";
+import { request, type Page, type Response } from "@playwright/test";
+import { BASE, PASSWORD, accountMenu, expect, expectAccessible, newUser, signIn, test } from "./fixtures.ts";
 
 /** Opens Your account from the top bar's menu, as anyone signed in can. */
 async function openAccount(page: Page) {
@@ -298,4 +298,84 @@ test("an Admin's key form offers everything you can do", async ({ page, admin })
   await expectAccessible(page);
   await form.getByRole("button", { name: "Cancel" }).click();
   await expect(form).toBeHidden();
+});
+
+/** Shows the secret dialog's key closed with "I've copied it", and hands back the key, which
+ * stays out of every message: compared, never printed. */
+async function takeKey(page: Page, answer: Promise<Response>) {
+  const res = await answer;
+  expect(res.status()).toBe(201);
+  const { key } = (await res.json()) as { key: string };
+  const shown = page.getByRole("dialog", { name: "Copy your new key" });
+  expect((await shown.getByRole("textbox", { name: "Your new key" }).inputValue()) === key, "the dialog shows the key the server made").toBe(true);
+  await shown.getByRole("button", { name: "I've copied it" }).click();
+  await expect(shown).toBeHidden();
+  return key;
+}
+
+/** Adds a key that reads all content. */
+async function addKey(page: Page, name: string) {
+  await page.getByRole("main").getByRole("button", { name: "Add key" }).click();
+  const form = page.getByRole("dialog", { name: "Add an API key" });
+  await form.getByRole("textbox", { name: "Name" }).fill(name);
+  await form.getByRole("checkbox", { name: "All content (and any added later) Read", exact: true }).check();
+  const created = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/auth/keys");
+  await form.getByRole("button", { name: "Add key" }).click();
+  return takeKey(page, created);
+}
+
+test("a revoked key gets a 401, and a rotated key's old secret does too", async ({ page, admin }) => {
+  const user = await newUser(admin, "author");
+  await signIn(page, user);
+  await openKeys(page);
+  // Two keys: a revoked one can't be rotated.
+  const doomed = await addKey(page, "Old script");
+  const kept = await addKey(page, "Deploy bot");
+  // No cookie and no Origin: only the key says who's asking.
+  const api = await request.newContext({ baseURL: BASE, ignoreHTTPSErrors: true });
+  const read = async (key: string) => (await api.get("/api/posts?limit=1", { headers: { authorization: `Bearer ${key}` } })).status();
+  expect(await read(doomed)).toBe(200);
+  expect(await read(kept)).toBe(200);
+
+  const table = page.getByRole("region", { name: "API keys" });
+  await expect(table.getByRole("row")).toHaveCount(3);
+  await expectAccessible(page);
+  const revoke = table.getByRole("button", { name: "Revoke Old script", exact: true });
+  await revoke.click();
+  const confirmRevoke = page.getByRole("dialog", { name: "Revoke Old script?" });
+  await expect(confirmRevoke.getByRole("heading")).toBeFocused();
+  await expect(confirmRevoke.getByText("Anything using it stops working at once, and any share links it made end.")).toBeVisible();
+  await expectAccessible(page);
+  // Cancel gives the focus back to the row's button.
+  await confirmRevoke.getByRole("button", { name: "Cancel" }).click();
+  await expect(confirmRevoke).toBeHidden();
+  await expect(revoke).toBeFocused();
+  await revoke.click();
+  const revoked = page.waitForResponse((r) => r.request().method() === "DELETE" && new URL(r.url()).pathname.startsWith("/api/auth/keys/"));
+  await confirmRevoke.getByRole("button", { name: "Revoke key" }).click();
+  expect((await revoked).status()).toBe(204);
+  await expect(confirmRevoke).toBeHidden();
+  await expect(table.getByRole("row")).toHaveCount(2);
+  await expect(page.getByRole("status").filter({ hasText: "Revoked the key Old script." })).toHaveCount(1);
+  expect(await read(doomed)).toBe(401);
+
+  const rotate = table.getByRole("button", { name: "Rotate Deploy bot", exact: true });
+  await rotate.click();
+  const confirmRotate = page.getByRole("dialog", { name: "Rotate Deploy bot?" });
+  await expect(
+    confirmRotate.getByText("The key in use now stops working at once, and any share links it made end. Put the new one in place straight away."),
+  ).toBeVisible();
+  await expectAccessible(page);
+  const rotated = page.waitForResponse((r) => r.request().method() === "POST" && /^\/api\/auth\/keys\/[^/]+\/rotate$/.test(new URL(r.url()).pathname));
+  await confirmRotate.getByRole("button", { name: "Rotate key" }).click();
+  await expect(confirmRotate).toBeHidden();
+  const fresh = await takeKey(page, rotated);
+  expect(fresh === kept, "the rotated key is a new one").toBe(false);
+  // The new row's Rotate takes the focus back, and the old key has stopped.
+  await expect(table.getByRole("button", { name: "Rotate Deploy bot", exact: true })).toBeFocused();
+  await expect(page.getByRole("status").filter({ hasText: "Rotated the key Deploy bot." })).toHaveCount(1);
+  expect(await read(fresh)).toBe(200);
+  expect(await read(kept)).toBe(401);
+  await expectAccessible(page);
+  await api.dispose();
 });
