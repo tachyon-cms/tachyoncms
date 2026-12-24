@@ -26,13 +26,14 @@ test("an email change with a wrong current password, then the right one", async 
   await email.fill(changed);
   const current = page.getByLabel("Current password");
   await current.fill("not-the-password");
-  await page.getByRole("button", { name: "Save" }).click();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(current).toHaveAttribute("aria-invalid", "true");
-  await expect(page.getByText("That password isn't right", { exact: false })).toBeVisible();
+  // Said under the field, the one its aria-describedby names; the error summary says it too.
+  await expect(page.locator(`[id="${await current.getAttribute("aria-describedby")}"]`)).toContainText("That password isn't right");
 
   await current.fill(PASSWORD);
   const saved = page.waitForResponse((r) => r.request().method() === "PATCH" && new URL(r.url()).pathname === `/api/users/${user.id}`);
-  await page.getByRole("button", { name: "Save" }).click();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
   expect((await saved).status()).toBe(200);
   await expect(current).toBeHidden();
   await expect(email).toHaveValue(changed);
@@ -66,6 +67,8 @@ test("Your account passes axe in each state", async ({ page, admin }) => {
     const json = (await response.json()) as { docs: { schema: { slug: string } }[] };
     await route.fulfill({ response, json: { ...json, docs: json.docs.filter((d) => d.schema.slug !== "users") } });
   });
+  // The box holds an unsaved email, so the reload asks first; this says leave.
+  page.once("dialog", (d) => void d.accept());
   await page.reload();
   await expect(page.getByText("Your profile has fields you can't see here.", { exact: false })).toBeVisible();
   await expect(page.getByRole("textbox")).toHaveCount(0);
