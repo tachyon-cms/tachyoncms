@@ -2251,3 +2251,36 @@ async fn emails_and_roles_never_returns_a_tombstone(pool: PgPool) {
             .all(|(_, email, _)| !email.starts_with("deleted:"))
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_guard_refused_user_delete_leaves_the_login_as_it_was(pool: PgPool) {
+    account(&pool, "admin@example.com", "admin").await;
+    let ann = account(&pool, "ann@example.com", "author").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    let schema: tachyon_core::CollectionSchema = serde_json::from_value(
+        serde_json::json!({"slug": "users", "fields": [{"name": "name", "type": "text"}]}),
+    )
+    .unwrap();
+    let params = tachyon_core::query::parse_query("where[name][equals]=Nobody").unwrap();
+    let guard = tachyon_core::query::parse_filter(&schema.fields, &params["where"]).unwrap();
+    let login = async || -> (String, String) {
+        sqlx::query_as("SELECT email, password_hash FROM accounts WHERE user_id = $1")
+            .bind(ann)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = login().await;
+    let refused = tachyon_db::documents::delete_as(
+        &pool,
+        users.id,
+        ann,
+        None,
+        Some(&guard),
+        tachyon_db::DocCopy::Published,
+    )
+    .await;
+    assert!(matches!(refused, Err(DbError::Forbidden)), "{refused:?}");
+    assert_eq!(login().await, before);
+    assert_eq!(before.0, "ann@example.com");
+}
