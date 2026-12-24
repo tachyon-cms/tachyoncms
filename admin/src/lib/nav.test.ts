@@ -118,4 +118,5 @@ test("builderHref puts the builder under edit/", () => {
 
 test("accountHref is Your account's Profile tab", () => {
   expect(accountHref()).toBe("/admin/account/");
+  expect(accountHref("security")).toBe("/admin/account/security/");
 });

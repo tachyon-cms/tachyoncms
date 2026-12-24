@@ -13,5 +13,21 @@
   "account.profile.otherAdmin": "Another Admin can change your role on the Users screen.",
   "account.profile.adminOnly": "Only an Admin can change your role.",
   "account.sessions.device": "{browser} on {system}",
-  "account.sessions.unknown": "Unknown device"
+  "account.sessions.unknown": "Unknown device",
+  "account.tab.security": "Password and sessions",
+  "account.password.heading": "Change your password",
+  "account.password.new": "New password",
+  "account.password.hint": "At least 12 characters. Not your email.",
+  "account.password.currentRequired": "Enter your current password.",
+  "account.password.warning": "When you change it, {parts}.",
+  "account.password.sessions": "your other sessions end",
+  "account.password.sessions_one": "your other session ends",
+  "account.password.sessions_other": "your {count} other sessions end",
+  "account.password.keys": "your API keys stop working",
+  "account.password.keys_one": "your API key stops working",
+  "account.password.keys_other": "your {count} API keys stop working",
+  "account.password.links": "every preview and share link you made ends",
+  "account.password.submit": "Change password",
+  "account.password.sending": "Changing your password…",
+  "account.password.changed": "Password changed. Your other sessions ended, your API keys were revoked and your preview and share links ended."
 }

@@ -74,3 +74,40 @@ test("Your account passes axe in each state", async ({ page, admin }) => {
   await expect(page.getByRole("textbox")).toHaveCount(0);
   await expectAccessible(page);
 });
+
+test("a password change signs the other context out", async ({ page, admin, newContext }) => {
+  const user = await newUser(admin, "author");
+  // A second browser signed in as the same person, whose session the change ends.
+  const other = await (await newContext()).newPage();
+  await signIn(other, user);
+  await signIn(page, user);
+  await openAccount(page);
+  await page.getByRole("link", { name: "Password and sessions" }).click();
+  await expect(page).toHaveURL(/\/admin\/account\/security\/$/);
+  await expect(page.getByRole("link", { name: "Password and sessions" })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByText("When you change it, your other session ends and every preview and share link you made ends.")).toBeVisible();
+  await expectAccessible(page);
+
+  const current = page.getByLabel("Current password", { exact: true });
+  const fresh = page.getByLabel("New password", { exact: true });
+  await current.fill("not-the-password");
+  await fresh.fill("a-brand-new-passphrase");
+  await page.getByRole("button", { name: "Change password" }).click();
+  await expect(current).toHaveAttribute("aria-invalid", "true");
+  await expect(page.locator(`[id="${await current.getAttribute("aria-describedby")}"]`)).toContainText("That password isn't right");
+  await expectAccessible(page);
+
+  await current.fill(PASSWORD);
+  const changed = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/auth/password");
+  await page.getByRole("button", { name: "Change password" }).click();
+  expect((await changed).status()).toBe(204);
+  await expect(page.getByText("Password changed.", { exact: false })).toBeVisible();
+  await expect(current).toHaveValue("");
+  await expect(fresh).toHaveValue("");
+  await expect(page.getByText("When you change it, every preview and share link you made ends.")).toBeVisible();
+
+  // The other session is gone: its next click that reads anything asks to sign in again.
+  await accountMenu(other).click();
+  await other.getByRole("link", { name: "Your account" }).click();
+  await expect(expiredDialog(other)).toBeVisible();
+});

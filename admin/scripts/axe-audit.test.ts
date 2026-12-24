@@ -34,6 +34,11 @@ test("the content types routes are their own screen kinds", () => {
   expect(screenOf("/\\/admin\\/content-types\\/edit\\/new\\/$/", "")).toBe("builder");
 });
 
+test("Your account's Password and sessions tab is its own screen kind", () => {
+  expect(screenOf("/\\/admin\\/account\\/security\\/$/", "")).toBe("account security");
+  expect(screenOf('"/admin/account/security/"', "")).toBe("account security");
+});
+
 test("a screen or dialog with axe after it is checked; one without, or with axe only before it, isn't", () => {
   const src = `
 test("a", async ({ page }) => {
