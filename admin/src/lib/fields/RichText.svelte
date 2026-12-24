@@ -51,9 +51,9 @@
 
   function aria(a: Record<string, string | undefined>, id: string): Record<string, string> {
     const described = [a["aria-describedby"], notice && `${id}-notice`, unsaveable && `${id}-unsaveable`].filter(Boolean).join(" ");
-    // aria-label, not aria-labelledby: with a label to follow, axe crashes Firefox's page once a
-    // field has been typed in (seen with the <label> and with a span inside it).
-    const out: Record<string, string> = { "aria-label": fieldLabel(field) };
+    // Named by its visible label, "required" included, as a native control would be: a
+    // contenteditable doesn't take one from `<label for>`.
+    const out: Record<string, string> = { "aria-labelledby": `${id}-label` };
     if (field.required) out["aria-required"] = "true";
     if (described) out["aria-describedby"] = described;
     if (a["aria-invalid"] || unsaveable) out["aria-invalid"] = "true";
