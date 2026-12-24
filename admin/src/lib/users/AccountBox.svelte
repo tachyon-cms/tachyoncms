@@ -10,7 +10,7 @@
   // The Account box (U5): the account keys, which live outside the profile, and the one Save.
   // `self` is your own Profile (D14); otherwise someone else's account (D5), within what you
   // may give and reach (D9). With nothing `loaded`, a new account (D6).
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { t } from "#lib/i18n/t.ts";
   import { errorText, session, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
@@ -87,6 +87,11 @@
   // D9: an account you can't reach shows as text; its profile still follows its access.
   const outOfReach = $derived(!self && !!me && !!loaded && !inReach(me, roles.find((r) => r.slug === loaded.role)));
   const fixed = $derived(readOnly || outOfReach);
+  // Out of reach after an access reload (D19), say: what was changed here can't be sent, and
+  // a hidden field mustn't be, so it goes, and Save's label with it.
+  $effect(() => {
+    if (fixed && loaded && Object.keys(changes).length) untrack(() => (changes = {}));
+  });
   // R2 keeps your own role off these screens, and the last Admin keeps theirs (guard_last_admin).
   const onlyAdmin = $derived(loaded?.role === "admin" && admins === 1);
   const picked = $derived(changes.role ?? loaded?.role ?? "");
@@ -140,6 +145,12 @@
     onedit("password");
     await tick();
     setButton?.focus();
+  }
+  /** Make another: said in the live region, never the password itself. */
+  async function another() {
+    set("password", generatePassword());
+    await tick();
+    said = t("account.user.anotherMade");
   }
   // As a new key's Copy (D17): the result said once, in words, inside the box.
   let said = $state("");
@@ -270,11 +281,11 @@
         bind:value={() => changes.password ?? "", (v) => set("password", v)}
       />
       <p id="{id}-password-note" class="hint">{loaded ? t("account.user.passwordNote", { name }) : t("account.user.invite")}</p>
-      {#if refused}<p id="{id}-refused" class="field-error">{t("account.user.copyFailed")}</p>{/if}
+      {#if refused}<p id="{id}-refused" class="field-error">{t("account.copyFailed")}</p>{/if}
       {#if passwordErrors.length}<div id="{id}-password-err">{#each passwordErrors as m (m)}<p class="field-error">{m}</p>{/each}</div>{/if}
       <div class="buttons">
         <button type="button" onclick={copy}>{t("account.keys.secret.copy")}</button>
-        <button type="button" onclick={() => set("password", generatePassword())}>{t("account.user.another")}</button>
+        <button type="button" onclick={another}>{t("account.user.another")}</button>
         {#if loaded}<button type="button" onclick={keep}>{t("account.user.keepPassword")}</button>{/if}
       </div>
       <LiveRegion text={said} />

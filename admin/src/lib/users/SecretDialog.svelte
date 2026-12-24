@@ -56,7 +56,7 @@
     aria-describedby={refused ? `${id}-refused` : undefined}
     {@attach selectAll}
   />
-  {#if refused}<p id="{id}-refused" class="field-error">{t("account.keys.secret.copyFailed")}</p>{/if}
+  {#if refused}<p id="{id}-refused" class="field-error">{t("account.copyFailed")}</p>{/if}
   <LiveRegion text={said} />
   <div class="buttons">
     <button type="button" onclick={copy}>{t("account.keys.secret.copy")}</button>

@@ -266,6 +266,28 @@ test("someone else's role goes in the one PATCH, and your own session isn't read
   expect(reads("/api/auth/me")).toBe(0);
 });
 
+// D5 Stale: account keys live outside the form, so a stale answer compares them too.
+test("a stale save with the role changed there sends nothing again and shows their role", async () => {
+  const role = await openBob();
+  await fireEvent.change(role, { target: { value: "editor" } });
+  patches.push(problem(409, { title: "Conflict", code: "stale" }));
+  bobRole = "reviewer";
+  await fireEvent.click(screen.getByRole("button", { name: "Save and change role" }));
+  await vi.waitFor(() => expect(document.querySelector(".banner")?.textContent).toContain("Someone changed this account while you had it open. Check it and save again."));
+  expect(sent()).toHaveLength(1);
+  expect(role.value).toBe("reviewer");
+  expect(save().disabled).toBe(true);
+});
+
+test("Add new user is in the header where the list offers it", async () => {
+  await openBob();
+  expect(screen.getByRole("link", { name: "Add new user" }).getAttribute("href")).toBe(docHref("users", "new"));
+  cleanup();
+  session.access = { ...access, collections: { users: { ...usersAccess, create: false } as unknown as Access["collections"][string] } };
+  await openBob();
+  expect(screen.queryByRole("link", { name: "Add new user" })).toBeNull();
+});
+
 test("a role deleted elsewhere is refused under the select and leaves it", async () => {
   patches.push(problem(422, { title: "Unprocessable", errors: [{ path: "role", message: "there's no role `reviewer`" }] }));
   const role = await openBob();
@@ -576,6 +598,31 @@ test("a create whose answer never came says they may have been added, and a retr
   await fireEvent.click(screen.getByRole("button", { name: "Create user" }));
   const email = screen.getByRole("textbox", { name: /^Email/ });
   await vi.waitFor(() => expect(saidOf(email)).toContain("There's an account with this email now, maybe the one you just added. Check the Users list: if it's theirs, set a new password on their screen."));
+});
+
+test("an email edited after a lost create makes a 409 plain email taken again", async () => {
+  posts.push(Promise.reject(new TypeError("Failed to fetch")), taken());
+  await invite();
+  await fireEvent.click(screen.getByRole("button", { name: "Create user" }));
+  await vi.waitFor(() => expect(document.querySelector(".banner")?.textContent).toContain("They may have been added anyway."));
+  const email = screen.getByRole("textbox", { name: /^Email/ });
+  await fireEvent.input(email, { target: { value: "ann.lee@example.com" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Create user" }));
+  await vi.waitFor(() => expect(saidOf(email)).toContain("There's already an account with this email."));
+});
+
+test("a role deleted elsewhere during create goes back to Viewer", async () => {
+  posts.push(problem(422, { title: "Unprocessable", errors: [{ path: "role", message: "there's no role `reviewer`" }] }));
+  roles = [viewer, author_, editor, reviewer];
+  render(Edit, { mode: "create", slug: "users" });
+  await fireEvent.input(await screen.findByRole("textbox", { name: "Name" }), { target: { value: "Ann Lee" } });
+  await fireEvent.input(await screen.findByRole("textbox", { name: /^Email/ }), { target: { value: "ann@example.com" } });
+  const role = screen.getByRole("combobox", { name: "Role" }) as HTMLSelectElement;
+  await fireEvent.change(role, { target: { value: "reviewer" } });
+  roles = [viewer, author_, editor];
+  await fireEvent.click(screen.getByRole("button", { name: "Create user" }));
+  await vi.waitFor(() => expect([...role.options].map((o) => o.value)).toEqual(["viewer", "author", "editor"]));
+  expect(role.value).toBe("viewer");
 });
 
 test("a held new password is aborted when another user opens in its place", async () => {

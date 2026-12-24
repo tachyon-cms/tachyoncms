@@ -1,5 +1,5 @@
 import { type APIRequestContext, type Page, request as newRequest } from "@playwright/test";
-import { ADMIN, BASE, PASSWORD, apiAs, expect, expectAccessible, newUser, ownInstall, signIn, test, uniqueTitle } from "./fixtures.ts";
+import { ADMIN, BASE, PASSWORD, accountMenu, apiAs, expect, expectAccessible, newUser, ownInstall, signIn, test, uniqueTitle } from "./fixtures.ts";
 
 // The Users screens (spec step 3). Each test makes the people it changes, and finds them by a
 // search for its own tag, since every other spec adds users too.
@@ -379,7 +379,7 @@ test.describe("names and secrets", () => {
     expect(alerts).toEqual([]);
   });
 
-  test("an Admin's new password for someone ends their share links, and leaves no trace", async ({ page }) => {
+  test("an Admin's new password for someone ends their share links, and leaves no trace", async ({ page, newContext }) => {
     // Its own install: share links need a site to point at, which the shared one has none of.
     const own = await fresh(page, { TACHYON_LIVE_PREVIEW__SITE_URL: "https://site.example" });
     try {
@@ -394,7 +394,21 @@ test.describe("names and secrets", () => {
       const shared = await theirs.post(`/api/notes/${id}/share`, { data: {} });
       expect(shared.status()).toBe(201);
       const { token } = (await shared.json()) as { token: string };
+      const keyMade = await theirs.post("/api/auth/keys", { data: { name: "Script", scopes: ["notes:read"] } });
+      expect(keyMade.status()).toBe(201);
+      const { key } = (await keyMade.json()) as { key: string };
       await theirs.dispose();
+      /** What their API key gets, from a client with no cookie, so only the key says who's asking. */
+      const viaKey = async () => {
+        const script = await newRequest.newContext({ baseURL: own.base, ignoreHTTPSErrors: true });
+        const status = (await script.get("/api/notes?limit=1", { headers: { authorization: `Bearer ${key}` } })).status();
+        await script.dispose();
+        return status;
+      };
+      expect(await viaKey()).toBe(200);
+      // Their own tab, open while the Admin works.
+      const tab = await (await newContext()).newPage();
+      await signIn(tab, { email: ann.email }, own.base);
       /** What a share link's reader gets: the token as its credential, from a client of its own. */
       const viaShare = async () => {
         const reader = await newRequest.newContext({ baseURL: own.base, ignoreHTTPSErrors: true });
@@ -406,6 +420,12 @@ test.describe("names and secrets", () => {
 
       await page.goto(`${own.base}/admin/collections/users/${ann.id}/`);
       const box = accountBox(page);
+      // Their email changed, not yet saved: the note says what it ends, and axe passes. Put back.
+      const email = box.getByRole("textbox", { name: "Email" });
+      await email.fill(`moved-${ann.email}`);
+      await expect(box).toContainText("When you save, Ann Editor is signed out everywhere");
+      await expectAccessible(page);
+      await email.fill(ann.email);
       await box.getByRole("button", { name: "Set a new password" }).click();
       const field = box.getByRole("textbox", { name: "Temporary password" });
       await expect(box).toContainText("every preview and share link they made ends");
@@ -419,6 +439,11 @@ test.describe("names and secrets", () => {
       // C3: the link is gone with the old password. The API refuses its token as unknown (401);
       // the site's own page for the link, which isn't this server, is what answers 404.
       expect(await viaShare()).toBe(401);
+      // C3: and so is their key, and their open tab finds itself signed out on its next step.
+      expect(await viaKey()).toBe(401);
+      await accountMenu(tab).click();
+      await tab.getByRole("link", { name: "Your account" }).click();
+      await expect(tab.getByRole("dialog", { name: "Your session has expired" })).toBeVisible();
 
       // Deleting them leaves nothing of it behind either.
       await box.getByRole("button", { name: "Delete user" }).click();

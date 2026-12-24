@@ -193,7 +193,8 @@
       .then(
         (r) => {
           roles = r;
-          if (changes.role !== undefined && !r.some((x) => x.slug === changes.role)) changes = { ...changes, role: undefined };
+          // A new account goes back to Viewer (D6's default), never to no role at all.
+          if (changes.role !== undefined && !r.some((x) => x.slug === changes.role)) changes = { ...changes, role: mode === "create" ? "viewer" : undefined };
         },
         () => {},
       );
@@ -489,12 +490,27 @@
       return await act();
     } catch (err) {
       if (!(err instanceof ApiError && err.code === "stale") || !form || !entry) throw err;
-      const got = await onStale(
-        form,
-        () => readDoc(target, drafts && can(slug, "readDrafts")),
-        act,
-        (changed) => new Promise<StaleChoice>((answer) => (staleAsk = { changed, answer, returnTo: actionFocus, publishing })),
-      );
+      // D5 Stale: an account changed there stops the save, whatever the form says, so the
+      // take-Admin confirm and D9 are judged again on what's stored.
+      const moved = new Error("account changed");
+      const refetch = async () => {
+        const doc = await readDoc(target, drafts && can(slug, "readDrafts"));
+        const now = accountOf(doc);
+        if (users && loaded && (now.email !== loaded.email || now.role !== loaded.role)) {
+          loaded = now;
+          changes = changes.password === undefined ? {} : { password: changes.password };
+          throw moved;
+        }
+        return doc;
+      };
+      let got;
+      try {
+        got = await onStale(form, refetch, act, (changed) => new Promise<StaleChoice>((answer) => (staleAsk = { changed, answer, returnTo: actionFocus, publishing })));
+      } catch (e) {
+        if (e !== moved) throw e;
+        problem = { text: t("account.user.changedThere") };
+        return undefined;
+      }
       if (got.outcome === "reloaded") reload(got.doc);
       // Kept: an autosave would only ask again every interval, so it waits for a save by hand.
       held = got.outcome === "kept";
@@ -681,15 +697,8 @@
   /** Saves the draft while anything is unsaved, typing during the save too, as Publish,
    * Unpublish and Schedule do first (D15): their answers replace the form's values. */
   async function saveFirst() {
-    // The account keys go with the first write only, as with Save.
-    const sent = changes;
-    let extra = users && Object.keys(accountKeys).length ? accountKeys : undefined;
-    while (form!.dirty || extra) {
-      const answer = await saveForm(form!, { slug, id, draft: drafts, global, extra });
-      if (extra) accountSaved(answer, sent);
-      extra = undefined;
-      await saved(answer);
-    }
+    // The publish box's alone: on a users screen the Account box replaces it and saves the keys.
+    while (form!.dirty) await saved(await saveForm(form!, { slug, id, draft: drafts, global }));
   }
   /** After a write that carried the account keys: what was sent is now stored, so its box
    * values clear; anything typed into the box during the save stays, still to save. */
@@ -768,7 +777,7 @@
     await run(publishButton, async () => {
       if (mode === "create") {
         creating = true;
-        await saveForm(form!, { slug, draft: drafts, publish: (newId) => publish(form!, { slug, id: newId }), extra: users ? accountKeys : undefined, ...withFile() }).finally(() => {
+        await saveForm(form!, { slug, draft: drafts, publish: (newId) => publish(form!, { slug, id: newId }), ...withFile() }).finally(() => {
           if (!gone) creating = false;
           sending = null;
         });
@@ -978,6 +987,10 @@
       {#if global && session.access?.schemas}
         <a class="button" href={builderHref(slug, { tab: "fields" })}>{t("types.editFields")}</a>
       {/if}
+      <!-- D5: as the Users list offers it, to whoever may add people. -->
+      {#if users && !accountMode && mode === "edit" && session.access?.users && can(slug, "create")}
+        <a class="button" href={docHref(slug, "new")}>{addNew}</a>
+      {/if}
     </div>
     {#if loadError}<Banner text={loadError.text} requestId={loadError.requestId} />{/if}
     {#if liveCopy}<Banner tone="info" text={t("edit.liveCopy")} />{/if}
@@ -1046,7 +1059,11 @@
                   disabled={blocked}
                   {status}
                   errors={fieldErrors}
-                  onedit={(key) => fieldErrors.delete(key)}
+                  onedit={(key) => {
+                    fieldErrors.delete(key);
+                    // Another address isn't the one a lost create may have added.
+                    if (key === "email") lost = false;
+                  }}
                   problem={failures.length ? undefined : problem}
                   bind:changes
                   deletable={mode === "edit" && access?.delete === true ? { id, ondeleted } : undefined}

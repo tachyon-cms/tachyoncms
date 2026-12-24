@@ -231,6 +231,15 @@ test("an out-of-reach account is read-only", async () => {
   expect(del()).toBeNull();
 });
 
+test("an account moving out of reach (D19) drops what was changed in its box", async () => {
+  bob("admin", { changes: { role: "author" } });
+  expect(screen.getByRole("button", { name: "Save and change role" })).toBeTruthy();
+  session.me = { id: "u1", email: "ann@example.com", role: "manager", abilities: manager };
+  await tick();
+  expect(screen.getByText("Only an Admin can change this account.")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Save" })).toBeTruthy();
+});
+
 test("the only Admin's role select is disabled, with why, and they have no Delete", async () => {
   // Delete user waits for the dialog's words, so each check here comes after them.
   await usersText();
@@ -363,6 +372,10 @@ test("create prefills a generated password in a plain text input", async () => {
   await fireEvent.click(screen.getByRole("button", { name: "Make another" }));
   expect(temporary().value).toMatch(GENERATED);
   expect(temporary().value).not.toBe(first);
+  // Said, never read out.
+  const statuses = () => screen.getAllByRole("status").map((s) => s.textContent ?? "");
+  await vi.waitFor(() => expect(statuses()).toContain("A new password is in the box."));
+  expect(statuses().some((s) => s.includes(temporary().value))).toBe(false);
 });
 
 test("Copy copies the password and says so once", async () => {
@@ -376,7 +389,7 @@ test("Copy copies the password and says so once", async () => {
   writeText.mockRejectedValueOnce(new Error("denied"));
   await fireEvent.click(screen.getByRole("button", { name: "Copy" }));
   await vi.waitFor(() => expect(document.activeElement).toBe(temporary()));
-  expect(described(temporary())).toContain("Your browser didn't allow the copy. The password is selected in the box: copy it with Ctrl+C (⌘C on a Mac).");
+  expect(described(temporary())).toContain("Your browser didn't allow the copy. It's selected in the box: copy it with Ctrl+C (⌘C on a Mac).");
   // "Copied" was of the last password, not the next.
   await fireEvent.click(screen.getByRole("button", { name: "Copy" }));
   await vi.waitFor(() => expect(screen.getAllByRole("status").map((s) => s.textContent)).toContain("Copied"));
