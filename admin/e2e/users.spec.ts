@@ -385,7 +385,8 @@ test.describe("names and secrets", () => {
     try {
       const notes = await own.api.post("/api/admin/collections", { data: { slug: "notes", labels: { singular: "Note", plural: "Notes" }, versions: { drafts: true }, fields: [{ name: "title", type: "text" }] } });
       expect(notes.status(), await notes.text()).toBe(201);
-      const ann = await newUser(own.api, "author", "Ann Author");
+      // Sharing takes the right to publish (share_right), which an Author hasn't: an Editor has it.
+      const ann = await newUser(own.api, "editor", "Ann Editor");
       const theirs = await apiAs(ann.email, PASSWORD, own.base);
       const note = await theirs.post("/api/notes", { data: { title: "Hers" } });
       expect(note.status(), await note.text()).toBe(201);
@@ -421,10 +422,10 @@ test.describe("names and secrets", () => {
 
       // Deleting them leaves nothing of it behind either.
       await box.getByRole("button", { name: "Delete user" }).click();
-      const dialog = page.getByRole("dialog", { name: "Delete Ann Author?" });
+      const dialog = page.getByRole("dialog", { name: "Delete Ann Editor?" });
       await expect(dialog).toBeVisible();
       await expectAccessible(page);
-      await dialog.getByRole("button", { name: "Delete Ann Author", exact: true }).click();
+      await dialog.getByRole("button", { name: "Delete Ann Editor", exact: true }).click();
       await expect(page).toHaveURL(/\/admin\/collections\/users\/$/);
       expect(await leaks(page, password)).toBe(false);
     } finally {
