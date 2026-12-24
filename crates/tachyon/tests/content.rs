@@ -8163,6 +8163,49 @@ mod image {
         admin.close().await;
     }
 
+    /// An upload node with fields, a `::media:` directive, names a local file by its path
+    /// too: push uploads it and keeps the fields, and pull writes it back as that path.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_media_directive_naming_a_path_pushes_and_pulls_as_one(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "boards", "versions": {"drafts": true}, "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "body", "type": "richText", "relationTo": ["media", "photos"],
+                    "upload": {"collections": {
+                        "media": {"fields": [{"name": "caption", "type": "text"}]},
+                        "photos": {"fields": [{"name": "caption", "type": "text"}]}
+                    }}},
+            ]}),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "photos/b.png", &png());
+        put(
+            dir.path(),
+            "boards/d.md",
+            "Intro.\n\n::media:../photos/b.png{caption=\"The harbour\"}\n",
+        );
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let board = by_slug(&admin, "boards", "d").await;
+        let node = &board["body"]["content"][1];
+        assert_eq!(node["type"], "upload", "{board}");
+        assert_eq!(node["attrs"]["relationTo"], "photos", "{board}");
+        assert_eq!(node["attrs"]["fields"]["caption"], "The harbour", "{board}");
+
+        let out = tempfile::tempdir().unwrap();
+        let run = pull(port, &key, out.path(), &["--markdown", "--files"]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        let md = std::fs::read_to_string(out.path().join("boards/d.md")).unwrap();
+        assert!(md.contains("::media:../photos/"), "{md}");
+        assert!(md.contains("{caption=\"The harbour\"}"), "{md}");
+        assert!(!md.contains("media:photos/"), "{md}");
+        nothing(&pool, port, &key, out.path()).await;
+        admin.close().await;
+    }
+
     /// `media` with drafts, holding an `alt` and a `caption`.
     async fn media_with_drafts(admin: &support::Admin) {
         support::apply_schema(

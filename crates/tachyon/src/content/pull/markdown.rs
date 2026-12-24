@@ -207,26 +207,44 @@ impl Known {
         self.by_file.get(&rel).cloned()
     }
 
-    /// Markdown `md`, of a rich text field of `kind`, with each image of an upload pulled
-    /// this run named by its path from folder `from`. Where the field takes uploads from
-    /// several collections, push picks the one whose folder holds the file, as it's pulled.
+    /// Markdown `md`, of a rich text field of `kind`, with each image and `::media:`
+    /// directive of an upload pulled this run named by its path from folder `from`. Where
+    /// the field takes uploads from several collections, push picks the one whose folder
+    /// holds the file, as it's pulled.
     fn with_paths(&self, md: String, kind: &FieldKind, from: &Path) -> String {
         let targets = kind.upload_targets();
+        let path = |dest: &str| {
+            (dest.split_once('/'))
+                .filter(|(c, _)| targets.contains(c))
+                .and_then(|(c, id)| self.path(from, c, as_id(id)?))
+        };
+        // An image's destination, `![alt](media:<c>/<id>)`, becomes the path...
         let (mut out, mut rest) = (String::with_capacity(md.len()), md.as_str());
         while let Some(i) = rest.find("](media:") {
             let (head, tail) = rest.split_at(i + 2);
             out.push_str(head);
             let end = tail.find(')').unwrap_or(tail.len());
             let dest = &tail[..end];
-            let path = (dest.strip_prefix("media:"))
-                .and_then(|d| d.split_once('/'))
-                .filter(|(c, _)| targets.contains(c))
-                .and_then(|(c, id)| self.path(from, c, as_id(id)?));
-            out.push_str(path.as_deref().unwrap_or(dest));
+            let found = dest.strip_prefix("media:").and_then(path);
+            out.push_str(found.as_deref().unwrap_or(dest));
             rest = &tail[end..];
         }
         out.push_str(rest);
-        out
+        // ...and a directive's, `::media:<c>/<id>{…}`, keeps `::media:` before it. Not
+        // `:::media:`, which holds text and so can't name a local file.
+        let (mut done, mut rest) = (String::with_capacity(out.len()), out.as_str());
+        while let Some(i) = rest.find("::media:") {
+            let after_colon = i > 0 && rest.as_bytes()[i - 1] == b':';
+            let (head, tail) = rest.split_at(i + "::media:".len());
+            done.push_str(head);
+            let end = tail.find(['{', '\n']).unwrap_or(tail.len());
+            let dest = &tail[..end];
+            let found = (!after_colon).then(|| path(dest)).flatten();
+            done.push_str(found.as_deref().unwrap_or(dest));
+            rest = &tail[end..];
+        }
+        done.push_str(rest);
+        done
     }
 
     /// Finds the slug of each document in `wanted` not asked for yet, and how each upload
@@ -588,7 +606,9 @@ fn write_and_check(
     }
     // Each path back to the upload it names, as push finds it: a field's value becomes its
     // id, an image's destination `media:<collection>/<id>`.
-    let mut images: BTreeMap<&str, Vec<(std::ops::Range<usize>, String)>> = BTreeMap::new();
+    // Each edit: the span, what goes there, and whether it's a directive's path alone.
+    type Edit = (std::ops::Range<usize>, String, bool);
+    let mut images: BTreeMap<&str, Vec<Edit>> = BTreeMap::new();
     for l in &back.locals {
         if l.spot == Spot::Link {
             return Err(format!(
@@ -596,7 +616,7 @@ fn write_and_check(
                 l.path, l.at
             ));
         }
-        let named = known.named(from, &l.path, !matches!(l.spot, Spot::Field(_)));
+        let named = known.named(from, &l.path, matches!(l.spot, Spot::Image(_)));
         // As push picks: the field's only collection, or the one whose folder holds it.
         let pick = |c: &str, file: &Path| {
             super::super::push::target_for(&l.targets, file, None).is_ok_and(|t| t == c)
@@ -617,8 +637,13 @@ fn write_and_check(
                 Some(v) => *v = id.to_string().into(),
                 None => return Err(format!("a difference at {}", l.at)),
             },
-            Spot::Image(span) => {
-                (images.entry(&l.at).or_default()).push((span.clone(), format!("media:{c}/{id}")))
+            Spot::Image(span) => (images.entry(&l.at).or_default()).push((
+                span.clone(),
+                format!("media:{c}/{id}"),
+                false,
+            )),
+            Spot::Directive(span) => {
+                (images.entry(&l.at).or_default()).push((span.clone(), format!("{c}/{id}"), true))
             }
             _ => return Err(format!("a difference at {}", l.at)),
         }
@@ -628,8 +653,13 @@ fn write_and_check(
         let Some(Value::String(src)) = src else {
             return Err(format!("a difference at {at}"));
         };
-        edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
-        for (span, dest) in edits {
+        edits.sort_by_key(|(span, ..)| std::cmp::Reverse(span.start));
+        for (span, dest, directive) in edits {
+            // A directive's span is its path alone.
+            if directive {
+                src.replace_range(span, &dest);
+                continue;
+            }
             // `![alt](<path>)`: the destination is all after the last `](`.
             let image = src.get(span.clone()).filter(|image| image.ends_with(')'));
             let start = image.and_then(|image| image.rfind("]("));

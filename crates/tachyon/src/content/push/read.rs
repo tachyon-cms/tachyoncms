@@ -50,6 +50,8 @@ pub struct Local {
 pub enum Spot {
     /// An image in rich text: the bytes of the field's Markdown it takes.
     Image(std::ops::Range<usize>),
+    /// A `::media:<path>{…}` directive in rich text: the bytes of its path.
+    Directive(std::ops::Range<usize>),
     /// An upload field's value; `true` where it's `{relationTo, value}`.
     Field(bool),
     /// A relative link in rich text, which no upload takes yet (M5).
@@ -803,7 +805,10 @@ pub(super) fn markdown(
                     place: place(file["line"].as_u64().unwrap_or(1)),
                     path: text("path").into(),
                     alt: text("alt").into(),
-                    spot: Spot::Image(span(0)..span(1)),
+                    spot: match file.get("directive") == Some(&Value::Bool(true)) {
+                        true => Spot::Directive(span(0)..span(1)),
+                        false => Spot::Image(span(0)..span(1)),
+                    },
                     targets: targets.clone(),
                     rich: Some((kind.clone(), first)),
                 });

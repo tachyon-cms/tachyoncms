@@ -430,7 +430,8 @@ fn check(
         }
         // The walk found an upload folder's file, by its name as it is: never a path to
         // decode. Nor is front matter's: only a Markdown destination is percent-encoded.
-        let markdown = !matches!(l.spot, Spot::Field(_));
+        // A directive's path is written as it is, as front matter's is.
+        let markdown = matches!(l.spot, Spot::Image(_) | Spot::Own | Spot::Link);
         let rel = match l.spot {
             Spot::Own => input.file.clone(),
             _ => match files::open_local(dir, from, &l.path, markdown) {
@@ -468,12 +469,19 @@ fn check(
             Err(e) => errors.push(about(l, &e)),
         }
     }
-    // Each image's span must be the image, or the Markdown sent would be cut wrong.
+    // Each image's span must be the image, and a directive's its path, or the Markdown
+    // sent would be cut wrong.
     for l in &input.locals {
-        let Spot::Image(span) = &l.spot else { continue };
+        let (Spot::Image(span) | Spot::Directive(span)) = &l.spot else {
+            continue;
+        };
+        let directive = matches!(l.spot, Spot::Directive(_));
         let found = markdown_at(&input.fields, &l.at)
             .and_then(|src| src.get(span.clone()))
-            .is_some_and(|image| image.starts_with("!["));
+            .is_some_and(|text| match directive {
+                true => text == l.path,
+                false => text.starts_with("!["),
+            });
         debug_assert!(found, "{}: {span:?}", l.place);
         if !found {
             errors.push(format!(
@@ -487,7 +495,7 @@ fn check(
         && input
             .locals
             .iter()
-            .any(|l| matches!(l.spot, Spot::Image(_)))
+            .any(|l| matches!(l.spot, Spot::Image(_) | Spot::Directive(_)))
     {
         // Read again with each image in the target chosen for it: the reader checked the
         // field's first.
@@ -506,7 +514,7 @@ fn check(
         place(std::slice::from_mut(&mut copy), &wants);
         let mut seen = HashSet::new();
         for l in &input.locals {
-            if let (Spot::Image(_), Some((kind, first))) = (&l.spot, &l.rich)
+            if let (Spot::Image(_) | Spot::Directive(_), Some((kind, first))) = (&l.spot, &l.rich)
                 && seen.insert(l.at.as_str())
                 && let Some(src) = (value_at(&mut copy.fields, &l.at))
                     .and_then(|v| v["value"].as_str().map(str::to_owned))
@@ -675,6 +683,11 @@ fn place(inputs: &mut [Input], wants: &[Want]) {
                 .entry((w.input, l.at.clone()))
                 .or_default()
                 .push((span.clone(), format!("![](media:{}/{id})", w.target))),
+            // Only the path goes, after the directive's own `media:`; its fields stay.
+            Spot::Directive(span) => images
+                .entry((w.input, l.at.clone()))
+                .or_default()
+                .push((span.clone(), format!("{}/{id}", w.target))),
             Spot::Own => input.own = w.got,
             Spot::Link => {}
         }
