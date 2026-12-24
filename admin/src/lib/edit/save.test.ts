@@ -122,6 +122,24 @@ test("extra account keys ride the create POST only", async () => {
   expect(goto).toHaveBeenCalledWith(`/admin/collections/users/${ID}/`, { replace: true, state: { deleted: "Pages", created: true } });
 });
 
+test("the caller's page state can't say the create was published or left typing", async () => {
+  const form = createForm(entry, null, "create", () => session.schemas);
+  form.values.title = "Hello";
+  fetchMock.mockResolvedValueOnce(json(201, { id: ID, title: "Hello", updatedAt: "2026-12-05T10:00:00.000Z" }));
+  const unsaved = { values: { title: "Stale" }, updatedAt: null, error: { status: 422, title: "x", detail: "", code: "", errors: [], requestId: "" } };
+  await save(form, { slug: "pages", draft: false, state: { deleted: "Pages", published: true, unsaved, created: false } });
+  const state = vi.mocked(goto).mock.calls[0]?.[1]?.state as App.PageState;
+  expect([state.created, state.published, state.unsaved, state.deleted]).toEqual([true, undefined, undefined, "Pages"]);
+});
+
+test("an autosave never sends the extra keys", async () => {
+  const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", () => session.schemas);
+  form.values.title = "New";
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "New", updatedAt: "2026-12-05T10:05:00.000Z" }));
+  await save(form, { slug: "pages", id: ID, draft: true, autosave: true, extra: { role: "editor" } });
+  expect(JSON.parse(String(sent(0)[1].body))).toEqual({ title: "New" });
+});
+
 test("extra account keys ride the edit PATCH", async () => {
   const users: SchemaEntry = { ...entry, id: "users", schema: { slug: "users", fields: [{ name: "bio", type: "text" }] } };
   const form = createForm(users, { id: "u1", bio: "", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", () => session.schemas);

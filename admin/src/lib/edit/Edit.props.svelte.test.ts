@@ -19,6 +19,8 @@ const fetchMock = vi.fn(async (url: string) => {
   const path = new URL(url, "https://cms.test").pathname;
   if (path === "/api/users/u1/access") return answer({ update: true, fields: fieldAnswers });
   if (path === "/api/users/u1") return answer({ id: "u1", name: "Ann", updatedAt: "2026-12-01T00:00:00.000Z" });
+  if (path === "/api/users/u2/access") return answer({ update: true, fields: fieldAnswers });
+  if (path === "/api/users/u2") return answer({ id: "u2", name: "Bob", updatedAt: "2026-12-01T00:00:00.000Z" });
   throw new Error(`unexpected ${url}`);
 });
 
@@ -41,4 +43,11 @@ test("Edit mounts from props with no route params", async () => {
   expect(screen.queryByRole("link", { name: "Users" })).toBeNull();
   expect(screen.queryByText(/Add new/)).toBeNull();
   expect(document.querySelector(".crumb")).toBeNull();
+});
+
+test("a new id prop loads that document", async () => {
+  const { rerender } = render(Edit, { mode: "edit", slug: "users", id: "u1", account: true });
+  expect(((await screen.findByRole("textbox", { name: "Name" })) as HTMLInputElement).value).toBe("Ann");
+  await rerender({ mode: "edit", slug: "users", id: "u2", account: true });
+  await vi.waitFor(() => expect((screen.getByRole("textbox", { name: "Name" }) as HTMLInputElement).value).toBe("Bob"));
 });
