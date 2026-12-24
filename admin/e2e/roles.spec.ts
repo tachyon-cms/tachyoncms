@@ -55,7 +55,19 @@ test("add, edit and delete a custom role; the screen and its dialogs pass axe", 
   await expect(confirm).toBeHidden();
   await expect(row).toHaveCount(0);
   await expect(main(page).getByRole("status").filter({ hasText: `Deleted the ${name} role.` })).toHaveCount(1);
-  await expect(page.getByRole("heading", { level: 1, name: "Roles" })).toBeFocused();
+  // D22: focus goes to the next row's first action, else the heading. Which one depends on the
+  // roles other tests (and other workers) have made that sort after this one.
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+  await expect
+    .poll(() =>
+      page.evaluate((deleted) => {
+        const a = document.activeElement as HTMLElement;
+        if (a.tagName === "H1" && a.textContent === "Roles") return "heading";
+        const row = a.closest("tr");
+        return row && row.querySelector("button") === a && (a.dataset.role ?? "") > deleted ? "next row" : `${a.tagName} ${a.textContent?.trim().slice(0, 60)}`;
+      }, slug),
+    )
+    .toMatch(/^(heading|next row)$/);
   await expectAccessible(page);
 });
 
