@@ -48,7 +48,7 @@
   import { labelOf } from "#lib/schema/labels.ts";
   import { dataFields } from "#lib/schema/data-fields.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
-  import { can, errorText, heldRequest, loadSession, session, type Field, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
+  import { can, errorText, heldRequest, refreshAccess, session, type Field, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
   import { listRoles, type Role } from "#lib/users/roles.ts";
@@ -611,8 +611,9 @@
   function accountSaved(answer: Obj, sent: AccountChanges) {
     loaded = accountOf(answer);
     changes = Object.fromEntries(Object.entries(changes).filter(([k, v]) => v !== sent[k as keyof AccountChanges]));
-    // D14: the account menu follows a new name; a failed read leaves the old one.
-    void loadSession().catch(() => {});
+    // D14: the account menu follows a new name. D19's gentle reload: what reads the same keeps
+    // its object, so the open form and its typing stay. A failed read leaves the old name.
+    void refreshAccess().catch(() => {});
   }
   /** Takes a draft save's answer: a published document's draft may now differ, and a scheduled
    * publish won't ship it. */
@@ -919,6 +920,7 @@
                   disabled={blocked}
                   {status}
                   errors={fieldErrors}
+                  onedit={(key) => fieldErrors.delete(key)}
                   problem={failures.length ? undefined : problem}
                   bind:changes
                 />

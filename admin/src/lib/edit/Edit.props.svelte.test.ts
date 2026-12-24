@@ -18,12 +18,13 @@ const ann = { id: "u1", email: "ann@example.com", role: "admin" };
 const problem = (status: number, body: object) => new Response(JSON.stringify({ status, title: "Forbidden", ...body }), { status, headers: { "content-type": "application/problem+json" } });
 // The PATCH's answers, in order; once used up, each PATCH is answered with what it sent.
 const patches: (Response | Promise<Response>)[] = [];
+let rolesFail = false;
 const roles = [{ slug: "author", name: "Author", builtin: true, abilities: { content: "own", schemas: false, users: false } }];
 
 const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   const path = new URL(url, "https://cms.test").pathname;
   if (init?.method === "PATCH") return patches.shift() ?? answer({ id: "u1", name: "Ann", email: "ann@example.com", role: "author", updatedAt: "2026-12-02T00:00:00.000Z", ...(JSON.parse(String(init.body)) as object) });
-  if (path === "/api/admin/roles") return answer({ docs: roles });
+  if (path === "/api/admin/roles") return rolesFail ? problem(500, { title: "Server error" }) : answer({ docs: roles });
   if (path === "/api/auth/me") return answer(session.me);
   if (path === "/api/access") return answer(session.access);
   if (path === "/api/admin/collections") return answer({ docs: session.schemas });
@@ -42,6 +43,7 @@ afterEach(() => {
   cleanup();
   fetchMock.mockClear();
   patches.length = 0;
+  rolesFail = false;
   vi.unstubAllGlobals();
 });
 
@@ -153,4 +155,39 @@ test("on a users collection with drafts, the account keys go with the save", asy
   await changeEmail();
   await fireEvent.click(save());
   await vi.waitFor(() => expect(sent()).toEqual([{ email: "ann@new.example", currentPassword: "hunter2-hunter2" }]));
+});
+
+test("retyping the current password takes away what was said of it", async () => {
+  patches.push(problem(403, { detail: "Wrong.", code: "current_password" }));
+  await changeEmail();
+  await fireEvent.click(save());
+  const field = screen.getByLabelText(/^Current password/);
+  await vi.waitFor(() => expect(field.getAttribute("aria-invalid")).toBe("true"));
+  await fireEvent.input(field, { target: { value: "hunter3-hunter3" } });
+  expect(field.getAttribute("aria-invalid")).toBeNull();
+  expect(field.getAttribute("aria-describedby")).toBeNull();
+});
+
+test("when the roles can't be read, the role shows as its slug", async () => {
+  rolesFail = true;
+  session.access = author;
+  render(Edit, { mode: "edit", slug: "users", id: "u1", account: true });
+  expect(await screen.findByText("Role: author")).toBeTruthy();
+});
+
+test("the session read after an account save leaves the open form and its typing alone", async () => {
+  let answerNow: (r: Response) => void = () => {};
+  patches.push(new Promise<Response>((resolve) => (answerNow = resolve)));
+  await changeEmail();
+  const name = screen.getByRole("textbox", { name: "Name" }) as HTMLInputElement;
+  await fireEvent.click(save());
+  await vi.waitFor(() => expect(sent()).toHaveLength(1));
+  await fireEvent.input(name, { target: { value: "Ann Lee" } });
+  answerNow(answer({ id: "u1", name: "Ann", email: "ann@new.example", role: "author", updatedAt: "2026-12-02T00:00:00.000Z" }));
+  await vi.waitFor(() => expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/api/access"))).toBe(true));
+  await new Promise((r) => setTimeout(r, 20));
+  // The same input, still holding what was typed, and still to save.
+  expect(screen.getByRole("textbox", { name: "Name" })).toBe(name);
+  expect(name.value).toBe("Ann Lee");
+  expect(save().disabled).toBe(false);
 });

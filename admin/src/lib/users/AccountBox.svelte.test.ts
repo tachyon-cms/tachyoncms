@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // The Account box in account mode (D14): your own email and role beside your profile.
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { type Access, session } from "#lib/session.svelte.ts";
 import type { Role } from "./roles.ts";
 import type { AccountChanges } from "./users.ts";
@@ -18,17 +18,18 @@ const as = (users: boolean) => {
   session.access = { collections: {}, globals: {}, schemas: false, users } as Access;
 };
 
-function box(role: string, opts: { errors?: Map<string, string[]>; problem?: { text: string }; admins?: number; changes?: AccountChanges } = {}) {
+function box(role: string, opts: { errors?: Map<string, string[]>; problem?: { text: string }; admins?: number; changes?: AccountChanges; roles?: Role[]; readOnly?: boolean } = {}) {
   return render(AccountBox, {
     loaded: { email: "ann@example.com", role },
-    roles: roles(opts.admins ?? 2),
-    readOnly: false,
+    roles: opts.roles ?? roles(opts.admins ?? 2),
+    readOnly: opts.readOnly ?? false,
     saving: false,
     disabled: false,
     status: "",
     errors: opts.errors ?? new Map(),
     problem: opts.problem,
     changes: opts.changes ?? {},
+    onedit: vi.fn(),
   });
 }
 /** The texts an element's aria-describedby points at. */
@@ -90,4 +91,19 @@ test("a 403 without the code shows the server's sentence", () => {
   box("author", { problem: { text: "You can't change this account." } });
   expect(screen.getByText("You can't change this account.")).toBeTruthy();
   expect(screen.queryByText(/That password isn't right/)).toBeNull();
+});
+
+test("without the roles list an Admin gets neither Admin sentence, and the role is its slug", () => {
+  as(true);
+  box("admin", { roles: [] });
+  expect(screen.getByText("Role: admin")).toBeTruthy();
+  expect(screen.queryByText(/only Admin|Another Admin/)).toBeNull();
+});
+
+test("a read-only box shows the email as text, with no input and no Save", () => {
+  as(false);
+  box("author", { readOnly: true });
+  expect(screen.getByText("Email: ann@example.com")).toBeTruthy();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
 });

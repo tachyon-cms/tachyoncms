@@ -28,6 +28,7 @@
     errors,
     problem,
     changes = $bindable(),
+    onedit,
   }: {
     loaded: Loaded | null;
     roles: Role[];
@@ -40,15 +41,23 @@
     errors: Map<string, string[]>;
     problem?: Problem;
     changes: AccountChanges;
+    /** A box value was edited: what was said of it goes, as a form field's does. */
+    onedit: (key: keyof AccountChanges) => void;
   } = $props();
+  const set = (key: keyof AccountChanges, v: string) => {
+    changes = { ...changes, [key]: v };
+    onedit(key);
+  };
 
   const id = $props.id();
   const emailChanged = $derived(!!accountBody(loaded, changes).email);
   // A users holder isn't asked: the server doesn't check it, so the field would take anything.
   const asked = $derived(emailChanged && session.access?.users !== true);
   const role = $derived(roles.find((r) => r.slug === loaded?.role)?.name ?? loaded?.role ?? "");
+  // Without the roles list the Admin count is unknown, so neither Admin sentence can be said.
+  const admins = $derived(adminCount(roles));
   const roleLine = $derived(
-    loaded?.role !== "admin" ? t("account.profile.adminOnly") : adminCount(roles) === 1 ? t("account.profile.onlyAdmin") : t("account.profile.otherAdmin"),
+    loaded?.role !== "admin" ? t("account.profile.adminOnly") : admins === undefined ? "" : admins === 1 ? t("account.profile.onlyAdmin") : t("account.profile.otherAdmin"),
   );
   const emailErrors = $derived(errors.get("email") ?? []);
   const currentErrors = $derived(errors.get("currentPassword") ?? []);
@@ -59,7 +68,7 @@
 <div class="box publish" role="group" aria-labelledby="{id}-heading">
   <h2 id="{id}-heading">{t("account.box.heading")}</h2>
   {#if readOnly}
-    <p>{t("account.email")}: {loaded?.email}</p>
+    <p>{t("account.emailIs", { email: loaded?.email ?? "" })}</p>
   {:else}
     <div class="field" data-path="email">
       <label for="{id}-email">{t("account.email")}</label>
@@ -70,7 +79,7 @@
         spellcheck="false"
         aria-invalid={emailErrors.length ? "true" : undefined}
         aria-describedby={ids(emailChanged && `${id}-note`, emailErrors.length > 0 && `${id}-email-err`)}
-        bind:value={() => changes.email ?? loaded?.email ?? "", (v) => (changes = { ...changes, email: v })}
+        bind:value={() => changes.email ?? loaded?.email ?? "", (v) => set("email", v)}
       />
       {#if emailChanged}<p id="{id}-note" class="hint">{t("account.emailNote")}</p>{/if}
       {#if emailErrors.length}<div id="{id}-email-err">{#each emailErrors as m (m)}<p class="field-error">{m}</p>{/each}</div>{/if}
@@ -84,14 +93,14 @@
           required
           aria-invalid={currentErrors.length ? "true" : undefined}
           aria-describedby={ids(currentErrors.length > 0 && `${id}-current-err`)}
-          bind:value={() => changes.currentPassword ?? "", (v) => (changes = { ...changes, currentPassword: v })}
+          bind:value={() => changes.currentPassword ?? "", (v) => set("currentPassword", v)}
         />
         {#if currentErrors.length}<div id="{id}-current-err">{#each currentErrors as m (m)}<p class="field-error">{m}</p>{/each}</div>{/if}
       </div>
     {/if}
   {/if}
   <p class="role">{t("account.role", { role })}</p>
-  <p class="hint">{roleLine}</p>
+  {#if roleLine}<p class="hint">{roleLine}</p>{/if}
   {#if !readOnly}
     <div class="foot">
       <button class="primary" type="submit" {disabled}>{saving ? t("edit.saving") : t("edit.save")}</button>

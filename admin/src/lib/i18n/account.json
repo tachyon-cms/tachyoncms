@@ -4,6 +4,7 @@
   "account.currentPassword": "Current password",
   "account.emailNote": "When you save, your other sessions end and your share links stop working.",
   "account.currentRequired": "Enter your current password to change your email.",
+  "account.emailIs": "Email: {email}",
   "account.role": "Role: {role}",
   "account.profile.wrongPassword": "That password isn't right, or there have been too many tries. Wait a few minutes and try again.",
   "account.profile.onlyAdmin": "You're the only Admin. Make someone else an Admin before you can stop being one.",
