@@ -25,6 +25,11 @@ test("bytes past the last whole alphabet are rejected", () => {
   expect(p).toBe(`z${ALPHABET[0].repeat(3)}-2222-2222-2222`);
 });
 
+test("a random source with no usable bytes throws rather than hanging", () => {
+  expect(() => generatePassword((a) => a.fill(255))).toThrow("no usable bytes");
+  expect(() => generatePassword(() => new Uint8Array(0))).toThrow("no usable bytes");
+});
+
 test("the check agrees with the server on every fixture", () => {
   for (const c of checks) expect([c.password, checkPassword(c.password, c.email)]).toEqual([c.password, c.problem as PasswordProblem | null]);
 });

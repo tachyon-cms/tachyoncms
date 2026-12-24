@@ -12,7 +12,11 @@ const LIMIT = 256 - (256 % ALPHABET.length);
 /** 16 symbols, about 80 bits, in fours: "kq7m-x2pd-9fhw-3ntb". */
 export function generatePassword(fill: (a: Uint8Array) => Uint8Array = (a) => crypto.getRandomValues(a as Uint8Array<ArrayBuffer>)): string {
   let out = "";
-  while (out.length < 16) for (const b of fill(new Uint8Array(32))) if (b < LIMIT && out.length < 16) out += ALPHABET[b % ALPHABET.length];
+  // Real random bytes fill it in one round almost always; a source that gives nothing usable mustn't hang.
+  for (let round = 0; out.length < 16; round++) {
+    if (round === 100) throw new Error("the random source gave no usable bytes");
+    for (const b of fill(new Uint8Array(32))) if (b < LIMIT && out.length < 16) out += ALPHABET[b % ALPHABET.length];
+  }
   return out.match(/.{4}/g)!.join("-");
 }
 
