@@ -32,7 +32,9 @@ export const CEILINGS = {
  * Your account's Password and sessions tab took it to 403.1; the other budgets stay. */
 export const BUDGETS = { signIn: 67, largest: 148, total: 420, css: 22, builder: 50, roles: 10, accountProfile: 10, accountSecurity: 10, accountKeys: 10 };
 const EDIT = "/content-types/edit/[slug]";
-/** The route each per-route budget measures, and any route that mounts the same code. */
+/** The route each per-route budget measures, and any route that mounts the same code. A new
+ * route a step adds goes here too, with its budget in CEILINGS and BUDGETS: one left out has
+ * no budget of its own, and grows unseen inside the total. */
 const ROUTES = {
   // The create route mounts the same builder, so what it shares with it still counts.
   builder: [EDIT, ["/content-types/new"]],
@@ -171,7 +173,11 @@ export function overBudget(m) {
   const out = [];
   for (const [key, [name]] of Object.entries(CEILINGS))
     if (m[key] > BUDGETS[key] * KB) out.push(
-        `The ${name} is ${kb(m[key])} gzip, over its ${BUDGETS[key]} KB budget. If it has to grow, raise BUDGETS in size.mjs in the same PR, with the reason, to the new size plus 10% (at most ${CEILINGS[key][1]} KB).`,
+        `The ${name} is ${kb(m[key])} gzip, over its ${BUDGETS[key]} KB budget. ` +
+          // At its ceiling there's no room to raise it into.
+          (BUDGETS[key] >= CEILINGS[key][1]
+            ? `That is its ceiling too, so cut it back under ${BUDGETS[key]} KB.`
+            : `If it has to grow, raise BUDGETS in size.mjs in the same PR, with the reason, to the new size plus 10% (at most ${CEILINGS[key][1]} KB).`),
       );
   if (m.noPreload) out.push("index.html has no modulepreload links, so the sign-in JS could not be measured.");
   if (m.noSignInNode) out.push("app.js names no /sign-in route, so the sign-in JS could not be measured.");

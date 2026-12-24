@@ -199,7 +199,7 @@ test("each new route's own code is measured", () => {
 
 test("an over-budget route fails, and a missing route node is reported", () => {
   const big = measure(fixture({ ...app(routes), ...nodes, "_app/immutable/chunks/roles.js": random(11 * 1024), "_app/immutable/chunks/keys.js": "" }));
-  expect(overBudget(big)).toEqual([expect.stringMatching(/^The roles route is .* over its 10 KB budget/)]);
+  expect(overBudget(big)).toEqual([expect.stringMatching(/^The roles route is .* over its 10 KB budget\. That is its ceiling too, so cut it back under 10 KB\.$/)]);
   const none = measure(fixture({ ...app('"/sign-in":[4],"/content-types/edit/[slug]":[7]'), "_app/immutable/nodes/4.b.js": "", "_app/immutable/nodes/7.c.js": "" }));
   expect(overBudget(none)).toEqual([
     "app.js names no /settings/roles route, so the roles route could not be measured.",
