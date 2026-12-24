@@ -42,6 +42,8 @@ const editor = { slug: "editor", name: "Editor", builtin: true, abilities: { con
 const reviewer = { slug: "reviewer", name: "Reviewer", builtin: false, abilities: { content: "read", schemas: false, users: false } };
 const admin = { slug: "admin", name: "Admin", builtin: true, abilities: { content: "all", schemas: true, users: true }, holders: 2 };
 let bobRole = "author";
+// Ann's name as the server has it, for a save that finds it changed there.
+let annName = "Ann";
 // What the roles list answers, read by each GET.
 let roles: object[] = [author_];
 
@@ -60,7 +62,7 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   if (path === "/api/access") return answer(session.access);
   if (path === "/api/admin/collections") return answer({ docs: session.schemas });
   if (path === "/api/users/u1/access") return answer({ update: true, delete: true, fields: fieldAnswers });
-  if (path === "/api/users/u1") return answer({ id: "u1", name: "Ann", email: "ann@example.com", role: "author", updatedAt: "2026-12-01T00:00:00.000Z" });
+  if (path === "/api/users/u1") return answer({ id: "u1", name: annName, email: "ann@example.com", role: "author", updatedAt: "2026-12-01T00:00:00.000Z" });
   if (path === "/api/users/u2/access") return answer({ update: true, delete: true, fields: fieldAnswers });
   if (path === "/api/users/u2") return answer({ id: "u2", name: "Bob", email: "bob@example.com", role: bobRole, updatedAt: "2026-12-01T00:00:00.000Z" });
   throw new Error(`unexpected ${url}`);
@@ -89,6 +91,7 @@ afterEach(() => {
   rolesFail = false;
   roles = [author_];
   bobRole = "author";
+  annName = "Ann";
   vi.mocked(goto).mockClear();
   vi.unstubAllGlobals();
 });
@@ -163,7 +166,7 @@ test("a 403 coded current_password lands under the field, never as a banner", as
   patches.push(problem(403, { detail: "Confirm your current password (currentPassword) to change your email.", code: "current_password" }));
   await changeEmail();
   await fireEvent.click(save());
-  const wrong = "That password isn't right, or there have been too many tries. Wait a few minutes and try again.";
+  const wrong = "That password isn't right, or there have been too many tries. After too many, you're locked out for 15 minutes, or however long this server is set to.";
   const field = screen.getByLabelText(/^Current password/);
   await vi.waitFor(() => expect(document.getElementById(field.getAttribute("aria-describedby") ?? "")?.textContent).toBe(wrong));
   expect(screen.queryByText(/Confirm your current password/)).toBeNull();
@@ -194,6 +197,34 @@ test("a stale save that only moved in time sends the account keys again, once", 
   await fireEvent.click(save());
   await vi.waitFor(() => expect(sent()).toHaveLength(2));
   expect(sent().map((b) => b.email)).toEqual(["ann@new.example", "ann@new.example"]);
+});
+
+test("Keep editing gives focus back to Save after a click that didn't focus it (Safari)", async () => {
+  session.access = author;
+  render(Edit, { mode: "edit", slug: "users", id: "u1", account: true });
+  await screen.findByRole("textbox", { name: "Email" });
+  await fireEvent.input(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Ann B" } });
+  patches.push(problem(409, { title: "Conflict", code: "stale" }));
+  annName = "Annie";
+  // A click, as Safari's, leaves focus on the page.
+  (document.activeElement as HTMLElement).blur();
+  await fireEvent.click(save());
+  await fireEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+  await vi.waitFor(() => expect(document.activeElement).toBe(save()));
+});
+
+test("Ctrl+S saves nothing under a field's own dialog, which has no modal class (the library, a link)", async () => {
+  await openBob();
+  await fireEvent.input(screen.getByRole("textbox", { name: "Email" }), { target: { value: "bob@new.example" } });
+  const own = document.body.appendChild(document.createElement("dialog"));
+  own.showModal();
+  await fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+  await new Promise((r) => setTimeout(r, 50));
+  expect(sent()).toEqual([]);
+  own.close();
+  await fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+  await vi.waitFor(() => expect(sent()).toHaveLength(1));
+  own.remove();
 });
 
 test("someone else's users edit shows their Account box, not the publish box (C9)", async () => {

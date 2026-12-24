@@ -58,7 +58,8 @@
   // Thumbnails of what the search found, kept for the one picked; never drawn, so not reactive.
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const thumbs = new Map<string, string>();
-  let library = $state(false);
+  // The Library button while the dialog is open, for focus to go back to.
+  let library = $state<HTMLElement>();
 
   // Each link's key, beside the list as Rows keeps them, so focus and drag follow a link that moves.
   const keys: number[] = [];
@@ -246,7 +247,7 @@
             />
           {/key}
           {#if isUpload && !full}
-            <button type="button" class="library" onclick={() => (library = true)}>{t("media.library")}</button>
+            <button type="button" class="library" onclick={(e) => (library = e.currentTarget)}>{t("media.library")}</button>
           {/if}
         </div>
         {#if library}
@@ -256,12 +257,13 @@
             from={linkedFrom()}
             chosen={chosen.filter((l) => l.relationTo === target).map((l) => l.id)}
             {many}
+            opener={library}
             onpick={(d) => {
               thumbs.set(d.id, typeof d.thumbnailURL === "string" ? d.thumbnailURL : "");
               pick({ value: d.id, label: docTitle(target, d) });
-              if (full) library = false;
+              if (full) library = undefined;
             }}
-            onclose={() => (library = false)}
+            onclose={() => (library = undefined)}
           />
         {/if}
         <!-- A filter picks what exists; making one belongs to the edit screen. -->

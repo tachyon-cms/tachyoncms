@@ -16,6 +16,12 @@ test("picks plural forms", () => {
   expect(t("test.items", { count: 3 })).toBe("3 items");
 });
 
+test("shows counts in the admin's number format, other numbers as they are", () => {
+  expect(t("test.items", { count: 1000 })).toBe("1,000 items");
+  expect(t("test.showing", { count: 1200, total: 3400 })).toBe("Showing 1,200 of 3,400");
+  expect(t("errors.busy", { seconds: 1500 })).toBe("The server is busy; try again in 1500 seconds");
+});
+
 test("uses a key without plurals even when given a count", () =>
   expect(t("test.showing", { count: 3, total: 9 })).toBe("Showing 3 of 9"));
 
