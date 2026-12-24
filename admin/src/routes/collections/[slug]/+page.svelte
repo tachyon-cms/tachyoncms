@@ -235,7 +235,8 @@
   $effect(() => {
     const from = page.state.trashed;
     if (!from) return;
-    trashed = { ...from };
+    // Users have no Trash (D8), so an entry that says otherwise never offers Undo.
+    trashed = { ...from, deleted: users };
     // Same address, so `resolve` has nothing to add.
     // eslint-disable-next-line svelte/no-navigation-without-resolve
     void goto(page.url.href, { shallow: true, replace: true, state: {} });

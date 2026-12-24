@@ -971,7 +971,7 @@
                 {status}
                 updatedAt={form.updatedAt}
                 problem={failures.length ? undefined : problem}
-                mayTrash={!global && access?.delete === true}
+                mayTrash={!global && !users && access?.delete === true}
                 ontrash={trash}
                 drafts={drafts
                   ? {
