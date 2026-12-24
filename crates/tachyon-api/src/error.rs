@@ -516,17 +516,35 @@ mod tests {
         assert_eq!(body["code"], "locked");
         assert_eq!(body["detail"], "Ann is editing this.");
         assert_eq!(body["lockedBy"]["name"], "Ann");
+        let mut taken = serde_json::Map::new();
+        taken.insert("takenBy".into(), json!({"id": "u2", "name": "Bo"}));
         let (status, body) = ApiError::Lock {
             status: StatusCode::CONFLICT,
             code: "lock_taken",
             detail: "d".into(),
-            extra,
+            extra: taken,
         }
         .problem();
-        assert_eq!(
-            (status, body["title"].clone()),
-            (StatusCode::CONFLICT, json!("Conflict"))
-        );
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["title"], "Conflict");
+        assert_eq!(body["code"], "lock_taken");
+        assert_eq!(body["takenBy"]["name"], "Bo");
+    }
+
+    #[test]
+    fn a_reserved_extra_key_leaves_the_standard_value() {
+        let mut body = json!({"title": "Locked", "code": "locked", "requestId": "r"});
+        let mut extra = serde_json::Map::new();
+        for k in RESERVED {
+            extra.insert(k.into(), json!("x"));
+        }
+        extra.insert("since".into(), json!("t"));
+        put_extra(&mut body, extra);
+        assert_eq!(body["title"], "Locked");
+        assert_eq!(body["code"], "locked");
+        assert_eq!(body["requestId"], "r");
+        assert_eq!(body["since"], "t");
+        assert!(body.get("status").is_none());
     }
 
     #[test]
