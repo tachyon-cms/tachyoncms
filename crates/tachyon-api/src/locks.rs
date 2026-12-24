@@ -6,6 +6,8 @@
 //! never learns who is editing. They touch only `doc_locks`, never the document's row, and
 //! give up with a 503 after `busy_wait`'s 2 s on a lock row.
 
+use std::collections::HashMap;
+
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::Path;
@@ -16,6 +18,7 @@ use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 use tachyon_core::auth::Action;
 use tachyon_db::locks::{self, LockKey, LockRow};
+use tachyon_db::query::{Readable, get_many_readable};
 use tachyon_db::{DbError, End, documents, in_tx};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -62,7 +65,24 @@ fn same(sent: Option<&[u8; 32]>, stored: Option<&[u8]>) -> bool {
 async fn locking(state: &AppState, access: &Access, d: &Doc) -> Result<(Uuid, u32), ApiError> {
     if d.global() {
         access.scope(Action::UpdateGlobal, &d.c.schema.slug)?;
-        access.global_guard(&d.c)?;
+        // A filtered rule must match the stored global, as an update's guard judges it; a
+        // global never saved matches none, and is refused as its update refuses it.
+        if let Some(filter) = access.global_guard(&d.c)? {
+            let copy = access.write_copy(&d.c)?;
+            let may = Readable {
+                filter: Some(filter),
+                copy,
+                owner: None,
+                otherwise: None,
+            };
+            let one = HashMap::from([(d.c.id, may)]);
+            if get_many_readable(&state.pool, &[d.id], &one)
+                .await?
+                .is_empty()
+            {
+                return Err(DbError::Forbidden.into());
+            }
+        }
     } else {
         // `write_guard`, then the update rule and ownership on the stored document, as an
         // update judges them before it reads a body. Plain reads: never a row lock.
@@ -149,15 +169,22 @@ async fn take_lock(
         let took = match row.filter(|r| r.live) {
             None => {
                 let token = new_lock_token();
-                match locks::put(tx, &key, user, &token_hash(&token), seconds, None).await? {
-                    Some(until) => Took::Held(token, until),
-                    // A first take that raced this one landed first [P19].
-                    None => Took::Locked(
-                        locks::row_for_update(tx, &key)
-                            .await?
-                            .ok_or(DbError::NotFound)?,
-                    ),
+                let hash = token_hash(&token);
+                let mut took = None;
+                // A first take that raced this one landed first [P19]: theirs answers. Should
+                // their row be gone before it's read again (released), this take tries once
+                // more rather than call an existing document missing.
+                for _ in 0..2 {
+                    if let Some(until) = locks::put(tx, &key, user, &hash, seconds, None).await? {
+                        took = Some(Took::Held(token, until));
+                        break;
+                    }
+                    if let Some(r) = locks::row_for_update(tx, &key).await? {
+                        took = Some(Took::Locked(r));
+                        break;
+                    }
                 }
+                took.ok_or(DbError::NotFound)?
             }
             Some(r) if same(sent.as_ref(), Some(&r.token_hash)) => {
                 let until = locks::renew(tx, &key, seconds).await?;

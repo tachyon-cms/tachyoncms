@@ -376,11 +376,11 @@ async fn lock_routes_need_update(pool: PgPool) {
     .await;
     assert_problem(&res, 401);
 
-    // An Author changes only their own posts.
+    // An Author changes only their own posts, and can't read another's draft: a 404.
     let author = app_as(&pool, "author@example.com", "author").await;
     for method in ["POST", "GET", "DELETE"] {
         let res = lock(&author, method, &p.uri, Some(json!({})), None).await;
-        assert!(matches!(res.status.as_u16(), 403 | 404), "{}", res.json);
+        assert_problem(&res, 404);
         assert!(res.json.get("lockedBy").is_none(), "{}", res.json);
     }
     let mine = id_of(&ok(&author, "POST", "/api/posts", Some(json!({"title": "A"}))).await);
@@ -490,7 +490,7 @@ async fn a_global_locks_the_same_way(pool: PgPool) {
     assert_eq!(res.status, 404);
 }
 
-/// Holds `id`'s lock row `FOR UPDATE` on a transaction of its own until dropped.
+/// Holds every lock row `FOR UPDATE` on a transaction of its own until it ends.
 async fn hold_row(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM doc_locks FOR UPDATE")
@@ -614,4 +614,133 @@ async fn a_bad_body_is_a_400(pool: PgPool) {
     let res = send(&p.editor, "POST", &p.uri, Some("{")).await;
     assert_problem(&res, 400);
     assert_eq!(rows(&pool).await, 0);
+}
+
+/// A refusal for each lock route on `uri`, with no word of who holds it.
+async fn refused(app: &Router, uri: &str, token: &str) {
+    for method in ["POST", "GET", "DELETE"] {
+        let res = lock(
+            app,
+            method,
+            uri,
+            Some(json!({"takeOver": true})),
+            Some(token),
+        )
+        .await;
+        assert_problem(&res, 403);
+        assert!(res.json.get("lockedBy").is_none(), "{method}: {}", res.json);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_filtered_update_rule_refuses_a_lock(pool: PgPool) {
+    let p = posts(&pool).await;
+    let stage = json!({"name": "stage", "type": "select", "options": ["open", "closed"]});
+    let open = json!({"update": {"stage": "open"}});
+    ok(
+        &p.admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "tasks", "access": open, "fields": [stage]})),
+    )
+    .await;
+    for slug in ["site", "unsaved"] {
+        ok(
+            &p.admin,
+            "POST",
+            "/api/admin/collections",
+            Some(json!({"slug": slug, "kind": "global", "access": open, "fields": [stage]})),
+        )
+        .await;
+    }
+    ok(
+        &p.admin,
+        "PATCH",
+        "/api/globals/site",
+        Some(json!({"stage": "closed"})),
+    )
+    .await;
+    let closed = id_of(
+        &ok(
+            &p.admin,
+            "POST",
+            "/api/tasks",
+            Some(json!({"stage": "closed"})),
+        )
+        .await,
+    );
+    let open_task = id_of(
+        &ok(
+            &p.admin,
+            "POST",
+            "/api/tasks",
+            Some(json!({"stage": "open"})),
+        )
+        .await,
+    );
+    let (editor, _) = editor_named(&pool, "editor3").await;
+    // Held by the Admin, whom the filtered caller must never learn of.
+    let uris = [
+        format!("/api/tasks/{closed}/lock"),
+        "/api/globals/site/lock".to_owned(),
+        "/api/globals/unsaved/lock".to_owned(),
+    ];
+    for uri in &uris {
+        let t = token(&lock(&p.admin, "POST", uri, None, None).await);
+        refused(&editor, uri, &t).await;
+    }
+    assert_eq!(rows(&pool).await, 3);
+    // Where the rule matches, the lock is theirs to take.
+    token(
+        &lock(
+            &editor,
+            "POST",
+            &format!("/api/tasks/{open_task}/lock"),
+            None,
+            None,
+        )
+        .await,
+    );
+    ok(
+        &p.admin,
+        "PATCH",
+        "/api/globals/site",
+        Some(json!({"stage": "open"})),
+    )
+    .await;
+    let res = lock(&editor, "POST", "/api/globals/site/lock", None, None).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["lockedBy"]["name"], "Ada");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rule_on_users_name_withholds_the_holder(pool: PgPool) {
+    let p = posts(&pool).await;
+    token(&lock(&p.editor, "POST", &p.uri, None, None).await);
+    let mut schema =
+        ok(&p.admin, "GET", "/api/admin/collections/users", None).await["schema"].clone();
+    for f in schema["fields"].as_array_mut().unwrap() {
+        if f["name"] == "name" {
+            f["access"] = json!({"read": {"role": "admin"}});
+        }
+    }
+    ok(
+        &p.admin,
+        "PUT",
+        "/api/admin/collections/users",
+        Some(json!({"schema": schema})),
+    )
+    .await;
+    // Signed in after the change, so its schemas have it.
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let editor2 = signed_in(app, "editor2@example.com").await;
+    let res = lock(&editor2, "POST", &p.uri, None, None).await;
+    assert_problem(&res, 409);
+    assert_eq!(
+        res.json["lockedBy"],
+        json!({"id": p.editor_id, "name": null})
+    );
+    assert_eq!(res.json["detail"], "Someone is editing this.");
+    let got = lock(&editor2, "GET", &p.uri, None, None).await;
+    assert_eq!(got.json["lockedBy"]["name"], Value::Null, "{}", got.json);
 }
