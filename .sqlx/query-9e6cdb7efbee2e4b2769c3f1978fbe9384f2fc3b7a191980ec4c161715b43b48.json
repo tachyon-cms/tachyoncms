@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM doc_locks l USING collections c\n         WHERE l.tenant_id = $1 AND c.tenant_id = $1 AND c.id = $2\n           AND l.collection = c.slug AND l.doc_id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9e6cdb7efbee2e4b2769c3f1978fbe9384f2fc3b7a191980ec4c161715b43b48"
+}

@@ -1,0 +1,109 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT user_id, doc_id, token_hash, taken_from_token_hash, taken_at,\n                          renewed_at, expires_at, expires_at > now() AS \"live!\"\n                   FROM doc_locks WHERE tenant_id = $1 AND collection = $2 AND doc_id = $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "doc_locks",
+            "name": "user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "doc_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "doc_locks",
+            "name": "doc_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "token_hash",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "doc_locks",
+            "name": "token_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "taken_from_token_hash",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "doc_locks",
+            "name": "taken_from_token_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "taken_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "doc_locks",
+            "name": "taken_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "renewed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "doc_locks",
+            "name": "renewed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "doc_locks",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "live!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "fd13f011756b912851ff553665ebc079315fdbe87f657e63507d22de0950e16d"
+}

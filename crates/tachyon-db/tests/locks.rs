@@ -304,7 +304,7 @@ async fn two_tenants_never_share_a_lock(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn a_purge_drops_the_documents_lock(pool: PgPool) {
+async fn the_trash_and_a_purge_drop_the_documents_lock(pool: PgPool) {
     let schema: CollectionSchema = serde_json::from_value(
         json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}]}),
     )
@@ -333,7 +333,16 @@ async fn a_purge_drops_the_documents_lock(pool: PgPool) {
             .await
         );
     }
+    let key = LockKey::Doc {
+        collection: "posts",
+        id: trashed,
+    };
+    // The trash drops a document's lock, and only that document's.
     documents::delete(&pool, c, trashed).await.unwrap();
+    assert!(row(&pool, &key).await.is_none());
+    assert_eq!(count(&pool).await, 1);
+    // A row left on it (a take that raced the trash) goes at the purge.
+    assert!(put(&pool, &key, Uuid::now_v7(), A, None).await);
 
     // A live document named among the ids isn't purged, so its lock stays.
     let mut tx = pool.begin().await.unwrap();

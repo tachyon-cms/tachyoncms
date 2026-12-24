@@ -843,7 +843,7 @@ pub async fn delete_as(
 }
 
 /// `delete_as`, inside the caller's transaction, so other changes can commit with it. Every
-/// preview token of the document goes with it, share links included.
+/// preview token of the document goes with it, share links included, and its lock.
 pub async fn delete_in(
     tx: &mut PgConnection,
     collection_id: Uuid,
@@ -896,6 +896,18 @@ pub async fn delete_in(
     for kind in ["publish", "unpublish"] {
         crate::jobs::cancel(&mut *tx, &format!("{kind}:{id}")).await?;
     }
+    // Nobody edits a document in the trash. `doc_locks` has no key to `documents`, so its
+    // lock goes here, after the document's row lock, the order every write takes them in.
+    sqlx::query!(
+        "DELETE FROM doc_locks l USING collections c
+         WHERE l.tenant_id = $1 AND c.tenant_id = $1 AND c.id = $2
+           AND l.collection = c.slug AND l.doc_id = $3",
+        DEFAULT_TENANT,
+        collection_id,
+        id,
+    )
+    .execute(&mut *tx)
+    .await?;
     Ok(())
 }
 
