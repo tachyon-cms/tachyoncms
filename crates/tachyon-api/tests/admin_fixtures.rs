@@ -174,3 +174,38 @@ fn admin_ability_covers_match_covers() {
         }
     }
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn admin_role_checks_match_the_servers_check(pool: PgPool) {
+    // roles.ts `checkRole` mirrors roles.rs `check`; both run this fixture so they can't
+    // drift. `check` is private, so each row goes through the add-role route it guards.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/users/fixtures/role-checks.json"
+    );
+    let fixtures: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert!(!fixtures.is_empty());
+    let app = admin_app(pool).await;
+    for f in fixtures {
+        let body = serde_json::json!({
+            "slug": f["slug"],
+            "name": f["name"],
+            "abilities": {"content": "read", "schemas": false, "users": false},
+        });
+        let res = send(&app, "POST", "/api/admin/roles", Some(&body.to_string())).await;
+        let errors: Vec<&Value> = f["errors"].as_array().unwrap().iter().collect();
+        if errors.is_empty() {
+            assert_eq!(res.status, 201, "{f}: {}", res.json);
+        } else {
+            assert_eq!(res.status, 422, "{f}: {}", res.json);
+            let paths: Vec<&Value> = res.json["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| &e["path"])
+                .collect();
+            assert_eq!(paths, errors, "{f}");
+        }
+    }
+}

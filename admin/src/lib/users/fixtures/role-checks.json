@@ -1,0 +1,16 @@
+[
+  { "slug": "reviewer", "name": "Reviewer", "errors": [] },
+  { "slug": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "Long", "errors": [] },
+  { "slug": "night_desk_2", "name": "  Night desk  ", "errors": [] },
+  { "slug": "bom", "name": "\ufeff", "errors": [] },
+  { "slug": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "Too long", "errors": ["slug"] },
+  { "slug": "Reviewer", "name": "Uppercase", "errors": ["slug"] },
+  { "slug": "r\u00e9v", "name": "Non-ASCII", "errors": ["slug"] },
+  { "slug": "", "name": "Empty slug", "errors": ["slug"] },
+  { "slug": "2nd_shift", "name": "Leading digit", "errors": ["slug"] },
+  { "slug": "_night", "name": "Leading underscore", "errors": ["slug"] },
+  { "slug": "senior-editor", "name": "Hyphen", "errors": ["slug"] },
+  { "slug": "blank", "name": "   ", "errors": ["name"] },
+  { "slug": "nel", "name": "\u0085\t", "errors": ["name"] },
+  { "slug": "", "name": "", "errors": ["slug", "name"] }
+]
