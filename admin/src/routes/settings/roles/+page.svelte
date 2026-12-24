@@ -8,17 +8,21 @@
   import Banner from "#lib/ui/Banner.svelte";
   import Table from "#lib/ui/Table.svelte";
   import NoUsers from "#lib/users/NoUsers.svelte";
+  import RoleDialog from "#lib/users/RoleDialog.svelte";
   import { listRoles, rolesText, roleWords, type Role } from "#lib/users/roles.ts";
 
   const allowed = $derived(!!session.access?.users);
   let roles = $state<Role[]>();
   let heading = $state<HTMLElement>();
   let failed = $state<Problem>();
-  // Add role's dialog (D11) opens from this; it comes with the next task, which reads it.
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  let adding = $state(false);
+  // Add role's dialog (D11), and the button that opened it: a click doesn't focus one in Safari.
+  let adding = $state<{ opener: HTMLElement }>();
+  const me = $derived(session.me?.abilities && { role: session.me.role, abilities: session.me.abilities });
+  // Bumped by a save, so the list is read again.
+  let reads = $state(0);
   $effect(() => {
     if (!allowed) return;
+    void reads;
     const ctl = new AbortController();
     // With roles.json (C11), so no row shows before its words can.
     Promise.all([listRoles(ctl.signal), rolesText()]).then(
@@ -67,7 +71,7 @@
   {:else}
     <div class="head">
       <h1 tabindex="-1" bind:this={heading}>{t("nav.roles")}</h1>
-      {#if roles}<button type="button" onclick={() => (adding = true)}>{t("roles.add")}</button>{/if}
+      {#if roles}<button type="button" onclick={(e) => (adding = { opener: e.currentTarget })}>{t("roles.add")}</button>{/if}
     </div>
     {#if failed}
       <Banner text={failed.text} requestId={failed.requestId} />
@@ -78,11 +82,23 @@
       {#if custom.length}
         {@render table(t("roles.custom"), custom)}
       {:else}
-        <p>{before}<button type="button" onclick={() => (adding = true)}>{t("roles.add")}</button>{after}</p>
+        <p>{before}<button type="button" onclick={(e) => (adding = { opener: e.currentTarget })}>{t("roles.add")}</button>{after}</p>
       {/if}
     {/if}
   {/if}
 </main>
+{#if adding && me}
+  <RoleDialog
+    role={null}
+    {me}
+    opener={adding.opener}
+    onsaved={() => {
+      adding = undefined;
+      reads++;
+    }}
+    oncancel={() => (adding = undefined)}
+  />
+{/if}
 
 <style>
   main {

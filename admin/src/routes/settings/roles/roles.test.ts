@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // Roles (D10): the built-in and custom roles, in words, with how many people hold each.
-import { cleanup, render, screen, within } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { session } from "#lib/session.svelte.ts";
 import type { Role } from "#lib/users/roles.ts";
@@ -28,6 +28,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   session.access = null;
+  session.me = null;
 });
 
 test("built-in roles show the admin's words and counts, no actions", async () => {
@@ -75,6 +76,38 @@ test("a re-read that takes focus with it puts it on the heading", async () => {
   session.access = { collections: {}, globals: {}, schemas: false, users: true };
   await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1, name: "Roles" })));
   expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+test("Add role opens the dialog, and a saved role shows in Custom", async () => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+  session.me = { id: "u1", email: "a@example.com", role: "admin", abilities: { content: "all", schemas: true, users: true } };
+  let docs = builtIn;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method !== "POST") return answer({ docs });
+      const made = { ...(JSON.parse(String(init.body)) as Role), builtin: false, holders: 0 };
+      docs = [...builtIn, made];
+      return answer(made);
+    }),
+  );
+  render(Roles);
+  await screen.findByRole("table", { name: "Built in" });
+  const [, inline] = screen.getAllByRole("button", { name: "Add role" });
+  await fireEvent.click(inline!);
+  const dialog = screen.getByRole("dialog", { name: "Add role" });
+  await fireEvent.input(within(dialog).getByRole("textbox", { name: "Name" }), { target: { value: "Reviewer" } });
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
+  const custom = await screen.findByRole("table", { name: "Custom" });
+  expect(rowsOf(custom)).toEqual([["Reviewer", "Reads content; can't change anything", "0 people"]]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  // The button that opened it went with the empty state: focus lands on the heading.
+  await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1, name: "Roles" })));
 });
 
 test("a failed load shows the server's sentence, not empty tables", async () => {
