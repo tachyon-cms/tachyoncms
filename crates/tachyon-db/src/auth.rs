@@ -1,6 +1,7 @@
 //! Accounts, sessions, API keys and roles. Users are documents in the `users` collection;
 //! everything here is the credential side, which no document code path ever reads.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -1031,6 +1032,21 @@ pub async fn roles_list(pool: &PgPool) -> Result<Vec<Role>, DbError> {
         })
     })
     .collect()
+}
+
+/// How many live accounts hold each role, by slug. Roles nobody holds are absent. Deleted
+/// users don't count, as in `guard_last_admin` and `role_delete`.
+pub async fn role_holders(pool: &PgPool) -> Result<HashMap<String, i64>, DbError> {
+    Ok(sqlx::query!(
+        r#"SELECT a.role, count(*) AS "holders!" FROM accounts a JOIN documents d ON d.id = a.user_id
+           WHERE a.tenant_id = $1 AND d.deleted_at IS NULL GROUP BY a.role"#,
+        DEFAULT_TENANT,
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|r| (r.role, r.holders))
+    .collect())
 }
 
 /// Adds or changes a custom role. Built-in roles can't be changed.

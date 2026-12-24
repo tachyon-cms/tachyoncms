@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.role, count(*) AS \"holders!\" FROM accounts a JOIN documents d ON d.id = a.user_id\n           WHERE a.tenant_id = $1 AND d.deleted_at IS NULL GROUP BY a.role",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "accounts",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "holders!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "d7efc6c10d779adf7eff00f22c75fd2b369898cb7ff22f77f9b3531fbe7a7864"
+}
