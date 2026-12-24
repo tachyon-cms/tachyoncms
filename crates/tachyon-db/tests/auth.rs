@@ -1449,7 +1449,7 @@ async fn roles_in_use_and_builtin_roles_cant_be_deleted(pool: PgPool) {
         schemas: false,
         users: false,
     };
-    auth::role_upsert(&pool, "reviewer", "Reviewer", &abilities)
+    auth::role_create(&pool, "reviewer", "Reviewer", &abilities)
         .await
         .unwrap();
     assert!(
@@ -1460,24 +1460,52 @@ async fn roles_in_use_and_builtin_roles_cant_be_deleted(pool: PgPool) {
             .any(|r| r.slug == "reviewer")
     );
     assert!(matches!(
-        auth::role_upsert(&pool, "admin", "Boss", &abilities).await,
+        auth::role_update(&pool, "admin", "Boss", &abilities, &abilities).await,
         Err(DbError::Refused(_))
     ));
+    // An update never adds a role that isn't there.
     assert!(matches!(
-        auth::role_delete(&pool, "editor").await,
+        auth::role_update(&pool, "ghost", "Ghost", &abilities, &abilities).await,
+        Err(DbError::NotFound)
+    ));
+    assert!(
+        auth::role_abilities(&pool, "ghost")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // A change judged against abilities the role no longer has is stale.
+    let other = Abilities {
+        content: Content::All,
+        ..abilities.clone()
+    };
+    for stale in [
+        auth::role_update(&pool, "reviewer", "Reviewer", &other, &other).await,
+        auth::role_delete(&pool, "reviewer", &other).await,
+    ] {
+        assert!(matches!(stale, Err(DbError::Stale { .. })), "{stale:?}");
+    }
+    assert_eq!(
+        auth::role_abilities(&pool, "reviewer").await.unwrap(),
+        Some(abilities.clone())
+    );
+    assert!(matches!(
+        auth::role_delete(&pool, "editor", &abilities).await,
         Err(DbError::Refused(_))
     ));
     let id = account(&pool, "a@b.co", "reviewer").await;
     assert!(matches!(
-        auth::role_delete(&pool, "reviewer").await,
+        auth::role_delete(&pool, "reviewer", &abilities).await,
         Err(DbError::Refused(_))
     ));
     auth::set_role(&mut pool.acquire().await.unwrap(), id, "viewer")
         .await
         .unwrap();
-    auth::role_delete(&pool, "reviewer").await.unwrap();
+    auth::role_delete(&pool, "reviewer", &abilities)
+        .await
+        .unwrap();
     assert!(matches!(
-        auth::role_delete(&pool, "reviewer").await,
+        auth::role_delete(&pool, "reviewer", &abilities).await,
         Err(DbError::NotFound)
     ));
 }
@@ -1543,7 +1571,7 @@ async fn rules_and_the_roles_they_name_stay_in_step(pool: PgPool) {
         schemas: false,
         users: false,
     };
-    auth::role_upsert(&pool, "reviewer", "Reviewer", &abilities)
+    auth::role_create(&pool, "reviewer", "Reviewer", &abilities)
         .await
         .unwrap();
     let schema = |slug: &str, role: &str| {
@@ -1588,7 +1616,7 @@ async fn rules_and_the_roles_they_name_stay_in_step(pool: PgPool) {
 
     // And a role a rule names can't go.
     assert_eq!(
-        refused(auth::role_delete(&pool, "reviewer").await),
+        refused(auth::role_delete(&pool, "reviewer", &abilities).await),
         "access rules in posts name the role `reviewer`; change them first"
     );
     tachyon_db::schema_change::apply(
@@ -1601,7 +1629,9 @@ async fn rules_and_the_roles_they_name_stay_in_step(pool: PgPool) {
     )
     .await
     .unwrap();
-    auth::role_delete(&pool, "reviewer").await.unwrap();
+    auth::role_delete(&pool, "reviewer", &abilities)
+        .await
+        .unwrap();
 }
 
 /// Every preview token's prefix, in order.

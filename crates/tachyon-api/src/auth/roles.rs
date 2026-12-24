@@ -94,16 +94,7 @@ pub(crate) async fn create(
     let role: NewRole = parse(body)?;
     check(&role.slug, &role.name)?;
     super::users::may_grant(&principal, &role.slug, &role.abilities)?;
-    if auth::role_abilities(&state.pool, &role.slug)
-        .await?
-        .is_some()
-    {
-        return Err(ApiError::Conflict(format!(
-            "role `{}` already exists",
-            role.slug
-        )));
-    }
-    auth::role_upsert(&state.pool, &role.slug, role.name.trim(), &role.abilities).await?;
+    auth::role_create(&state.pool, &role.slug, role.name.trim(), &role.abilities).await?;
     Ok((
         StatusCode::CREATED,
         Json(
@@ -129,7 +120,14 @@ pub(crate) async fn update(
     };
     super::users::may_grant(&principal, &slug, &now)?;
     super::users::may_grant(&principal, &slug, &change.abilities)?;
-    auth::role_upsert(&state.pool, &slug, change.name.trim(), &change.abilities).await?;
+    auth::role_update(
+        &state.pool,
+        &slug,
+        change.name.trim(),
+        &change.abilities,
+        &now,
+    )
+    .await?;
     Ok(Json(
         json!({"slug": slug, "name": change.name.trim(), "builtin": false, "abilities": change.abilities}),
     ))
@@ -142,9 +140,10 @@ pub(crate) async fn delete(
 ) -> Result<StatusCode, ApiError> {
     authorize(&principal, Action::Users, "users")?;
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
-    if let Some(now) = auth::role_abilities(&state.pool, &slug).await? {
-        super::users::may_grant(&principal, &slug, &now)?;
-    }
-    auth::role_delete(&state.pool, &slug).await?;
+    let Some(now) = auth::role_abilities(&state.pool, &slug).await? else {
+        return Err(ApiError::NotFound);
+    };
+    super::users::may_grant(&principal, &slug, &now)?;
+    auth::role_delete(&state.pool, &slug, &now).await?;
     Ok(StatusCode::NO_CONTENT)
 }
