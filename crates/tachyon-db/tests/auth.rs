@@ -2231,3 +2231,23 @@ async fn a_share_mint_waits_for_a_collection_being_deleted_before_its_document(p
     delete.commit().await.unwrap();
     assert!(matches!(minting.await.unwrap(), Ok(Minted::Gone)));
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn emails_and_roles_never_returns_a_tombstone(pool: PgPool) {
+    account(&pool, "admin@example.com", "admin").await;
+    let live = account(&pool, "live@example.com", "author").await;
+    let gone = account(&pool, "gone@example.com", "author").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    tachyon_db::documents::delete(&pool, users.id, gone)
+        .await
+        .unwrap();
+    let rows = auth::emails_and_roles(&pool, &[live, gone]).await.unwrap();
+    assert_eq!(
+        rows,
+        [(live, "live@example.com".to_owned(), "author".to_owned())]
+    );
+    assert!(
+        rows.iter()
+            .all(|(_, email, _)| !email.starts_with("deleted:"))
+    );
+}

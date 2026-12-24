@@ -20,6 +20,10 @@ pub const USERS: &str = "users";
 /// Keys a user's account holds, which their profile can't use as field names.
 pub const ACCOUNT_KEYS: &[&str] = &["email", "role", "password", "currentPassword"];
 
+/// The password hash of a deleted user's account. It isn't a PHC string, so no password
+/// check accepts it.
+pub const DELETED_HASH: &str = "!deleted";
+
 /// The users collection keeps a text `name` (setup and sign-in fill it), no profile field
 /// may take a name its account uses, and it has no collection rules, which its fixed read
 /// model wouldn't enforce.
@@ -383,7 +387,9 @@ pub async fn emails_and_roles(
     ids: &[Uuid],
 ) -> Result<Vec<(Uuid, String, String)>, DbError> {
     Ok(sqlx::query!(
-        "SELECT user_id, email, role FROM accounts WHERE tenant_id = $1 AND user_id = ANY($2)",
+        r#"SELECT a.user_id, a.email, a.role
+           FROM accounts a JOIN documents d ON d.id = a.user_id AND d.deleted_at IS NULL
+           WHERE a.tenant_id = $1 AND a.user_id = ANY($2)"#,
         DEFAULT_TENANT,
         ids,
     )
@@ -891,8 +897,9 @@ pub(crate) async fn guard_last_admin(
     Ok(())
 }
 
-/// When the document being deleted is a user: keeps the last Admin, and ends their sessions
-/// and API keys. Runs inside the delete's transaction. Other documents pass straight through.
+/// When the document being deleted is a user: keeps the last Admin, wipes their login, and
+/// ends their sessions and API keys. Runs inside the delete's transaction. Other documents
+/// pass straight through.
 pub(crate) async fn before_removing(conn: &mut PgConnection, id: Uuid) -> Result<(), DbError> {
     let is_account = sqlx::query_scalar!(
         r#"SELECT EXISTS (SELECT 1 FROM accounts WHERE user_id = $1) AS "is!""#,
@@ -904,10 +911,24 @@ pub(crate) async fn before_removing(conn: &mut PgConnection, id: Uuid) -> Result
         return Ok(());
     }
     guard_last_admin(conn, id, None).await?;
+    wipe_login(conn, id).await?;
     sqlx::query!("DELETE FROM sessions WHERE user_id = $1", id)
         .execute(&mut *conn)
         .await?;
     revoke_api_keys(&mut *conn, id).await
+}
+
+/// Frees a deleted user's email for a new account and leaves a hash no password matches.
+/// Nothing keeps the old ones, so a restore must ask for both again.
+async fn wipe_login(conn: &mut PgConnection, user_id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE accounts SET email = 'deleted:' || user_id, password_hash = $2 WHERE user_id = $1",
+        user_id,
+        DELETED_HASH,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// The role of account `user_id`, its row locked until `conn`'s transaction ends, so the

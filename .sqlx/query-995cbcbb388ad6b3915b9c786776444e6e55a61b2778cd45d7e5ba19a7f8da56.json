@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT user_id, email, role FROM accounts WHERE tenant_id = $1 AND user_id = ANY($2)",
+  "query": "SELECT a.user_id, a.email, a.role\n           FROM accounts a JOIN documents d ON d.id = a.user_id AND d.deleted_at IS NULL\n           WHERE a.tenant_id = $1 AND a.user_id = ANY($2)",
   "describe": {
     "columns": [
       {
@@ -49,5 +49,5 @@
       false
     ]
   },
-  "hash": "d7ffc0100be1e16b0a5c0ec6551ecb35dc654730aa3ba4e9cccaae25ca7c2bc5"
+  "hash": "995cbcbb388ad6b3915b9c786776444e6e55a61b2778cd45d7e5ba19a7f8da56"
 }

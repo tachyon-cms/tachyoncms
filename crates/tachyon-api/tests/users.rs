@@ -1334,3 +1334,111 @@ async fn a_unique_profile_clash_is_a_field_error_and_any_other_a_409(pool: PgPoo
         "a document with this value already exists"
     );
 }
+
+/// The email and password hash on `id`'s account row.
+async fn login_row(pool: &PgPool, id: uuid::Uuid) -> (String, String) {
+    sqlx::query_as("SELECT email, password_hash FROM accounts WHERE user_id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_deleted_users_email_can_be_invited_again(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let ann = add_user(&pool, "ann@example.com", "author").await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{ann}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let body = json!({"email": "ann@example.com", "password": PASSWORD, "name": "Ann 2"});
+    let res = send(&admin, "POST", "/api/users", Some(&body.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let again = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "ann@example.com",
+    )
+    .await;
+    let me = send(&again, "GET", "/api/auth/me", None).await;
+    assert_eq!(me.json["id"], res.json["id"], "{}", me.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_deleted_users_old_password_signs_in_nothing(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let ann = add_user(&pool, "ann@example.com", "author").await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{ann}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let body = json!({"email": "ann@example.com", "password": PASSWORD}).to_string();
+    let res = send(&admin, "POST", "/api/auth/login", Some(&body)).await;
+    assert_problem(&res, 401);
+    assert_eq!(
+        login_row(&pool, ann).await,
+        (
+            format!("deleted:{ann}"),
+            tachyon_db::auth::DELETED_HASH.to_owned()
+        )
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_email_change_to_a_freed_address_goes_through(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let ann = add_user(&pool, "ann@example.com", "author").await;
+    let bob = add_user(&pool, "bob@example.com", "author").await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{ann}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let res = send(
+        &admin,
+        "PATCH",
+        &format!("/api/users/{bob}"),
+        Some(r#"{"email": "ann@example.com"}"#),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["email"], "ann@example.com");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_refused_delete_leaves_the_login_as_it_was(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let me: uuid::Uuid = send(&admin, "GET", "/api/auth/me", None).await.json["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let before = login_row(&pool, me).await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{me}"), None).await;
+    assert_problem(&res, 409);
+    assert_eq!(
+        res.json["detail"],
+        "This is the last Admin. Make someone else an Admin first."
+    );
+    assert_eq!(login_row(&pool, me).await, before);
+
+    let ann = add_user(&pool, "ann@example.com", "author").await;
+    let posts = json!({"slug": "posts", "fields": [
+        {"name": "author", "type": "relationship", "relationTo": "users"}
+    ]});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(&posts.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let post = json!({"author": ann}).to_string();
+    let res = send(&admin, "POST", "/api/posts", Some(&post)).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let before = login_row(&pool, ann).await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{ann}"), None).await;
+    assert_problem(&res, 409);
+    assert_eq!(login_row(&pool, ann).await, before);
+    let still = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "ann@example.com",
+    )
+    .await;
+    let me = send(&still, "GET", "/api/auth/me", None).await;
+    assert_eq!(me.json["id"], ann.to_string(), "{}", me.json);
+}
