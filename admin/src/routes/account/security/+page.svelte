@@ -9,6 +9,7 @@
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
   import Password from "#lib/ui/Password.svelte";
+  import Skeleton from "#lib/ui/Skeleton.svelte";
   import Table from "#lib/ui/Table.svelte";
   import { deviceText, deviceWords } from "#lib/users/agent.ts";
   import Confirm from "#lib/users/Confirm.svelte";
@@ -276,7 +277,7 @@
   <h2 id="{id}-sessions" tabindex="-1" bind:this={heading}>{t("account.sessions.heading")}</h2>
   {#if listProblem}<Banner text={listProblem.text} requestId={listProblem.requestId} />{/if}
   {#if !ordered}
-    {#if !listProblem}<p>{t("account.sessions.loading")}</p>{/if}
+    {#if !listProblem}<Skeleton label={t("account.sessions.loading")} />{/if}
   {:else}
     {#if elsewhere.length}<p><button type="button" onclick={(e) => ask("others", e)}>{t("account.sessions.endAll")}</button></p>{/if}
     <Table
