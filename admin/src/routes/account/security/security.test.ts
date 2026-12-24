@@ -359,12 +359,13 @@ for (const status of [204, 404])
     await screen.findByText("When you change it, your other session ends,", { exact: false });
   });
 
-test("Cancel ends nothing and gives focus back", async () => {
+test("Cancel ends nothing and gives focus back to the button, though a click left it on the body", async () => {
   sessions = three();
   render(Page);
   await table();
   const opener = screen.getByRole("button", { name: "End session Safari on iPhone" });
-  opener.focus();
+  // A click in Safari leaves the focus on the body, not the button.
+  expect(document.activeElement).toBe(document.body);
   await fireEvent.click(opener);
   await fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel" }));
   expect(screen.queryByRole("dialog")).toBeNull();
@@ -435,4 +436,54 @@ test("a failed sessions list says so with the request id", async () => {
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toContain("The list broke.");
   expect(alert.textContent).toContain("req-1");
+});
+
+test("the same result twice in a row is read out twice", async () => {
+  sessions = [sessionRow("s0", true), { ...sessionRow("s1"), userAgent: chrome }];
+  render(Page);
+  await table();
+  const said: string[] = [];
+  const region = liveRegion();
+  const watch = new MutationObserver(() => said.push(region.textContent ?? ""));
+  watch.observe(region, { subtree: true, childList: true, characterData: true });
+  const sentence = "Ended your other session.";
+  // Another browser signs in while the first one ends.
+  end = (id) => {
+    if (id === "s1") sessions = [...sessions, { ...sessionRow("s2"), userAgent: chrome }];
+    return new Response(null, { status: 204 });
+  };
+  await fireEvent.click(screen.getByRole("button", { name: "End all other sessions" }));
+  await fireEvent.click(within(dialog()).getByRole("button", { name: "End all other sessions" }));
+  await waitFor(() => expect(region.textContent).toBe(sentence));
+  await waitFor(() => expect(screen.getAllByRole("row")).toHaveLength(3));
+  await fireEvent.click(screen.getByRole("button", { name: "End all other sessions" }));
+  await fireEvent.click(within(dialog()).getByRole("button", { name: "End all other sessions" }));
+  await waitFor(() => expect(deletes()).toEqual(["/api/auth/sessions/s1", "/api/auth/sessions/s2"]));
+  await waitFor(() => expect(said.filter((x) => x === sentence)).toHaveLength(2));
+  watch.disconnect();
+  expect(said.filter((x) => x === sentence)).toHaveLength(2);
+  expect(said[said.indexOf(sentence) + 1]).toBe("");
+});
+
+test("rows with the same device words are told apart by IP, else by when they were seen", async () => {
+  sessions = [
+    sessionRow("s0", true),
+    { ...sessionRow("s1"), userAgent: chrome, ip: "198.51.100.1", lastSeenAt: ago_(3 * 3600_000) },
+    { ...sessionRow("s2"), userAgent: chrome, ip: "198.51.100.2", lastSeenAt: ago_(3 * 3600_000) },
+    { ...sessionRow("s3"), userAgent: safari, ip: "198.51.100.9", lastSeenAt: ago_(3 * 3600_000) },
+    { ...sessionRow("s4"), userAgent: safari, ip: "198.51.100.9", lastSeenAt: ago_(0) },
+  ];
+  render(Page);
+  await table();
+  expect(screen.getByRole("button", { name: "End session Chrome on Windows (198.51.100.1)" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "End session Chrome on Windows (198.51.100.2)" })).toBeTruthy();
+  const seen = `End session Safari on iPhone (seen ${ago(sessions[3].lastSeenAt)})`;
+  expect(screen.getByRole("button", { name: seen })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "End session Safari on iPhone (seen just now)" })).toBeTruthy();
+  await fireEvent.click(screen.getByRole("button", { name: "End session Chrome on Windows (198.51.100.2)" }));
+  expect(screen.getByRole("heading", { name: "End the session on Chrome on Windows (198.51.100.2)?" })).toBeTruthy();
+  await fireEvent.click(within(dialog()).getByRole("button", { name: "End session" }));
+  await waitFor(() => expect(liveRegion().textContent).toBe("Ended the session on Chrome on Windows (198.51.100.2)."));
+  // The one left is the only Chrome on Windows now.
+  expect(screen.getByRole("button", { name: "End session Chrome on Windows" })).toBeTruthy();
 });

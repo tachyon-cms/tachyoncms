@@ -52,5 +52,7 @@
   "account.sessions.endedAll_one": "Ended your other session.",
   "account.sessions.endedAll_other": "Ended your {count} other sessions.",
   "account.sessions.stopped_one": "{left} is still signed in. {reason}",
-  "account.sessions.stopped_other": "{left} are still signed in. {reason}"
+  "account.sessions.stopped_other": "{left} are still signed in. {reason}",
+  "account.sessions.named": "{device} ({detail})",
+  "account.sessions.seen": "seen {when}"
 }

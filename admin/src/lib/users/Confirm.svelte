@@ -15,6 +15,7 @@
     busy,
     problem,
     danger = false,
+    opener,
     onconfirm,
     oncancel,
   }: {
@@ -25,30 +26,24 @@
     problem?: Problem;
     /** The action ends or deletes something: a red button. */
     danger?: boolean;
+    /** What gets focus back on close. A click doesn't focus a button in Safari, so the caller
+     * passes the one clicked; else whatever had focus when the dialog opened. */
+    opener?: HTMLElement;
     onconfirm: () => void;
     oncancel: () => void;
   } = $props();
-  const opener = document.activeElement as HTMLElement | null;
-  let box: HTMLElement;
-
-  // After Dialog's own effect, which opened it.
-  $effect(() => {
-    const heading = box.closest("dialog")?.querySelector("h2");
-    heading?.setAttribute("tabindex", "-1");
-    heading?.focus();
-    return () => {
-      if (opener?.isConnected) opener.focus();
-    };
+  // svelte-ignore state_referenced_locally -- the opener when it opened, on purpose
+  const back = opener ?? (document.activeElement as HTMLElement | null);
+  $effect(() => () => {
+    if (back?.isConnected) back.focus();
   });
 </script>
 
-<Dialog {title}>
-  <div bind:this={box}>
-    {@render children()}
-    {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
-    <div class="buttons">
-      <button type="button" disabled={busy} onclick={oncancel}>{t("confirm.cancel")}</button>
-      <button type="button" class={danger ? "danger" : "primary"} disabled={busy} onclick={onconfirm}>{action}</button>
-    </div>
+<Dialog {title} focusTitle>
+  {@render children()}
+  {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
+  <div class="buttons">
+    <button type="button" disabled={busy} onclick={oncancel}>{t("confirm.cancel")}</button>
+    <button type="button" class={danger ? "danger" : "primary"} disabled={busy} onclick={onconfirm}>{action}</button>
   </div>
 </Dialog>

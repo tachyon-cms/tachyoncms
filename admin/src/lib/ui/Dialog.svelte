@@ -1,9 +1,21 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
 
-  let { title, wide = false, children }: { title: string; wide?: boolean; children: Snippet } = $props();
+  let {
+    title,
+    wide = false,
+    focusTitle = false,
+    children,
+  }: {
+    title: string;
+    wide?: boolean;
+    /** The title takes the first focus, as a confirmation's does (D22); else the browser's first control. */
+    focusTitle?: boolean;
+    children: Snippet;
+  } = $props();
   const id = $props.id();
   let el: HTMLDialogElement;
+  let heading: HTMLElement;
   let mounted = false;
 
   // A modal <dialog> makes the page behind it inert and keeps focus inside, and the page's
@@ -11,6 +23,7 @@
   $effect(() => {
     mounted = true;
     el.showModal();
+    if (focusTitle) heading.focus();
     return () => {
       mounted = false;
       el.close();
@@ -32,7 +45,8 @@
   oncancel={(e) => e.preventDefault()}
   onclose={reopen}
 >
-  <h2 id="{id}-title">{title}</h2>
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -- it's only ever -1: focusable by script, not by Tab. -->
+  <h2 id="{id}-title" tabindex={focusTitle ? -1 : undefined} bind:this={heading}>{title}</h2>
   {@render children()}
 </dialog>
 
@@ -72,6 +86,7 @@
     gap: 0.5rem;
     margin-top: 1rem;
   }
+  /* Fills any .danger inside a Dialog red, not only a button's text. */
   dialog :global(.danger) {
     border-color: var(--c-danger);
     background: var(--c-danger);

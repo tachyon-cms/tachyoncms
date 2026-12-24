@@ -114,6 +114,13 @@
   // The server moves lastSeenAt at most once a minute, so two minutes still reads as now.
   const activeNow = (s: SessionInfo) => s.current || Date.now() - Date.parse(s.lastSeenAt) < 120_000;
   const elsewhere = $derived(rows?.filter((s) => !s.current) ?? []);
+  // Two rows with the same device words are told apart by the IP, else by when each was seen.
+  function named(s: SessionInfo): string {
+    const same = (rows ?? []).filter((x) => x.id !== s.id && device(x) === device(s));
+    if (!same.length) return device(s);
+    const detail = s.ip && !same.some((x) => x.ip === s.ip) ? s.ip : t("account.sessions.seen", { when: activeNow(s) ? t("time.justNow") : ago(s.lastSeenAt) });
+    return t("account.sessions.named", { device: device(s), detail });
+  }
 
   let heading = $state<HTMLElement>();
   // The open confirm: one session, or every other one.
@@ -121,9 +128,11 @@
   let ending = $state(false);
   let progress = $state("");
   let refusal = $state<Problem>();
+  let opener = $state<HTMLElement>();
 
-  function ask(what: SessionInfo | "others") {
+  function ask(what: SessionInfo | "others", e: MouseEvent) {
     refusal = undefined;
+    opener = e.currentTarget as HTMLElement;
     asking = what;
   }
 
@@ -154,6 +163,8 @@
     // By id: a reload since the confirm opened holds fresh objects.
     const at = one ? (rows?.findIndex((x) => x.id === one.id) ?? -1) : -1;
     const after = at < 0 ? undefined : rows?.[at + 1];
+    // Before it's gone: told apart from rows that are still there.
+    const name = one && named(one);
     ending = true;
     refusal = undefined;
     let done = 0;
@@ -165,7 +176,7 @@
       }
     } catch (e) {
       const why = errorText(e);
-      const left = list.slice(done).map(device);
+      const left = list.slice(done).map(named);
       refusal = one ? why : { ...why, text: t("account.sessions.stopped", { count: left.length, left: new Intl.ListFormat(LOCALE).format(left), reason: why.text }) };
       return;
     } finally {
@@ -175,7 +186,10 @@
       if (done) load();
     }
     asking = undefined;
-    said = one ? t("account.sessions.ended", { device: device(one) }) : t("account.sessions.endedAll", { count: done });
+    // Emptied first, so the same sentence twice in a row is read out twice.
+    said = "";
+    await tick();
+    said = name ? t("account.sessions.ended", { device: name }) : t("account.sessions.endedAll", { count: done });
     await tick();
     (after ? document.querySelector<HTMLElement>(`[data-session="${after.id}"]`) : heading)?.focus();
   }
@@ -221,7 +235,7 @@
   {#if !rows}
     {#if !listProblem}<p>{t("account.sessions.loading")}</p>{/if}
   {:else}
-    {#if elsewhere.length}<p><button type="button" onclick={() => ask("others")}>{t("account.sessions.endAll")}</button></p>{/if}
+    {#if elsewhere.length}<p><button type="button" onclick={(e) => ask("others", e)}>{t("account.sessions.endAll")}</button></p>{/if}
     <Table
       label={t("account.sessions.heading")}
       columns={[
@@ -243,9 +257,9 @@
         </td>
         <td>
           {#if s.current}
-            <button type="button" data-session={s.id} onclick={leave}>{t("account.sessions.signOut")} <span class="vh">{device(s)}</span></button>
+            <button type="button" data-session={s.id} onclick={leave}>{t("account.sessions.signOut")} <span class="vh">{named(s)}</span></button>
           {:else}
-            <button type="button" data-session={s.id} onclick={() => ask(s)}>{t("account.sessions.end")} <span class="vh">{device(s)}</span></button>
+            <button type="button" data-session={s.id} onclick={(e) => ask(s, e)}>{t("account.sessions.end")} <span class="vh">{named(s)}</span></button>
           {/if}
         </td>
       {/snippet}
@@ -258,11 +272,12 @@
   {#if asking}
     {@const one = asking === "others" ? undefined : asking}
     <Confirm
-      title={one ? t("account.sessions.endTitle", { device: device(one) }) : t("account.sessions.endAllTitle", { count: elsewhere.length })}
+      title={one ? t("account.sessions.endTitle", { device: named(one) }) : t("account.sessions.endAllTitle", { count: elsewhere.length })}
       action={one ? t("account.sessions.end") : t("account.sessions.endAll")}
       busy={ending}
       problem={refusal}
       danger
+      {opener}
       onconfirm={confirmEnd}
       oncancel={() => (asking = undefined)}
     >
