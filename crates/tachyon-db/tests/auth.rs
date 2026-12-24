@@ -2322,4 +2322,11 @@ async fn old_deletes_are_wiped_once_by_the_migration_and_the_repair(pool: PgPool
     assert_eq!(auth::wipe_deleted_logins(&pool).await.unwrap(), 0);
     assert_eq!(login(ann).await, tombstone(ann));
     assert_eq!(login(bob).await, tombstone(bob));
+
+    // A real address can start the way a tombstone does.
+    assert!(tachyon_core::validate::is_email("deleted:ann@example.com"));
+    let cat = account(&pool, "deleted:ann@example.com", "editor").await;
+    old_delete(cat).await.unwrap();
+    assert_eq!(auth::wipe_deleted_logins(&pool).await.unwrap(), 1);
+    assert_eq!(login(cat).await, tombstone(cat));
 }

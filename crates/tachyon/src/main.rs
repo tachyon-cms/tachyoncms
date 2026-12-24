@@ -172,10 +172,6 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Command::Serve => {
-            let count = tachyon_db::auth::wipe_deleted_logins(&pool).await?;
-            if count > 0 {
-                tracing::info!(count, "wiped the logins of users an older server deleted");
-            }
             let (jobs, inline_rows) = jobs.expect("checked before connecting");
             let running = jobs.running.clone();
             let auth = config.auth_config().map_err(anyhow::Error::msg)?;
@@ -192,6 +188,10 @@ async fn main() -> anyhow::Result<()> {
             };
             let app = tachyon_api::router_with(pool.clone(), options).await?;
             let listener = tokio::net::TcpListener::bind(config.listen).await?;
+            let count = tachyon_db::auth::wipe_deleted_logins(&pool).await?;
+            if count > 0 {
+                tracing::info!(count, "wiped the logins of users an older server deleted");
+            }
             tracing::info!(addr = %config.listen, "listening");
             if let Some(warning) =
                 config::setup_warning(tachyon_db::auth::has_accounts(&pool).await?, &public_url)
