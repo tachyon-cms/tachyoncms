@@ -4,6 +4,7 @@ import adapter from "@sveltejs/adapter-static";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { svelteTesting } from "@testing-library/svelte/vite";
 import { configDefaults, defineConfig } from "vitest/config";
+import { shortKeys } from "./scripts/short-keys.mjs";
 
 // A fixed version name keeps two builds of one commit byte-identical; the default is the build time.
 function versionName(): string {
@@ -25,6 +26,8 @@ const SHELL_LIB =
 
 export default defineConfig({
   plugins: [
+    // `vite build` only: every text key becomes a short id (scripts/short-keys.mjs), about 7 KB.
+    shortKeys(),
     sveltekit({
       adapter: adapter({ fallback: "index.html" }),
       paths: { base: "/admin" },
@@ -33,6 +36,8 @@ export default defineConfig({
       // every scoped rule and element, and no code reads it.
       compilerOptions: {
         cssHash: ({ hash, css, filename }) => `s${hash(filename === "(unknown)" ? css : (filename ?? css))}`,
+        // Nothing reads `window.__svelte.v`.
+        discloseVersion: false,
       },
     }),
     // Only under Vitest: Svelte's browser build and DOM cleanup for component tests.

@@ -24,6 +24,16 @@ test("a build within budget passes", () => {
   expect(overBudget(m)).toEqual([]);
 });
 
+test("a text key left spelled out in build/_app fails; a short id passes", () => {
+  const html = modulepreload("_app/x.js");
+  expect(overBudget(measure(fixture({ "index.html": html, "_app/x.js": 'f("xl");' })))).toEqual([]);
+  const problems = overBudget(measure(fixture({ "index.html": html, "_app/x.js": 'f("time.justNow");', "_app/v.json": '{"nav.dashboard":1}' })));
+  expect(problems).toHaveLength(1);
+  expect(problems[0]).toMatch(/^build\/_app still spells out text keys: /);
+  expect(problems[0]).toContain("time.justNow (_app/x.js)");
+  expect(problems[0]).toContain("nav.dashboard (_app/v.json)");
+});
+
 test("a .map file in build fails", () => {
   const m = measure(fixture({ "a.js.map": "{}" }));
   expect(m.maps).toEqual(["a.js.map"]);
