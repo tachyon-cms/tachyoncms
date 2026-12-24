@@ -326,7 +326,8 @@ export async function reSignIn(password: string): Promise<"same" | "other" | "co
     return "other";
   }
   // The role may have changed while the session was dead: reload before the held writes go.
-  if (accessChanged(before, me)) await reload(before, me).catch(() => (session.me = me));
+  // On a failed reload `before` stays, so the next check still sees the change and retries.
+  if (accessChanged(before, me)) await reload(before, me).catch(() => {});
   else session.me = me;
   session.expired = false;
   announce();

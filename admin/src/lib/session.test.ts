@@ -363,7 +363,7 @@ test("a role change found by a re-sign-in reloads access before the held write g
   expect(sent("GET /api/access")).toBe(2);
 });
 
-test("a session that died before the access reload opens the dialog and keeps what's held", async () => {
+test("a 401 in refreshAccess opens re-sign-in and keeps the role and access", async () => {
   await signedInWithAbilities();
   on("GET /api/auth/me", json(200, { ...ann, role: "author", abilities: editorAbilities }), problem(401));
   await checkMe();
@@ -372,4 +372,24 @@ test("a session that died before the access reload opens the dialog and keeps wh
   expect(s.session.access).toEqual(access);
   expect(sent("GET /api/access")).toBe(1);
   expect(s.session.accessNotice).toBeNull();
+});
+
+test("a re-sign-in whose access reload fails keeps the old role, so the next check retries", async () => {
+  await signedInWithAbilities();
+  on("PATCH /api/posts/1", problem(401), json(200, { id: "1" }));
+  on("GET /api/auth/me", problem(401));
+  const held = s.heldRequest("PATCH", "/api/posts/1", { json: {} });
+  await vi.waitFor(() => expect(s.session.expired).toBe(true));
+  const author = { ...ann, role: "author", abilities: editorAbilities };
+  on("POST /api/auth/login", json(200, { user: ann }));
+  on("GET /api/auth/me", json(200, author)); // the dialog's
+  on("GET /api/access", problem(500));
+  on("GET /api/admin/collections", json(200, { docs: [posts] }));
+  reload(author); // the resend's check, then the retry's reload
+  expect(await s.reSignIn("pw")).toBe("same");
+  expect(s.session.me?.role).toBe("editor");
+  expect(s.session.accessNotice).toBeNull();
+  await expect(held).resolves.toEqual({ id: "1" });
+  await vi.waitFor(() => expect(s.session.accessNotice).toEqual({ role: "Author" }));
+  expect(sent("GET /api/access")).toBe(3);
 });
