@@ -1517,3 +1517,29 @@ async fn a_builtin_role_still_refuses(pool: PgPool) {
         "`editor` is a built-in role and can't be changed or removed."
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_refused_role_delete_moves_no_deleted_holder(pool: PgPool) {
+    let (admin, r) = reviewer_held(&pool).await;
+    add_user(&pool, "live@example.com", "reviewer").await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{r}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let res = send(&admin, "DELETE", "/api/admin/roles/reviewer", None).await;
+    assert_problem(&res, 409);
+    assert_eq!(
+        res.json["detail"],
+        "Some users have the role `reviewer`. Give them another role first."
+    );
+    let role: String = sqlx::query_scalar("SELECT role FROM accounts WHERE user_id = $1")
+        .bind(r)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(role, "reviewer");
+    let kept: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM roles WHERE slug = 'reviewer')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(kept);
+}
