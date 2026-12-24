@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE accounts SET email = 'deleted:' || user_id, password_hash = $2,\n           password_changed_at = greatest(now(), password_changed_at + interval '1 microsecond')\n         WHERE user_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "12ad734c34566be7a885138f7c5c12cec0db543a97e54f7220b0097af064dad3"
+}

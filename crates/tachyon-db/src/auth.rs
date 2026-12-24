@@ -940,7 +940,11 @@ pub(crate) async fn before_removing(conn: &mut PgConnection, id: Uuid) -> Result
 /// Nothing keeps the old ones, so a restore must ask for both again.
 async fn wipe_login(conn: &mut PgConnection, user_id: Uuid) -> Result<(), DbError> {
     sqlx::query!(
-        "UPDATE accounts SET email = 'deleted:' || user_id, password_hash = $2 WHERE user_id = $1",
+        // The hash's time moves as a change's does, so a sign-in that checked the password
+        // just before starts no session.
+        "UPDATE accounts SET email = 'deleted:' || user_id, password_hash = $2,
+           password_changed_at = greatest(now(), password_changed_at + interval '1 microsecond')
+         WHERE user_id = $1",
         user_id,
         DELETED_HASH,
     )

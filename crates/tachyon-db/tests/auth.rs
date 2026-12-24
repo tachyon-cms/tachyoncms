@@ -2357,3 +2357,17 @@ async fn a_password_on_a_wiped_login_is_wiped_again(pool: PgPool) {
     );
     assert_eq!(auth::wipe_deleted_logins(&pool).await.unwrap(), 0);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_sign_in_checked_before_a_delete_starts_no_session(pool: PgPool) {
+    let ann = account(&pool, "ann@example.com", "editor").await;
+    let checked = common::changed_at(&pool, ann).await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    tachyon_db::documents::delete(&pool, users.id, ann)
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth::create_session(&pool, ann, checked, b"late", &limits(), None, None).await,
+        Err(DbError::NotFound)
+    ));
+}
