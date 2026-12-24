@@ -90,10 +90,10 @@ test("me's 200 reports who is signed in; no answer reports nothing", async () =>
   expect(signedOut).not.toHaveBeenCalledWith(null);
   fetchMock
     .mockResolvedValueOnce(answer(401))
-    .mockResolvedValueOnce(new Response('{"id":"u2"}', { status: 200, headers: { "content-type": "application/json" } }));
+    .mockResolvedValueOnce(new Response('{"id":"u2","role":"editor"}', { status: 200, headers: { "content-type": "application/json" } }));
   await api.request("DELETE", "/api/posts/1").catch(() => {});
   await settle();
-  expect(signedOut).toHaveBeenLastCalledWith("u2", { id: "u2" });
+  expect(signedOut).toHaveBeenLastCalledWith("u2", { id: "u2", role: "editor" });
   signedOut.mockClear();
   fetchMock.mockResolvedValueOnce(answer(401)).mockRejectedValueOnce(new TypeError("offline"));
   await api.request("GET", "/api/posts").catch(() => {});
@@ -130,4 +130,17 @@ test("checkMe hands listeners the role and abilities", async () => {
   fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(me), { status: 200, headers: { "content-type": "application/json" } }));
   expect(await watch.checkMe()).toBe("u1");
   expect(signedOut).toHaveBeenCalledExactlyOnceWith("u1", me);
+});
+
+test.each([
+  ["no role", { id: "u1" }],
+  ["a role that isn't a string", { id: "u1", role: 3 }],
+  ["abilities that aren't an object", { id: "u1", role: "editor", abilities: "all" }],
+  ["null abilities", { id: "u1", role: "editor", abilities: null }],
+  ["an array", ["u1"]],
+  ["null", null],
+])("a malformed me answer (%s) is no answer", async (_, body) => {
+  fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
+  expect(await watch.checkMe()).toBeUndefined();
+  expect(signedOut).not.toHaveBeenCalled();
 });

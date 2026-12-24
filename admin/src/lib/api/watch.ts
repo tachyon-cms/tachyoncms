@@ -39,13 +39,20 @@ export function wasRead(key: string): boolean {
   return read.has(key) || read.has(key.slice(0, key.lastIndexOf("/")));
 }
 
+/** `me`'s body as a summary, or undefined when it isn't one: a malformed answer is no answer. */
+function summary(v: unknown): MeSummary | undefined {
+  const me = (typeof v === "object" && v ? v : {}) as Record<string, unknown>;
+  const { abilities } = me;
+  const abilitiesOk = abilities === undefined || (typeof abilities === "object" && abilities !== null && !Array.isArray(abilities));
+  return typeof me.id === "string" && typeof me.role === "string" && abilitiesOk ? (me as MeSummary) : undefined;
+}
+
 /** Asks `GET /api/auth/me`, sharing a check already under way, and tells the listeners. */
 export function checkMe(): Promise<MeAnswer> {
   checking ??= fetch("/api/auth/me", { credentials: "same-origin", redirect: "error" })
     .then(async (res): Promise<MeSummary | null | undefined> => {
       if (res.status === 401) return null;
-      const me: { id?: unknown } | undefined = res.ok ? await res.json() : undefined;
-      return typeof me?.id === "string" ? (me as MeSummary) : undefined;
+      return res.ok ? summary(await res.json()) : undefined;
     })
     .catch(() => undefined) // No answer says nothing about the session.
     .then((me) => {
