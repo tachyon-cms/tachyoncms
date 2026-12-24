@@ -109,7 +109,7 @@
       </a>
       {#if may(schema.slug, "delete", own, d.id)}
         <button type="button" class="link trash" disabled={busy} onclick={() => ontrash?.(d)}>
-          {t("list.trash")}<span class="vh"> {name}</span>
+          {t("list.trash")} <span class="vh">{name}</span>
         </button>
       {/if}
     </li>
