@@ -14,6 +14,7 @@
   import Icon, { type IconName } from "#lib/ui/icons/Icon.svelte";
   import LinkDialog, { type LinkAttrs } from "./LinkDialog.svelte";
   import { EDITOR_BLOCK } from "./normalise.ts";
+  import { MAX_GRID } from "./paste.ts";
 
   // The rich text toolbar (D17): marks, then block types, then links, tables and embeds, each
   // only when the field allows it. One tab stop, arrow keys along it (roving tabindex).
@@ -174,6 +175,57 @@
   const link = $derived(read(() => (editor.isActive("link") ? (editor.getAttributes("link") as Partial<LinkAttrs>) : null)));
   const web = (href: unknown): href is string => typeof href === "string" && /^https?:\/\//i.test(href);
 
+  // In a table, Table opens what changes it; elsewhere it adds one. Rows and columns go only
+  // as far as the server's node limit, which a wider grid would pass.
+  const inTable = $derived(table && isActive("table"));
+  let tableMenu = $state(false);
+  let tableButton = $state<HTMLButtonElement>();
+  let tableList = $state<HTMLElement>();
+  /** The table at the caret, if any. */
+  function tableAt() {
+    const from = editor.state.selection.$from;
+    for (let d = from.depth; d > 0; d--) if (from.node(d).type.name === "table") return from.node(d);
+    return null;
+  }
+  /** Its rows, and its columns counting spans. */
+  function size(): { rows: number; cols: number } {
+    const n = tableAt();
+    let cols = 0;
+    n?.firstChild?.forEach((c) => (cols += Number(c.attrs.colspan) || 1));
+    return { rows: n?.childCount ?? 0, cols };
+  }
+  /** Whether the table at the caret starts with a row of header cells. */
+  const headerRow = () => tableAt()?.firstChild?.firstChild?.type.name === "tableHeader";
+  type TableAction = { key: string; label: () => string; run: (c: ReturnType<typeof chain>) => ReturnType<typeof chain>; can: () => boolean; on?: () => boolean };
+  const fits = (rows: number, cols: number) => {
+    const s = size();
+    return (s.rows + rows) * (s.cols + cols) <= MAX_GRID;
+  };
+  const tableActions: TableAction[] = [
+    { key: "rowBefore", label: () => t("richtext.table.rowBefore"), run: (c) => c.addRowBefore(), can: () => editor.can().addRowBefore() && fits(1, 0) },
+    { key: "rowAfter", label: () => t("richtext.table.rowAfter"), run: (c) => c.addRowAfter(), can: () => editor.can().addRowAfter() && fits(1, 0) },
+    { key: "columnBefore", label: () => t("richtext.table.columnBefore"), run: (c) => c.addColumnBefore(), can: () => editor.can().addColumnBefore() && fits(0, 1) },
+    { key: "columnAfter", label: () => t("richtext.table.columnAfter"), run: (c) => c.addColumnAfter(), can: () => editor.can().addColumnAfter() && fits(0, 1) },
+    { key: "deleteRow", label: () => t("richtext.table.deleteRow"), run: (c) => c.deleteRow(), can: () => editor.can().deleteRow() },
+    { key: "deleteColumn", label: () => t("richtext.table.deleteColumn"), run: (c) => c.deleteColumn(), can: () => editor.can().deleteColumn() },
+    { key: "headerRow", label: () => t("richtext.table.headerRow"), run: (c) => c.toggleHeaderRow(), can: () => editor.can().toggleHeaderRow(), on: headerRow },
+    { key: "deleteTable", label: () => t("richtext.table.deleteTable"), run: (c) => c.deleteTable(), can: () => editor.can().deleteTable() },
+  ];
+  async function openTableMenu() {
+    tableMenu = !tableMenu;
+    await tick();
+    if (tableMenu) tableList?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+  }
+  function closeTableMenu(refocus: boolean) {
+    tableMenu = false;
+    if (refocus) tableButton?.focus();
+  }
+  function tableAct(a: TableAction) {
+    onarm();
+    tableMenu = false;
+    a.run(chain()).run();
+  }
+
   function openLink() {
     onarm();
     dialog = { kind: "link", initial: link ? { href: link.href ?? null, doc: link.doc ?? null, newTab: link.newTab ?? null } : undefined };
@@ -216,7 +268,13 @@
 </script>
 
 <!-- Safari doesn't focus a clicked button, so a click elsewhere is watched for, not focus. -->
-<svelte:window onpointerdown={(e) => menu && !(e.target as Element).closest?.(".insert") && closeMenu(false)} />
+<svelte:window
+  onpointerdown={(e) => {
+    const inside = (e.target as Element).closest?.(".insert");
+    if (menu && !inside) closeMenu(false);
+    if (tableMenu && !inside) closeTableMenu(false);
+  }}
+/>
 
 <!-- svelte-ignore a11y_interactive_supports_focus (its controls are the tab stop, one at a time) -->
 <div class="bar" role="toolbar" aria-label={t("richtext.toolbar", { label })} bind:this={bar} onkeydown={rove}>
@@ -296,7 +354,39 @@
           {@attach stop}><Icon name="link" /></button
         >
       {/if}
-      {#if table}
+      {#if inTable}
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div
+          class="insert"
+          onkeydown={(e) => e.key === "Escape" && tableMenu && (e.preventDefault(), e.stopPropagation(), closeTableMenu(true))}
+          onfocusout={(e) => {
+            const to = e.relatedTarget as Node | null;
+            if (tableMenu && to && !e.currentTarget.contains(to)) closeTableMenu(false);
+          }}
+        >
+          <button
+            type="button"
+            data-tool
+            class="menu-button"
+            tabindex={tabindex(base + (linkOn ? 1 : 0))}
+            aria-expanded={tableMenu}
+            aria-controls="{uid}-table"
+            bind:this={tableButton}
+            onpointerdown={onarm}
+            onclick={openTableMenu}
+            {@attach stop}><Icon name="table" />{t("richtext.tool.table")}<Icon name="chevron" /></button
+          >
+          <ul id="{uid}-table" bind:this={tableList} hidden={!tableMenu}>
+            {#each tableActions as a (a.key)}
+              <li>
+                <button type="button" disabled={!read(a.can)} aria-pressed={a.on ? read(a.on) : undefined} onmousedown={keep} onclick={() => tableAct(a)}
+                  >{a.label()}</button
+                >
+              </li>
+            {/each}
+          </ul>
+        </div>
+      {:else if table}
         {@render button(
           { feature: "table", name: "table", icon: "table", run: () => chain().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run() },
           base + (linkOn ? 1 : 0),
