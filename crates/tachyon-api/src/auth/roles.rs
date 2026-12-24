@@ -67,9 +67,22 @@ pub(crate) async fn list(
     principal: Principal,
 ) -> Result<Json<Value>, ApiError> {
     principal.require()?;
-    Ok(Json(
-        json!({ "docs": auth::roles_list(&state.pool).await? }),
-    ))
+    let roles = auth::roles_list(&state.pool).await?;
+    // Only user managers learn how many people hold each role.
+    if authorize(&principal, Action::Users, "users").is_err() {
+        return Ok(Json(json!({ "docs": roles })));
+    }
+    let holders = auth::role_holders(&state.pool).await?;
+    let docs: Vec<Value> = roles
+        .into_iter()
+        .map(|r| {
+            let n = holders.get(&r.slug).copied().unwrap_or(0);
+            let mut v = json!(r);
+            v["holders"] = n.into();
+            v
+        })
+        .collect();
+    Ok(Json(json!({ "docs": docs })))
 }
 
 pub(crate) async fn create(

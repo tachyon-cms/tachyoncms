@@ -5,7 +5,9 @@
 
 mod common;
 
-use common::{ADMIN, PASSWORD, add_user, admin_app, app_as, assert_problem, send, signed_in};
+use common::{
+    ADMIN, PASSWORD, add_user, admin_app, app_as, assert_problem, send, signed_in, with_key,
+};
 use serde_json::json;
 use sqlx::PgPool;
 
@@ -1641,4 +1643,92 @@ async fn a_tombstone_signs_in_as_nothing(pool: PgPool) {
         assert_problem(&res, 401);
         assert_eq!(res.json["detail"], wrong.json["detail"]);
     }
+}
+
+/// Each role's `holders` from `GET /api/admin/roles`, by slug; `None` where the key is absent.
+async fn holders(app: &axum::Router) -> Vec<(String, Option<i64>)> {
+    let res = send(app, "GET", "/api/admin/roles", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    res.json["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let slug = r["slug"].as_str().unwrap().to_owned();
+            (slug, r.get("holders").map(|h| h.as_i64().unwrap()))
+        })
+        .collect()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_roles_list_counts_live_holders(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    add_user(&pool, "al@example.com", "author").await;
+    let gone = add_user(&pool, "bo@example.com", "author").await;
+    let reviewer = json!({"slug": "reviewer", "name": "Reviewer",
+                          "abilities": {"content": "read", "schemas": false, "users": false}});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/roles",
+        Some(&reviewer.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let res = send(&admin, "DELETE", &format!("/api/users/{gone}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+
+    assert_eq!(
+        holders(&admin).await,
+        [
+            ("admin".into(), Some(1)),
+            ("author".into(), Some(1)),
+            ("editor".into(), Some(0)),
+            ("viewer".into(), Some(0)),
+            ("reviewer".into(), Some(0)),
+        ]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_admin_key_sees_holders(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let made = send(
+        &admin,
+        "POST",
+        "/api/auth/keys",
+        Some(&json!({"name": "k", "scopes": ["admin"]}).to_string()),
+    )
+    .await;
+    assert_eq!(made.status, 201, "{}", made.json);
+    let key = with_key(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        made.json["key"].as_str().unwrap(),
+    );
+    let got = holders(&key).await;
+    assert_eq!(got[0], ("admin".into(), Some(1)));
+    assert!(got.iter().all(|(_, h)| h.is_some()), "{got:?}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_editor_gets_the_roles_without_holders(pool: PgPool) {
+    let _admin = admin_app(pool.clone()).await;
+    let editor = app_as(&pool, "ed@example.com", "editor").await;
+    let got = holders(&editor).await;
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert!(got.iter().all(|(_, h)| h.is_none()), "{got:?}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_custom_user_manager_sees_holders(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let role = json!({"slug": "people", "name": "People",
+                      "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let manager = app_as(&pool, "pm@example.com", "people").await;
+    let got = holders(&manager).await;
+    assert!(got.contains(&("admin".into(), Some(1))), "{got:?}");
+    assert!(got.contains(&("people".into(), Some(1))), "{got:?}");
+    assert!(got.iter().all(|(_, h)| h.is_some()), "{got:?}");
 }
