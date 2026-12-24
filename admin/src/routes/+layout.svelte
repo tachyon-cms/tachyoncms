@@ -29,6 +29,16 @@
       </Banner>
     </div>
   {/if}
+  {#if session.accessNotice}
+    <div class="reload">
+      <Banner
+        tone="info"
+        text={session.accessNotice === "abilities"
+          ? t("session.abilitiesChanged")
+          : t("session.roleChanged", { role: session.accessNotice.role })}
+      />
+    </div>
+  {/if}
 {/snippet}
 
 {#if data.bootError}

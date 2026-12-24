@@ -1,11 +1,13 @@
 import { blockWrites, onFailure, request } from "#lib/api/client.ts";
 import { ApiError, networkError } from "#lib/api/errors.ts";
 import type { JobState } from "#lib/api/jobs.ts";
-import { checkMe, onMe, wasRead } from "#lib/api/watch.ts";
+import { checkMe, type MeSummary, onMe, wasRead } from "#lib/api/watch.ts";
 import { t } from "#lib/i18n/t.ts";
 import { navItems } from "#lib/nav.ts";
+import { humanise } from "#lib/schema/labels.ts";
+import type { Abilities } from "#lib/users/roles.ts";
 
-export type User = { id: string; email: string; role: string; name?: string } & Record<string, unknown>;
+export type User = { id: string; email: string; role: string; name?: string; abilities?: Abilities } & Record<string, unknown>;
 type Answer = boolean | "conditional";
 type FieldAnswers = { read?: boolean; create?: boolean; update?: boolean };
 type Entry = Record<string, Answer | undefined> & { fields?: Record<string, FieldAnswers> };
@@ -70,6 +72,8 @@ export const session = $state({
   modelChanged: false,
   /** The admin was rebuilt since this page loaded, so code it hasn't fetched yet is gone. */
   appUpdated: false,
+  /** Your role, or what it can do, changed since the session loaded; access is reloaded (D19). */
+  accessNotice: null as { role: string } | "abilities" | null,
 });
 
 // The schemas are read once per page load (D8), so these answers mean they're out of date.
@@ -99,10 +103,24 @@ export function announceSchemas(): void {
 }
 
 /** What `me` said after a hint, a focus or another tab's sign-in or sign-out. */
-function onAnswer(id: string | null) {
+function onAnswer(id: string | null, me?: MeSummary) {
   if (!session.me || switched) return;
   if (id === null) session.expired = true;
   else if (id !== session.me.id) switchedAway();
+  else if (me && (me.role !== session.me.role || !sameAbilities(me.abilities, session.me.abilities)))
+    void refreshAccess().catch(() => {}); // A failed reload leaves the old access; the server still refuses.
+}
+
+const sameAbilities = (a?: Abilities, b?: Abilities) =>
+  a?.content === b?.content && a?.schemas === b?.schemas && a?.users === b?.users;
+
+/** Reloads the session, then says what changed about your role. Steps 8 and 9 call it after
+ * their own changes. */
+export async function refreshAccess(): Promise<void> {
+  const before = session.me;
+  if ((await loadSession()) !== "ok" || !before || !session.me || session.me.id !== before.id) return;
+  if (session.me.role !== before.role) session.accessNotice = { role: humanise(session.me.role) };
+  else if (!sameAbilities(session.me.abilities, before.abilities)) session.accessNotice = "abilities";
 }
 
 /** Another account is signed in now: block writes at once, drop what's held, then say who. */

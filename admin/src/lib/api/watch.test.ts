@@ -93,7 +93,7 @@ test("me's 200 reports who is signed in; no answer reports nothing", async () =>
     .mockResolvedValueOnce(new Response('{"id":"u2"}', { status: 200, headers: { "content-type": "application/json" } }));
   await api.request("DELETE", "/api/posts/1").catch(() => {});
   await settle();
-  expect(signedOut).toHaveBeenLastCalledWith("u2");
+  expect(signedOut).toHaveBeenLastCalledWith("u2", { id: "u2" });
   signedOut.mockClear();
   fetchMock.mockResolvedValueOnce(answer(401)).mockRejectedValueOnce(new TypeError("offline"));
   await api.request("GET", "/api/posts").catch(() => {});
@@ -123,4 +123,11 @@ test("a refused sign-in doesn't check me", async () => {
   await api.request("POST", "/api/auth/login", { json: {} }).catch(() => {});
   await settle();
   expect(meCalls()).toBe(0);
+});
+
+test("checkMe hands listeners the role and abilities", async () => {
+  const me = { id: "u1", role: "editor", abilities: { content: "own", schemas: false, users: true } };
+  fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(me), { status: 200, headers: { "content-type": "application/json" } }));
+  expect(await watch.checkMe()).toBe("u1");
+  expect(signedOut).toHaveBeenCalledExactlyOnceWith("u1", me);
 });
