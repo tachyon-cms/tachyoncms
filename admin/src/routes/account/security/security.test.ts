@@ -23,8 +23,18 @@ const key = (id: string, expiresAt: string | null = null) => ({ id, name: id, pr
 let sessions = [sessionRow("s0", true), sessionRow("s1"), sessionRow("s2")];
 let keys: unknown[] | 403 = [key("k1"), key("k2"), key("k3"), key("old", "2020-01-01T00:00:00Z")];
 let change: () => Response | Promise<Response> = () => new Response(null, { status: 204 });
+// A test that needs a list's answer held open sets this; undefined answers from the lists above.
+let lists: (path: string) => Promise<Response> | undefined = () => undefined;
+/** An answer held open until `release` is called. */
+function pending() {
+  let release!: (r: Response) => void;
+  const answer = new Promise<Response>((r) => (release = r));
+  return { answer, release };
+}
 const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   const path = new URL(url, "https://cms.test").pathname;
+  const held = lists(path);
+  if (held) return held;
   if (path === "/api/auth/sessions") return json({ docs: sessions });
   if (path === "/api/auth/keys") return keys === 403 ? problem(403, { detail: "No keys for you." }) : json({ docs: keys });
   if (path === "/api/auth/password" && init?.method === "POST") return change();
@@ -43,6 +53,7 @@ afterEach(() => {
   sessions = [sessionRow("s0", true), sessionRow("s1"), sessionRow("s2")];
   keys = [key("k1"), key("k2"), key("k3"), key("old", "2020-01-01T00:00:00Z")];
   change = () => new Response(null, { status: 204 });
+  lists = () => undefined;
 });
 
 const current = () => screen.getByLabelText("Current password", { selector: "input" }) as HTMLInputElement;
@@ -126,14 +137,75 @@ test("204 clears both fields and says what ended", async () => {
   await fill("old-password-here", "a-brand-new-passphrase");
   await fireEvent.click(submit());
   expect(
-    await screen.findByText("Password changed. Your other sessions ended, your API keys were revoked and your preview and share links ended."),
+    await screen.findByText("Password changed. Your other sessions ended, your API keys were revoked and your preview and share links ended.", { selector: ".banner p" }),
   ).toBeTruthy();
   expect(JSON.parse(posts()[0][1]!.body as string)).toEqual({ current: "old-password-here", new: "a-brand-new-passphrase" });
   expect(current().value).toBe("");
   expect(next().value).toBe("");
-  // The lists are read again, so the warning counts what's left.
+});
+
+test("the warning updates after the post-change reload", async () => {
+  render(Page);
+  await screen.findByText("your 2 other sessions end", { exact: false });
+  // What the server keeps after a change: this session, and no keys.
   sessions = [sessionRow("s0", true)];
-  await waitFor(() => expect(fetchMock.mock.calls.filter(([u]) => u === "/api/auth/sessions").length).toBe(2));
+  keys = [];
+  await fill("old-password-here", "a-brand-new-passphrase");
+  await fireEvent.click(submit());
+  expect(await screen.findByText("When you change it, every preview and share link you made ends.")).toBeTruthy();
+  expect(fetchMock.mock.calls.filter(([u]) => u === "/api/auth/sessions")).toHaveLength(2);
+});
+
+test("while the post-change reload is open, the warning says no count", async () => {
+  render(Page);
+  await screen.findByText("your 2 other sessions end", { exact: false });
+  const later = pending();
+  lists = (path) => (path === "/api/auth/sessions" || path === "/api/auth/keys" ? later.answer : undefined);
+  await fill("old-password-here", "a-brand-new-passphrase");
+  await fireEvent.click(submit());
+  await screen.findByText("Password changed.", { exact: false, selector: ".banner p" });
+  expect(
+    screen.getByText("When you change it, your other sessions end, your API keys stop working, and every preview and share link you made ends."),
+  ).toBeTruthy();
+});
+
+test("a first load answering after the reload can't put back its count", async () => {
+  const first = pending();
+  lists = (path) => (path === "/api/auth/sessions" ? first.answer : undefined);
+  render(Page);
+  await screen.findByRole("button", { name: "Change password" });
+  lists = () => undefined;
+  sessions = [sessionRow("s0", true)];
+  keys = [];
+  await fill("old-password-here", "a-brand-new-passphrase");
+  await fireEvent.click(submit());
+  const now = "When you change it, every preview and share link you made ends.";
+  await screen.findByText(now);
+  // The first load's answer, from before the change, arrives last.
+  first.release(json({ docs: [sessionRow("s0", true), sessionRow("s1"), sessionRow("s2")] }));
+  await new Promise((r) => setTimeout(r, 0));
+  expect(screen.getByText(now)).toBeTruthy();
+  expect(screen.queryByText("your 2 other sessions end", { exact: false })).toBeNull();
+});
+
+test("the change is announced in the live region that's always there", async () => {
+  render(Page);
+  await screen.findByRole("button", { name: "Change password" });
+  const region = [...document.querySelectorAll('[role="status"]')].find((e) => e.textContent === "")!;
+  expect(region).toBeTruthy();
+  await fill("old-password-here", "a-brand-new-passphrase");
+  await fireEvent.click(submit());
+  await waitFor(() => expect(region.textContent).toBe("Password changed. Your other sessions ended, your API keys were revoked and your preview and share links ended."));
+});
+
+test("a 429 shows the server's sentence", async () => {
+  change = () => problem(429, { detail: "Too many tries. Wait a minute, then try again." });
+  render(Page);
+  await screen.findByRole("button", { name: "Change password" });
+  await fill("old-password-here", "a-brand-new-passphrase");
+  await fireEvent.click(submit());
+  expect((await screen.findByRole("alert")).textContent).toContain("Too many tries. Wait a minute, then try again.");
+  expect(current().getAttribute("aria-invalid")).toBeNull();
 });
 
 test("a coded 403 lands under Current", async () => {
@@ -172,6 +244,8 @@ test("a 422 at new lands under New", async () => {
 test("Change password sends once on a double click", async () => {
   let release!: (r: Response) => void;
   change = () => new Promise<Response>((r) => (release = r));
+  // The lists never answer, so nothing else moves while the clicks land.
+  lists = (path) => (path === "/api/auth/sessions" || path === "/api/auth/keys" ? pending().answer : undefined);
   render(Page);
   await screen.findByRole("button", { name: "Change password" });
   await fill("old-password-here", "a-brand-new-passphrase");
@@ -180,5 +254,5 @@ test("Change password sends once on a double click", async () => {
   await fireEvent.click(button);
   expect(posts()).toHaveLength(1);
   release(new Response(null, { status: 204 }));
-  await screen.findByText("Password changed.", { exact: false });
+  await screen.findByText("Password changed.", { exact: false, selector: ".banner p" });
 });

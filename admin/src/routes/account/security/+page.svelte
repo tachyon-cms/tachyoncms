@@ -7,6 +7,7 @@
   import { errorText, heldRequest, session, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
+  import LiveRegion from "#lib/ui/LiveRegion.svelte";
   import Password from "#lib/ui/Password.svelte";
   import { checkPassword, problemText } from "#lib/users/password.ts";
   import { listKeys, listSessions } from "#lib/users/sessions.ts";
@@ -19,15 +20,19 @@
   // Unknown (loading, or a list that failed) leaves the count out rather than say a wrong one.
   let others = $state<number>();
   let keys = $state<number>();
+  // Only the latest load writes, so an earlier answer arriving late can't put back an old count.
+  let loads = 0;
   function load() {
+    const n = ++loads;
+    others = keys = undefined;
     listSessions().then(
-      (s) => (others = s.filter((x) => !x.current).length),
-      () => (others = undefined),
+      (s) => n === loads && (others = s.filter((x) => !x.current).length),
+      () => {},
     );
     // An expired key has stopped already; only live ones stop because of the change.
     listKeys().then(
-      (k) => (keys = k.filter((x) => !x.expiresAt || Date.parse(x.expiresAt) > Date.now()).length),
-      () => (keys = undefined),
+      (k) => n === loads && (keys = k.filter((x) => !x.expiresAt || Date.parse(x.expiresAt) > Date.now()).length),
+      () => {},
     );
   }
   load();
@@ -115,6 +120,7 @@
     {#if errors.new}<p id="{id}-new-err" class="field-error">{errors.new}</p>{/if}
     <p>{warning}</p>
     <button class="primary" type="submit" disabled={sending}>{sending ? t("account.password.sending") : t("account.password.submit")}</button>
+    <LiveRegion text={changed ? t("account.password.changed") : ""} />
     {#if changed}<Banner tone="info" text={t("account.password.changed")} />{/if}
     {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
   </form>
