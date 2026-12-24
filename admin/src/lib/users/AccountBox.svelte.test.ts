@@ -113,7 +113,7 @@ test("an only Admin is told why they can't stop being one", () => {
 
 test("a 403 coded current_password lands under the field", () => {
   as(false);
-  const wrong = "That password isn't right, or there have been too many tries. Wait a few minutes and try again.";
+  const wrong = "That password isn't right, or there have been too many tries. Too many lock you out for 15 minutes, unless this server sets another time.";
   box("author", { changes: { email: "ann@new.example", currentPassword: "nope" }, errors: new Map([["currentPassword", [wrong]]]) });
   expect(described(current())).toContain(wrong);
   expect(current()?.getAttribute("aria-invalid")).toBe("true");

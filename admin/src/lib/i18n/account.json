@@ -8,7 +8,7 @@
   "account.currentRequired": "Enter your current password to change your email.",
   "account.emailIs": "Email: {email}",
   "account.role": "Role: {role}",
-  "account.profile.wrongPassword": "That password isn't right, or there have been too many tries. Wait a few minutes and try again.",
+  "account.profile.wrongPassword": "That password isn't right, or there have been too many tries. Too many lock you out for 15 minutes, unless this server sets another time.",
   "account.profile.onlyAdmin": "You're the only Admin. Make someone else an Admin before you can stop being one.",
   "account.profile.otherAdmin": "Another Admin can change your role on the Users screen.",
   "account.profile.adminOnly": "Only an Admin can change your role.",
