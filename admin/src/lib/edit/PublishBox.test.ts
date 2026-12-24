@@ -66,12 +66,12 @@ const drafted = (state: PublishState, publish: boolean, extra: Record<string, un
 });
 const at = "2030-12-06T09:00:00Z";
 const D15_BOX: [PublishState, boolean, string[], string][] = [
-  ["new", true, ["Save draft", "Publish"], ""],
+  ["new", true, ["Save draft", "Publish"], "Status: Draft"],
   ["draft", true, ["Save draft", "Edit publish time", "Publish"], "Status: Draft"],
   ["published", true, ["Save draft", "Unpublish", "Update"], "Status: Published"],
   ["changed", true, ["Save draft", "Unpublish", "Publish changes"], "Status: Published, with unpublished changes"],
   ["scheduled", true, ["Save draft", "Edit publish time", "Cancel the schedule", "Publish now"], "Status: Scheduled"],
-  ["new", false, ["Save draft"], ""],
+  ["new", false, ["Save draft"], "Status: Draft"],
   ["draft", false, ["Save draft"], "Status: Draft"],
   ["published", false, ["Save draft"], "Status: Published"],
   ["changed", false, ["Save draft"], "Status: Published, with unpublished changes"],
@@ -84,6 +84,18 @@ test.each(D15_BOX)("%s with publish %s shows %o", (state, publish, expected, lin
   const lines = [...document.querySelectorAll("p")].map((p) => p.textContent?.replace(/\s+/g, " ").trim());
   if (line) expect(lines).toContain(line);
   else expect(lines.some((l) => l?.startsWith("Status:"))).toBe(false);
+});
+
+test("a new document's first autosave leaves Publish where it was pressed", async () => {
+  const lines = () => [...document.querySelectorAll(".lines p")].map((p) => p.textContent?.replace(/\s+/g, " ").trim());
+  const publish = () => screen.getByRole("button", { name: "Publish" });
+  const { rerender } = render(PublishBox, { props: drafted("new", true, { auto: { kind: "saving" } }) });
+  expect(lines()).toEqual(["Status: Draft", "Publish: Immediately", "Saving…"]);
+  // Only text changes above the buttons; what the autosave says comes after them.
+  await rerender(drafted("draft", true, { auto: { kind: "saved", at: new Date().toISOString() } }));
+  expect(lines().slice(0, 2)).toEqual(["Status: Draft", "Publish: Immediately Edit"]);
+  const said = screen.getByText(/\(autosaved\)$/);
+  expect(publish().compareDocumentPosition(said) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 
 test("Update is disabled until a change; Publish isn't", () => {
