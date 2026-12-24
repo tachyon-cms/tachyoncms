@@ -26,6 +26,7 @@
   let busy = $state(false);
   let done = $state(0);
   let problem = $state<Problem>();
+  let started = $state(false);
   // Closed by a navigation, it starts no more deletes.
   const ctl = new AbortController();
   $effect(() => () => ctl.abort());
@@ -36,7 +37,7 @@
   });
 
   async function go() {
-    [busy, done, problem] = [true, 0, undefined];
+    [busy, done, problem, started] = [true, 0, undefined, true];
     // One already deleted counts as done: it's gone either way.
     const out = await trash(USERS, users.map((u) => ({ id: u.id, title: u.name })), (n) => (done = n), ctl.signal, true);
     if (ctl.signal.aborted) return;
@@ -60,7 +61,7 @@
 {:else}
   <Confirm
     title={t("users.bulk.delete.title", { count: users.length })}
-    action={busy ? running("delete", done, users.length) : t("users.bulk.delete")}
+    action={t("users.bulk.delete")}
     danger
     {busy}
     {opener}
@@ -68,7 +69,11 @@
     {oncancel}
   >
     <p>{t("users.bulk.delete.body")}</p>
-    <!-- The button's progress, said once per delete: a disabled button's text isn't read out. -->
-    <p role="status" class="vh">{busy ? running("delete", done, users.length) : ""}</p>
+    {#if busy}
+      <p><progress max={users.length} value={done} aria-label={t("bulk.progress")}></progress> {running("delete", done, users.length)}</p>
+    {/if}
+    <!-- Said once as the deletes start, not per delete: 100 users would be 100 announcements.
+         The list's summary says how they ended. -->
+    <p role="status" class="vh">{started ? t("users.bulk.delete.started", { count: users.length }) : ""}</p>
   </Confirm>
 {/if}

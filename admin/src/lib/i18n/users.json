@@ -26,5 +26,6 @@
   "users.bulk.delete.done_one": "Deleted {count} user.",
   "users.bulk.delete.done_other": "Deleted {count} users.",
   "users.bulk.delete.failed": "{count} couldn't be deleted: {failures}.",
+  "users.bulk.delete.started": "Deleting {count} users…",
   "users.bulk.delete.running": "Deleting {done} of {count}…"
 }
