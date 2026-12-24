@@ -342,7 +342,34 @@ test("the same role and abilities change nothing", async () => {
   await signedInWithAbilities();
   on("GET /api/auth/me", json(200, { ...ann, role: "editor", abilities: { ...editorAbilities } }));
   await checkMe();
+  await new Promise((r) => setTimeout(r, 0)); // room for a wrong refresh to start
   expect(sent("GET /api/auth/me")).toBe(2);
+  expect(sent("GET /api/access")).toBe(1);
+  expect(s.session.accessNotice).toBeNull();
+});
+
+test("a role change found by a re-sign-in reloads access before the held write goes", async () => {
+  await signedInWithAbilities();
+  on("PATCH /api/posts/1", problem(401), json(200, { id: "1" }));
+  on("GET /api/auth/me", problem(401));
+  const held = s.heldRequest("PATCH", "/api/posts/1", { json: {} });
+  await vi.waitFor(() => expect(s.session.expired).toBe(true));
+  on("POST /api/auth/login", json(200, { user: ann }));
+  reload({ ...ann, role: "author", abilities: { ...editorAbilities, content: "own" } }); // the dialog's me, then the resend's
+  expect(await s.reSignIn("pw")).toBe("same");
+  expect(s.session.accessNotice).toEqual({ role: "Author" });
+  expect(sent("GET /api/access")).toBe(2);
+  await expect(held).resolves.toEqual({ id: "1" });
+  expect(sent("GET /api/access")).toBe(2);
+});
+
+test("a session that died before the access reload opens the dialog and keeps what's held", async () => {
+  await signedInWithAbilities();
+  on("GET /api/auth/me", json(200, { ...ann, role: "author", abilities: editorAbilities }), problem(401));
+  await checkMe();
+  await vi.waitFor(() => expect(s.session.expired).toBe(true));
+  expect(s.session.me?.role).toBe("editor");
+  expect(s.session.access).toEqual(access);
   expect(sent("GET /api/access")).toBe(1);
   expect(s.session.accessNotice).toBeNull();
 });

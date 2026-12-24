@@ -107,20 +107,31 @@ function onAnswer(id: string | null, me?: MeSummary) {
   if (!session.me || switched) return;
   if (id === null) session.expired = true;
   else if (id !== session.me.id) switchedAway();
-  else if (me && (me.role !== session.me.role || !sameAbilities(me.abilities, session.me.abilities)))
+  else if (me && accessChanged(session.me, me))
     void refreshAccess().catch(() => {}); // A failed reload leaves the old access; the server still refuses.
 }
 
-const sameAbilities = (a?: Abilities, b?: Abilities) =>
-  a?.content === b?.content && a?.schemas === b?.schemas && a?.users === b?.users;
+// Every key of Abilities, so one added later can't be left out of the compare.
+const abilityKeys = Object.keys({ content: 0, schemas: 0, users: 0 } satisfies Record<keyof Abilities, 0>) as (keyof Abilities)[];
+const accessChanged = (a: Pick<User, "role" | "abilities">, b: Pick<User, "role" | "abilities">) =>
+  a.role !== b.role || abilityKeys.some((k) => a.abilities?.[k] !== b.abilities?.[k]);
 
 /** Reloads the session, then says what changed about your role. Steps 8 and 9 call it after
- * their own changes. */
+ * their own changes. A dead session opens the re-sign-in dialog rather than clearing what's held. */
 export async function refreshAccess(): Promise<void> {
   const before = session.me;
-  if ((await loadSession()) !== "ok" || !before || !session.me || session.me.id !== before.id) return;
-  if (session.me.role !== before.role) session.accessNotice = { role: humanise(session.me.role) };
-  else if (!sameAbilities(session.me.abilities, before.abilities)) session.accessNotice = "abilities";
+  const me = await fetchMe();
+  if (!before || switched) return;
+  if (!me) session.expired = true;
+  else if (me.id !== before.id) switchedAway(me);
+  else await reload(before, me);
+}
+
+/** Loads access and schemas for `me`, then says how its role differs from `before`'s. */
+async function reload(before: User, me: User) {
+  await loadFor(me);
+  if (me.role !== before.role) session.accessNotice = { role: humanise(me.role) };
+  else if (accessChanged(before, me)) session.accessNotice = "abilities";
 }
 
 /** Another account is signed in now: block writes at once, drop what's held, then say who. */
@@ -162,6 +173,12 @@ export async function loadSession(): Promise<"signed-out" | "ok"> {
     clear();
     return "signed-out";
   }
+  await loadFor(me);
+  return "ok";
+}
+
+/** Access and schemas for a signed-in `me`, then the watchers. */
+async function loadFor(me: User) {
   const [access, schemas] = await Promise.all([
     request<Access>("GET", "/api/access"),
     request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections"),
@@ -174,7 +191,6 @@ export async function loadSession(): Promise<"signed-out" | "ok"> {
     // "schemas": another tab saved a content type; anything else: who is signed in changed.
     channel.onmessage = (e) => (e.data === "schemas" ? (session.modelChanged = true) : void checkMe());
   }
-  return "ok";
 }
 
 function clear() {
@@ -309,7 +325,9 @@ export async function reSignIn(password: string): Promise<"same" | "other" | "co
     switchedAway(me);
     return "other";
   }
-  session.me = me;
+  // The role may have changed while the session was dead: reload before the held writes go.
+  if (accessChanged(before, me)) await reload(before, me).catch(() => (session.me = me));
+  else session.me = me;
   session.expired = false;
   announce();
   settle("same");
