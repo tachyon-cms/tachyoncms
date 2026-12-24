@@ -68,5 +68,7 @@
     {oncancel}
   >
     <p>{t("users.bulk.delete.body")}</p>
+    <!-- The button's progress, said once per delete: a disabled button's text isn't read out. -->
+    <p role="status" class="vh">{busy ? running("delete", done, users.length) : ""}</p>
   </Confirm>
 {/if}
