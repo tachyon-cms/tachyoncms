@@ -452,7 +452,7 @@
   "bulk.selectAll": "Select all {count} items",
   "bulk.allSelected": "All {count} items are selected.",
   "bulk.clearSelection": "Clear selection",
-  "bulk.tooMany": "Narrow the list to 1000 items or fewer",
+  "bulk.tooMany": "Narrow the list to 1,000 items or fewer",
   "bulk.gathering": "Finding all {count} items…",
   "bulk.trash": "Move to Trash",
   "bulk.publish": "Publish",
