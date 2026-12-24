@@ -72,7 +72,8 @@ test("a failed text load is tried again on the next call", async () => {
 // The D2 permission gate is a users case outside D3's table: its file's count carries a "D2 gate" comment when it's added.
 const EXPECTED: Record<string, number> = {
   // One `users`, read by account mode (U7), the D2 gate (a permission gate outside D3's
-  // U table), C10's Not found for the create screen until step 8, and no Trash (D8).
+  // U table), C10's Not found for the create screen until step 8, the Account box in place
+  // of the publish box, so no Trash (U5, D8), and the move to Your account (U6).
   "lib/edit/Edit.svelte": 1,
   // One `users`, read by the D2 gate, C10's missing Add new and U2-U4.
   "routes/collections/[slug]/+page.svelte": 1,

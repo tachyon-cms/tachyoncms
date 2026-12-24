@@ -2,7 +2,9 @@
 // The Account page mounts the edit screen for your own profile (U7): no route params to read.
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { goto } from "$app/navigation";
 import { t } from "#lib/i18n/t.ts";
+import { accountHref } from "#lib/nav.ts";
 import { type Access, session, type SchemaEntry } from "#lib/session.svelte.ts";
 import Edit from "./Edit.svelte";
 import source from "./Edit.svelte?raw";
@@ -30,7 +32,11 @@ const problem = (status: number, body: object) => new Response(JSON.stringify({ 
 // The PATCH's answers, in order; once used up, each PATCH is answered with what it sent.
 const patches: (Response | Promise<Response>)[] = [];
 let rolesFail = false;
-const roles = [{ slug: "author", name: "Author", builtin: true, abilities: { content: "own", schemas: false, users: false } }];
+const author_ = { slug: "author", name: "Author", builtin: true, abilities: { content: "own", schemas: false, users: false } };
+const editor = { slug: "editor", name: "Editor", builtin: true, abilities: { content: "all", schemas: false, users: false } };
+const reviewer = { slug: "reviewer", name: "Reviewer", builtin: false, abilities: { content: "read", schemas: false, users: false } };
+// What the roles list answers, read by each GET.
+let roles: object[] = [author_];
 
 const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   const path = new URL(url, "https://cms.test").pathname;
@@ -42,7 +48,7 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   if (path === "/api/users/u1/access") return answer({ update: true, delete: true, fields: fieldAnswers });
   if (path === "/api/users/u1") return answer({ id: "u1", name: "Ann", email: "ann@example.com", role: "author", updatedAt: "2026-12-01T00:00:00.000Z" });
   if (path === "/api/users/u2/access") return answer({ update: true, delete: true, fields: fieldAnswers });
-  if (path === "/api/users/u2") return answer({ id: "u2", name: "Bob", updatedAt: "2026-12-01T00:00:00.000Z" });
+  if (path === "/api/users/u2") return answer({ id: "u2", name: "Bob", email: "bob@example.com", role: "author", updatedAt: "2026-12-01T00:00:00.000Z" });
   throw new Error(`unexpected ${url}`);
 });
 
@@ -55,6 +61,8 @@ afterEach(() => {
   fetchMock.mockClear();
   patches.length = 0;
   rolesFail = false;
+  roles = [author_];
+  vi.mocked(goto).mockClear();
   vi.unstubAllGlobals();
 });
 
@@ -161,11 +169,73 @@ test("a stale save that only moved in time sends the account keys again, once", 
   expect(sent().map((b) => b.email)).toEqual(["ann@new.example", "ann@new.example"]);
 });
 
-test("someone else's users edit keeps the publish box (C9)", async () => {
+test("someone else's users edit shows their Account box, not the publish box (C9)", async () => {
+  render(Edit, { mode: "edit", slug: "users", id: "u2" });
+  expect(((await screen.findByRole("textbox", { name: "Email" })) as HTMLInputElement).value).toBe("bob@example.com");
+  expect(screen.queryByRole("heading", { name: "Publish" })).toBeNull();
+  expect(screen.getByRole("heading", { name: "Account" })).toBeTruthy();
+  expect(goto).not.toHaveBeenCalled();
+});
+
+test("opening your own id goes to Your account", async () => {
   render(Edit, { mode: "edit", slug: "users", id: "u1" });
-  await screen.findByRole("textbox", { name: "Name" });
-  expect(screen.getByRole("heading", { name: "Publish" })).toBeTruthy();
-  expect(screen.queryByRole("textbox", { name: "Email" })).toBeNull();
+  await vi.waitFor(() => expect(goto).toHaveBeenCalledWith(accountHref(), { replaceState: true }));
+});
+
+test("Your account itself doesn't send you to Your account", async () => {
+  render(Edit, { mode: "edit", slug: "users", id: "u1", account: true });
+  await screen.findByRole("textbox", { name: "Email" });
+  expect(goto).not.toHaveBeenCalledWith(accountHref(), expect.anything());
+});
+
+/** Bob's edit screen, open, as the Admin Ann. */
+async function openBob() {
+  roles = [author_, editor, reviewer];
+  render(Edit, { mode: "edit", slug: "users", id: "u2" });
+  return (await screen.findByRole("combobox", { name: "Role" })) as HTMLSelectElement;
+}
+const reads = (p: string) => fetchMock.mock.calls.filter(([u, init]) => (init?.method ?? "GET") === "GET" && new URL(u, "https://cms.test").pathname === p).length;
+
+test("someone else's role goes in the one PATCH, and your own session isn't read again", async () => {
+  const role = await openBob();
+  await fireEvent.change(role, { target: { value: "editor" } });
+  expect(save().disabled).toBe(false);
+  await fireEvent.click(save());
+  await vi.waitFor(() => expect(sent()).toEqual([{ role: "editor" }]));
+  await vi.waitFor(() => expect(save().disabled).toBe(true));
+  // Their role, not yours: nothing of yours to refresh.
+  expect(reads("/api/auth/me")).toBe(0);
+});
+
+test("a role deleted elsewhere is refused under the select and leaves it", async () => {
+  patches.push(problem(422, { title: "Unprocessable", errors: [{ path: "role", message: "there's no role `reviewer`" }] }));
+  const role = await openBob();
+  const name = screen.getByRole("textbox", { name: "Name" }) as HTMLInputElement;
+  await fireEvent.input(name, { target: { value: "Bobby" } });
+  await fireEvent.change(role, { target: { value: "reviewer" } });
+  roles = [author_, editor];
+  await fireEvent.click(save());
+  await vi.waitFor(() => expect(document.getElementById(role.getAttribute("aria-describedby")?.split(" ").at(-1) ?? "")?.textContent).toBe("there's no role `reviewer`"));
+  // The roles are read again: the gone one leaves the select, which goes back to theirs.
+  await vi.waitFor(() => expect(reads("/api/admin/roles")).toBe(2));
+  await vi.waitFor(() => expect([...role.options].map((o) => o.value)).toEqual(["author", "editor"]));
+  expect(role.value).toBe("author");
+  // What was typed in the profile stays, still to save.
+  expect(name.value).toBe("Bobby");
+  expect(save().disabled).toBe(false);
+});
+
+test("409 That email can't be used lands under Email", async () => {
+  patches.push(problem(409, { title: "Conflict", detail: "That email can't be used. Choose another." }));
+  await openBob();
+  const email = screen.getByRole("textbox", { name: "Email" });
+  await fireEvent.input(email, { target: { value: "ann@example.com" } });
+  await fireEvent.click(save());
+  await vi.waitFor(() => expect(email.getAttribute("aria-invalid")).toBe("true"));
+  const said = (email.getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.textContent);
+  expect(said).toContain("That email can't be used. Choose another.");
+  // Said under the field and in the summary, not again in a banner.
+  expect(document.querySelector(".banner")).toBeNull();
 });
 
 test.each([

@@ -42,7 +42,7 @@
   import { createForm, type Form } from "#lib/form/form.svelte.ts";
   import { defaultsToCaller } from "#lib/form/values.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { builderHref, docHref, listHref } from "#lib/nav.ts";
+  import { accountHref, builderHref, docHref, listHref } from "#lib/nav.ts";
   import FilePanel from "#lib/media/FilePanel.svelte";
   import { uploadOf } from "#lib/media/upload.ts";
   import { labelOf } from "#lib/schema/labels.ts";
@@ -53,7 +53,7 @@
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
   import type { Role } from "#lib/users/roles.ts";
   import NoUsers from "#lib/users/NoUsers.svelte";
-  import { accountBody, type AccountChanges, isUsers, type Loaded } from "#lib/users/users.ts";
+  import { accountBody, type AccountChanges, isSelf, isUsers, type Loaded } from "#lib/users/users.ts";
 
   // The edit and create screens (D15): the fields, and the publish box beside them.
   // shortcut: the kinds later steps edit are left out (what isn't shown isn't sent).
@@ -135,17 +135,23 @@
   let failures = $state.raw<SummaryItem[]>([]);
   // Messages by the data path of the field showing them, until it's edited.
   const fieldErrors = new SvelteMap<string, string[]>();
-  // Your own account (U5, U7): the Account box's email and role live outside the profile, so
-  // they're kept here and go in the one Save. Other users edits keep the publish box (C9).
+  // Your own account (U7): the page's layout is the Account page's.
   const accountMode = $derived(account && users);
+  // U6 (R2): your own account is changed on Your account, never from the users screens.
+  $effect(() => {
+    if (users && !account && isSelf(id)) void goto(accountHref(), { replaceState: true });
+  });
+  // Every users edit (U5): the Account box's email and role live outside the profile, so
+  // they're kept here and go in the one Save, in place of the publish box (C9).
   let AccountBox = $state<typeof import("#lib/users/AccountBox.svelte").default>();
+  let accountBox = $state<{ confirmed: (opener?: HTMLElement) => Promise<boolean> }>();
   let boxError = $state<Problem>();
   // Some browsers keep a failed import, so after a second failure only a reload can load it.
   let boxFailures = $state(0);
   let roles = $state.raw<Role[]>([]);
   let loaded = $state.raw<Loaded | null>(null);
   let changes = $state.raw<AccountChanges>({});
-  const accountKeys = $derived(accountMode ? accountBody(loaded, changes) : {});
+  const accountKeys = $derived(users ? accountBody(loaded, changes) : {});
   const dirty = $derived(!!form?.dirty || Object.keys(accountKeys).length > 0);
   const accountOf = (doc: Obj): Loaded => ({ email: typeof doc.email === "string" ? doc.email : "", role: typeof doc.role === "string" ? doc.role : "" });
   /** The Account box and the roles, lazily (C12: roles.ts stays out of this screen's chunk).
@@ -154,7 +160,7 @@
     boxError = undefined;
     void Promise.all([
       import("#lib/users/AccountBox.svelte"),
-      import("#lib/users/roles.ts").then((m) => m.listRoles()).then((r) => (roles = r), () => {}),
+      readRoles(),
     ]).then(
       ([m]) => (AccountBox = m.default),
       (err: unknown) => {
@@ -164,8 +170,19 @@
     );
   }
   $effect(() => {
-    if (accountMode && !AccountBox) untrack(loadBox);
+    if (users && !AccountBox) untrack(loadBox);
   });
+  /** Reads the roles; a choice the list no longer has goes back to theirs. A failed read keeps the last. */
+  const readRoles = () =>
+    import("#lib/users/roles.ts")
+      .then((m) => m.listRoles())
+      .then(
+        (r) => {
+          roles = r;
+          if (changes.role !== undefined && !r.some((x) => x.slug === changes.role)) changes = { ...changes, role: undefined };
+        },
+        () => {},
+      );
   // What the editors read of the form: whether it's new, the links' titles, the fields, and the
   // schema list they're drawn from (the stored one, on this screen).
   const context = $state<FormContext>({ mode: "edit", links: new SvelteMap(), fields: [], schemas: session.schemas, invalid: new SvelteMap(), open: new SvelteSet() });
@@ -302,6 +319,12 @@
     // S19 [Q5]: matched by its code, never its sentence; any other 403 is the server's to word.
     if (accountMode && err instanceof ApiError && err.status === 403 && err.code === "current_password")
       return showErrors([{ path: "currentPassword", message: t("account.profile.wrongPassword") }]);
+    // A 409 with no code on an email change alone is the address in use: said under Email (D5).
+    // shortcut: matched by being uncoded, so a rare uncoded retry 409 lands there too; match a code once the server sends one.
+    if (users && err instanceof ApiError && err.status === 409 && !err.code && accountKeys.email && !accountKeys.role)
+      return showErrors([{ path: "email", message: errorText(err).text }]);
+    // A role deleted elsewhere: the list is read again, so the select stops offering it (D5).
+    if (users && err instanceof ApiError && err.errors.some((e) => e.path === "role")) void readRoles();
     problem = err instanceof ApiError && err.status === 0 ? { text: t("save.failed") } : errorText(err);
     await tick();
     if (!(err instanceof ApiError) || !err.errors.length) return;
@@ -317,8 +340,8 @@
   async function showErrors(errors: { path: string; message: string }[]) {
     // What's said of the account keys shows in the Account box, and of the file in its panel;
     // the summary links to both.
-    // Safe in fieldErrors: the users schema can't have a field named email or currentPassword.
-    const box = accountMode ? errors.filter((e) => e.path === "email" || e.path === "currentPassword") : [];
+    // Safe in fieldErrors: the users schema can't have a field named after an account key.
+    const box = users ? errors.filter((e) => e.path === "email" || e.path === "currentPassword" || e.path === "role") : [];
     for (const e of box) fieldErrors.set(e.path, [...(fieldErrors.get(e.path) ?? []), e.message]);
     const own = errors.filter((e) => isFile(e.path));
     const mapped = mapErrors(errors.filter((e) => !isFile(e.path) && !box.includes(e)), fields, { doc: form?.values ?? {}, schema: schema?.fields ?? [] }, context.schemas);
@@ -326,7 +349,7 @@
     if (own.length) fieldErrors.set("file", own.map((e) => e.message));
     openAll(mapped.open);
     failures = [
-      ...box.map((e) => ({ label: e.path === "email" ? t("account.email") : t("account.currentPassword"), message: e.message, target: e.path })),
+      ...box.map((e) => ({ label: { email: t("account.email"), role: t("account.user.role") }[e.path] ?? t("account.currentPassword"), message: e.message, target: e.path })),
       ...own.map((e) => ({ label: t("media.file"), message: e.message, ...(filePanel && { target: "file" }) })),
       ...mapped.summary,
     ];
@@ -619,7 +642,7 @@
   async function saveFirst() {
     // The account keys go with the first write only, as with Save.
     const sent = changes;
-    let extra = accountMode && Object.keys(accountKeys).length ? accountKeys : undefined;
+    let extra = users && Object.keys(accountKeys).length ? accountKeys : undefined;
     while (form!.dirty || extra) {
       const answer = await saveForm(form!, { slug, id, draft: drafts, global, extra });
       if (extra) accountSaved(answer, sent);
@@ -634,7 +657,8 @@
     changes = Object.fromEntries(Object.entries(changes).filter(([k, v]) => v !== sent[k as keyof AccountChanges]));
     // D14: the account menu follows a new name. D19's gentle reload: what reads the same keeps
     // its object, so the open form and its typing stay. A failed read leaves the old name.
-    void refreshAccess().catch(() => {});
+    // Someone else's account changes nothing of yours (U6 keeps yours on Your account).
+    if (accountMode) void refreshAccess().catch(() => {});
   }
   /** Takes a draft save's answer: a published document's draft may now differ, and a scheduled
    * publish won't ship it. */
@@ -657,17 +681,19 @@
   async function save(e: SubmitEvent) {
     e.preventDefault();
     if (!begin(drafts)) return;
+    // D5: moving someone off Admin asks first. A click doesn't focus a button in Safari.
+    if (accountBox && !(await accountBox.confirmed(e.submitter instanceof HTMLElement ? e.submitter : undefined))) return;
     await run("saveDraft", async () => {
       if (mode === "create") creating = true;
       const sent = changes;
       // The account keys go with this first write only, and again if a stale answer retries it.
-      const answer = await saveForm(form!, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global, extra: accountMode ? accountKeys : undefined, ...withFile() }).finally(() => {
+      const answer = await saveForm(form!, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global, extra: users ? accountKeys : undefined, ...withFile() }).finally(() => {
         if (!gone) creating = false;
         sending = null;
       });
       if (mode !== "edit") return;
       status = t("edit.saved");
-      if (accountMode) accountSaved(answer, sent);
+      if (users) accountSaved(answer, sent);
       await saved(answer);
     });
   }
@@ -681,7 +707,7 @@
     await run(publishButton, async () => {
       if (mode === "create") {
         creating = true;
-        await saveForm(form!, { slug, draft: drafts, publish: (newId) => publish(form!, { slug, id: newId }), extra: accountMode ? accountKeys : undefined, ...withFile() }).finally(() => {
+        await saveForm(form!, { slug, draft: drafts, publish: (newId) => publish(form!, { slug, id: newId }), extra: users ? accountKeys : undefined, ...withFile() }).finally(() => {
           if (!gone) creating = false;
           sending = null;
         });
@@ -936,9 +962,12 @@
                 {/if}
               {/each}
             {/key}
-            {#if accountMode}
+            {#if users}
               {#if AccountBox}
                 <AccountBox
+                  bind:this={accountBox}
+                  self={accountMode}
+                  name={heading}
                   {loaded}
                   {roles}
                   readOnly={!editable}
@@ -971,7 +1000,7 @@
                 {status}
                 updatedAt={form.updatedAt}
                 problem={failures.length ? undefined : problem}
-                mayTrash={!global && !users && access?.delete === true}
+                mayTrash={!global && access?.delete === true}
                 ontrash={trash}
                 drafts={drafts
                   ? {

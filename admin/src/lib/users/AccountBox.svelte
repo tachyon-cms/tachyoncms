@@ -8,14 +8,15 @@
 
 <script lang="ts">
   // The Account box (U5): the account keys, which live outside the profile, and the one Save.
-  // Account mode (D14) only: your own Profile. Step 8 adds the props others' boxes need
-  // (mode, whose name, Delete) with their use.
+  // `self` is your own Profile (D14); otherwise someone else's account (D5), within what you
+  // may give and reach (D9).
   import { t } from "#lib/i18n/t.ts";
   import { session, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import LiveRegion from "#lib/ui/LiveRegion.svelte";
   import Password from "#lib/ui/Password.svelte";
-  import { adminCount, type Role } from "./roles.ts";
+  import Confirm from "./Confirm.svelte";
+  import { adminCount, grantable, inReach, type Me, type Role, roleWords, rolesText } from "./roles.ts";
   import { accountBody, type AccountChanges, type Loaded } from "./users.ts";
 
   let {
@@ -29,6 +30,8 @@
     problem,
     changes = $bindable(),
     onedit,
+    self,
+    name,
   }: {
     loaded: Loaded | null;
     roles: Role[];
@@ -43,6 +46,10 @@
     changes: AccountChanges;
     /** A box value was edited: what was said of it goes, as a form field's does. */
     onedit: (key: keyof AccountChanges) => void;
+    /** Your own account; else someone else's. */
+    self: boolean;
+    /** Whose account: their title, in the sentences about them. */
+    name: string;
   } = $props();
   const set = (key: keyof AccountChanges, v: string) => {
     const next = { ...changes, [key]: v };
@@ -55,12 +62,38 @@
   const id = $props.id();
   const emailChanged = $derived(!!accountBody(loaded, changes).email);
   // A users holder isn't asked: the server doesn't check it, so the field would take anything.
-  const asked = $derived(emailChanged && session.access?.users !== true);
-  // The session's role, which follows a role change (D19); what was loaded doesn't.
-  const mine = $derived(session.me?.role ?? loaded?.role ?? "");
+  const asked = $derived(self && emailChanged && session.access?.users !== true);
+  // Yours: the session's role, which follows a role change (D19); what was loaded doesn't.
+  const mine = $derived((self ? session.me?.role : loaded?.role) ?? loaded?.role ?? "");
   const role = $derived(roles.find((r) => r.slug === mine)?.name ?? mine);
   // Without the roles list the Admin count is unknown, so neither Admin sentence can be said.
   const admins = $derived(adminCount(roles));
+  // Without your abilities the server is left to judge, as the users list does.
+  const me = $derived<Me | undefined>(session.me?.abilities && { role: session.me.role, abilities: session.me.abilities });
+  // D9: an account you can't reach shows as text; its profile still follows its access.
+  const outOfReach = $derived(!self && !!me && !inReach(me, roles.find((r) => r.slug === loaded?.role)));
+  const fixed = $derived(readOnly || outOfReach);
+  // R2 keeps your own role off these screens, and the last Admin keeps theirs (guard_last_admin).
+  const onlyAdmin = $derived(loaded?.role === "admin" && admins === 1);
+  const picked = $derived(changes.role ?? loaded?.role ?? "");
+  const roleChanged = $derived(!!accountBody(loaded, changes).role);
+  const pickedRole = $derived(roles.find((r) => r.slug === picked));
+  // roleWords' text is roles.json's, loaded with it (C12).
+  let words = $state(false);
+  // svelte-ignore state_referenced_locally (a box keeps its mode)
+  if (!self) rolesText().then(() => (words = true), () => {});
+  const roleErrors = $derived(errors.get("role") ?? []);
+
+  let ask = $state<{ opener?: HTMLElement; answer: (ok: boolean) => void }>();
+  /** Saving may go on: true unless it moves someone off Admin and you cancel (D5). */
+  export function confirmed(opener?: HTMLElement): Promise<boolean> {
+    if (self || loaded?.role !== "admin" || !roleChanged) return Promise.resolve(true);
+    return new Promise((answer) => (ask = { opener, answer }));
+  }
+  const reply = (ok: boolean) => {
+    ask?.answer(ok);
+    ask = undefined;
+  };
   const roleLine = $derived(
     mine !== "admin" ? t("account.profile.adminOnly") : admins === undefined ? "" : admins === 1 ? t("account.profile.onlyAdmin") : t("account.profile.otherAdmin"),
   );
@@ -72,7 +105,7 @@
 <!-- A group, not a labelled section, as the publish box: axe on a region here crashed Firefox. -->
 <div class="box publish" role="group" aria-labelledby="{id}-heading">
   <h2 id="{id}-heading">{t("account.box.heading")}</h2>
-  {#if readOnly}
+  {#if fixed}
     <p>{t("account.emailIs", { email: loaded?.email ?? "" })}</p>
   {:else}
     <div class="field" data-path="email">
@@ -86,7 +119,7 @@
         aria-describedby={ids(emailChanged && `${id}-note`, emailErrors.length > 0 && `${id}-email-err`)}
         bind:value={() => changes.email ?? loaded?.email ?? "", (v) => set("email", v)}
       />
-      {#if emailChanged}<p id="{id}-note" class="hint">{t("account.emailNote")}</p>{/if}
+      {#if emailChanged}<p id="{id}-note" class="hint">{self ? t("account.emailNote") : t("account.user.emailNote", { name })}</p>{/if}
       {#if emailErrors.length}<div id="{id}-email-err">{#each emailErrors as m (m)}<p class="field-error">{m}</p>{/each}</div>{/if}
     </div>
     {#if asked}
@@ -104,8 +137,37 @@
       </div>
     {/if}
   {/if}
-  <p class="role">{t("account.role", { role })}</p>
-  {#if roleLine}<p class="hint">{roleLine}</p>{/if}
+  {#if self || fixed || !roles.some((r) => r.slug === loaded?.role)}
+    <!-- A roles list that's missing, or doesn't know their role, can't offer a choice: the role is text. -->
+    <p class="role">{t("account.role", { role })}</p>
+    {#if self && roleLine}<p class="hint">{roleLine}</p>{/if}
+    {#if outOfReach}<p class="hint">{t("account.user.outOfReach")}</p>{/if}
+  {:else}
+    <div class="field" data-path="role">
+      <label for="{id}-role">{t("account.user.role")}</label>
+      <select
+        id="{id}-role"
+        disabled={onlyAdmin}
+        aria-invalid={roleErrors.length ? "true" : undefined}
+        aria-describedby={ids(
+          words && !!pickedRole && `${id}-words`,
+          roleChanged && `${id}-role-note`,
+          onlyAdmin && `${id}-only`,
+          roleErrors.length > 0 && `${id}-role-err`,
+        )}
+        bind:value={() => picked, (v) => set("role", v)}
+      >
+        {#each roles as r (r.slug)}
+          {@const refused = !!me && !grantable(me, r)}
+          <option value={r.slug} disabled={refused}>{refused ? t("account.user.roleOption", { role: r.name, reason: t("account.user.cantGive") }) : r.name}</option>
+        {/each}
+      </select>
+      {#if words && pickedRole}<p id="{id}-words" class="hint">{roleWords(pickedRole)}</p>{/if}
+      {#if roleChanged}<p id="{id}-role-note" class="hint">{t("account.user.roleNote", { name })}</p>{/if}
+      {#if onlyAdmin}<p id="{id}-only" class="hint">{t("account.user.onlyAdmin", { name })}</p>{/if}
+      {#if roleErrors.length}<div id="{id}-role-err">{#each roleErrors as m (m)}<p class="field-error">{m}</p>{/each}</div>{/if}
+    </div>
+  {/if}
   {#if !readOnly}
     <div class="foot">
       <button class="primary" type="submit" {disabled}>{saving ? t("edit.saving") : t("edit.save")}</button>
@@ -115,6 +177,11 @@
   <!-- Under the button, so a message appearing can't move it from under the pointer. -->
   {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
 </div>
+{#if ask}
+  <Confirm title={t("account.user.takeAdmin", { name })} action={t("account.user.changeRole")} busy={false} opener={ask.opener} onconfirm={() => reply(true)} oncancel={() => reply(false)}>
+    <p>{t("account.user.takeAdminBody")}</p>
+  </Confirm>
+{/if}
 
 <style>
   .box {
@@ -140,7 +207,8 @@
     font-weight: 400;
     color: var(--c-muted);
   }
-  input {
+  input,
+  select {
     width: 100%;
     box-sizing: border-box;
   }

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-// The Account box in account mode (D14): your own email and role beside your profile.
-import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+// The Account box in account mode (D14): your own email and role beside your profile; and for
+// someone else (D5): their email and role, within what you may give (D9).
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import { type Access, session } from "#lib/session.svelte.ts";
@@ -9,6 +10,13 @@ import type { AccountChanges } from "./users.ts";
 import AccountBox from "./AccountBox.svelte";
 
 afterEach(cleanup);
+// jsdom has no modal dialogs.
+HTMLDialogElement.prototype.showModal = function () {
+  this.open = true;
+};
+HTMLDialogElement.prototype.close = function () {
+  this.open = false;
+};
 
 const abilities = { content: "all", schemas: true, users: true } as const;
 const roles = (admins: number): Role[] => [
@@ -32,6 +40,8 @@ function box(role: string, opts: { errors?: Map<string, string[]>; problem?: { t
     problem: opts.problem,
     changes: opts.changes ?? {},
     onedit: vi.fn(),
+    self: true,
+    name: "Ann",
   });
 }
 /** The texts an element's aria-describedby points at. */
@@ -129,4 +139,104 @@ test("the role follows the session after a role change (D19), not what was loade
   await tick();
   expect(screen.getByText("Role: Admin")).toBeTruthy();
   expect(screen.getByText("Another Admin can change your role on the Users screen.")).toBeTruthy();
+});
+
+// Someone else's box (D5): Bob, seen by `me`.
+const manager = { content: "all", schemas: false, users: true } as const;
+const editor: Role = { slug: "editor", name: "Editor", builtin: true, abilities: { content: "all", schemas: false, users: false } };
+const others = (admins: number): Role[] => [...roles(admins), editor];
+function bob(role: string, opts: { me?: { role: string; abilities: typeof abilities | typeof manager }; admins?: number; changes?: AccountChanges; errors?: Map<string, string[]> } = {}) {
+  const me = opts.me ?? { role: "admin", abilities };
+  session.me = { id: "u1", email: "ann@example.com", ...me };
+  as(true);
+  return render(AccountBox, {
+    loaded: { email: "bob@example.com", role },
+    roles: others(opts.admins ?? 2),
+    readOnly: false,
+    saving: false,
+    disabled: false,
+    status: "",
+    errors: opts.errors ?? new Map(),
+    changes: opts.changes ?? {},
+    onedit: vi.fn(),
+    self: false,
+    name: "Bob",
+  });
+}
+const select = () => screen.getByRole("combobox", { name: "Role" }) as HTMLSelectElement;
+
+test("an email change notes what it ends", async () => {
+  bob("author");
+  expect(email().value).toBe("bob@example.com");
+  await fireEvent.input(email(), { target: { value: "bob@new.example" } });
+  expect(described(email())).toContain("When you save, Bob is signed out everywhere and their share links stop working. They sign in with the new address.");
+  // A manager changing someone else's email isn't asked for a password.
+  expect(current()).toBeNull();
+});
+
+test("a role change notes the next click", async () => {
+  bob("author");
+  expect(select().value).toBe("author");
+  expect(screen.queryByText(/next click/)).toBeNull();
+  await fireEvent.change(select(), { target: { value: "editor" } });
+  expect(described(select())).toContain("Bob's next click uses the new role. Share links they made stop working.");
+  // The chosen role's abilities in words, once roles.json is in.
+  await vi.waitFor(() => expect(described(select())).toContain("Writes and publishes any content"));
+});
+
+test("roles beyond a manager are disabled with a reason", () => {
+  bob("author", { me: { role: "manager", abilities: manager } });
+  const option = (name: RegExp) => within(select()).getByRole("option", { name }) as HTMLOptionElement;
+  expect(option(/^Author/).disabled).toBe(false);
+  expect(option(/^Editor/).disabled).toBe(false);
+  expect(option(/^Admin/).disabled).toBe(true);
+  expect(option(/^Admin/).textContent).toContain("Only an Admin can give this role.");
+  expect(option(/^Author/).textContent).not.toContain("Only an Admin");
+});
+
+test("an out-of-reach account is read-only", () => {
+  bob("admin", { me: { role: "manager", abilities: manager } });
+  expect(screen.getByText("Email: bob@example.com")).toBeTruthy();
+  expect(screen.getByText("Role: Admin")).toBeTruthy();
+  expect(screen.getByText("Only an Admin can change this account.")).toBeTruthy();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.queryByRole("combobox")).toBeNull();
+});
+
+test("the only Admin's role and Delete are disabled", () => {
+  // Delete user comes with D8's step; the role select is the part here.
+  bob("admin", { admins: 1 });
+  expect(select().disabled).toBe(true);
+  expect(described(select())).toContain("Bob is the only Admin. Make someone else an Admin first.");
+  cleanup();
+  bob("admin", { admins: 2 });
+  expect(select().disabled).toBe(false);
+  expect(screen.queryByText(/only Admin/)).toBeNull();
+});
+
+test("a role error lands under the select", () => {
+  bob("author", { errors: new Map([["role", ["there's no role `reviewer`"]]]) });
+  expect(described(select())).toContain("there's no role `reviewer`");
+  expect(select().getAttribute("aria-invalid")).toBe("true");
+});
+
+// N6: D5's confirm, asked on Save when someone moves off Admin.
+test("moving someone off Admin asks first, and Cancel keeps them one", async () => {
+  const { component } = bob("admin", { changes: { role: "author" } });
+  const box = component as unknown as { confirmed: (opener?: HTMLElement) => Promise<boolean> };
+  let asked = box.confirmed();
+  const dialog = await screen.findByRole("dialog", { name: "Take Admin away from Bob?" });
+  expect(within(dialog).getByText("They can no longer manage people or content types.")).toBeTruthy();
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  expect(await asked).toBe(false);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  asked = box.confirmed();
+  await fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Change role" }));
+  expect(await asked).toBe(true);
+});
+
+test("no confirm when nobody moves off Admin", async () => {
+  const { component } = bob("author", { changes: { role: "editor" } });
+  expect(await (component as unknown as { confirmed: () => Promise<boolean> }).confirmed()).toBe(true);
+  expect(screen.queryByRole("dialog")).toBeNull();
 });
