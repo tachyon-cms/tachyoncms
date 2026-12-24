@@ -328,15 +328,16 @@ export async function held<T>(
 export const heldRequest = <T>(...args: Parameters<typeof request>): Promise<T> =>
   held(() => request<T>(...args), args[1], { signal: args[2]?.signal });
 
-/** The re-sign-in dialog's submit: signs in as the same email, then asks `me` who it is. */
-export async function reSignIn(password: string): Promise<"same" | "other" | "cookie"> {
+/** The re-sign-in dialog's submit: signs in as what's typed, then asks `me` who it is. Only the
+ * same id releases what's held, so another account's email can't send it. */
+export async function reSignIn(email: string, password: string): Promise<"same" | "other" | "cookie"> {
   const before = session.me;
   if (!before) throw new Error("nobody was signed in");
-  await request("POST", "/api/auth/login", { json: { email: before.email, password } });
+  await request("POST", "/api/auth/login", { json: { email, password } });
   const me = await fetchMe();
   if (!me) return "cookie";
   if (me.id !== before.id) {
-    // Another tab signed in as someone else in between.
+    // Another account: typed in the dialog, or another tab signed in as someone else in between.
     switchedAway(me);
     return "other";
   }

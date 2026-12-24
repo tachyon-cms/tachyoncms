@@ -138,7 +138,7 @@ test("same user after re-sign-in: held write sent once", async () => {
   await vi.waitFor(() => expect(s.session.expired).toBe(true));
   on("POST /api/auth/login", json(200, { user: ann }));
   on("GET /api/auth/me", json(200, ann), json(200, ann)); // the dialog's, then the one before sending
-  expect(await s.reSignIn("pw")).toBe("same");
+  expect(await s.reSignIn("ann@example.com", "pw")).toBe("same");
   expect(await held).toEqual({ id: "1" });
   expect(sent("PATCH /api/posts/1")).toBe(2);
   expect(s.session.expired).toBe(false);
@@ -160,7 +160,7 @@ test("held: any send (an upload, say) is replayed once the same user signs back 
   expect(onHold).toHaveBeenCalledTimes(1);
   on("POST /api/auth/login", json(200, { user: ann }));
   on("GET /api/auth/me", json(200, ann), json(200, ann));
-  expect(await s.reSignIn("pw")).toBe("same");
+  expect(await s.reSignIn("ann@example.com", "pw")).toBe("same");
   expect(await held).toBe("stored");
   expect(send).toHaveBeenCalledTimes(2);
 });
@@ -177,7 +177,7 @@ test("held: an abort while waiting for the sign-in rejects at once, and nothing 
   await expect(held).rejects.toMatchObject({ name: "AbortError" });
   on("POST /api/auth/login", json(200, { user: ann }));
   on("GET /api/auth/me", json(200, ann));
-  expect(await s.reSignIn("pw")).toBe("same");
+  expect(await s.reSignIn("ann@example.com", "pw")).toBe("same");
   expect(send).toHaveBeenCalledTimes(1);
 });
 
@@ -187,13 +187,34 @@ test("other user: held write dropped, never sent", async () => {
   on("GET /api/auth/me", problem(401));
   const held = s.heldRequest("PATCH", "/api/posts/1", { json: { title: "x" } });
   await vi.waitFor(() => expect(s.session.expired).toBe(true));
-  on("POST /api/auth/login", json(200, { user: ann }));
+  // Bob's email, typed into the dialog: the login goes as typed, and `me` says it isn't Ann.
+  on("POST /api/auth/login", json(200, { user: bob }));
   on("GET /api/auth/me", json(200, bob));
-  expect(await s.reSignIn("pw")).toBe("other");
+  expect(await s.reSignIn("bob@example.com", "pw")).toBe("other");
   await expect(held).rejects.toMatchObject({ status: 401 });
   expect(sent("PATCH /api/posts/1")).toBe(1);
   expect(s.session.otherUser).toBe("Bob");
   expect(s.session.me?.id).toBe("u1");
+  expect(s.session.switched).toBe(true);
+  const login = fetchMock.mock.calls.find(([u]) => u === "/api/auth/login");
+  expect(JSON.parse(String(login?.[1]?.body)).email).toBe("bob@example.com");
+});
+
+test("an email changed in another session: the dialog signs in with the new one, and the held write goes", async () => {
+  await signedIn();
+  on("PATCH /api/posts/1", problem(401), json(200, { id: "1" }));
+  on("GET /api/auth/me", problem(401));
+  const held = s.heldRequest("PATCH", "/api/posts/1", { json: { title: "x" } });
+  await vi.waitFor(() => expect(s.session.expired).toBe(true));
+  const moved = { ...ann, email: "ann@new.example" };
+  on("POST /api/auth/login", json(200, { user: moved }));
+  on("GET /api/auth/me", json(200, moved), json(200, moved));
+  expect(await s.reSignIn("ann@new.example", "pw")).toBe("same");
+  expect(await held).toEqual({ id: "1" });
+  expect(sent("PATCH /api/posts/1")).toBe(2);
+  const login = fetchMock.mock.calls.find(([u]) => u === "/api/auth/login");
+  expect(JSON.parse(String(login?.[1]?.body)).email).toBe("ann@new.example");
+  expect(s.session.me?.email).toBe("ann@new.example");
 });
 
 test("a refusal while still signed in isn't held", async () => {
@@ -261,7 +282,7 @@ test("another user signing in after the dialog, before the resend: dropped, not 
   await vi.waitFor(() => expect(s.session.expired).toBe(true));
   on("POST /api/auth/login", json(200, { user: ann }));
   on("GET /api/auth/me", json(200, ann), json(200, bob), json(200, bob));
-  expect(await s.reSignIn("pw")).toBe("same");
+  expect(await s.reSignIn("ann@example.com", "pw")).toBe("same");
   await expect(held).rejects.toMatchObject({ status: 401 });
   expect(sent("PATCH /api/posts/1")).toBe(1);
   expect(s.session.switched).toBe(true);
@@ -356,7 +377,7 @@ test("a role change found by a re-sign-in reloads access before the held write g
   await vi.waitFor(() => expect(s.session.expired).toBe(true));
   on("POST /api/auth/login", json(200, { user: ann }));
   reload({ ...ann, role: "author", abilities: { ...editorAbilities, content: "own" } }); // the dialog's me, then the resend's
-  expect(await s.reSignIn("pw")).toBe("same");
+  expect(await s.reSignIn("ann@example.com", "pw")).toBe("same");
   expect(s.session.accessNotice).toEqual({ role: "Author" });
   expect(sent("GET /api/access")).toBe(2);
   await expect(held).resolves.toEqual({ id: "1" });
@@ -386,7 +407,7 @@ test("a re-sign-in whose access reload fails keeps the old role, so the next che
   on("GET /api/access", problem(500));
   on("GET /api/admin/collections", json(200, { docs: [posts] }));
   reload(author); // the resend's check, then the retry's reload
-  expect(await s.reSignIn("pw")).toBe("same");
+  expect(await s.reSignIn("ann@example.com", "pw")).toBe("same");
   expect(s.session.me?.role).toBe("editor");
   expect(s.session.accessNotice).toBeNull();
   await expect(held).resolves.toEqual({ id: "1" });

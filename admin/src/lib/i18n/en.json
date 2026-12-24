@@ -16,6 +16,7 @@
   "session.otherUser": "You're now signed in as {name}; your unsaved changes weren't saved.",
   "session.expired": "Your session has expired",
   "session.expiredBody": "Sign in again and you'll carry on where you left off. What you've typed is still here.",
+  "session.emailHint": "Changed your email? Use the new one.",
   "session.someoneElse": "Sign in as someone else",
   "session.cancel": "Cancel",
   "session.reload": "Reload",
