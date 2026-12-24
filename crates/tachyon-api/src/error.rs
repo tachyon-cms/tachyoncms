@@ -167,6 +167,18 @@ impl From<DbError> for ApiError {
     }
 }
 
+/// Keys of a problem body that an `extra` entry must never replace.
+const RESERVED: [&str; 6] = ["type", "title", "status", "detail", "code", "requestId"];
+
+/// `extra`'s entries into `body`, but never over a standard key.
+fn put_extra(body: &mut serde_json::Value, extra: serde_json::Map<String, serde_json::Value>) {
+    for (key, value) in extra {
+        if !RESERVED.contains(&key.as_str()) {
+            body[key] = value;
+        }
+    }
+}
+
 impl ApiError {
     /// This error answered with `code`.
     pub(crate) fn coded(self, code: &'static str) -> Self {
@@ -325,6 +337,10 @@ impl ApiError {
                 extra,
             } => {
                 code = Some(c);
+                debug_assert!(
+                    !extra.keys().any(|k| RESERVED.contains(&k.as_str())),
+                    "a lock's extra keys must not shadow the standard ones"
+                );
                 lock_extra = extra;
                 let title = if status == StatusCode::LOCKED {
                     "Locked"
@@ -374,9 +390,7 @@ impl ApiError {
         if let Some((key, value)) = extra {
             body[key] = value;
         }
-        for (key, value) in lock_extra {
-            body[key] = value;
-        }
+        put_extra(&mut body, lock_extra);
         (status, body)
     }
 }
