@@ -246,6 +246,8 @@ async fn wrong_current_passwords_count_toward_the_lockout(pool: PgPool) {
     let right = json!({"current": PASSWORD, "new": "another long passphrase"});
     let res = as_cookie(&app, &session, "POST", "/api/auth/password", Some(right)).await;
     assert_problem(&res, 403);
+    // A lockout answers as a wrong password does, so it can't be told apart.
+    assert_eq!(res.json["code"], "current_password");
     assert_problem(&login(&app, "ed@example.com", PASSWORD, false).await, 401);
 }
 
@@ -1052,4 +1054,43 @@ async fn other_user_reads_have_no_abilities(pool: PgPool) {
     for user in list.json["docs"].as_array().unwrap() {
         assert!(user.get("abilities").is_none(), "{user}");
     }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_wrong_current_password_on_a_password_change_is_coded(pool: PgPool) {
+    let app = tachyon_api::router(pool).await.unwrap();
+    setup(&app).await;
+    let session = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
+    let body = json!({"current": "wrong passphrase here", "new": "another long passphrase"});
+    let res = as_cookie(&app, &session, "POST", "/api/auth/password", Some(body)).await;
+    assert_problem(&res, 403);
+    assert_eq!(res.json["code"], "current_password");
+    assert_eq!(res.json["detail"], "Your current password is wrong.");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_changing_a_password_carries_no_code(pool: PgPool) {
+    let app = tachyon_api::router(pool).await.unwrap();
+    setup(&app).await;
+    let session = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
+    let made = as_cookie(
+        &app,
+        &session,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "k", "scopes": ["users:read"]})),
+    )
+    .await;
+    assert_eq!(made.status, 201, "{}", made.json);
+    let keyed = common::with_key(app, made.json["key"].as_str().unwrap());
+    let body = json!({"current": "wrong passphrase here", "new": "another long passphrase"});
+    let res = send(
+        &keyed,
+        "POST",
+        "/api/auth/password",
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_problem(&res, 403);
+    assert!(res.json.get("code").is_none(), "{}", res.json);
 }

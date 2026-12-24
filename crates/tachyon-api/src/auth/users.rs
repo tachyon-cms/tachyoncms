@@ -672,7 +672,8 @@ pub(crate) async fn update(
             if !confirmed {
                 return Err(ApiError::Forbidden(
                     "Confirm your current password (currentPassword) to change your email.".into(),
-                ));
+                )
+                .coded("current_password"));
             }
             // The same rule `check_password` keeps, from the email's side.
             if given.is_some_and(|p| p.to_lowercase() == email.to_lowercase()) {
