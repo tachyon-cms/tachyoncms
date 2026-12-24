@@ -25,14 +25,3 @@
     {t("signIn.show")}
   </button>
 </span>
-
-<style>
-  .password {
-    display: flex;
-    gap: 0.5rem;
-  }
-  .password input {
-    flex: 1;
-    min-width: 0;
-  }
-</style>

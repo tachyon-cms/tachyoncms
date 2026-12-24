@@ -66,13 +66,15 @@
     width: 100%;
     border-collapse: collapse;
   }
-  th {
+  /* The table's own headers, and a row's own (`<th scope="row">` in a row snippet). */
+  tr :global(th) {
     text-align: left;
     font-weight: 600;
+  }
+  thead th {
     white-space: nowrap;
   }
-  th,
-  tr :global(td) {
+  tr :global(:is(th, td)) {
     padding: 0.5rem 0.75rem;
     border-bottom: 1px solid var(--c-line);
     vertical-align: top;
@@ -80,7 +82,7 @@
   .lead {
     width: 1.5rem;
   }
-  tbody tr:last-child :global(td) {
+  tbody tr:last-child :global(:is(th, td)) {
     border-bottom: 0;
   }
   th a {

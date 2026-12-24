@@ -53,6 +53,7 @@ export function screenOf(expr, file) {
   if (/\/setup\//.test(text)) return "setup";
   if (/\/globals\//.test(text)) return "global";
   if (/\/account\/security\//.test(text)) return "account security";
+  if (/\/account\/keys\//.test(text)) return "account keys";
   // Before the collections patterns: `edit/new/` is a content type called `new`, not create.
   if (/\/content-types\/edit\//.test(text)) return "builder";
   if (/\/content-types\/new\//.test(text)) return "content type create";

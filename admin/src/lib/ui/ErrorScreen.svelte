@@ -5,20 +5,9 @@
   let { text, requestId }: { text: string; requestId?: string } = $props();
 </script>
 
-<main>
+<main class="error-screen">
   <h1>{t("errors.heading")}</h1>
   <Banner {text} {requestId} />
   <!-- A full load starts over, from the server's first answer. -->
   <button class="primary" type="button" onclick={() => location.reload()}>{t("errors.retry")}</button>
 </main>
-
-<style>
-  main {
-    max-width: 40rem;
-    margin: 0 auto;
-    padding: 2rem 1rem;
-  }
-  h1 {
-    font-size: 1.25rem;
-  }
-</style>

@@ -26,30 +26,3 @@
   {#if requestId}<p class="request">{t("errors.requestId", { id: requestId })}</p>{/if}
   {@render children?.()}
 </div>
-
-<style>
-  .banner {
-    border: 1px solid currentColor;
-    border-left-width: 4px;
-    border-radius: 4px;
-    padding: 0.75rem 1rem;
-    margin: 0 0 1rem;
-    background: var(--c-surface);
-  }
-  .error {
-    color: var(--c-danger);
-  }
-  .info {
-    color: var(--c-accent);
-  }
-  .request {
-    margin-top: 0.25rem;
-    font-size: 0.8125rem;
-    color: var(--c-muted);
-  }
-  p {
-    margin: 0;
-    color: var(--c-text);
-    overflow-wrap: anywhere;
-  }
-</style>

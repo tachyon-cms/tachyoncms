@@ -39,6 +39,11 @@ test("Your account's Password and sessions tab is its own screen kind", () => {
   expect(screenOf('"/admin/account/security/"', "")).toBe("account security");
 });
 
+test("Your account's API keys tab is its own screen kind", () => {
+  expect(screenOf("/\\/admin\\/account\\/keys\\/$/", "")).toBe("account keys");
+  expect(screenOf('"/admin/account/keys/"', "")).toBe("account keys");
+});
+
 test("a screen or dialog with axe after it is checked; one without, or with axe only before it, isn't", () => {
   const src = `
 test("a", async ({ page }) => {

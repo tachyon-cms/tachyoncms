@@ -1,0 +1,32 @@
+{
+  "scopes": [
+    { "scope": "posts:read", "valid": true, "row": "posts", "column": "read" },
+    { "scope": "posts:read:drafts", "valid": true, "row": "posts", "column": "readDrafts" },
+    { "scope": "posts:write", "valid": true, "row": "posts", "column": "write" },
+    { "scope": "posts:publish", "valid": true, "row": "posts", "column": "publish" },
+    { "scope": "posts:share", "valid": true, "row": "posts", "column": "share" },
+    { "scope": "site_settings2:write", "valid": true, "row": "site_settings2", "column": "write" },
+    { "scope": "*:read", "valid": true, "row": "*", "column": "read" },
+    { "scope": "*:read:drafts", "valid": true, "row": "*", "column": "readDrafts" },
+    { "scope": "*:write", "valid": true, "row": "*", "column": "write" },
+    { "scope": "*:publish", "valid": true, "row": "*", "column": "publish" },
+    { "scope": "*:share", "valid": true, "row": "*", "column": "share" },
+    { "scope": "admin", "valid": true },
+    { "scope": "posts", "valid": false },
+    { "scope": "posts:", "valid": false },
+    { "scope": "posts:delete", "valid": false },
+    { "scope": "posts:Read", "valid": false },
+    { "scope": "posts:readDrafts", "valid": false },
+    { "scope": "posts:read:draft", "valid": false },
+    { "scope": "posts:write:drafts", "valid": false },
+    { "scope": "*", "valid": false },
+    { "scope": "admin:", "valid": false }
+  ],
+  "implies": {
+    "read": [],
+    "readDrafts": ["read"],
+    "write": ["read", "readDrafts"],
+    "publish": [],
+    "share": ["read", "readDrafts"]
+  }
+}
