@@ -34,17 +34,6 @@
   let { name }: { name: IconName } = $props();
 </script>
 
-<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">
+<svg class="icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">
   <path d={paths[name]} />
 </svg>
-
-<style>
-  svg {
-    flex: none;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 2;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-  }
-</style>

@@ -129,3 +129,112 @@ fieldset.bare {
   cursor: not-allowed;
   opacity: 0.55;
 }
+
+/* The layout's own parts: Banner, ErrorScreen, Dialog, Password and Icon. Every page loads
+   them, so their styles live here: in their own components they were five more files. */
+.banner {
+  border: 1px solid currentColor;
+  border-left-width: 4px;
+  border-radius: 4px;
+  padding: 0.75rem 1rem;
+  margin: 0 0 1rem;
+  background: var(--c-surface);
+}
+.banner.error {
+  color: var(--c-danger);
+}
+.banner.info {
+  color: var(--c-accent);
+}
+.banner .request {
+  margin-top: 0.25rem;
+  font-size: 0.8125rem;
+  color: var(--c-muted);
+}
+.banner p {
+  margin: 0;
+  color: var(--c-text);
+  overflow-wrap: anywhere;
+}
+
+.error-screen {
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: 2rem 1rem;
+}
+.error-screen h1 {
+  font-size: 1.25rem;
+}
+
+dialog.modal {
+  width: min(26rem, calc(100vw - 2rem));
+  box-sizing: border-box;
+  border: 1px solid var(--c-border);
+  border-radius: 8px;
+  padding: 1.5rem;
+  background: var(--c-surface);
+  color: var(--c-text);
+}
+dialog.modal.wide {
+  width: min(48rem, calc(100vw - 2rem));
+}
+dialog.modal::backdrop {
+  background: rgb(17 19 21 / 0.6);
+}
+.modal .x {
+  float: right;
+}
+.modal > h2 {
+  margin: 0 0 0.75rem;
+  font-size: 1.25rem;
+  /* A title naming a one-word, very long label breaks rather than scrolling the dialog. */
+  overflow-wrap: anywhere;
+}
+/* Its buttons too, as a review's names a field. Only here: in a tight toolbar it would let a
+   short label like "Search" break mid-word. */
+dialog.modal button {
+  overflow-wrap: anywhere;
+}
+/* A dialog's row of choices, and an action that ends or deletes something. Here once, not in
+   each dialog's own CSS. */
+dialog.modal .buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+/* Fills any .danger inside a Dialog red, not only a button's text. */
+dialog.modal .danger {
+  border-color: var(--c-danger);
+  background: var(--c-danger);
+  color: #fff; /* 6.6:1 on --c-danger */
+  font-weight: 600;
+}
+
+.password {
+  display: flex;
+  gap: 0.5rem;
+}
+.password input {
+  flex: 1;
+  min-width: 0;
+}
+
+svg.icon {
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* LiveRegion's words, and a new key's secret (SecretDialog). */
+p.live {
+  margin: 0;
+  color: var(--c-ok);
+}
+input.key {
+  font-family: var(--font-mono);
+}

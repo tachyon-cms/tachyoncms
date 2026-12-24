@@ -72,9 +72,3 @@
     <button type="button" class="primary" onclick={onclose}>{t("account.keys.secret.done")}</button>
   </div>
 </Dialog>
-
-<style>
-  .key {
-    font-family: var(--font-mono);
-  }
-</style>
