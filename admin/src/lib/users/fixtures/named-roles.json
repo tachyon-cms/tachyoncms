@@ -1,0 +1,64 @@
+[
+  {
+    "name": "collection rules: a role string, a role list, and and/or at depth",
+    "schema": {
+      "slug": "posts",
+      "fields": [{ "name": "title", "type": "text" }],
+      "versions": { "drafts": true },
+      "access": {
+        "read": { "role": "reviewer" },
+        "create": { "role": ["writer", "lead"] },
+        "update": { "or": [false, { "and": [{ "signedIn": true }, { "role": "night" }] }] },
+        "delete": true,
+        "readDrafts": { "role": "drafts_reader" },
+        "readVersions": { "or": [{ "role": ["history"] }] },
+        "publish": { "and": [{ "role": "publisher" }] }
+      }
+    },
+    "named": ["drafts_reader", "history", "lead", "night", "publisher", "reviewer", "writer"]
+  },
+  {
+    "name": "where filters that mention role name nobody",
+    "schema": {
+      "slug": "notes",
+      "fields": [{ "name": "role", "type": "text" }, { "name": "status", "type": "text" }],
+      "access": { "read": { "role": { "equals": "x" } }, "update": { "role": "x", "status": "draft" } }
+    },
+    "named": []
+  },
+  {
+    "name": "field rules in a group, an array, a row and tabs",
+    "schema": {
+      "slug": "pages",
+      "fields": [
+        { "name": "meta", "type": "group", "fields": [{ "name": "a", "type": "text", "access": { "read": { "role": "group_role" } } }] },
+        { "name": "items", "type": "array", "fields": [{ "name": "b", "type": "text", "access": { "create": { "role": ["array_role"] } } }] },
+        { "type": "row", "fields": [{ "name": "c", "type": "text", "access": { "update": { "or": [{ "role": "row_role" }] } } }] },
+        { "type": "tabs", "tabs": [{ "name": "seo", "label": "SEO", "fields": [{ "name": "d", "type": "text", "access": { "read": { "and": [true, { "role": "tab_role" }] } } }] }] }
+      ]
+    },
+    "named": ["array_role", "group_role", "row_role", "tab_role"]
+  },
+  {
+    "name": "block fields, and the fields of rich text's blocks and upload nodes",
+    "schema": {
+      "slug": "home",
+      "fields": [
+        { "name": "layout", "type": "blocks", "blocks": [{ "slug": "quote", "fields": [{ "name": "by", "type": "text", "access": { "read": { "role": "block_role" } } }] }] },
+        {
+          "name": "body",
+          "type": "richText",
+          "blocks": [{ "slug": "callout", "fields": [{ "name": "tone", "type": "text", "access": { "update": { "role": "rich_block_role" } } }] }],
+          "upload": { "collections": { "media": { "fields": [{ "name": "caption", "type": "text", "access": { "read": { "role": ["upload_role"] } } }] } } }
+        }
+      ]
+    },
+    "named": ["block_role", "rich_block_role", "upload_role"]
+  },
+  {
+    "name": "a key under access that isn't a rule: the server refuses the schema, so it names nobody",
+    "schema": { "slug": "odd", "fields": [{ "name": "title", "type": "text" }], "access": { "read": true, "note": { "role": "ghost" } } },
+    "named": [],
+    "refused": true
+  }
+]

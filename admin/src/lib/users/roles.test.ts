@@ -2,6 +2,7 @@ import { expect, test, vi } from "vitest";
 import { addText } from "#lib/i18n/t.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
 import fixture from "./fixtures/abilities-cover.json";
+import namedRoles from "./fixtures/named-roles.json";
 import roleChecks from "./fixtures/role-checks.json";
 import { abilityWords, adminCount, checkRole, covers, deriveSlug, grantable, inReach, roleWords, rolesText, rulesNaming, type Abilities, type Role } from "./roles.ts";
 
@@ -126,6 +127,15 @@ test("only the seven rule keys under access are read, as the server's all_rules 
   expect(rulesNaming([odd], "ghost")).toBeUndefined();
   const seven = ["read", "create", "update", "delete", "readDrafts", "readVersions", "publish"].map((k) => entry(k, { access: { [k]: { role: "seen" } } }));
   for (const e of seven) expect(rulesNaming([e], "seen")).toBe(e);
+});
+
+test("rulesNaming agrees with the server's named_roles on the shared fixture", () => {
+  // Every string in every schema is asked of every row, so a row that drops a name still fails.
+  const roles = [...new Set(namedRoles.flatMap((f) => JSON.stringify(f.schema).match(/"[^"]*"/g)!.map((q) => JSON.parse(q) as string)))];
+  for (const f of namedRoles) {
+    const e = entry(f.schema.slug, f.schema);
+    expect(roles.filter((r) => rulesNaming([e], r)).sort(), f.name).toEqual([...f.named].sort());
+  }
 });
 
 test("role checks agree with the server on the shared fixture", async () => {

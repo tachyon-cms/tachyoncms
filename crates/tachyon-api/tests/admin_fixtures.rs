@@ -209,3 +209,31 @@ async fn admin_role_checks_match_the_servers_check(pool: PgPool) {
         }
     }
 }
+
+#[test]
+fn admin_rules_naming_matches_named_roles() {
+    // roles.ts `rulesNaming` mirrors `named_roles`; both run this fixture so they can't
+    // drift. A row the server refuses to parse names nobody, as it can never be stored.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/users/fixtures/named-roles.json"
+    );
+    let fixtures: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert!(!fixtures.is_empty());
+    for f in fixtures {
+        let parsed =
+            serde_json::from_value::<tachyon_core::schema::CollectionSchema>(f["schema"].clone());
+        if f["refused"] == true {
+            let e = parsed.expect_err(f["name"].as_str().unwrap()).to_string();
+            assert!(e.contains("unknown field"), "{}: {e}", f["name"]);
+            assert_eq!(f["named"], serde_json::json!([]), "{}", f["name"]);
+            continue;
+        }
+        let schema = parsed.unwrap_or_else(|e| panic!("{}: {e}", f["name"]));
+        let named: Vec<String> = tachyon_core::access::named_roles(&schema)
+            .into_iter()
+            .collect();
+        assert_eq!(serde_json::json!(named), f["named"], "{}", f["name"]);
+    }
+}
