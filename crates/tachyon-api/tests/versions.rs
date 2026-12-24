@@ -1295,3 +1295,35 @@ async fn a_global_versions_count(pool: PgPool) {
     assert_eq!(list["totalDocs"], 2, "{list}");
     assert_eq!(list["docs"].as_array().unwrap().len(), 1, "{list}");
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_author_with_no_name_is_null_not_gone(pool: PgPool) {
+    let (admin, _, versions) = edited_post(&pool).await;
+    let done = sqlx::query(
+        r#"UPDATE documents SET published = jsonb_set(published, '{name}', '""')
+           WHERE published ->> 'name' = 'editor'
+             AND collection_id = (SELECT id FROM collections WHERE slug = 'users')"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(done.rows_affected(), 1, "the editor was renamed");
+    let v = &ok(&admin, "GET", &versions, None).await["docs"][0];
+    assert!(v["createdByName"].is_null(), "{v}");
+    assert_eq!(v["createdByGone"], false, "{v}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_author_who_is_no_user_is_null_not_gone(pool: PgPool) {
+    let (admin, _, versions) = edited_post(&pool).await;
+    for by in [None, Some(Uuid::now_v7())] {
+        sqlx::query("UPDATE versions SET created_by = $1")
+            .bind(by)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let v = &ok(&admin, "GET", &versions, None).await["docs"][0];
+        assert!(v["createdByName"].is_null(), "{by:?}: {v}");
+        assert_eq!(v["createdByGone"], false, "{by:?}: {v}");
+    }
+}
