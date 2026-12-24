@@ -393,3 +393,53 @@ test("a re-sign-in whose access reload fails keeps the old role, so the next che
   await vi.waitFor(() => expect(s.session.accessNotice).toEqual({ role: "Author" }));
   expect(sent("GET /api/access")).toBe(3);
 });
+
+/** A route whose answer waits until `release` is called. */
+function later(route: Route) {
+  let release!: () => void;
+  const ready = new Promise<void>((r) => (release = r));
+  return { route: ((init: RequestInit) => ready.then(() => route(init))) as unknown as Route, release };
+}
+
+test("two refreshAccess calls at once: the older answer can't land last", async () => {
+  await signedInWithAbilities();
+  const slow = later(json(200, { ...ann, role: "author", abilities: editorAbilities }));
+  on("GET /api/auth/me", slow.route, json(200, { ...ann, role: "viewer", abilities: editorAbilities }));
+  on("GET /api/access", json(200, access), json(200, access));
+  on("GET /api/admin/collections", json(200, { docs: [posts] }), json(200, { docs: [posts] }));
+  const older = s.refreshAccess();
+  await s.refreshAccess();
+  slow.release();
+  await older;
+  expect(s.session.me?.role).toBe("viewer");
+  expect(s.session.accessNotice).toEqual({ role: "Viewer" });
+  expect(sent("GET /api/access")).toBe(2);
+});
+
+test("an access reload that ends after the tab switched accounts applies nothing", async () => {
+  await signedInWithAbilities();
+  const slow = later(json(200, access));
+  on("GET /api/auth/me", json(200, { ...ann, role: "author", abilities: editorAbilities }));
+  on("GET /api/access", slow.route);
+  on("GET /api/admin/collections", json(200, { docs: [posts] }));
+  const pending = s.refreshAccess();
+  await vi.waitFor(() => expect(sent("GET /api/access")).toBe(2));
+  on("GET /api/auth/me", json(200, bob));
+  await checkMe();
+  expect(s.session.switched).toBe(true);
+  slow.release();
+  await pending;
+  expect(s.session.me?.role).toBe("editor");
+  expect(s.session.accessNotice).toBeNull();
+});
+
+test("refreshAccess that finds another account signed in switches the tab away", async () => {
+  await signedInWithAbilities();
+  on("GET /api/auth/me", json(200, bob));
+  await s.refreshAccess();
+  expect(s.session.switched).toBe(true);
+  expect(s.session.otherUser).toBe("Bob");
+  expect(sent("GET /api/access")).toBe(1);
+  const { request } = await import("#lib/api/client.ts");
+  await expect(request("PATCH", "/api/posts/1", { json: {} })).rejects.toMatchObject({ status: 401 });
+});

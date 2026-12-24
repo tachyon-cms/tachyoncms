@@ -117,12 +117,16 @@ const abilityKeys = Object.keys({ content: 0, schemas: 0, users: 0 } satisfies R
 const accessChanged = (a: Pick<User, "role" | "abilities">, b: Pick<User, "role" | "abilities">) =>
   a.role !== b.role || abilityKeys.some((k) => a.abilities?.[k] !== b.abilities?.[k]);
 
+// Bumped by each access reload, so only the latest one's answers are applied.
+let reloads = 0;
+
 /** Reloads the session, then says what changed about your role. Steps 8 and 9 call it after
  * their own changes. A dead session opens the re-sign-in dialog rather than clearing what's held. */
 export async function refreshAccess(): Promise<void> {
+  const n = ++reloads;
   const before = session.me;
   const me = await fetchMe();
-  if (!before || switched) return;
+  if (!before || switched || n !== reloads) return;
   if (!me) session.expired = true;
   else if (me.id !== before.id) switchedAway(me);
   else await reload(before, me);
@@ -131,7 +135,9 @@ export async function refreshAccess(): Promise<void> {
 /** Loads access for `me`, then says how its role differs from `before`'s. The schemas stay as
  * they are: new ones would reset an open form, so a change gets the reload banner instead. */
 async function reload(before: User, me: User) {
+  const n = ++reloads;
   const [access, schemas] = await fetchAccess();
+  if (switched || n !== reloads) return;
   if (canonicalJson(schemas.docs) !== canonicalJson(session.schemas)) session.modelChanged = true;
   // The same answer keeps its object, so nothing that reads it runs again.
   if (canonicalJson(access) !== canonicalJson(session.access)) session.access = access;
