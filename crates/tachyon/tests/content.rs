@@ -6080,7 +6080,7 @@ mod round_trip {
     /// A push of `dir` that writes nothing to `pool`, says nothing on stderr, and reports
     /// every document `=`: after a `~` line naming a match by slug or hash, where the
     /// file's id isn't this server's.
-    async fn nothing(pool: &PgPool, port: u16, key: &str, dir: &Path) -> Run {
+    pub(super) async fn nothing(pool: &PgPool, port: u16, key: &str, dir: &Path) -> Run {
         let before = writes(pool).await;
         let run = push(port, key, dir, &[]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
@@ -6204,6 +6204,47 @@ mod round_trip {
         for c in ["media", "photos"] {
             assert!(run.stdout.contains(&format!("= {c}/")), "{run:?}");
         }
+        admin.close().await;
+    }
+
+    /// A collection with several rich text fields pulls as Markdown too: the body names its
+    /// field with `_body`, the rest are Markdown in front matter, and it pushes back as is.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn several_rich_text_fields_pull_as_markdown_and_push_back_unchanged(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "notes", "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "intro", "type": "richText"},
+                {"name": "body", "type": "richText"},
+            ]}),
+        )
+        .await;
+        let key = support::key(&admin, &["*:write"]).await;
+        let md = |v: &str| json!({"format": "markdown", "value": v});
+        create(
+            &admin,
+            "notes",
+            json!({"slug": "both", "intro": md("A *short* intro."), "body": md("The long part.")}),
+        )
+        .await;
+        create(
+            &admin,
+            "notes",
+            json!({"slug": "later", "body": md("Only the body.")}),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(port, &key, dir.path(), &["--markdown"]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        let both = std::fs::read_to_string(dir.path().join("notes/both.md")).unwrap();
+        assert!(both.contains("\n_body: intro\n"), "{both}");
+        assert!(both.contains("The long part."), "{both}");
+        assert!(both.ends_with("A *short* intro.\n"), "{both}");
+        let later = std::fs::read_to_string(dir.path().join("notes/later.md")).unwrap();
+        assert!(later.contains("\n_body: body\n"), "{later}");
+        nothing(&pool, port, &key, dir.path()).await;
         admin.close().await;
     }
 
@@ -7388,6 +7429,7 @@ mod round_trip {
 mod image {
     use super::*;
     use pull_files::upload;
+    use round_trip::nothing;
     use tachyon_media::fixtures;
 
     fn png() -> Vec<u8> {
@@ -8038,7 +8080,7 @@ mod image {
         assert_eq!(run.code, Some(1), "{run:?}");
         assert!(
             run.stderr.contains(
-                "✗ boards/x.md: body: line 3: `a.png` could go to media or photos; choose one with --upload-to"
+                "✗ boards/x.md: body: line 3: `a.png` could go to media or photos; choose one with --upload-to, or put it in that collection's folder"
             ),
             "{run:?}"
         );
@@ -8066,6 +8108,58 @@ mod image {
             board["body"]["content"][1]["attrs"],
             json!({"relationTo": "media", "value": media["docs"][0]["id"]})
         );
+
+        // In one target's folder, as pull writes uploads, a file goes there unasked.
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "media/b.png", &png());
+        put(dir.path(), "boards/y.md", "![](../media/b.png)\n");
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let board = by_slug(&admin, "boards", "y").await;
+        assert_eq!(
+            board["body"]["content"][0]["attrs"]["relationTo"], "media",
+            "{board}"
+        );
+        admin.close().await;
+    }
+
+    /// Uploads in a field or body taking several collections pull as paths in their own
+    /// collection's folder, which push reads back to the same collection.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn uploads_from_several_collections_pull_as_paths(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "boards", "versions": {"drafts": true}, "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "cover", "type": "upload", "relationTo": ["media", "photos"]},
+                {"name": "body", "type": "richText", "relationTo": ["media", "photos"],
+                    "upload": {"collections": {"media": {}, "photos": {}}}},
+            ]}),
+        )
+        .await;
+        let wide = fixtures::encoded(&fixtures::gradient(8, 16), ::image::ImageFormat::Png);
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "media/a.png", &png());
+        put_bytes(dir.path(), "photos/b.png", &wide);
+        put(
+            dir.path(),
+            "boards/z.md",
+            "---\ncover: ../photos/b.png\n---\n![](../media/a.png)\n\n![](../photos/b.png)\n",
+        );
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let board = by_slug(&admin, "boards", "z").await;
+        assert_eq!(board["cover"]["relationTo"], "photos", "{board}");
+
+        let out = tempfile::tempdir().unwrap();
+        let run = pull(port, &key, out.path(), &["--markdown", "--files"]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        let md = std::fs::read_to_string(out.path().join("boards/z.md")).unwrap();
+        assert!(!md.contains("media:"), "{md}");
+        assert!(md.contains("../photos/"), "{md}");
+        assert!(md.contains("../media/"), "{md}");
+        nothing(&pool, port, &key, out.path()).await;
         admin.close().await;
     }
 
@@ -9517,5 +9611,104 @@ mod image {
             assert_eq!(live(&admin, &id).await.unwrap()["alt"], "A card");
             admin.close().await;
         }
+    }
+}
+
+/// `pull --files` against a server whose uploads live in a real S3-compatible bucket.
+mod bucket {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+    use pull_files::upload;
+    use tachyon_media::fixtures;
+    use tachyon_media::storage::{Adapter, SignedDownloads, StorageConfig, Storages};
+
+    /// The file route answers with a 302 to a signed bucket link, and pull follows it to
+    /// the bytes that were uploaded. CI's storage job runs RustFS for it:
+    /// `TACHYON_TEST_S3_ENDPOINT=http://127.0.0.1:9000`, a bucket named by
+    /// `TACHYON_TEST_S3_BUCKET` (default `tachyon`), credentials in
+    /// `TACHYON_STORAGE__S3TEST__ACCESS_KEY_ID` and `..._SECRET_ACCESS_KEY`.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    #[ignore = "needs TACHYON_TEST_S3_ENDPOINT (an S3-compatible store)"]
+    async fn pull_files_follows_a_signed_bucket_link(pool: PgPool) {
+        let endpoint = std::env::var("TACHYON_TEST_S3_ENDPOINT").expect("TACHYON_TEST_S3_ENDPOINT");
+        let config = StorageConfig {
+            adapter: Adapter::S3 {
+                bucket: std::env::var("TACHYON_TEST_S3_BUCKET")
+                    .unwrap_or_else(|_| "tachyon".into()),
+                endpoint: Some(endpoint),
+                region: Some("us-east-1".into()),
+            },
+            // Its own corner of the bucket, so runs never meet.
+            prefix: Some(format!("pull-{}", uuid::Uuid::now_v7())),
+            signed_downloads: SignedDownloads::On {
+                mime_types: Vec::new(),
+                expires_in: Duration::from_secs(300),
+            },
+            ..StorageConfig::local("unused")
+        };
+        let storages = Storages::open(&BTreeMap::from([("s3test".to_owned(), config)])).unwrap();
+        let options = tachyon_api::Options {
+            uploads: tachyon_api::UploadsConfig {
+                storages: Arc::new(storages),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (port, admin) = support::serve_with(pool.clone(), options).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "media", "upload": {"storage": "s3test"},
+                "fields": [{"name": "alt", "type": "text"}]}),
+        )
+        .await;
+        let key = support::key(&admin, &["*:write"]).await;
+        let png = fixtures::encoded(&fixtures::gradient(16, 8), ::image::ImageFormat::Png);
+        let doc = upload(
+            port,
+            &key,
+            Method::POST,
+            "/api/media",
+            "a.png",
+            &png,
+            json!({"alt": "A"}),
+        )
+        .await;
+        let filename = doc["filename"].as_str().unwrap().to_owned();
+
+        // The server answers with the bucket's link, not the bytes.
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let res = http
+            .get(format!("http://127.0.0.1:{port}/api/media/file/{filename}"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 302, "{res:?}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(port, &key, dir.path(), &["--files"]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        let pulled = std::fs::read(dir.path().join("media").join(&filename)).unwrap();
+        // What pull wrote is what the bucket holds, fetched through the same link.
+        let follows = reqwest::Client::builder().no_proxy().build().unwrap();
+        let held = follows
+            .get(format!("http://127.0.0.1:{port}/api/media/file/{filename}"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert!(!held.is_empty(), "{run:?}");
+        assert_eq!(pulled, held.to_vec(), "{run:?}");
+        admin.close().await;
     }
 }
