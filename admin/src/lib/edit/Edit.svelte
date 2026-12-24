@@ -217,6 +217,9 @@
   });
 
   function load(s: string, i: string, e: SchemaEntry | undefined, m: "create" | "edit", draft: boolean) {
+    // A password write held for the last document is never sent once another opens.
+    keysCtl?.abort();
+    keysCtl = undefined;
     form = access = loadError = problem = staleAsk = undefined;
     createdId = "";
     auto = null;
@@ -738,6 +741,8 @@
       const name = titleOf(schema!, { ...form!.values, id: "" });
       const state = users && mode === "create" ? (doc: Obj) => ({ invited: { name, email: typeof doc.email === "string" ? doc.email : "" } }) : undefined;
       const extra = users ? accountKeys : undefined;
+      // Each save its own: one still held from before is aborted, not lost track of.
+      keysCtl?.abort();
       keysCtl = extra && Object.keys(extra).length ? new AbortController() : undefined;
       // The account keys go with this first write only, and again if a stale answer retries it.
       const answer = await saveForm(form!, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global, extra, state, signal: keysCtl?.signal, ...withFile() }).finally(() => {

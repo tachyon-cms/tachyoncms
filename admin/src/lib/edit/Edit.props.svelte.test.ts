@@ -551,3 +551,23 @@ test("a create whose answer never came says they may have been added, and a retr
   const email = screen.getByRole("textbox", { name: /^Email/ });
   await vi.waitFor(() => expect(saidOf(email)).toContain("There's an account with this email now, maybe the one you just added. Check the Users list: if it's theirs, set a new password on their screen."));
 });
+
+test("a held new password is aborted when another user opens in its place", async () => {
+  // Refused and held; sent again, Bob's answer would land in Ann's box.
+  patches.push(problem(401, { title: "Unauthorized" }), answer({ id: "u2", name: "Bob", email: "bob@example.com", role: "author", updatedAt: "2026-12-02T00:00:00.000Z" }));
+  roles = [author_, editor, reviewer];
+  const { rerender } = render(Edit, { mode: "edit", slug: "users", id: "u2" });
+  await screen.findByRole("combobox", { name: "Role" });
+  signedOut = true;
+  await fireEvent.click(screen.getByRole("button", { name: "Set a new password" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Save and set password" }));
+  await vi.waitFor(() => expect(session.expired).toBe(true));
+  // Back to Ann, on the same mounted screen.
+  await rerender({ mode: "edit", slug: "users", id: "u1", account: true });
+  const email = () => (screen.getByRole("textbox", { name: "Email" }) as HTMLInputElement).value;
+  await vi.waitFor(() => expect(email()).toBe("ann@example.com"));
+  await releaseHeld();
+  expect(sent()).toHaveLength(1);
+  expect(email()).toBe("ann@example.com");
+  expect((screen.getByRole("textbox", { name: "Name" }) as HTMLInputElement).value).toBe("Ann");
+});
