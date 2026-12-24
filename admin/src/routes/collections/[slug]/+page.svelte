@@ -114,8 +114,8 @@
     droppedAt = go(s);
     void goto(go(s), { replace: true, reset: false });
   }
-  // C10: adding a user gets its own screen in step 8; until then, no Add new for users.
-  const mayCreate = $derived(can(slug, "create") && !users);
+  const mayCreate = $derived(can(slug, "create"));
+  const addNew = $derived(users ? t("edit.addUser") : t("dashboard.addNew"));
   const mayTrash = $derived(can(slug, "delete"));
   const browsing = $derived(!!schema && foldersOn(schema, readable));
   // A folder is a document of `folders`, and filing into it changes this collection's.
@@ -552,7 +552,7 @@
       {#if mayCreate && upload}
         <button type="button" onclick={() => uploader?.open()}>{t("media.upload")}</button>
       {:else if mayCreate}
-        <a class="button" href={docHref(slug, "new")}>{t("dashboard.addNew")}</a>
+        <a class="button" href={docHref(slug, "new")}>{addNew}</a>
       {/if}
       <!-- Not on folders: the built-in folders collection stays out of the builder (R7). -->
       {#if session.access?.schemas && slug !== FOLDERS}
@@ -713,7 +713,7 @@
         {:else}
           <p>{list.folder ? t("list.folders.empty") : t("list.empty", { label: inline })}</p>
           {#if mayCreate && !upload}
-            <a class="button" href={docHref(slug, "new")}>{t("dashboard.addNew")}</a>
+            <a class="button" href={docHref(slug, "new")}>{addNew}</a>
           {/if}
         {/if}
       </div>

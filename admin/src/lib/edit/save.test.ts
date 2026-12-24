@@ -111,15 +111,17 @@ test("extra account keys ride the create POST only", async () => {
   fetchMock.mockReturnValueOnce(new Promise<Response>((r) => (answer = r)));
   fetchMock.mockResolvedValueOnce(json(200, { id: ID, name: "Ann Lee", updatedAt: "2026-12-05T10:01:00.000Z" }));
   const extra = { email: "ann@example.com", role: "editor", password: "correct horse" };
-  const saving = save(form, { slug: "users", draft: false, extra, state: { deleted: "Pages" } });
+  const saving = save(form, { slug: "users", draft: false, extra, state: { invited: { name: "Ann", email: extra.email } } });
   form.values.name = "Ann Lee";
   answer(json(201, { id: ID, name: "Ann", updatedAt: "2026-12-05T10:00:00.000Z" }));
   await saving;
   expect([sent(0)[0], sent(0)[1].method, JSON.parse(String(sent(0)[1].body))]).toEqual(["/api/users", "POST", { name: "Ann", ...extra }]);
   // What was typed meanwhile goes on its own: the account keys were sent once, with the create.
   expect([sent(1)[0], sent(1)[1].method, JSON.parse(String(sent(1)[1].body))]).toEqual([`/api/users/${ID}`, "PATCH", { name: "Ann Lee" }]);
-  // Whatever page state the caller hands over goes with the move to the new document.
-  expect(goto).toHaveBeenCalledWith(`/admin/collections/users/${ID}/`, { replace: true, state: { deleted: "Pages", created: true } });
+  // Whatever page state the caller hands over goes with the move to the new document (C13):
+  // who was invited, never the password, which the browser would keep in session history.
+  expect(goto).toHaveBeenCalledWith(`/admin/collections/users/${ID}/`, { replace: true, state: { invited: { name: "Ann", email: "ann@example.com" }, created: true } });
+  expect(JSON.stringify(vi.mocked(goto).mock.calls[0])).not.toContain(extra.password);
 });
 
 test("the caller's page state can't say the create was published or left typing", async () => {
