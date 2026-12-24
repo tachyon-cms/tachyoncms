@@ -1,0 +1,30 @@
+{
+  "abilities": [
+    { "content": "read", "schemas": false, "users": false },
+    { "content": "read", "schemas": false, "users": true },
+    { "content": "read", "schemas": true, "users": false },
+    { "content": "read", "schemas": true, "users": true },
+    { "content": "own", "schemas": false, "users": false },
+    { "content": "own", "schemas": false, "users": true },
+    { "content": "own", "schemas": true, "users": false },
+    { "content": "own", "schemas": true, "users": true },
+    { "content": "all", "schemas": false, "users": false },
+    { "content": "all", "schemas": false, "users": true },
+    { "content": "all", "schemas": true, "users": false },
+    { "content": "all", "schemas": true, "users": true }
+  ],
+  "covers": [
+    [true, false, false, false, false, false, false, false, false, false, false, false],
+    [true, true, false, false, false, false, false, false, false, false, false, false],
+    [true, false, true, false, false, false, false, false, false, false, false, false],
+    [true, true, true, true, false, false, false, false, false, false, false, false],
+    [true, false, false, false, true, false, false, false, false, false, false, false],
+    [true, true, false, false, true, true, false, false, false, false, false, false],
+    [true, false, true, false, true, false, true, false, false, false, false, false],
+    [true, true, true, true, true, true, true, true, false, false, false, false],
+    [true, false, false, false, true, false, false, false, true, false, false, false],
+    [true, true, false, false, true, true, false, false, true, true, false, false],
+    [true, false, true, false, true, false, true, false, true, false, true, false],
+    [true, true, true, true, true, true, true, true, true, true, true, true]
+  ]
+}

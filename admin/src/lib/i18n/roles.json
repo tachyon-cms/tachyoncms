@@ -1,1 +1,14 @@
-{}
+{
+  "roles.builtin.admin": "Everything: all content, content types, people",
+  "roles.builtin.editor": "Writes and publishes any content",
+  "roles.builtin.author": "Writes their own content; can't publish",
+  "roles.builtin.viewer": "Reads content; can't change anything",
+  "roles.ability.readOnly": "Reads content; can't change anything",
+  "roles.ability.read": "Reads content; can't change it",
+  "roles.ability.own": "Writes their own content; can't publish",
+  "roles.ability.all": "Writes and publishes any content",
+  "roles.ability.schemas": "Changes content types",
+  "roles.ability.users": "Manages people",
+  "roles.check.slug": "Use lowercase letters, digits and underscores, starting with a letter, at most 64 characters.",
+  "roles.check.name": "Give the role a name."
+}

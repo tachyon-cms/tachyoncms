@@ -153,3 +153,24 @@ fn admin_password_checks_match_check_password() {
         assert_eq!(got, f["problem"], "{}", f["password"]);
     }
 }
+
+#[test]
+fn admin_ability_covers_match_covers() {
+    // roles.ts mirrors `Abilities::covers`; both run this fixture so they can't drift.
+    use tachyon_core::auth::Abilities;
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/users/fixtures/abilities-cover.json"
+    );
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let all: Vec<Abilities> = serde_json::from_value(file["abilities"].clone()).unwrap();
+    let covers: Vec<Vec<bool>> = serde_json::from_value(file["covers"].clone()).unwrap();
+    assert_eq!(all.len(), 12);
+    assert_eq!(covers.len(), 12);
+    for (i, a) in all.iter().enumerate() {
+        assert_eq!(covers[i].len(), 12);
+        for (j, b) in all.iter().enumerate() {
+            assert_eq!(covers[i][j], a.covers(b), "{a:?} covers {b:?}");
+        }
+    }
+}
