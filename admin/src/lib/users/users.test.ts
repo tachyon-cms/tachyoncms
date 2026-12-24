@@ -68,9 +68,9 @@ test("a failed text load is tried again on the next call", async () => {
 });
 
 // Every users special case in shared code, per file: U1-U7, spec D3: change both together.
-// Every later task that adds an isUsers( call updates this map in the same change.
+// Filled as steps 4 and 7-9 add calls, each in the same change as its call.
 // The D2 permission gate is a users case outside D3's table: its file's count carries a "D2 gate" comment when it's added.
-const EXPECTED: Record<string, number> = {};
+const EXPECTED: Record<string, number> = { "lib/edit/Edit.svelte": 1 };
 
 test("every users special case goes through isUsers", () => {
   const src = fileURLToPath(new URL("../../", import.meta.url));

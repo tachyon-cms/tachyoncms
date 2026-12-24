@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // The Account page mounts the edit screen for your own profile (U7): no route params to read.
-import { cleanup, render, screen } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { type Access, session, type SchemaEntry } from "#lib/session.svelte.ts";
 import Edit from "./Edit.svelte";
@@ -15,10 +15,20 @@ const access: Access = { collections: { users: usersAccess }, globals: {}, schem
 const users: SchemaEntry = { id: "users", schemaVersion: 1, builtin: true, dataOnly: [], schema: { slug: "users", admin: { useAsTitle: "name" }, fields: [{ name: "name", type: "text" }] } };
 const ann = { id: "u1", email: "ann@example.com", role: "admin" };
 
-const fetchMock = vi.fn(async (url: string) => {
+const problem = (status: number, body: object) => new Response(JSON.stringify({ status, title: "Forbidden", ...body }), { status, headers: { "content-type": "application/problem+json" } });
+// The PATCH's answers, in order; once used up, each PATCH is answered with what it sent.
+const patches: Response[] = [];
+const roles = [{ slug: "author", name: "Author", builtin: true, abilities: { content: "own", schemas: false, users: false } }];
+
+const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   const path = new URL(url, "https://cms.test").pathname;
+  if (init?.method === "PATCH") return patches.shift() ?? answer({ id: "u1", name: "Ann", email: "ann@example.com", role: "author", updatedAt: "2026-12-02T00:00:00.000Z", ...(JSON.parse(String(init.body)) as object) });
+  if (path === "/api/admin/roles") return answer({ docs: roles });
+  if (path === "/api/auth/me") return answer(session.me);
+  if (path === "/api/access") return answer(session.access);
+  if (path === "/api/admin/collections") return answer({ docs: session.schemas });
   if (path === "/api/users/u1/access") return answer({ update: true, fields: fieldAnswers });
-  if (path === "/api/users/u1") return answer({ id: "u1", name: "Ann", updatedAt: "2026-12-01T00:00:00.000Z" });
+  if (path === "/api/users/u1") return answer({ id: "u1", name: "Ann", email: "ann@example.com", role: "author", updatedAt: "2026-12-01T00:00:00.000Z" });
   if (path === "/api/users/u2/access") return answer({ update: true, fields: fieldAnswers });
   if (path === "/api/users/u2") return answer({ id: "u2", name: "Bob", updatedAt: "2026-12-01T00:00:00.000Z" });
   throw new Error(`unexpected ${url}`);
@@ -31,6 +41,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   fetchMock.mockClear();
+  patches.length = 0;
   vi.unstubAllGlobals();
 });
 
@@ -50,4 +61,75 @@ test("a new id prop loads that document", async () => {
   expect(((await screen.findByRole("textbox", { name: "Name" })) as HTMLInputElement).value).toBe("Ann");
   await rerender({ mode: "edit", slug: "users", id: "u2", account: true });
   await vi.waitFor(() => expect((screen.getByRole("textbox", { name: "Name" }) as HTMLInputElement).value).toBe("Bob"));
+});
+
+// Your own account (D14) as an Author: no users ability, so an email change asks for the password.
+const author = { ...access, users: false };
+const sent = () => fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH").map(([, init]) => JSON.parse(String(init!.body)) as Record<string, unknown>);
+const save = () => screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+async function changeEmail() {
+  session.access = author;
+  render(Edit, { mode: "edit", slug: "users", id: "u1", account: true });
+  const email = (await screen.findByRole("textbox", { name: "Email" })) as HTMLInputElement;
+  expect(save().disabled).toBe(true);
+  await fireEvent.input(email, { target: { value: "ann@new.example" } });
+  await fireEvent.input(screen.getByLabelText(/^Current password/), { target: { value: "hunter2-hunter2" } });
+  return email;
+}
+
+test("an email change alone enables Save and goes in the one PATCH, then the box clears", async () => {
+  const email = await changeEmail();
+  expect(save().disabled).toBe(false);
+  await fireEvent.click(save());
+  await vi.waitFor(() => expect(sent()).toEqual([{ email: "ann@new.example", currentPassword: "hunter2-hunter2" }]));
+  // The password is gone with the field, the new address stays, and nothing is left to save.
+  await vi.waitFor(() => expect(screen.queryByLabelText(/^Current password/)).toBeNull());
+  expect(email.value).toBe("ann@new.example");
+  expect(save().disabled).toBe(true);
+  // D14: the session is read again, so the menu shows a new name.
+  await vi.waitFor(() => expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/api/auth/me"))).toBe(true));
+});
+
+test("a 403 coded current_password lands under the field, never as a banner", async () => {
+  patches.push(problem(403, { detail: "Confirm your current password (currentPassword) to change your email.", code: "current_password" }));
+  await changeEmail();
+  await fireEvent.click(save());
+  const wrong = "That password isn't right, or there have been too many tries. Wait a few minutes and try again.";
+  const field = screen.getByLabelText(/^Current password/);
+  await vi.waitFor(() => expect(document.getElementById(field.getAttribute("aria-describedby") ?? "")?.textContent).toBe(wrong));
+  expect(screen.queryByText(/Confirm your current password/)).toBeNull();
+  // What was typed stays, to fix.
+  expect((field as HTMLInputElement).value).toBe("hunter2-hunter2");
+});
+
+test("a 403 without the code shows the server's sentence, not the wrong-password one", async () => {
+  patches.push(problem(403, { detail: "You can't change this account." }));
+  await changeEmail();
+  await fireEvent.click(save());
+  expect(await screen.findByText("You can't change this account.")).toBeTruthy();
+  expect(screen.queryByText(/That password isn't right/)).toBeNull();
+});
+
+test("an empty current password is asked for before anything is sent", async () => {
+  session.access = author;
+  render(Edit, { mode: "edit", slug: "users", id: "u1", account: true });
+  await fireEvent.input(await screen.findByRole("textbox", { name: "Email" }), { target: { value: "ann@new.example" } });
+  await fireEvent.click(save());
+  expect((await screen.findAllByText("Enter your current password to change your email.")).length).toBeGreaterThan(0);
+  expect(sent()).toEqual([]);
+});
+
+test("a stale save that only moved in time sends the account keys again, once", async () => {
+  patches.push(problem(409, { title: "Conflict", code: "stale" }));
+  await changeEmail();
+  await fireEvent.click(save());
+  await vi.waitFor(() => expect(sent()).toHaveLength(2));
+  expect(sent().map((b) => b.email)).toEqual(["ann@new.example", "ann@new.example"]);
+});
+
+test("someone else's users edit keeps the publish box (C9)", async () => {
+  render(Edit, { mode: "edit", slug: "users", id: "u1" });
+  await screen.findByRole("textbox", { name: "Name" });
+  expect(screen.getByRole("heading", { name: "Publish" })).toBeTruthy();
+  expect(screen.queryByRole("textbox", { name: "Email" })).toBeNull();
 });
