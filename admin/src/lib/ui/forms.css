@@ -130,6 +130,14 @@ fieldset.bare {
   opacity: 0.55;
 }
 
+/* A table row's buttons, side by side, wrapping in a narrow cell. In a <div> inside the cell:
+   a flex <td> stops being a table cell. */
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
 /* The layout's own parts: Banner, ErrorScreen, Dialog, Password and Icon. Every page loads
    them, so their styles live here: in their own components they were five more files. */
 .banner {

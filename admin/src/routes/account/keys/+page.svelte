@@ -260,9 +260,11 @@
       </td>
       <td>{#if k.lastUsedAt}<time datetime={k.lastUsedAt}>{ago(k.lastUsedAt)}</time>{:else}{t("account.keys.neverUsed")}{/if}</td>
       <td>
-        <!-- An expired key has stopped already: a new secret for it would be expired too. -->
-        {#if !expired(k)}<button type="button" data-rotate={k.id} onclick={(e) => ask(k, true, e)}>{t("account.keys.rotate")} <span class="vh">{named(k)}</span></button>{/if}
-        <button type="button" data-revoke={k.id} onclick={(e) => ask(k, false, e)}>{t("account.keys.revoke")} <span class="vh">{named(k)}</span></button>
+        <div class="row-actions">
+          <!-- An expired key has stopped already: a new secret for it would be expired too. -->
+          {#if !expired(k)}<button type="button" data-rotate={k.id} onclick={(e) => ask(k, true, e)}>{t("account.keys.rotate")} <span class="vh">{named(k)}</span></button>{/if}
+          <button type="button" data-revoke={k.id} onclick={(e) => ask(k, false, e)}>{t("account.keys.revoke")} <span class="vh">{named(k)}</span></button>
+        </div>
       </td>
     {/snippet}
   </Table>
