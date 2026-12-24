@@ -792,7 +792,9 @@ test("Your account runs by keyboard alone", { tag: "@cross" }, async ({ page, ad
     await press(page, "Space");
     await expect(read).toBeChecked();
     const created = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/auth/keys");
-    await tabTo(page, form.getByRole("button", { name: "Add key" }));
+    // Enter in Name sends the form: the grid has three boxes per content type, too many to Tab
+    // past to Add key once the suite has made dozens of them.
+    await tabTo(page, form.getByRole("textbox", { name: "Name" }));
     await press(page);
     expect((await created).status()).toBe(201);
 
