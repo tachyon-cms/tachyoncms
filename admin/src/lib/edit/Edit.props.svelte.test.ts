@@ -213,6 +213,20 @@ test("Keep editing gives focus back to Save after a click that didn't focus it (
   await vi.waitFor(() => expect(document.activeElement).toBe(save()));
 });
 
+test("Ctrl+S saves nothing under a field's own dialog, which has no modal class (the library, a link)", async () => {
+  await openBob();
+  await fireEvent.input(screen.getByRole("textbox", { name: "Email" }), { target: { value: "bob@new.example" } });
+  const own = document.body.appendChild(document.createElement("dialog"));
+  own.showModal();
+  await fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+  await new Promise((r) => setTimeout(r, 50));
+  expect(sent()).toEqual([]);
+  own.close();
+  await fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+  await vi.waitFor(() => expect(sent()).toHaveLength(1));
+  own.remove();
+});
+
 test("someone else's users edit shows their Account box, not the publish box (C9)", async () => {
   render(Edit, { mode: "edit", slug: "users", id: "u2" });
   expect(((await screen.findByRole("textbox", { name: "Email" })) as HTMLInputElement).value).toBe("bob@example.com");
