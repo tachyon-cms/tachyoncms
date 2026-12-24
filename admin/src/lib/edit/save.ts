@@ -65,6 +65,8 @@ export async function save(
     autosave = false,
     file,
     onProgress = () => {},
+    extra,
+    state,
   }: {
     slug: string;
     id?: string;
@@ -77,12 +79,17 @@ export async function save(
     /** On create in an upload collection, the file, sent with the fields as multipart. */
     file?: File | null;
     onProgress?: (loaded: number, total: number) => void;
+    /** Keys kept outside the form (an account's email, role or password), sent with the create's
+     * POST or the edit's PATCH and never with the patches after it. */
+    extra?: Record<string, string>;
+    /** On create, page state the new document's screen arrives with. */
+    state?: App.PageState;
   },
 ): Promise<Obj> {
   if (global) return patch(form, globalPath(slug), draft, autosave);
   if (id === undefined) {
     const sent = form.beginSave();
-    const json = form.patch();
+    const json = { ...form.patch(), ...extra };
     const doc = (
       file ? await sendFile(slug, file, json, { onProgress }) : await heldRequest<Obj & { id: string }>("POST", `/api/${slug}`, { json })
     ) as Obj & { id: string };
@@ -112,18 +119,18 @@ export async function save(
     moving = docHref(slug, doc.id);
     try {
       // eslint-disable-next-line svelte/no-navigation-without-resolve
-      await goto(moving, { replace: true, state: { created: true, ...(unsaved ? { unsaved } : {}), ...(published ? { published } : {}) } });
+      await goto(moving, { replace: true, state: { ...state, created: true, ...(unsaved ? { unsaved } : {}), ...(published ? { published } : {}) } });
     } finally {
       moving = null;
     }
     return doc;
   }
-  return patch(form, docPath(slug, id), draft, autosave);
+  return patch(form, docPath(slug, id), draft, autosave, extra);
 }
 
-async function patch(form: Form, path: string, draft: boolean, autosave = false): Promise<Obj> {
+async function patch(form: Form, path: string, draft: boolean, autosave = false, extra?: Record<string, string>): Promise<Obj> {
   const sent = form.beginSave();
-  const json = form.patch();
+  const json = { ...form.patch(), ...extra };
   // Without a known `updatedAt` no precondition can be right, so none is sent.
   const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
   const answer = await heldRequest<Obj>("PATCH", path, { json, headers, query: autosave ? { autosave: true } : undefined });

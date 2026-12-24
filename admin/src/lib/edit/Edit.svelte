@@ -58,12 +58,20 @@
   type Obj = Record<string, unknown>;
 
   // A global is edited as a stored document is: no create, no trash; its first save makes it.
-  let { mode: opened, global = false }: { mode: "create" | "edit"; global?: boolean } = $props();
+  // `slug` and `id` default to the route's; the Account page passes them, with `account` (U7).
+  let {
+    mode: opened,
+    global = false,
+    slug: slugProp,
+    id: idProp,
+    account = false,
+  }: { mode: "create" | "edit"; global?: boolean; slug?: string; id?: string; account?: boolean } = $props();
   // A new document an autosave made: the screen stays and edits it from then on (D15).
   let createdId = $state("");
   const mode = $derived(createdId ? "edit" : opened);
-  const slug = $derived(page.params.slug ?? "");
-  const id = $derived(opened === "edit" ? (page.params.id ?? "") : createdId);
+  const slug = $derived(slugProp ?? page.params.slug ?? "");
+  const openedId = $derived(opened === "edit" ? (idProp ?? page.params.id ?? "") : "");
+  const id = $derived(openedId || createdId);
   // Hidden collections still open by address; globals, blocks and unknown slugs don't.
   const entry = $derived(
     session.schemas.find(
@@ -128,7 +136,7 @@
 
   const found = $derived(!!entry);
   $effect(() => {
-    const [s, i, has, m] = [slug, opened === "edit" ? (page.params.id ?? "") : "", found, opened];
+    const [s, i, has, m] = [slug, openedId, found, opened];
     // Only those: what loading reads and writes (the form's own state) mustn't run it again.
     // The entry, its drafts and `session.access` are read untracked: a role change reloads them
     // under an open form (D19), and what's typed outlives it. `fields` re-prunes on its own;
@@ -773,7 +781,7 @@
   {#if !schema}
     <h1>{t("errors.notFound")}</h1>
   {:else}
-    {#if !global}
+    {#if !global && !account}
       <p class="crumb">
         <a href={listHref(slug)}>{label.plural}</a>
         <span aria-hidden="true">›</span>
