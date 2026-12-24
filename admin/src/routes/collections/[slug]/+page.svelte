@@ -25,6 +25,8 @@
   import { builderHref, docHref, listHref } from "#lib/nav.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
+  import NoUsers from "#lib/users/NoUsers.svelte";
+  import { isUsers, usersText } from "#lib/users/users.ts";
   import { can, errorText, fieldAccess, session, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import Icon from "#lib/ui/icons/Icon.svelte";
@@ -57,9 +59,14 @@
   const inWords = new Intl.ListFormat("en", { type: "conjunction" });
 
   const slug = $derived(page.params.slug ?? "");
+  // The D2 gate, a permission gate outside D3's U table: without the users ability the users
+  // list says so, and with no schema nothing below asks the server for anything.
+  const denied = $derived(isUsers(slug) && !session.access?.users);
   // Hidden collections still open by address; globals, blocks and unknown slugs don't.
   const schema = $derived(
-    session.schemas.find((e) => e.schema.slug === slug && (e.schema.kind ?? "collection") === "collection" && can(slug, "read"))
+    denied
+      ? undefined
+      : session.schemas.find((e) => e.schema.slug === slug && (e.schema.kind ?? "collection") === "collection" && can(slug, "read"))
       ?.schema,
   );
   // Built-ins are on every document; a field shows only when the caller may read it, and
@@ -100,7 +107,8 @@
     droppedAt = go(s);
     void goto(go(s), { replace: true, reset: false });
   }
-  const mayCreate = $derived(can(slug, "create"));
+  // C10: adding a user gets its own screen in step 8; until then, no Add new for users.
+  const mayCreate = $derived(can(slug, "create") && !isUsers(slug));
   const mayTrash = $derived(can(slug, "delete"));
   const browsing = $derived(!!schema && foldersOn(schema, readable));
   // A folder is a document of `folders`, and filing into it changes this collection's.
@@ -465,11 +473,13 @@
 </script>
 
 <svelte:head>
-  <title>{schema ? label.plural : t("errors.notFound")} · {t("app.title")}</title>
+  <title>{schema ? label.plural : denied ? t("nav.users") : t("errors.notFound")} · {t("app.title")}</title>
 </svelte:head>
 
 <main>
-  {#if !schema}
+  {#if denied}
+    {#await usersText() then}<NoUsers />{/await}
+  {:else if !schema}
     <h1>{t("errors.notFound")}</h1>
   {:else}
     <div class="head">

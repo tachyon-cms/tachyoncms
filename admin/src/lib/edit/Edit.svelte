@@ -52,7 +52,8 @@
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
   import type { Role } from "#lib/users/roles.ts";
-  import { accountBody, type AccountChanges, isUsers, type Loaded } from "#lib/users/users.ts";
+  import NoUsers from "#lib/users/NoUsers.svelte";
+  import { accountBody, type AccountChanges, isUsers, type Loaded, usersText } from "#lib/users/users.ts";
 
   // The edit and create screens (D15): the fields, and the publish box beside them.
   // shortcut: the kinds later steps edit are left out (what isn't shown isn't sent).
@@ -74,9 +75,14 @@
   const slug = $derived(slugProp ?? page.params.slug ?? "");
   const openedId = $derived(opened === "edit" ? (idProp ?? page.params.id ?? "") : "");
   const id = $derived(openedId || createdId);
+  // The D2 gate, a permission gate outside D3's U table: without the users ability a user's
+  // screen says so, and with no entry nothing is loaded. Not on Your account (C8).
+  const denied = $derived(isUsers(slug) && !account && !session.access?.users);
   // Hidden collections still open by address; globals, blocks and unknown slugs don't.
   const entry = $derived(
-    session.schemas.find(
+    denied
+      ? undefined
+      : session.schemas.find(
       (e) =>
         e.schema.slug === slug &&
         (e.schema.kind ?? "collection") === (global ? "global" : "collection") &&
@@ -846,12 +852,14 @@
 
 <svelte:head>
   <!-- Your account's layout titles the page instead. -->
-  {#if !accountMode}<title>{schema ? heading || label.singular : t("errors.notFound")} · {t("app.title")}</title>{/if}
+  {#if !accountMode}<title>{schema ? heading || label.singular : denied ? t("nav.users") : t("errors.notFound")} · {t("app.title")}</title>{/if}
 </svelte:head>
 
 <!-- Your account's layout holds the page's one main, with its h1 and tabs. -->
 <svelte:element this={accountMode ? "div" : "main"}>
-  {#if !schema}
+  {#if denied}
+    {#await usersText() then}<NoUsers />{/await}
+  {:else if !schema}
     <svelte:element this={accountMode ? "h2" : "h1"} class="title">{t("errors.notFound")}</svelte:element>
   {:else}
     {#if !global && !accountMode}

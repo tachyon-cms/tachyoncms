@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { page } from "$app/state";
 import { session } from "#lib/session.svelte.ts";
+import Edit from "#lib/edit/Edit.svelte";
 import Library from "#lib/media/Library.svelte";
 import ListPage from "./collections/[slug]/+page.svelte";
 import Dashboard from "./+page.svelte";
@@ -206,4 +208,48 @@ test("the media grid offers no checkbox or Trash on a file the caller can't chan
   expect(tile("theirs.png").getByText("View only")).toBeTruthy();
   expect(tile("mine.png").getByRole("checkbox")).toBeTruthy();
   expect(tile("mine.png").getByRole("button", { name: /Trash/ })).toBeTruthy();
+});
+
+// The users collection as an Author's session has it: readable, as everyone's own account is.
+const usersEntry = { id: "users", schemaVersion: 1, builtin: true, dataOnly: [], schema: { slug: "users", fields: [{ name: "name", type: "text" }] } };
+const usersRead = { read: true, create: true, update: "conditional", delete: false, fields: { name: { read: true } } } as never;
+const onUsers = (users: boolean) => {
+  session.schemas = [...session.schemas, usersEntry] as typeof session.schemas;
+  session.access = { collections: { posts: { read: true, update: true, delete: true, fields: title }, users: usersRead }, globals: {}, schemas: false, users };
+  page.params.slug = "users";
+};
+afterEach(() => {
+  page.params.slug = "posts";
+});
+
+test.each([
+  ["list", () => render(ListPage)],
+  ["edit screen", () => render(Edit, { mode: "edit", slug: "users", id: "u2" })],
+])("without the ability the users %s says so and fetches nothing", async (_, open) => {
+  onUsers(false);
+  open();
+  expect(await screen.findByText("You don't have permission to manage users.")).toBeTruthy();
+  expect(screen.getByRole("heading", { level: 1, name: "Users" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Dashboard" }).getAttribute("href")).toBe("/admin/");
+  const own = screen.getByRole("link", { name: "Your account" });
+  expect(own.getAttribute("href")).toBe("/admin/account/");
+  expect(own.closest("p")!.textContent).toBe("Change your own account on Your account.");
+  expect(sent().filter((u) => u.includes("/api/users"))).toEqual([]);
+});
+
+test("a user manager's users list offers no Add new until adding a user has its own screen", async () => {
+  onUsers(true);
+  vi.mocked(fetch).mockImplementation(async () => answer({ docs: [{ id: "u1", name: "Aubrey" }], totalDocs: 1 }));
+  render(ListPage);
+  expect(await screen.findByRole("link", { name: "Aubrey" })).toBeTruthy();
+  expect(screen.queryByText(/permission/)).toBeNull();
+  expect(screen.queryByRole("link", { name: "Add new" })).toBeNull();
+});
+
+test("the dashboard gives the users collection no panel of its own", async () => {
+  onUsers(true);
+  render(Dashboard);
+  await screen.findByRole("link", { name: "Mine" });
+  expect(sent().filter((u) => u.includes("/api/users"))).toEqual([]);
+  expect(screen.queryByRole("heading", { name: "Users" })).toBeNull();
 });

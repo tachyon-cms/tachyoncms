@@ -26,6 +26,9 @@ export const globalHref = (slug: string): ResolvedPathname => {
  * with its route: `resolve` only takes paths that exist, and nothing links to a screen still to come. */
 export const accountHref = (tab?: "security" | "keys"): ResolvedPathname => (tab ? resolve(`account/${tab}/`) : resolve("account/"));
 
+/** The users list (D2, U1): the users collection's own list. */
+export const usersHref = (): ResolvedPathname => listHref("users");
+
 /** The Content types list (D4). */
 export const typesHref = (): ResolvedPathname => resolve("content-types/");
 /** The Content types screen with its template dialog open (D4). */
@@ -52,7 +55,8 @@ export type NavItem = { href: ResolvedPathname; label: string; icon: string; gro
  * order, upload collections under "Media", each named group A-Z with its items A-Z, then
  * ungrouped globals under "Settings". Left out: whatever `access` doesn't list,
  * `admin.hidden`, shared blocks and the built-in collections. Last, in a section with no
- * heading (R16), Content types for whoever holds the Schemas ability. */
+ * heading (R16), Users for whoever holds the users ability (U1) and Content types for whoever
+ * holds the Schemas ability. */
 export function navItems(schemas: SchemaEntry[], access: Access | null): NavItem[] {
   const top: NavItem[] = [];
   const media: NavItem[] = [];
@@ -77,6 +81,8 @@ export function navItems(schemas: SchemaEntry[], access: Access | null): NavItem
     else top.push(item);
   }
   named.sort((a, b) => a.group!.localeCompare(b.group!) || a.label.localeCompare(b.label));
-  const types: NavItem[] = access?.schemas ? [{ href: typesHref(), label: t("nav.contentTypes"), icon: "blocks", group: "" }] : [];
-  return [...top, ...media, ...named, ...settings, ...types];
+  const last: NavItem[] = [];
+  if (access?.users) last.push({ href: usersHref(), label: t("nav.users"), icon: "users", group: "" });
+  if (access?.schemas) last.push({ href: typesHref(), label: t("nav.contentTypes"), icon: "blocks", group: "" });
+  return [...top, ...media, ...named, ...settings, ...last];
 }

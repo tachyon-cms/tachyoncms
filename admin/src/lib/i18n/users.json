@@ -1,4 +1,6 @@
 {
+  "users.noPermission": "You don't have permission to manage users.",
+  "users.ownAccount": "Change your own account on {link}.",
   "users.password.short": "A password needs at least 12 characters.",
   "users.password.long": "A password can be at most 256 characters.",
   "users.password.repeated": "A password can't be one character repeated.",

@@ -39,6 +39,12 @@ test("Your account's Password and sessions tab is its own screen kind", () => {
   expect(screenOf('"/admin/account/security/"', "")).toBe("account security");
 });
 
+test("the users list is its own screen kind, as without the ability it says so instead (D2)", () => {
+  expect(screenOf('"/admin/collections/users/"', "")).toBe("users list");
+  expect(screenOf("/\\/admin\\/collections\\/users\\/$/", "")).toBe("users list");
+  expect(screenOf("`/admin/collections/users/${u.id}/`", "")).toBe("edit screen");
+});
+
 test("Your account's API keys tab is its own screen kind", () => {
   expect(screenOf("/\\/admin\\/account\\/keys\\/$/", "")).toBe("account keys");
   expect(screenOf('"/admin/account/keys/"', "")).toBe("account keys");
