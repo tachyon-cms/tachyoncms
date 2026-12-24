@@ -33,6 +33,7 @@
   import Banner from "#lib/ui/Banner.svelte";
   import Icon from "#lib/ui/icons/Icon.svelte";
   import Pager from "#lib/ui/Pager.svelte";
+  import Skeleton from "#lib/ui/Skeleton.svelte";
   import Table, { type Column } from "#lib/ui/Table.svelte";
 
   type Doc = { id: string } & Record<string, unknown>;
@@ -823,6 +824,9 @@
         limits={sizes.limits}
         href={(p, l) => go({ page: p, limit: l === sizes.defaultLimit ? undefined : l })}
       />
+    {:else if !error}
+      <!-- D20: the section's skeleton until its rows can show. -->
+      <Skeleton label={t("app.loading")} rows={5} />
     {/if}
   {/if}
   {#if deleting && users}<DeleteUser users={deleting.users} opener={deleting.opener} ondone={answered} oncancel={() => answered()} />{/if}
