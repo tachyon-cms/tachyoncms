@@ -54,6 +54,7 @@ export function screenOf(expr, file) {
   if (/\/globals\//.test(text)) return "global";
   if (/\/account\/security\//.test(text)) return "account security";
   if (/\/account\/keys\//.test(text)) return "account keys";
+  if (/\/account\/(?:`|"|'|\$\/$|$)/.test(text)) return "account profile";
   // Its own kind: without the users ability it's D2's permission text, as on the users list.
   if (/\/settings\/roles\//.test(text)) return "roles";
   // Before the collections patterns: `edit/new/` is a content type called `new`, not create.
@@ -64,6 +65,9 @@ export function screenOf(expr, file) {
   // Its own kind: without the users ability it's D2's permission text, not a list. `$/` ends
   // a regular expression's text.
   if (/\/collections\/users\/(?:\?|`|"|'|\$\/$|$)/.test(text)) return "users list";
+  // D22 lists edit user and add user apart from other documents: the Account box is theirs.
+  if (/\/collections\/users\/new\//.test(text)) return "user create";
+  if (/\/collections\/users\/[^/?`"']+\//.test(text)) return "user edit";
   if (/\/collections\/[^/`"']+\/new\//.test(text)) return upload ? "file create screen" : "create screen";
   if (/\/collections\/[^/`"']+\/(?!new\/)[^/?`"']+\//.test(text)) return upload ? "file edit screen" : "edit screen";
   if (/\/collections\/[^/`"']+\/(?:\?|`|"|'|$)/.test(text)) return upload ? "media library" : "list";

@@ -42,7 +42,16 @@ test("Your account's Password and sessions tab is its own screen kind", () => {
 test("the users list is its own screen kind, as without the ability it says so instead (D2)", () => {
   expect(screenOf('"/admin/collections/users/"', "")).toBe("users list");
   expect(screenOf("/\\/admin\\/collections\\/users\\/$/", "")).toBe("users list");
-  expect(screenOf("`/admin/collections/users/${u.id}/`", "")).toBe("edit screen");
+  expect(screenOf("`/admin/collections/users/${u.id}/`", "")).toBe("user edit");
+});
+
+test("edit user, add user and Your account's Profile tab are their own screen kinds (D22)", () => {
+  expect(screenOf("`${own.base}/admin/collections/users/${bea.id}/`", "")).toBe("user edit");
+  expect(screenOf("/\\/admin\\/collections\\/users\\/[^/]+\\/$/", "")).toBe("user edit");
+  expect(screenOf('"/admin/collections/users/new/"', "")).toBe("user create");
+  expect(screenOf('"/admin/account/"', "")).toBe("account profile");
+  expect(screenOf("`${own.base}/admin/account/`", "")).toBe("account profile");
+  expect(screenOf("/\\/admin\\/account\\/$/", "")).toBe("account profile");
 });
 
 test("Roles is its own screen kind (D10)", () => {

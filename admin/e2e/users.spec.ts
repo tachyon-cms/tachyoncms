@@ -178,6 +178,7 @@ test.describe("adding and changing users (D5, D6)", () => {
     await page.goto("/admin/collections/users/");
     const main = page.getByRole("main");
     await main.getByRole("link", { name: "Add new user", exact: true }).click();
+    await expect(page).toHaveURL(/\/admin\/collections\/users\/new\/$/);
     await expect(main.getByRole("heading", { level: 1, name: "Add new user" })).toBeVisible();
 
     await main.getByRole("textbox", { name: "Name" }).fill(name);

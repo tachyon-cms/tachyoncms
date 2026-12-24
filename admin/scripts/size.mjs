@@ -15,6 +15,11 @@ export const CEILINGS = {
   total: ["JS and CSS together", 700],
   css: ["CSS", 30],
   builder: ["builder route", 50],
+  // Admin step 3's routes, 10 KB each of their own (spec D23): the budget is the ceiling.
+  roles: ["roles route", 10],
+  accountProfile: ["account profile route", 10],
+  accountSecurity: ["password and sessions route", 10],
+  accountKeys: ["API keys route", 10],
 };
 /** The build as measured on 2026-12-07 plus 10%, rounded up to a whole KB: growth shows here
  * long before it reaches a ceiling. Never above the ceilings. `builder`, `total` and `css` are
@@ -25,7 +30,17 @@ export const CEILINGS = {
  * had grown to 399.9, and dropping TipTap's unused extensions (vite.config.ts) took it to 397.8.
  * On 2026-12-24 admin step 3's screens (spec D23, M1) raised the total from 400 to 420 when
  * Your account's Password and sessions tab took it to 403.1; the other budgets stay. */
-export const BUDGETS = { signIn: 67, largest: 148, total: 420, css: 22, builder: 50 };
+export const BUDGETS = { signIn: 67, largest: 148, total: 420, css: 22, builder: 50, roles: 10, accountProfile: 10, accountSecurity: 10, accountKeys: 10 };
+const EDIT = "/content-types/edit/[slug]";
+/** The route each per-route budget measures, and any route that mounts the same code. */
+const ROUTES = {
+  // The create route mounts the same builder, so what it shares with it still counts.
+  builder: [EDIT, ["/content-types/new"]],
+  roles: ["/settings/roles"],
+  accountProfile: ["/account"],
+  accountSecurity: ["/account/security"],
+  accountKeys: ["/account/keys"],
+};
 const gz = (p) => gzipSync(readFileSync(p), { level: 9 }).length;
 
 function* walk(dir) {
@@ -48,8 +63,8 @@ export function measure(buildDir) {
   // time; the router's dictionary in app.js names that node.
   let signInFiles = [];
   let noSignInNode = false;
-  let builderFiles = [];
-  let noBuilderNode = false;
+  const routeFiles = {};
+  const noRouteNode = [];
   if (existsSync(join(buildDir, "index.html"))) {
     const html = readFileSync(join(buildDir, "index.html"), "utf8");
     const preloads = [...html.matchAll(/<link\b[^>]*>/g)]
@@ -69,11 +84,14 @@ export function measure(buildDir) {
       const node = files.find((f) => n !== undefined && f.startsWith(`_app/immutable/nodes/${n}.`) && f.endsWith(".js"));
       if (node) signInFiles.push(node);
       else noSignInNode = true;
-      builderFiles = builderOwn(buildDir, readFileSync(join(buildDir, entry), "utf8"), files);
-      noBuilderNode = !builderFiles;
+      const app = readFileSync(join(buildDir, entry), "utf8");
+      for (const [key, [id, sameAs]] of Object.entries(ROUTES)) {
+        routeFiles[key] = routeOwn(buildDir, app, files, id, sameAs);
+        if (!routeFiles[key]) noRouteNode.push(key);
+      }
     }
     signInFiles = staticImports(buildDir, signInFiles, files);
-    if (builderFiles) builderFiles = builderFiles.filter((f) => !signInFiles.includes(f));
+    for (const key in routeFiles) routeFiles[key] = routeFiles[key]?.filter((f) => !signInFiles.includes(f));
   }
   return {
     startStray: startStray(buildDir, files),
@@ -82,11 +100,11 @@ export function measure(buildDir) {
     largest: Math.max(0, ...app.filter((f) => f.endsWith(".js")).map(size)),
     total: sum(app),
     css: sum(app.filter((f) => f.endsWith(".css"))),
-    builder: sum(builderFiles ?? []),
+    ...Object.fromEntries(Object.keys(ROUTES).map((key) => [key, sum(routeFiles[key] ?? [])])),
     maps,
     noPreload,
     noSignInNode,
-    noBuilderNode,
+    noRouteNode,
   };
 }
 
@@ -114,21 +132,20 @@ function longKeys(buildDir, files) {
   return [...found];
 }
 
-const EDIT = "/content-types/edit/[slug]";
 /** The node file of route `id` in app.js's dictionary (`"/id":[~7,[0,5]]`, page node first). */
 const nodeOf = (app, id, files) => {
   const n = app.match(new RegExp(`"${id.replace(/[[\]/]/g, "\\$&")}":\\[~?(\\d+)`))?.[1];
   return files.find((f) => n !== undefined && f.startsWith(`_app/immutable/nodes/${n}.`) && f.endsWith(".js"));
 };
 
-/** The builder's own code (M1): the edit route's static closure minus what any other route
- * node reaches. The create route mounts the same builder, so it isn't "other". Undefined when
- * app.js names no builder route. */
-function builderOwn(buildDir, app, files) {
-  const node = nodeOf(app, EDIT, files);
+/** Route `id`'s own code (M1): its node's static closure minus what any other route node
+ * reaches. A route in `sameAs` mounts the same code, so it isn't "other". Undefined when app.js
+ * names no such route. */
+function routeOwn(buildDir, app, files, id, sameAs = []) {
+  const node = nodeOf(app, id, files);
   if (!node) return undefined;
-  const create = nodeOf(app, "/content-types/new", files);
-  const others = files.filter((f) => /^_app\/immutable\/nodes\/[^/]+\.js$/.test(f) && f !== node && f !== create);
+  const same = sameAs.map((s) => nodeOf(app, s, files));
+  const others = files.filter((f) => /^_app\/immutable\/nodes\/[^/]+\.js$/.test(f) && f !== node && !same.includes(f));
   const shared = new Set(staticImports(buildDir, others, files));
   return staticImports(buildDir, [node], files).filter((f) => !shared.has(f));
 }
@@ -158,7 +175,7 @@ export function overBudget(m) {
       );
   if (m.noPreload) out.push("index.html has no modulepreload links, so the sign-in JS could not be measured.");
   if (m.noSignInNode) out.push("app.js names no /sign-in route, so the sign-in JS could not be measured.");
-  if (m.noBuilderNode) out.push(`app.js names no ${EDIT} route, so the builder route could not be measured.`);
+  for (const key of m.noRouteNode ?? []) out.push(`app.js names no ${ROUTES[key][0]} route, so the ${CEILINGS[key][0]} could not be measured.`);
   if (m.startStray?.length)
     out.push(`entry/start.js imports ${m.startStray.join(", ")} statically; only entry/payload.js and the preload helper may load before init sets the payload, or a missing chunk reloads the page instead of offering to. Check the codeSplitting groups in vite.config.ts.`);
   if (m.longKeys?.length)

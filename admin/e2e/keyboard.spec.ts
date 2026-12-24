@@ -1,5 +1,5 @@
-import type { Locator, Page } from "@playwright/test";
-import { ADMIN, PASSWORD, apiAs, expect, expectAccessible, ownInstall, shiftTab, signIn, tab, test } from "./fixtures.ts";
+import type { Locator, Page, Response } from "@playwright/test";
+import { ADMIN, PASSWORD, apiAs, expect, expectAccessible, newUser, ownInstall, shiftTab, signIn, tab, test, uniqueTitle } from "./fixtures.ts";
 import { png } from "./media.ts";
 
 // The WordPress test (D23) again, by keyboard alone: no click, hover or other mouse event.
@@ -506,4 +506,199 @@ test("the builder test runs by keyboard alone", { tag: "@cross" }, async ({ page
       await admin.delete(`/api/admin/collections/${slug}?schemaVersion=${schemaVersion}&confirm=true`);
     }
   }
+});
+
+/** Signs in on the sign-in page with Tab, typing and Enter. */
+async function keyedSignIn(page: Page, email: string, password = PASSWORD) {
+  await page.goto("/admin/sign-in/");
+  await tabTo(page, page.getByLabel("Email"));
+  await page.keyboard.type(email);
+  await tabTo(page, page.getByLabel("Password", { exact: true }));
+  await page.keyboard.type(password);
+  await press(page);
+  await expect(page).toHaveURL(/\/admin\/$/);
+}
+
+const isUser = (method: string) => (r: Response) => r.request().method() === method && new URL(r.url()).pathname.startsWith("/api/users");
+
+// The users test (step 3, D24) by keyboard alone: add Ann as an Author, make her an Editor, add
+// a role that only reads and move her to it, then delete her. A select changes by typing its
+// option's start, as a person would; a dialog's Escape and focus return are checked where the
+// dialog allows Escape (D22), and a confirm's Cancel where it doesn't.
+test("the users test runs by keyboard alone", { tag: "@cross" }, async ({ page }) => {
+  test.setTimeout(180_000);
+  const name = uniqueTitle("Keyed");
+  const email = `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}@e2e.test`;
+  // No space: WebKit opens a select's list on Space instead of matching it.
+  const reviewer = `Keyrole${Date.now().toString(36)}${crypto.randomUUID().slice(0, 4)}`;
+  const sidebar = page.getByRole("navigation", { name: "Main" });
+  const main = page.getByRole("main");
+  const go = async (label: string) => {
+    await tabTo(page, sidebar.getByRole("link", { name: label, exact: true }));
+    await press(page);
+  };
+  const box = main.getByRole("group", { name: "Account" });
+  const role = box.getByRole("combobox", { name: "Role" });
+  const save = async () => {
+    const changed = page.waitForResponse(isUser("PATCH"));
+    await tabTo(page, box.getByRole("button", { name: "Save and change role" }));
+    await press(page);
+    expect((await changed).status()).toBe(200);
+  };
+
+  await keyedSignIn(page, ADMIN.email);
+  await go("Users");
+  await expect(page).toHaveURL(/\/admin\/collections\/users\/$/);
+  await tabTo(page, main.getByRole("link", { name: "Add new user", exact: true }));
+  await press(page);
+  await expect(page).toHaveURL(/\/admin\/collections\/users\/new\/$/);
+  await tabTo(page, main.getByRole("textbox", { name: "Name" }));
+  await page.keyboard.type(name);
+  await tabTo(page, box.getByRole("textbox", { name: /^Email/ }));
+  await page.keyboard.type(email);
+  await tabTo(page, role);
+  await page.keyboard.type("Author");
+  await expect(role).toHaveValue("author");
+  // Read once and never printed: Ann signs in with it below.
+  const password = await box.getByRole("textbox", { name: "Temporary password" }).inputValue();
+  await expectAccessible(page);
+  const created = page.waitForResponse(isUser("POST"));
+  await tabTo(page, box.getByRole("button", { name: "Create user" }));
+  await press(page);
+  expect((await created).status()).toBe(201);
+  await expect(page).toHaveURL(/\/admin\/collections\/users\/(?!new\/)[^/]+\/$/);
+  const annUrl = page.url();
+  await (await apiAs(email, password)).dispose();
+
+  // An Editor now, with one Save.
+  await tabTo(page, role);
+  await page.keyboard.type("Editor");
+  await expect(role).toHaveValue("editor");
+  await save();
+
+  // A role that only reads. The dialog's first field takes the focus, and its opener gets it back.
+  await go("Roles");
+  await expect(page).toHaveURL(/\/admin\/settings\/roles\/$/);
+  const addRole = main.getByRole("button", { name: "Add role" }).first();
+  await tabTo(page, addRole);
+  await press(page);
+  const add = page.getByRole("dialog", { name: "Add role" });
+  await expect(add.getByRole("textbox", { name: "Name" })).toBeFocused();
+  await page.keyboard.type(reviewer);
+  await expect(add.getByRole("radio", { name: "Read only" })).toBeChecked();
+  await expectAccessible(page);
+  await tabTo(page, add.getByRole("button", { name: "Add role" }));
+  await press(page);
+  await expect(add).toBeHidden();
+  await expect(addRole).toBeFocused();
+  const row = main.getByRole("table", { name: "Custom" }).getByRole("row").filter({ has: page.getByRole("rowheader", { name: reviewer, exact: true }) });
+  await expect(row.getByRole("link", { name: "0 people" })).toBeVisible();
+
+  // Escape shuts the role dialog and gives the focus back to the row's Edit.
+  const edit = row.getByRole("button", { name: `Edit ${reviewer}`, exact: true });
+  await tabTo(page, edit);
+  await press(page);
+  const editing = page.getByRole("dialog", { name: "Edit role" });
+  await expect(editing.getByRole("textbox", { name: "Name" })).toBeFocused();
+  await press(page, "Escape");
+  await expect(editing).toBeHidden();
+  await expect(edit).toBeFocused();
+
+  // Ann moves to it, and the count follows.
+  await page.goto(annUrl);
+  await tabTo(page, role);
+  await page.keyboard.type(reviewer);
+  await expect(role.locator("option:checked")).toHaveText(reviewer);
+  await save();
+  await go("Roles");
+  await expect(row.getByRole("link", { name: "1 person" })).toBeVisible();
+  await expect(row.getByRole("button", { name: `Delete ${reviewer}`, exact: true })).toHaveCount(0);
+
+  // Ann is deleted from her box. The confirm's heading takes the focus; Cancel gives it back.
+  await page.goto(annUrl);
+  const remove = box.getByRole("button", { name: "Delete user", exact: true });
+  await tabTo(page, remove);
+  await press(page);
+  const confirm = page.getByRole("dialog", { name: `Delete ${name}?` });
+  await expect(confirm.getByRole("heading")).toBeFocused();
+  await tabTo(page, confirm.getByRole("button", { name: "Cancel" }));
+  await press(page);
+  await expect(confirm).toBeHidden();
+  await expect(remove).toBeFocused();
+  await press(page);
+  await tabTo(page, confirm.getByRole("button", { name: `Delete ${name}`, exact: true }));
+  await press(page);
+  await expect(page).toHaveURL(/\/admin\/collections\/users\/$/);
+  await expect(main.getByRole("status").filter({ hasText: `Deleted ${name}.` })).toHaveCount(1);
+});
+
+// Your account by keyboard alone (D13-D18): its tabs, a key added, copied and revoked. The key
+// form refuses Escape, and so does the secret until it's copied; then Escape shuts it.
+test("Your account runs by keyboard alone", { tag: "@cross" }, async ({ page, admin }) => {
+  const user = await newUser(admin, "author");
+  const main = page.getByRole("main");
+  await keyedSignIn(page, user.email);
+  await tabTo(page, page.getByRole("banner").getByRole("button", { name: /\(\w+\)$/ }));
+  await press(page);
+  await tabTo(page, page.getByRole("link", { name: "Your account" }));
+  await press(page);
+  await expect(page).toHaveURL(/\/admin\/account\/$/);
+  for (const [tabName, url] of [
+    ["Password and sessions", /\/admin\/account\/security\/$/],
+    ["API keys", /\/admin\/account\/keys\/$/],
+  ] as const) {
+    await tabTo(page, page.getByRole("link", { name: tabName }));
+    await press(page);
+    await expect(page).toHaveURL(url);
+    await expect(page.getByRole("link", { name: tabName })).toHaveAttribute("aria-current", "page");
+  }
+
+  const opener = main.getByRole("button", { name: "Add key" });
+  await tabTo(page, opener);
+  await press(page);
+  const form = page.getByRole("dialog", { name: "Add an API key" });
+  await expect(form.getByRole("textbox", { name: "Name" })).toBeFocused();
+  await press(page, "Escape");
+  await expect(form).toBeVisible();
+  await page.keyboard.type("Keyboard key");
+  const read = form.getByRole("checkbox", { name: "All content (and any added later) Read", exact: true });
+  await tabTo(page, read);
+  await press(page, "Space");
+  await expect(read).toBeChecked();
+  const created = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/auth/keys");
+  await tabTo(page, form.getByRole("button", { name: "Add key" }));
+  await press(page);
+  expect((await created).status()).toBe(201);
+
+  const shown = page.getByRole("dialog", { name: "Copy your new key" });
+  await expect(shown.getByRole("textbox", { name: "Your new key" })).toBeFocused();
+  await press(page, "Escape");
+  await expect(shown).toBeVisible();
+  // A browser's clipboard needs a permission the test can't give every engine; this stands in.
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: { writeText: async () => {} }, configurable: true }));
+  await tabTo(page, shown.getByRole("button", { name: "Copy" }));
+  await press(page);
+  await expect(shown.getByRole("status")).toHaveText("Copied");
+  await press(page, "Escape");
+  await expect(shown).toBeHidden();
+  await expect(opener).toBeFocused();
+
+  const revoke = main.getByRole("button", { name: "Revoke Keyboard key", exact: true });
+  await tabTo(page, revoke);
+  await press(page);
+  const confirm = page.getByRole("dialog", { name: "Revoke Keyboard key?" });
+  await expect(confirm.getByRole("heading")).toBeFocused();
+  await tabTo(page, confirm.getByRole("button", { name: "Cancel" }));
+  await press(page);
+  await expect(confirm).toBeHidden();
+  await expect(revoke).toBeFocused();
+  await press(page);
+  const revoked = page.waitForResponse((r) => r.request().method() === "DELETE" && new URL(r.url()).pathname.startsWith("/api/auth/keys/"));
+  await tabTo(page, confirm.getByRole("button", { name: "Revoke key" }));
+  await press(page);
+  expect((await revoked).status()).toBe(204);
+  await expect(revoke).toHaveCount(0);
+  // D22: with no next row, the section's heading has the focus, not the page.
+  expect(await page.evaluate(() => document.activeElement !== document.body)).toBe(true);
+  await expectAccessible(page);
 });
