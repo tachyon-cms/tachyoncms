@@ -51,8 +51,8 @@
   import { can, errorText, heldRequest, refreshAccess, session, type Field, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
-  import { listRoles, type Role } from "#lib/users/roles.ts";
-  import { accountBody, type AccountChanges, isUsers, type Loaded, usersText } from "#lib/users/users.ts";
+  import type { Role } from "#lib/users/roles.ts";
+  import { accountBody, type AccountChanges, isUsers, type Loaded } from "#lib/users/users.ts";
 
   // The edit and create screens (D15): the fields, and the publish box beside them.
   // shortcut: the kinds later steps edit are left out (what isn't shown isn't sent).
@@ -131,19 +131,27 @@
   // they're kept here and go in the one Save. Other users edits keep the publish box (C9).
   const accountMode = $derived(account && isUsers(slug));
   let AccountBox = $state<typeof import("#lib/users/AccountBox.svelte").default>();
+  let boxError = $state<Problem>();
   let roles = $state.raw<Role[]>([]);
   let loaded = $state.raw<Loaded | null>(null);
   let changes = $state.raw<AccountChanges>({});
   const accountKeys = $derived(accountMode ? accountBody(loaded, changes) : {});
   const dirty = $derived(!!form?.dirty || Object.keys(accountKeys).length > 0);
   const accountOf = (doc: Obj): Loaded => ({ email: typeof doc.email === "string" ? doc.email : "", role: typeof doc.role === "string" ? doc.role : "" });
-  $effect(() => {
-    if (!accountMode || AccountBox) return;
-    // C11: users.json with it, so no users.* key shows raw. Without the roles the role is its slug.
-    void Promise.all([import("#lib/users/AccountBox.svelte"), usersText(), listRoles().then((r) => (roles = r), () => {})]).then(
+  /** The Account box and the roles, lazily (C12: roles.ts stays out of this screen's chunk).
+   * Without the roles the role is its slug; without the box, the banner offers to try again. */
+  function loadBox() {
+    boxError = undefined;
+    void Promise.all([
+      import("#lib/users/AccountBox.svelte"),
+      import("#lib/users/roles.ts").then((m) => m.listRoles()).then((r) => (roles = r), () => {}),
+    ]).then(
       ([m]) => (AccountBox = m.default),
-      (err: unknown) => (loadError = errorText(err)),
+      (err: unknown) => (boxError = errorText(err)),
     );
+  }
+  $effect(() => {
+    if (accountMode && !AccountBox) untrack(loadBox);
   });
   // What the editors read of the form: whether it's new, the links' titles, the fields, and the
   // schema list they're drawn from (the stored one, on this screen).
@@ -927,6 +935,10 @@
                   problem={failures.length ? undefined : problem}
                   bind:changes
                 />
+              {:else if boxError}
+                <Banner text={boxError.text} requestId={boxError.requestId}>
+                  <button type="button" onclick={loadBox}>{t("errors.retry")}</button>
+                </Banner>
               {/if}
             {:else}
               <PublishBox

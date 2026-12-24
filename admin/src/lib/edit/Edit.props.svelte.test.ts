@@ -2,11 +2,22 @@
 // The Account page mounts the edit screen for your own profile (U7): no route params to read.
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { t } from "#lib/i18n/t.ts";
 import { type Access, session, type SchemaEntry } from "#lib/session.svelte.ts";
 import Edit from "./Edit.svelte";
+import source from "./Edit.svelte?raw";
 
 vi.mock("$app/state", () => ({ page: { state: {}, params: {}, url: new URL("https://cms.test/admin/account/") } }));
 vi.mock("$app/navigation", () => ({ goto: vi.fn(), beforeNavigate: vi.fn(), afterNavigate: vi.fn() }));
+// The Account box's chunk can fail to load once (a dropped connection, say), then load.
+let boxFails = 0;
+vi.mock("#lib/users/AccountBox.svelte", async (original) => {
+  if (boxFails > 0) {
+    boxFails--;
+    throw new TypeError("Failed to fetch dynamically imported module");
+  }
+  return original();
+});
 
 const answer = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
 const fieldAnswers = { name: { read: true, create: true, update: true } };
@@ -45,6 +56,18 @@ afterEach(() => {
   patches.length = 0;
   rolesFail = false;
   vi.unstubAllGlobals();
+});
+
+// First in the file: once the box has loaded, the module is kept and can't fail again.
+test("a box that fails to load says so with Try again, which loads it", async () => {
+  boxFails = 1;
+  render(Edit, { mode: "edit", slug: "users", id: "u1", account: true });
+  const again = await screen.findByRole("button", { name: "Try again" });
+  expect(screen.getByRole("alert").textContent).toContain(t("errors.network"));
+  expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+  await fireEvent.click(again);
+  expect(await screen.findByRole("button", { name: "Save" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
 });
 
 test("Edit mounts from props with no route params", async () => {
@@ -171,6 +194,7 @@ test("retyping the current password takes away what was said of it", async () =>
 test("when the roles can't be read, the role shows as its slug", async () => {
   rolesFail = true;
   session.access = author;
+  session.me = { ...ann, role: "author" };
   render(Edit, { mode: "edit", slug: "users", id: "u1", account: true });
   expect(await screen.findByText("Role: author")).toBeTruthy();
 });
@@ -190,4 +214,14 @@ test("the session read after an account save leaves the open form and its typing
   expect(screen.getByRole("textbox", { name: "Name" })).toBe(name);
   expect(name.value).toBe("Ann Lee");
   expect(save().disabled).toBe(false);
+});
+
+test("C12: roles.ts comes with the Account box, never in the edit screen's own chunk", () => {
+  expect(source).not.toMatch(/^\s*import\s*\{[^}]*\}\s*from\s*"#lib\/users\/roles\.ts"/m);
+  expect(source).toMatch(/import type \{ Role \} from "#lib\/users\/roles\.ts"/);
+});
+
+test("C11: the account path loads no users.json, since it shows no users.* key", () => {
+  expect(source).not.toMatch(/usersText/);
+  expect(source).not.toMatch(/t\("users\./);
 });
