@@ -115,11 +115,13 @@ test("the empty list says what keys are for", async () => {
   expect(screen.queryByRole("region", { name: "API keys" })).toBeNull();
 });
 
-test("a key-signed caller's 403 reads as no keys, not an error banner", async () => {
-  fetchMock.mockImplementationOnce(async () => problem(403, { detail: "Manage API keys from a signed-in session, not with another key." }));
+test("a key-signed caller sees the server's 403 sentence, not the empty list (D13)", async () => {
+  const sentence = "Manage API keys from a signed-in session, not with another key.";
+  fetchMock.mockImplementationOnce(async () => problem(403, { detail: sentence }));
   render(Page);
-  expect(await screen.findByText("No API keys yet. Add one for a build script or a server that reads your content.")).toBeTruthy();
-  expect(document.querySelector(".banner")).toBeNull();
+  expect(await screen.findByText(sentence, { selector: ".banner p" })).toBeTruthy();
+  expect(screen.queryByText("No API keys yet. Add one for a build script or a server that reads your content.")).toBeNull();
+  expect(screen.queryByText("Loading your keys…")).toBeNull();
 });
 
 test("the rows are all content, then what you can read in sidebar order, without blocks, users or folders", async () => {

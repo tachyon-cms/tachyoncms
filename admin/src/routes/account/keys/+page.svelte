@@ -12,7 +12,7 @@
   import { listKeys, type KeyInfo } from "#lib/users/sessions.ts";
 
   const id = $props.id();
-  // A caller refused keys (one signed in through a key) gets none from listKeys: the empty text.
+  // A caller refused keys (one signed in through a key) gets the server's sentence in the banner (D13).
   let rows = $state<KeyInfo[]>();
   let listProblem = $state<Problem>();
   // Only the latest load writes, so an earlier answer arriving late can't put back an old list.
@@ -56,7 +56,7 @@
     sending = true;
     errors = new Map();
     try {
-      // The answer holds the secret; showing it once is 6.3's dialog. Until then it isn't kept.
+      // The answer holds the secret; showing it once is the secret dialog's job. Until then it isn't kept.
       const made = await heldRequest<KeyInfo>("POST", "/api/auth/keys", { json: body });
       void close();
       said = "";

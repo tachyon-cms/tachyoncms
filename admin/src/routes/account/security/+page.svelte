@@ -43,7 +43,8 @@
     // An expired key has stopped already; only live ones stop because of the change.
     listKeys().then(
       (k) => n === loads && (keys = k.filter((x) => !x.expiresAt || Date.parse(x.expiresAt) > Date.now()).length),
-      () => {},
+      // A caller refused keys has none to stop; any other failure leaves the count out.
+      (e) => n === loads && e instanceof ApiError && e.status === 403 && (keys = 0),
     );
   }
   load();
