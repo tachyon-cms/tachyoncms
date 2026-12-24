@@ -1064,6 +1064,7 @@ pub async fn delete(
         Some(to) => {
             folders::delete_moving(&state, &access, &c, id, to, actor, guard.as_ref(), copy).await
         }
+        // The trash drops the document's lock too (`delete_in`).
         None => documents::delete_as(&state.pool, c.id, id, actor, guard.as_ref(), copy)
             .await
             .map_err(|e| delete_error(&access, e)),
