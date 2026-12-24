@@ -1078,8 +1078,11 @@ pub async fn purge_in(
     .await?;
     // `doc_locks` has no key to `documents`; only purged ids, so a live one named keeps its lock.
     sqlx::query!(
-        "DELETE FROM doc_locks WHERE tenant_id = $1 AND doc_id = ANY($2)",
+        "DELETE FROM doc_locks l USING collections c
+         WHERE l.tenant_id = $1 AND c.tenant_id = $1 AND c.id = $2
+           AND l.collection = c.slug AND l.doc_id = ANY($3)",
         DEFAULT_TENANT,
+        collection_id,
         &purged,
     )
     .execute(&mut *tx)

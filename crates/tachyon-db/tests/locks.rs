@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use tachyon_core::CollectionSchema;
 use tachyon_db::documents::{self, Prepared};
@@ -125,7 +125,8 @@ async fn two_first_takes_at_once_leave_one_winner(pool: PgPool) {
     let started = Instant::now();
     while sqlx::query_scalar::<_, i64>(
         "SELECT count(*) FROM pg_stat_activity
-         WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO doc_locks%'",
+         WHERE datname = current_database() AND wait_event_type = 'Lock'
+           AND query LIKE 'INSERT INTO doc_locks%'",
     )
     .fetch_one(&pool)
     .await
@@ -403,4 +404,63 @@ async fn a_lock_wait_times_out_after_two_seconds(pool: PgPool) {
     ));
     reader.rollback().await.unwrap();
     holder.commit().await.unwrap();
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn deleting_a_collection_or_a_global_drops_its_locks(pool: PgPool) {
+    let make = async |s: Value| {
+        let schema: CollectionSchema = serde_json::from_value(s).unwrap();
+        collections::create(&pool, &schema).await.unwrap().id
+    };
+    let posts = make(json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}]})).await;
+    make(json!({"slug": "site", "kind": "global", "fields": []})).await;
+    let doc = Prepared::plain(json!({"title": "t"}).as_object().unwrap().clone());
+    let id = documents::insert(&pool, posts, 1, None, &doc)
+        .await
+        .unwrap()
+        .id;
+    let kept = Uuid::now_v7();
+    for key in [
+        LockKey::Doc {
+            collection: "posts",
+            id,
+        },
+        LockKey::Global("site"),
+        LockKey::Doc {
+            collection: "pages",
+            id: kept,
+        },
+    ] {
+        assert!(put(&pool, &key, Uuid::now_v7(), A, None).await);
+    }
+
+    for slug in ["posts", "site"] {
+        collections::delete_collection(&pool, slug, None, true)
+            .await
+            .unwrap();
+    }
+    make(json!({"slug": "site", "kind": "global", "fields": []})).await;
+    assert!(row(&pool, &LockKey::Global("site")).await.is_none());
+    assert!(
+        row(
+            &pool,
+            &LockKey::Doc {
+                collection: "posts",
+                id
+            }
+        )
+        .await
+        .is_none()
+    );
+    assert!(
+        row(
+            &pool,
+            &LockKey::Doc {
+                collection: "pages",
+                id: kept
+            }
+        )
+        .await
+        .is_some()
+    );
 }
