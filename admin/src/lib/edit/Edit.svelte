@@ -126,10 +126,13 @@
     context.schemas = session.schemas;
   });
 
+  // A boolean, so an access reload that leaves it as it was doesn't load the document again.
+  const readDrafts = $derived(drafts && can(slug, "readDrafts"));
   $effect(() => {
-    const [s, i, e, m, draft] = [slug, opened === "edit" ? (page.params.id ?? "") : "", entry, opened, drafts && can(slug, "readDrafts")];
+    const [s, i, e, m, draft] = [slug, opened === "edit" ? (page.params.id ?? "") : "", entry, opened, readDrafts];
     // Only those: what loading reads and writes (the form's own state) mustn't run it again.
-    // `session.access` is read untracked too: it changes only on a reload (ruling 7.2).
+    // `session.access` is read untracked too: a role change reloads it under an open form (D19),
+    // and `entry` keeps its object then, as the schemas aren't swapped.
     return untrack(() => load(s, i, e, m, draft));
   });
 

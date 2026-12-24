@@ -2,6 +2,7 @@ import { blockWrites, onFailure, request } from "#lib/api/client.ts";
 import { ApiError, networkError } from "#lib/api/errors.ts";
 import type { JobState } from "#lib/api/jobs.ts";
 import { checkMe, type MeSummary, onMe, wasRead } from "#lib/api/watch.ts";
+import { canonicalJson } from "#lib/form/canonical.ts";
 import { t } from "#lib/i18n/t.ts";
 import { navItems } from "#lib/nav.ts";
 import { humanise } from "#lib/schema/labels.ts";
@@ -127,9 +128,14 @@ export async function refreshAccess(): Promise<void> {
   else await reload(before, me);
 }
 
-/** Loads access and schemas for `me`, then says how its role differs from `before`'s. */
+/** Loads access for `me`, then says how its role differs from `before`'s. The schemas stay as
+ * they are: new ones would reset an open form, so a change gets the reload banner instead. */
 async function reload(before: User, me: User) {
-  await loadFor(me);
+  const [access, schemas] = await fetchAccess();
+  if (canonicalJson(schemas.docs) !== canonicalJson(session.schemas)) session.modelChanged = true;
+  // The same answer keeps its object, so nothing that reads it runs again.
+  if (canonicalJson(access) !== canonicalJson(session.access)) session.access = access;
+  session.me = me;
   if (me.role !== before.role) session.accessNotice = { role: humanise(me.role) };
   else if (accessChanged(before, me)) session.accessNotice = "abilities";
 }
@@ -177,12 +183,12 @@ export async function loadSession(): Promise<"signed-out" | "ok"> {
   return "ok";
 }
 
+const fetchAccess = () =>
+  Promise.all([request<Access>("GET", "/api/access"), request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections")]);
+
 /** Access and schemas for a signed-in `me`, then the watchers. */
 async function loadFor(me: User) {
-  const [access, schemas] = await Promise.all([
-    request<Access>("GET", "/api/access"),
-    request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections"),
-  ]);
+  const [access, schemas] = await fetchAccess();
   Object.assign(session, { me, access, schemas: schemas.docs });
   // Watch only while signed in: the watcher's focus checks would call a signed-out tab dead.
   unwatch ??= onMe(onAnswer);
