@@ -931,6 +931,18 @@ async fn wipe_login(conn: &mut PgConnection, user_id: Uuid) -> Result<(), DbErro
     Ok(())
 }
 
+/// Wipes the logins of users an older server deleted and left alone. It runs the
+/// migration's own statement, whose `!deleted` literal a test in `tests/auth.rs` checks
+/// against [`DELETED_HASH`]. Returns how many were wiped.
+pub async fn wipe_deleted_logins(db: impl sqlx::PgExecutor<'_>) -> Result<u64, DbError> {
+    Ok(sqlx::raw_sql(include_str!(
+        "../migrations/20261223000000_deleted_logins.sql"
+    ))
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
 /// The role of account `user_id`, its row locked until `conn`'s transaction ends, so the
 /// role judged is the one the transaction's changes land on.
 pub async fn role_locked(conn: &mut PgConnection, user_id: Uuid) -> Result<String, DbError> {

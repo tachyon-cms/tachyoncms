@@ -2284,3 +2284,42 @@ async fn a_guard_refused_user_delete_leaves_the_login_as_it_was(pool: PgPool) {
     assert_eq!(login().await, before);
     assert_eq!(before.0, "ann@example.com");
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn old_deletes_are_wiped_once_by_the_migration_and_the_repair(pool: PgPool) {
+    let ann = account(&pool, "ann@example.com", "editor").await;
+    let bob = account(&pool, "bob@example.com", "editor").await;
+    // An older server's delete trashes the user and leaves the login alone.
+    let old_delete = |id: Uuid| {
+        sqlx::query("UPDATE documents SET deleted_at = now() WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+    };
+    let login = async |id: Uuid| -> (String, String) {
+        sqlx::query_as("SELECT email, password_hash FROM accounts WHERE user_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let tombstone = |id: Uuid| (format!("deleted:{id}"), auth::DELETED_HASH.to_owned());
+
+    old_delete(ann).await.unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/20261223000000_deleted_logins.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(login(ann).await, tombstone(ann));
+    assert_eq!(
+        login(bob).await,
+        ("bob@example.com".to_owned(), "hash".to_owned())
+    );
+
+    old_delete(bob).await.unwrap();
+    assert_eq!(auth::wipe_deleted_logins(&pool).await.unwrap(), 1);
+    assert_eq!(auth::wipe_deleted_logins(&pool).await.unwrap(), 0);
+    assert_eq!(login(ann).await, tombstone(ann));
+    assert_eq!(login(bob).await, tombstone(bob));
+}
