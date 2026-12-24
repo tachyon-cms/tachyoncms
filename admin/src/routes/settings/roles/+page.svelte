@@ -26,8 +26,6 @@
   let busy = $state(false);
   let refused = $state<Problem>();
   let said = $state("");
-  // After a delete, the role whose first action takes focus: the next row's (D22).
-  let after: string | undefined;
   // The delete out, aborted when its confirm goes (a write held for re-sign-in is never sent after).
   let ctl: AbortController | undefined;
   $effect(() => () => ctl?.abort());
@@ -46,16 +44,9 @@
       ([r]) => {
         const again = !!roles;
         roles = r;
-        // A re-read can take the focused control with it (a delete, or an access change that swaps
-        // the page); focus then lands on the next row's first action, else the heading, rather
-        // than the whole page (WCAG 2.4.3, D22).
-        if (again)
-          void tick().then(() => {
-            const next = after && main?.querySelector<HTMLElement>(`[data-role="${after}"]`);
-            after = undefined;
-            if (next) next.focus();
-            else if (document.activeElement === document.body) heading?.focus({ preventScroll: true });
-          });
+        // A re-read can take the focused control with it (an access change swaps the page);
+        // focus then lands on the heading rather than the whole page (WCAG 2.4.3), as on the list.
+        if (again) void tick().then(() => document.activeElement === document.body && heading?.focus({ preventScroll: true }));
       },
       (e: unknown) => {
         if (!ctl.signal.aborted) failed = errorText(e);
@@ -102,9 +93,19 @@
         return;
       }
     }
-    after = custom[custom.findIndex((x) => x.slug === r.slug) + 1]?.slug;
+    const next = custom[custom.findIndex((x) => x.slug === r.slug) + 1]?.slug;
+    // The list is read before the confirm closes, so its button is gone by then: neither the
+    // confirm nor the browser's own <dialog> close can put focus back on it after ours (WebKit).
+    try {
+      roles = await listRoles(ctl.signal);
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      reads++; // the effect's read says what went wrong
+    }
     [busy, deleting] = [false, undefined];
-    reads++;
+    await tick();
+    // D22: the next row's first action, else the heading.
+    ((next && main?.querySelector<HTMLElement>(`[data-role="${next}"]`)) || heading)?.focus({ preventScroll: true });
     await announce(t("roles.deleted", { name: r.name }));
   }
 </script>

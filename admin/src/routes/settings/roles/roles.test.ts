@@ -264,6 +264,35 @@ test("Edit opens the dialog on that role, and a role past your reach gets View",
   await vi.waitFor(() => expect(document.activeElement).toBe(edit));
 });
 
+for (const last of [false, true])
+  test(`a delete's opener is gone before its confirm closes, so focus stays where it's put: ${last ? "the heading" : "the next row"}`, async () => {
+    dialogs();
+    asAdmin();
+    const night: Role = { ...unused, slug: "night", name: "Night" };
+    let docs = last ? [...builtIn, unused] : [...builtIn, unused, night];
+    serveDelete(
+      () => docs,
+      () => ((docs = docs.filter((r) => r.slug !== "reviewer")), new Response(null, { status: 204 })),
+    );
+    render(Roles);
+    const opener = within(await custom()).getByRole("button", { name: "Delete Reviewer" });
+    await fireEvent.click(opener);
+    // A browser's <dialog> close puts focus back where it was before showModal (WebKit does it
+    // after ours could run): here it does so at once, as the opener, if it's still there.
+    const openerAtClose: boolean[] = [];
+    HTMLDialogElement.prototype.close = function () {
+      this.open = false;
+      openerAtClose.push(opener.isConnected);
+      if (opener.isConnected) opener.focus();
+    };
+    await fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete Reviewer" }));
+    const target = () => (last ? screen.getByRole("heading", { level: 1, name: "Roles" }) : screen.getByRole("button", { name: "Edit Night" }));
+    await vi.waitFor(() => expect(document.activeElement).toBe(target()));
+    expect(openerAtClose).toEqual([false]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(document.activeElement).toBe(target());
+  });
+
 test("after a delete, focus goes to the next row's first action", async () => {
   dialogs();
   asAdmin();
