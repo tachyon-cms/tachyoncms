@@ -1,5 +1,5 @@
-import type { APIRequestContext, Page } from "@playwright/test";
-import { PASSWORD, expect, expectAccessible, newUser, signIn, test, uniqueTitle } from "./fixtures.ts";
+import { type APIRequestContext, type Page, request as newRequest } from "@playwright/test";
+import { BASE, PASSWORD, apiAs, expect, expectAccessible, newUser, signIn, test, uniqueTitle } from "./fixtures.ts";
 
 // The Users screens (spec step 3). Each test makes the people it changes, and finds them by a
 // search for its own tag, since every other spec adds users too.
@@ -7,6 +7,15 @@ import { PASSWORD, expect, expectAccessible, newUser, signIn, test, uniqueTitle 
 const table = (page: Page) => page.getByRole("main").getByRole("table");
 const bar = (page: Page) => page.getByRole("region", { name: "Bulk actions" });
 const rowOf = (page: Page, name: string) => table(page).getByRole("row").filter({ has: page.getByRole("link", { name, exact: true }) });
+const accountBox = (page: Page) => page.getByRole("main").getByRole("group", { name: "Account" });
+
+/** The status a sign-in with these gets, from a client of its own, so no page's session changes. */
+async function signInStatus(email: string, password: string) {
+  const api = await newRequest.newContext({ baseURL: BASE, ignoreHTTPSErrors: true, extraHTTPHeaders: { origin: BASE } });
+  const status = (await api.post("/api/auth/login", { data: { email, password } })).status();
+  await api.dispose();
+  return status;
+}
 
 /** Two new users named after `tag`, and the Users list open on just them. */
 async function two(page: Page, admin: APIRequestContext, tag: string) {
@@ -97,10 +106,46 @@ test.describe("deleting users (D8)", () => {
     await expect(rowOf(page, author.name).getByRole("checkbox", { name: `Select ${author.name}`, exact: true })).toBeVisible();
     await expectAccessible(page);
   });
+
+  test("delete from the box with a linked post, then without, then the address works again", async ({ page, admin }) => {
+    const gone = await newUser(admin, "author", uniqueTitle("Boxed"));
+    const review = await admin.post("/api/reviews", { data: { title: uniqueTitle("Review"), author: gone.id } });
+    expect(review.status(), await review.text()).toBe(201);
+    const { id: reviewId } = (await review.json()) as { id: string };
+
+    await signIn(page, "admin");
+    await page.goto(`/admin/collections/users/${gone.id}/`);
+    const opener = accountBox(page).getByRole("button", { name: "Delete user", exact: true });
+    await opener.click();
+    const dialog = page.getByRole("dialog", { name: `Delete ${gone.name}?` });
+    await expect(dialog).toContainText(`${gone.email} is free again`);
+    await expectAccessible(page);
+    const confirm = dialog.getByRole("button", { name: `Delete ${gone.name}`, exact: true });
+    await confirm.click();
+    // Refused while the review links to them: the dialog stays, saying why.
+    await expect(dialog).toContainText(`${gone.name} can't be deleted yet: 1 other document links to this one`);
+    await expect(page).toHaveURL(new RegExp(`/admin/collections/users/${gone.id}/$`));
+
+    const unlinked = await admin.patch(`/api/reviews/${reviewId}`, { data: { author: null } });
+    expect(unlinked.status(), await unlinked.text()).toBe(200);
+    await confirm.click();
+    await expect(page).toHaveURL(/\/admin\/collections\/users\/$/);
+    const main = page.getByRole("main");
+    await expect(main.getByRole("status").filter({ hasText: `Deleted ${gone.name}.` })).toHaveCount(1);
+    await expect(main.getByRole("button", { name: "Undo" })).toHaveCount(0);
+
+    // S17: their login is wiped, and their address is free for a new account.
+    expect(await signInStatus(gone.email, PASSWORD)).toBe(401);
+    const again = `${PASSWORD}-anew`;
+    const made = await admin.post("/api/users", { data: { name: gone.name, email: gone.email, password: again, role: "viewer" } });
+    expect(made.status(), await made.text()).toBe(201);
+    await (await apiAs(gone.email, again)).dispose();
+    expect(await signInStatus(gone.email, PASSWORD)).toBe(401);
+  });
 });
 
-test.describe("adding users (D6)", () => {
-  test("an Admin adds someone with a temporary password, who signs in with it", async ({ page, newContext }) => {
+test.describe("adding and changing users (D5, D6)", () => {
+  test("an Admin adds an Author with a temporary password, who signs in, then makes them an Editor", async ({ page, newContext }) => {
     const name = uniqueTitle("Invited");
     const email = `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}@e2e.test`;
     await signIn(page, "admin");
@@ -112,7 +157,9 @@ test.describe("adding users (D6)", () => {
     await main.getByRole("textbox", { name: "Name" }).fill(name);
     const box = main.getByRole("group", { name: "Account" });
     await box.getByRole("textbox", { name: /^Email/ }).fill(email);
-    await expect(box.getByRole("combobox", { name: "Role" })).toHaveValue("viewer");
+    const role = box.getByRole("combobox", { name: "Role" });
+    await expect(role).toHaveValue("viewer");
+    await role.selectOption("author");
     const field = box.getByRole("textbox", { name: "Temporary password" });
     // T1: plain text, which the browser won't offer to save as the Admin's own login.
     await expect(field).toHaveAttribute("type", "text");
@@ -139,5 +186,39 @@ test.describe("adding users (D6)", () => {
     await form.getByLabel("Password", { exact: true }).fill(password);
     await form.getByRole("button", { name: "Sign in" }).click();
     await expect(theirs).toHaveURL(/\/admin\/$/);
+    // An Author may not publish.
+    await theirs.goto("/admin/collections/articles/new/");
+    const publishBox = theirs.getByRole("main").getByRole("group", { name: "Publish" });
+    await expect(publishBox.getByRole("button", { name: "Save draft" })).toBeVisible();
+    await expect(publishBox.getByRole("button", { name: "Publish", exact: true })).toHaveCount(0);
+
+    // The Admin makes them an Editor, with one Save.
+    await expect(role).toHaveValue("author");
+    await role.selectOption("editor");
+    await expect(box).toContainText(`${name}'s next click uses the new role.`);
+    const changed = page.waitForResponse((r) => r.request().method() === "PATCH" && new URL(r.url()).pathname.startsWith("/api/users/"));
+    await box.getByRole("button", { name: "Save and change role" }).click();
+    expect((await changed).status()).toBe(200);
+
+    // D19: their tab's next focus hears it, says so, and offers Publish.
+    await theirs.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await expect(theirs.getByText("Your role is now Editor. The admin shows what you can do now.")).toBeVisible();
+    await expect(publishBox.getByRole("button", { name: "Publish", exact: true })).toBeVisible();
+  });
+});
+
+test.describe("without the users ability (D2)", () => {
+  test("an Editor sees no Users and the permission text at its URLs", async ({ page }) => {
+    await signIn(page, "editor");
+    await expect(page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Users", exact: true })).toHaveCount(0);
+    for (const url of ["/admin/collections/users/", "/admin/collections/users/new/"]) {
+      await page.goto(url);
+      const main = page.getByRole("main");
+      await expect(main.getByRole("heading", { level: 1, name: "Users" })).toBeVisible();
+      await expect(main).toContainText("You don't have permission to manage users.");
+      await expect(main.getByRole("table")).toHaveCount(0);
+      await expect(main.getByRole("group", { name: "Account" })).toHaveCount(0);
+    }
+    await expectAccessible(page);
   });
 });

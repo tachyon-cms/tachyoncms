@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { beforeNavigate, goto } from "$app/navigation";
 import { page } from "$app/state";
 import { t } from "#lib/i18n/t.ts";
-import { accountHref, docHref } from "#lib/nav.ts";
+import { accountHref, docHref, listHref } from "#lib/nav.ts";
 import { type Access, reSignIn, session, type SchemaEntry } from "#lib/session.svelte.ts";
 import Edit from "./Edit.svelte";
 import source from "./Edit.svelte?raw";
@@ -52,6 +52,7 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
     delete stored.password;
     return posts.shift() ?? answer({ id: "u9", ...stored, updatedAt: "2026-12-02T00:00:00.000Z" });
   }
+  if (init?.method === "DELETE" && path === "/api/users/u2") return new Response(null, { status: 204 });
   if (init?.method === "PATCH") return patches.shift() ?? answer({ id: "u1", name: "Ann", email: "ann@example.com", role: "author", updatedAt: "2026-12-02T00:00:00.000Z", ...(JSON.parse(String(init.body)) as object) });
   if (path === "/api/admin/roles") return rolesFail ? problem(500, { title: "Server error" }) : answer({ docs: roles });
   if (path === "/api/auth/me") return signedOut ? problem(401, { title: "Unauthorized" }) : answer(session.me);
@@ -220,6 +221,16 @@ test("Your account itself doesn't send you to Your account", async () => {
   render(Edit, { mode: "edit", slug: "users", id: "u1", account: true });
   await screen.findByRole("textbox", { name: "Email" });
   expect(goto).not.toHaveBeenCalledWith(accountHref(), expect.anything());
+});
+
+// D8: deleted from the box, back to the list, which says so without an Undo (users have no Trash).
+test("Delete user deletes Bob and goes back to the users list with the notice", async () => {
+  await openBob();
+  await fireEvent.click(await screen.findByRole("button", { name: "Delete user" }));
+  const dialog = await screen.findByRole("dialog", { name: "Delete Bob?" });
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Delete Bob" }));
+  await vi.waitFor(() => expect(goto).toHaveBeenCalledWith(listHref("users"), { state: { trashed: { slug: "users", id: "u2", title: "Bob" } } }));
+  expect(fetchMock.mock.calls.some(([u, i]) => i?.method === "DELETE" && new URL(u, "https://cms.test").pathname === "/api/users/u2")).toBe(true);
 });
 
 /** Bob's edit screen, open, as the Admin Ann. */

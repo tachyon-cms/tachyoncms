@@ -887,6 +887,12 @@
     }
   }
 
+  /** D8: a user deleted from the box, gone for good; the list says so, with no Undo. */
+  async function ondeleted() {
+    leaving = true;
+    await goto(listHref(slug), { state: { trashed: { slug, id, title: heading } } });
+  }
+
   const editable = $derived(!!form && (mode === "create" || access?.update === true));
   // A boolean, so an access reload (D19) that leaves the answer as it was keeps the autosaver.
   // A new user is made with its account keys, which only Create user sends (D6).
@@ -1041,6 +1047,7 @@
                   onedit={(key) => fieldErrors.delete(key)}
                   problem={failures.length ? undefined : problem}
                   bind:changes
+                  deletable={mode === "edit" && access?.delete === true ? { id, ondeleted } : undefined}
                 />
               {:else if boxError}
                 <Banner text={boxError.text} requestId={boxError.requestId}>

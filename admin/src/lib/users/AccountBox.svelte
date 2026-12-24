@@ -18,6 +18,7 @@
   import Password from "#lib/ui/Password.svelte";
   import { selectAll } from "#lib/ui/selectAll.ts";
   import Confirm from "./Confirm.svelte";
+  import DeleteUser from "./DeleteUser.svelte";
   import { checkPassword, generatePassword, problemText } from "./password.ts";
   import { adminCount, grantable, inReach, type Me, type Role, roleWords, rolesText } from "./roles.ts";
   import { accountBody, type AccountChanges, type Loaded, saveLabel, usersText } from "./users.ts";
@@ -35,6 +36,7 @@
     onedit,
     self,
     name,
+    deletable,
   }: {
     loaded: Loaded | null;
     roles: Role[];
@@ -53,6 +55,8 @@
     self: boolean;
     /** Whose account: their title, in the sentences about them. */
     name: string;
+    /** Given when they may be deleted (D8): whose user id, and who's told once it's gone. */
+    deletable?: { id: string; ondeleted: () => void };
   } = $props();
   const set = (key: keyof AccountChanges, v: string) => {
     const next = { ...changes, [key]: v };
@@ -90,7 +94,8 @@
   const pickedRole = $derived(roles.find((r) => r.slug === picked));
   // roleWords' text is roles.json's, loaded with it (C12).
   let words = $state(false);
-  let checks = false;
+  // Also the delete dialog's words, so Delete user waits for them.
+  let checks = $state(false);
   // svelte-ignore state_referenced_locally (a box keeps its mode)
   if (!self) {
     rolesText().then(() => (words = true), () => {});
@@ -162,6 +167,9 @@
   );
   const emailErrors = $derived(errors.get("email") ?? []);
   const currentErrors = $derived(errors.get("currentPassword") ?? []);
+  // D8 and D9: not yours (R2), not out of reach, and never the last Admin (guard_last_admin).
+  const mayDelete = $derived(!!deletable && !!loaded && !self && !outOfReach && !onlyAdmin && checks);
+  let deleting = $state<{ opener: HTMLElement }>();
   const ids = (...list: (string | false)[]) => list.filter(Boolean).join(" ") || undefined;
 </script>
 
@@ -265,9 +273,12 @@
       <button type="button" bind:this={setButton} onclick={reveal}>{t("account.user.setPassword")}</button>
     </div>
   {/if}
-  {#if !readOnly}
+  {#if !readOnly || mayDelete}
     <div class="foot">
-      <button class="primary" type="submit" {disabled}>{saving ? t("edit.saving") : label}</button>
+      {#if mayDelete}
+        <button class="delete" type="button" disabled={saving} onclick={(e) => (deleting = { opener: e.currentTarget })}>{t("account.user.delete")}</button>
+      {/if}
+      {#if !readOnly}<button class="primary" type="submit" {disabled}>{saving ? t("edit.saving") : label}</button>{/if}
     </div>
   {/if}
   <LiveRegion text={status} />
@@ -278,6 +289,15 @@
   <Confirm title={t("account.user.takeAdmin", { name })} action={t("account.user.changeRole")} busy={false} opener={ask.opener} onconfirm={() => reply(true)} oncancel={() => reply(false)}>
     <p>{t("account.user.takeAdminBody")}</p>
   </Confirm>
+{/if}
+
+{#if deleting && deletable && loaded}
+  <DeleteUser
+    users={[{ id: deletable.id, name, email: loaded.email }]}
+    opener={deleting.opener}
+    ondone={deletable.ondeleted}
+    oncancel={() => (deleting = undefined)}
+  />
 {/if}
 
 <style>
@@ -324,10 +344,24 @@
   }
   .foot {
     display: flex;
-    justify-content: flex-end;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem;
     margin: 0.75rem -1rem 0;
     padding: 0.75rem 1rem 0;
     border-top: 1px solid var(--c-line);
+  }
+  .foot .primary {
+    margin-left: auto;
+  }
+  /* A destructive action reads as a red link, as Move to Trash does (D21). */
+  .delete {
+    padding: 0;
+    min-height: 1.5rem;
+    border: 0;
+    background: none;
+    color: var(--c-danger);
+    text-decoration: underline;
   }
   .box :global(.banner) {
     margin: 0.75rem 0 0;

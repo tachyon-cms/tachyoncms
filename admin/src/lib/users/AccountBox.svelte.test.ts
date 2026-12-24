@@ -146,7 +146,7 @@ const manager = { content: "all", schemas: false, users: true } as const;
 const editor: Role = { slug: "editor", name: "Editor", builtin: true, abilities: { content: "all", schemas: false, users: false } };
 const viewer: Role = { slug: "viewer", name: "Viewer", builtin: true, abilities: { content: "read", schemas: false, users: false } };
 const others = (admins: number): Role[] => [...roles(admins), editor, viewer];
-function bob(role: string, opts: { me?: { role: string; abilities: typeof abilities | typeof manager }; admins?: number; changes?: AccountChanges; errors?: Map<string, string[]> } = {}) {
+function bob(role: string, opts: { me?: { role: string; abilities: typeof abilities | typeof manager }; admins?: number; changes?: AccountChanges; errors?: Map<string, string[]>; ondeleted?: () => void } = {}) {
   const me = opts.me ?? { role: "admin", abilities };
   session.me = { id: "u1", email: "ann@example.com", ...me };
   as(true);
@@ -162,8 +162,10 @@ function bob(role: string, opts: { me?: { role: string; abilities: typeof abilit
     onedit: vi.fn(),
     self: false,
     name: "Bob",
+    deletable: { id: "u2", ondeleted: opts.ondeleted ?? vi.fn() },
   });
 }
+const del = () => screen.queryByRole("button", { name: "Delete user" });
 const select = () => screen.getByRole("combobox", { name: "Role" }) as HTMLSelectElement;
 
 test("an email change notes what it ends", async () => {
@@ -195,24 +197,67 @@ test("roles beyond a manager are disabled with a reason", () => {
   expect(option(/^Author/).textContent).not.toContain("Only an Admin");
 });
 
-test("an out-of-reach account is read-only", () => {
+test("an out-of-reach account is read-only", async () => {
+  await usersText();
   bob("admin", { me: { role: "manager", abilities: manager } });
+  await tick();
   expect(screen.getByText("Email: bob@example.com")).toBeTruthy();
   expect(screen.getByText("Role: Admin")).toBeTruthy();
   expect(screen.getByText("Only an Admin can change this account.")).toBeTruthy();
   expect(screen.queryByRole("textbox")).toBeNull();
   expect(screen.queryByRole("combobox")).toBeNull();
+  // D9: an account out of reach has no Delete.
+  expect(del()).toBeNull();
 });
 
-test("the only Admin's role select is disabled, with why", () => {
-  // 8.3 adds Delete user, and its disabled state, here.
+test("the only Admin's role select is disabled, with why, and they have no Delete", async () => {
+  // Delete user waits for the dialog's words, so each check here comes after them.
+  await usersText();
   bob("admin", { admins: 1 });
+  await tick();
   expect(select().disabled).toBe(true);
   expect(described(select())).toContain("Bob is the only Admin. Make someone else an Admin first.");
+  expect(del()).toBeNull();
   cleanup();
   bob("admin", { admins: 2 });
+  await tick();
   expect(select().disabled).toBe(false);
   expect(screen.queryByText(/only Admin/)).toBeNull();
+  expect(del()).toBeTruthy();
+});
+
+// D8: the box's Delete user opens the list's dialog, about this one account.
+test("Delete user asks first, and Cancel gives focus back to it", async () => {
+  await usersText();
+  const ondeleted = vi.fn();
+  bob("author", { ondeleted });
+  await tick();
+  const button = del()!;
+  await fireEvent.click(button);
+  const dialog = await screen.findByRole("dialog", { name: "Delete Bob?" });
+  expect(within(dialog).getByText(/bob@example\.com is free again/)).toBeTruthy();
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(button);
+  expect(ondeleted).not.toHaveBeenCalled();
+});
+
+test("Delete user isn't offered on your own box, a new account, or without the right to delete", async () => {
+  await usersText();
+  as(true);
+  box("author");
+  await tick();
+  expect(del()).toBeNull();
+  cleanup();
+  render(AccountBox, { loaded: null, roles: others(2), readOnly: false, saving: false, disabled: false, status: "", errors: new Map(), changes: {}, onedit: vi.fn(), self: false, name: "", deletable: { id: "u9", ondeleted: vi.fn() } });
+  await tick();
+  expect(del()).toBeNull();
+  cleanup();
+  session.me = { id: "u1", email: "ann@example.com", role: "admin", abilities };
+  render(AccountBox, { loaded: { email: "bob@example.com", role: "author" }, roles: others(2), readOnly: false, saving: false, disabled: false, status: "", errors: new Map(), changes: {}, onedit: vi.fn(), self: false, name: "Bob" });
+  await tick();
+  expect(screen.getByRole("combobox", { name: "Role" })).toBeTruthy();
+  expect(del()).toBeNull();
 });
 
 test("a role error lands under the select", () => {

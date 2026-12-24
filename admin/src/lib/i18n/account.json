@@ -150,6 +150,7 @@
   "account.user.saveAndChangeRole": "Save and change role",
   "account.user.saveAndSetPassword": "Save and set password",
   "account.user.create": "Create user",
+  "account.user.delete": "Delete user",
   "account.user.password": "Temporary password",
   "account.user.another": "Make another",
   "account.user.copyFailed": "Your browser didn't allow the copy. The password is selected in the box: copy it with Ctrl+C (⌘C on a Mac).",
