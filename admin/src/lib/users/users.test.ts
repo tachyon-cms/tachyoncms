@@ -1,0 +1,103 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { expect, test } from "vitest";
+import { accountBody, saveLabel, usersColumns, usersTitle } from "./users.ts";
+
+const ann = { email: "ann@example.com", role: "author" };
+
+test("only changed account keys are sent", () => {
+  expect(
+    accountBody({ email: "a@x.io", role: "author" }, { role: "editor" }),
+  ).toEqual({ role: "editor" });
+  expect(
+    accountBody(
+      { email: "a@x.io", role: "author" },
+      { role: "author", password: "" },
+    ),
+  ).toEqual({});
+  expect(
+    accountBody(
+      { email: "a@x.io", role: "author" },
+      { email: "b@x.io", currentPassword: "p" },
+    ),
+  ).toEqual({
+    email: "b@x.io",
+    currentPassword: "p",
+  });
+  // The current password goes only with an email change.
+  expect(
+    accountBody(
+      { email: "a@x.io", role: "author" },
+      { currentPassword: "p", password: "kq7m" },
+    ),
+  ).toEqual({ password: "kq7m" });
+});
+
+test("an email that differs only in case or spaces isn't a change", () => {
+  expect(accountBody(ann, { email: "  Ann@Example.com " })).toEqual({});
+  expect(accountBody(ann, { email: " bob@example.com " })).toEqual({
+    email: "bob@example.com",
+  });
+});
+
+test("create sends email, role and password", () =>
+  expect(
+    accountBody(null, {
+      email: "a@x.io",
+      role: "viewer",
+      password: "kq7m-x2pd-9fhw",
+    }),
+  ).toEqual({
+    email: "a@x.io",
+    role: "viewer",
+    password: "kq7m-x2pd-9fhw",
+  }));
+
+test("the Save label names the costliest change", () => {
+  expect(saveLabel(ann, { password: "kq7m", role: "editor" })).toBe(
+    "saveAndSetPassword",
+  );
+  expect(saveLabel(ann, { role: "editor" })).toBe("saveAndChangeRole");
+  expect(saveLabel(ann, { email: "bob@example.com" })).toBe("save");
+  expect(
+    saveLabel(null, { email: "a@x.io", role: "viewer", password: "kq7m" }),
+  ).toBe("saveAndSetPassword");
+});
+
+test("users columns put email and role after the title", () => {
+  expect(usersColumns(["name", "bio", "updatedAt"], "name")).toEqual([
+    "name",
+    "email",
+    "role",
+    "bio",
+    "updatedAt",
+  ]);
+  expect(usersTitle({ slug: "users", fields: [] })).toBe("name");
+  expect(
+    usersTitle({ slug: "users", fields: [], admin: { useAsTitle: "nick" } }),
+  ).toBe("nick");
+});
+
+// Every users special case in shared code, per file: U1-U7, spec D3: change both together.
+// Every later task that adds an isUsers( call updates this map in the same change.
+// The D2 permission gate is a users case outside D3's table: its file's count carries a
+// "D2 gate" comment when it's added.
+const EXPECTED: Record<string, number> = {};
+
+test("every users special case goes through isUsers", () => {
+  const src = fileURLToPath(new URL("../../", import.meta.url));
+  const found: Record<string, number> = {};
+  for (const dir of ["lib/edit", "lib/list", "routes/collections"]) {
+    for (const file of readdirSync(src + dir, {
+      recursive: true,
+      encoding: "utf8",
+    })) {
+      if (!/\.(ts|svelte)$/.test(file) || /\.test\.ts$/.test(file)) continue;
+      const count =
+        readFileSync(`${src}${dir}/${file}`, "utf8").match(/\bisUsers\(/g)
+          ?.length ?? 0;
+      if (count) found[`${dir}/${file}`] = count;
+    }
+  }
+  expect(found).toEqual(EXPECTED);
+});
