@@ -288,6 +288,12 @@ async fn a_reader_doesnt_see_hidden_names_in_admin_keys(pool: PgPool) {
         json!({"schema": posts}),
     )
     .await;
+    // A server started now reads the change; the first one would learn it through NOTIFY.
+    let editor = common::signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "e@example.com",
+    )
+    .await;
     let admin = &entry(&editor, "posts").await["schema"]["admin"];
     assert!(admin.get("defaultColumns").is_none(), "{admin}");
     assert!(admin.get("listSearchableFields").is_none(), "{admin}");

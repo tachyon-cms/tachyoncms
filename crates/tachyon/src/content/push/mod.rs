@@ -27,6 +27,7 @@ use super::{Remote, Site, as_id, draft_param, front_matter};
 use crate::client::{self, Client, Exit, Failure, Fatal, Method};
 
 use compare::*;
+pub(crate) use local::target_for;
 use local::*;
 use matching::*;
 pub(crate) use matching::{
