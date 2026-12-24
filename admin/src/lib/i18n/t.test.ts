@@ -54,7 +54,7 @@ test("the users, roles and account text each live in their own file", () => {
   const files: [string, Record<string, string>][] = [["users.", users], ["roles.", roles], ["account.", account]];
   for (const [prefix, own] of files) {
     expect(Object.keys(en).filter((key) => key.startsWith(prefix) && !shared.has(key.replace(/_(one|other)$/, "")))).toEqual([]);
-    expect(Object.keys(own).filter((key) => !key.startsWith(prefix) || shared.has(key))).toEqual([]);
+    expect(Object.keys(own).filter((key) => !key.startsWith(prefix) || shared.has(key.replace(/_(one|other)$/, "")))).toEqual([]);
   }
 });
 
