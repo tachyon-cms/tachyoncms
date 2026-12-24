@@ -7,6 +7,7 @@
   import { LOCALE, t } from "#lib/i18n/t.ts";
   import { errorText, heldRequest, session, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
+  import Skeleton from "#lib/ui/Skeleton.svelte";
   import Table from "#lib/ui/Table.svelte";
   import Confirm from "#lib/users/Confirm.svelte";
   import KeyForm from "#lib/users/KeyForm.svelte";
@@ -158,6 +159,7 @@
     rowButton = e.currentTarget as HTMLElement;
     asking = { key: k, rotate };
   }
+  let heading = $state<HTMLElement>();
   /** The confirm closes; a button that's gone with its row leaves the focus to `fallback`. */
   async function settle(fallback?: HTMLElement) {
     asking = undefined;
@@ -176,7 +178,8 @@
     const drop = async () => {
       rows = rows?.filter((x) => x.id !== k.id);
       load();
-      await settle(after && (document.querySelector<HTMLElement>(`[data-revoke="${CSS.escape(after.id)}"]`) ?? undefined));
+      // D22: the next row's Revoke, else the section's heading.
+      await settle((after && document.querySelector<HTMLElement>(`[data-revoke="${CSS.escape(after.id)}"]`)) || heading);
     };
     if (!asking.rotate) {
       revoking = true;
@@ -227,7 +230,7 @@
   }
 </script>
 
-<h2 id="{id}-heading">{t("account.tab.keys")}</h2>
+<h2 id="{id}-heading" tabindex="-1" bind:this={heading}>{t("account.tab.keys")}</h2>
 <p>{t("account.keys.intro")}</p>
 <p><button type="button" class="primary" bind:this={opener} disabled={!rows && !listProblem} onclick={open}>{t("account.keys.add")}</button></p>
 {#if lost}<Banner text={lost.text} requestId={lost.requestId} />{/if}
@@ -235,7 +238,7 @@
 {#if gone}<Banner tone="info" live={false} text={t("account.keys.gone")} />{/if}
 {#if listProblem}<Banner text={listProblem.text} requestId={listProblem.requestId} />{/if}
 {#if !rows}
-  {#if !listProblem}<p>{t("account.keys.loading")}</p>{/if}
+  {#if !listProblem}<Skeleton label={t("account.keys.loading")} />{/if}
 {:else if !rows.length}
   <p>{t("account.keys.empty")}</p>
 {:else}

@@ -447,3 +447,13 @@ test("without the roles list a new account's role is said as its slug", () => {
   invite({ roles: [] });
   expect(screen.getByText("Role: viewer")).toBeTruthy();
 });
+
+test("a save that dropped focus with its disabled button gives it to the box's heading", async () => {
+  const { rerender } = box("admin");
+  const save = within(screen.getByRole("group", { name: "Account" })).getAllByRole("button").at(-1)!;
+  save.focus();
+  await rerender({ saving: true, disabled: true });
+  save.blur();
+  await rerender({ saving: false, disabled: true });
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Account" }));
+});

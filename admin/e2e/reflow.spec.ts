@@ -1,5 +1,5 @@
 import type { APIRequestContext } from "@playwright/test";
-import { createAccount, everyKind, expect, expectAccessible, ownInstall, signIn, tab, test, uniqueTitle } from "./fixtures.ts";
+import { createAccount, everyKind, expect, expectAccessible, newUser, ownInstall, signIn, tab, test, uniqueTitle } from "./fixtures.ts";
 import { png } from "./media.ts";
 
 // Reflow (WCAG 1.4.10): at 320 CSS px wide no screen scrolls sideways. A list's table may
@@ -108,6 +108,35 @@ test.describe("320 px reflow", { tag: "@cross" }, () => {
       await expect(page.locator(settled).first()).toBeVisible();
       await noSidewaysScroll(page);
     });
+
+  test("Users, Roles and Account reflow at 320 px", async ({ page, admin }) => {
+    const someone = await newUser(admin, "author");
+    await signIn(page, "admin");
+    for (const [url, settled] of [
+      ["/admin/collections/users/", "main tbody tr"],
+      ["/admin/collections/users/new/", "main input"],
+      [`/admin/collections/users/${someone.id}/`, "main select"],
+      ["/admin/settings/roles/", "main tbody tr"],
+      ["/admin/account/", "main input"],
+      ["/admin/account/security/", "main tbody tr"],
+      ["/admin/account/keys/", "main h2"],
+    ]) {
+      await page.goto(url);
+      await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+      await expect(page.locator(settled).first()).toBeVisible();
+      await noSidewaysScroll(page);
+    }
+    // The widest dialog step 3 adds, and every control in it reachable inside the window.
+    await page.goto("/admin/settings/roles/");
+    await page.getByRole("main").getByRole("button", { name: "Add role" }).first().click();
+    const dialog = page.getByRole("dialog", { name: "Add role" });
+    await expect(dialog).toBeVisible();
+    const box = (await dialog.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(320);
+    await everyControlReachable(page, "dialog[open]");
+    await noSidewaysScroll(page);
+  });
 
   test("a list with rows picked, its bulk bar showing", async ({ page, admin }) => {
     const title = uniqueTitle("Reflow");

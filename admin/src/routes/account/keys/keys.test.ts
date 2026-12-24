@@ -570,12 +570,12 @@ for (const status of [204, 404]) {
   });
 }
 
-test("revoking the last row gives the focus to Add key", async () => {
+test("revoking the last row gives the focus to the section's heading (D22)", async () => {
   keys = [key("Deploy", ["pages:read"])];
   render(Page);
   await fireEvent.click(within(await rowOf("Deploy")).getByRole("button", { name: "Revoke Deploy" }));
   await fireEvent.click(within(screen.getByRole("dialog", { name: "Revoke Deploy?" })).getByRole("button", { name: "Revoke key" }));
-  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Add key" })));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { level: 2, name: "API keys" })));
   expect(await screen.findByText("No API keys yet. Add one for a build script or a server that reads your content.")).toBeTruthy();
 });
 
@@ -620,7 +620,8 @@ test("a rotate of a key revoked elsewhere reloads the list and says so", async (
   expect(screen.queryByRole("dialog")).toBeNull();
   await waitFor(() => expect(lists()).toBe(before + 2));
   expect(await screen.findByText("No API keys yet. Add one for a build script or a server that reads your content.")).toBeTruthy();
-  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Add key" })));
+  // Its row went, and no row follows: the section's heading (D22).
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { level: 2, name: "API keys" })));
 });
 
 for (const [what, answer] of [

@@ -30,6 +30,10 @@ async function watchCsp(context: BrowserContext, seen: string[]) {
   });
   await context.addInitScript(() => {
     document.addEventListener("securitypolicyviolation", (e) => {
+      // No source file: code the test evaluated, not the app's. With any page.route in a
+      // browser's first test, Chromium won't let the page's own stylesheet be read, so axe
+      // fetches it again into a <style>, which the CSP blocks.
+      if (!e.sourceFile) return;
       const report = (window as unknown as { tachyonCspViolation: (t: string) => void }).tachyonCspViolation;
       report(`${e.effectiveDirective} blocked ${e.blockedURI || "inline"} at ${e.sourceFile}:${e.lineNumber}`);
     });

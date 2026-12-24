@@ -16,7 +16,7 @@
   "users.delete.ends": "They're signed out everywhere, their API keys stop working, and every preview and share link they made ends.",
   "users.delete.freed": "Their email and password are wiped, so {email} is free again: you can invite them, or someone else, with it.",
   "users.delete.freedAddress": "Their email and password are wiped, so the address is free again: you can invite them, or someone else, with it.",
-  "users.delete.kept": "Posts they wrote stay, and keep showing them as their creator.",
+  "users.delete.kept": "Posts they wrote stay as they are.",
   "users.delete.button": "Delete {name}",
   "users.delete.linked": "{name} can't be deleted yet: {reason}.",
   "users.deleted": "Deleted {title}.",
@@ -26,5 +26,6 @@
   "users.bulk.delete.done_one": "Deleted {count} user.",
   "users.bulk.delete.done_other": "Deleted {count} users.",
   "users.bulk.delete.failed": "{count} couldn't be deleted: {failures}.",
+  "users.bulk.delete.started": "Deleting {count} users…",
   "users.bulk.delete.running": "Deleting {done} of {count}…"
 }

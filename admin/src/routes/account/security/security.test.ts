@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import text from "#lib/i18n/account.json";
 import { addText } from "#lib/i18n/t.ts";
 import { ago } from "#lib/i18n/ago.ts";
-import { session, signOut } from "#lib/session.svelte.ts";
+import { reSignIn, session, signOut } from "#lib/session.svelte.ts";
 import type { SessionInfo } from "#lib/users/sessions.ts";
 import Layout from "../+layout.svelte";
 import Page from "./+page.svelte";
@@ -43,6 +43,8 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   if (path === "/api/auth/sessions") return json({ docs: sessions });
   if (path === "/api/auth/keys") return keys === 403 ? problem(403, { detail: "No keys for you." }) : json({ docs: keys });
   if (path === "/api/auth/password" && init?.method === "POST") return change();
+  if (path === "/api/auth/me") return me();
+  if (path === "/api/auth/login") return json({ user: session.me });
   if (path.startsWith("/api/auth/sessions/") && init?.method === "DELETE") {
     const id = decodeURIComponent(path.split("/").at(-1)!);
     const answer = await end(id);
@@ -51,6 +53,7 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   }
   throw new Error(`unexpected ${url}`);
 });
+let me = () => json(session.me);
 const deletes = () => fetchMock.mock.calls.filter(([, i]) => i?.method === "DELETE").map(([u]) => u);
 const posts = () => fetchMock.mock.calls.filter(([u, i]) => u === "/api/auth/password" && i?.method === "POST");
 
@@ -74,6 +77,8 @@ afterEach(() => {
   change = () => new Response(null, { status: 204 });
   lists = () => undefined;
   end = () => new Response(null, { status: 204 });
+  me = () => json(session.me);
+  session.expired = false;
   vi.mocked(signOut).mockClear();
 });
 
@@ -287,6 +292,22 @@ test("Change password sends once on a double click", async () => {
   expect(posts()).toHaveLength(1);
   release(new Response(null, { status: 204 }));
   await screen.findByText("Password changed.", { exact: false, selector: ".banner p" });
+});
+
+test("a change held for re-sign-in is never sent after you've left", async () => {
+  let sent = 0;
+  change = () => (++sent === 1 ? problem(401, {}) : new Response(null, { status: 204 }));
+  me = () => problem(401, {});
+  const { unmount } = render(Page);
+  await screen.findByRole("button", { name: "Change password" });
+  await fill("old-password-here", "a-brand-new-passphrase");
+  await fireEvent.click(submit());
+  await waitFor(() => expect(session.expired).toBe(true));
+  unmount();
+  me = () => json(session.me);
+  expect(await reSignIn("aubrey@example.com", "pw")).toBe("same");
+  await new Promise((r) => setTimeout(r, 20));
+  expect(sent).toBe(1);
 });
 
 const safari = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1";

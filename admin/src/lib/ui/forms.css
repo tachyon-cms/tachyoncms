@@ -108,6 +108,20 @@ fieldset.bare {
   white-space: nowrap;
 }
 
+/* A section loading (Skeleton.svelte): grey rows where its table will be. */
+.skeleton-bars {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--c-line);
+  border-radius: 8px;
+}
+.skeleton-bar {
+  height: 1rem;
+  border-radius: 4px;
+  background: var(--c-line);
+}
+
 /* A sidebar field's own box on the edit screen, and in the builder's editor view. */
 .sidebox {
   margin: 0 0 1rem;
