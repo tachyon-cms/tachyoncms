@@ -12,6 +12,10 @@
   let input = $state<HTMLInputElement>();
   let copied = $state(false);
   let refused = $state(false);
+  // On open, without counting on `autofocus` straight after another dialog has closed.
+  $effect(() => {
+    input?.focus();
+  });
   // Inside the dialog, as the page's own live region is inert behind it.
   let said = $state("");
 

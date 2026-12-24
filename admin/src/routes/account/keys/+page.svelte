@@ -46,6 +46,12 @@
   // A create whose answer never came (D20 Network): it may have happened, so the list reloads
   // and says so; nothing is sent again by itself.
   let lost = $state<Problem>();
+  // Said once the secret dialog closes: until then the page behind it is inert.
+  let added = "";
+  // Each add's own: leaving the page aborts a create held for re-sign-in, so it's never sent
+  // after you've gone, where its secret would have nowhere to show.
+  let ctl: AbortController | undefined;
+  $effect(() => () => ctl?.abort());
 
   let opener = $state<HTMLButtonElement>();
   function open() {
@@ -60,8 +66,15 @@
     opener?.focus();
   }
 
+  async function done() {
+    secret = "";
+    await close();
+    said = t("account.keys.added", { name: added });
+  }
+
   beforeNavigate((nav) => {
-    if (!secret) return;
+    // While a create is out too: leaving would lose its answer, and with it the secret.
+    if (!secret && !sending) return;
     // Closing or reloading the tab: the browser asks, in its own words.
     if (nav.type === "leave") return nav.cancel();
     if (!confirm(t("account.keys.leave"))) nav.cancel();
@@ -75,16 +88,23 @@
       // The answer holds the secret; showing it once is the secret dialog's job. Until then it isn't kept.
       // A 401 is held and sent again only after you sign in again as yourself; the server
       // refused the first, so no key was made.
-      const made = await heldRequest<KeyInfo & { key: string }>("POST", "/api/auth/keys", { json: body });
+      ctl = new AbortController();
+      const made = await heldRequest<Partial<KeyInfo & { key: string }>>("POST", "/api/auth/keys", { json: body, signal: ctl.signal });
+      // A 2xx without the secret: the key was made, but it can't be shown.
+      if (!made?.key) throw new ApiError({ status: 201, title: t("errors.badAnswer") });
       adding = false;
-      secret = made.key;
       said = "";
-      await tick();
-      said = t("account.keys.added", { name: made.name });
+      added = made.name ?? "";
+      secret = made.key;
       load();
     } catch (e) {
-      // No answer, or a gateway's instead of ours: the key may exist without its secret shown.
-      if (e instanceof ApiError && (e.status === 0 || e.status >= 500)) {
+      // Left the page while it was held: nothing was sent, and there's nowhere to say so.
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      // No answer, a gateway's instead of ours, or a 2xx that can't be read: the key may exist
+      // without its secret shown. A held 401 whose re-sign-in check got no answer also lands
+      // here (`held` throws a network error), though the server refused that create: accepted,
+      // as "may" stays true and the reloaded list shows no new key.
+      if (e instanceof ApiError && (e.status === 0 || e.status >= 500 || (e.status >= 200 && e.status < 300))) {
         const p = errorText(e);
         lost = { ...p, text: `${p.text} ${t("account.keys.lost")}` };
         void close();
@@ -149,9 +169,6 @@
 {#if secret}
   <SecretDialog
     {secret}
-    onclose={() => {
-      secret = "";
-      void close();
-    }}
+    onclose={done}
   />
 {/if}

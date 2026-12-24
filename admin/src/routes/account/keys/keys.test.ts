@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import text from "#lib/i18n/account.json";
 import { addText } from "#lib/i18n/t.ts";
 import { beforeNavigate } from "$app/navigation";
-import { session, type Access, type SchemaEntry } from "#lib/session.svelte.ts";
+import { reSignIn, session, type Access, type SchemaEntry } from "#lib/session.svelte.ts";
 import type { KeyInfo } from "#lib/users/sessions.ts";
 import Page from "./+page.svelte";
 
@@ -55,10 +55,14 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   const path = new URL(url, "https://cms.test").pathname;
   if (path === "/api/auth/keys" && init?.method === "POST") return create(JSON.parse(String(init.body)));
   if (path === "/api/auth/keys") return json({ docs: keys });
+  if (path === "/api/auth/me") return me();
+  if (path === "/api/auth/login") return json({ user: session.me });
   throw new Error(`unexpected ${url}`);
 });
-const lists = () => fetchMock.mock.calls.filter(([, i]) => i?.method !== "POST").length;
-const sent = () => fetchMock.mock.calls.filter(([, i]) => i?.method === "POST").map(([, i]) => JSON.parse(String(i!.body)) as Record<string, unknown>);
+let me = () => json(session.me);
+const ofKeys = (url: string) => new URL(url, "https://cms.test").pathname === "/api/auth/keys";
+const lists = () => fetchMock.mock.calls.filter(([u, i]) => ofKeys(u) && i?.method !== "POST").length;
+const sent = () => fetchMock.mock.calls.filter(([u, i]) => ofKeys(u) && i?.method === "POST").map(([, i]) => JSON.parse(String(i!.body)) as Record<string, unknown>);
 
 beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
@@ -77,6 +81,8 @@ afterEach(() => {
   fetchMock.mockClear();
   vi.unstubAllGlobals();
   keys = [];
+  me = () => json(session.me);
+  session.expired = false;
   create = (b) => json({ ...key(String(b.name), b.scopes as string[]), key: SECRET }, 201);
 });
 
@@ -317,6 +323,9 @@ test("closing empties and unmounts the input", async () => {
   const secret = await screen.findByRole("dialog", { name: "Copy your new key" });
   const input = within(secret).getByRole("textbox", { name: "Your new key" }) as HTMLInputElement;
   expect(input.value === SECRET).toBe(true);
+  // The page behind is inert: what happened is said once the dialog has closed.
+  const pageSaid = container.querySelector("p.vh[role=status]")!;
+  expect(pageSaid.textContent).toBe("");
   await fireEvent.click(within(secret).getByRole("button", { name: "Copy" }));
   await fireEvent.click(await within(secret).findByRole("button", { name: "Close" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -328,6 +337,7 @@ test("closing empties and unmounts the input", async () => {
   expect(JSON.stringify(history.state ?? null).includes(SECRET)).toBe(false);
   expect(Object.values({ ...localStorage, ...sessionStorage }).some((v) => String(v).includes(SECRET))).toBe(false);
   await waitFor(() => expect(document.activeElement).toBe(opener));
+  await waitFor(() => expect(pageSaid.textContent).toBe("Added the key Deploy."));
 });
 
 test("a lost create answer reloads the list and never resends", async () => {
@@ -360,6 +370,12 @@ test("Add key sends once on a double click", async () => {
   await fireEvent.submit(form);
   await fireEvent.submit(form);
   await waitFor(() => expect(sent()).toHaveLength(1));
+  // Leaving while it's out would lose the answer and its secret: asked first.
+  const ask = vi.fn(() => false);
+  vi.stubGlobal("confirm", ask);
+  const cancel = vi.fn();
+  vi.mocked(beforeNavigate).mock.calls.at(-1)![0]({ type: "link", cancel } as unknown as Parameters<Parameters<typeof beforeNavigate>[0]>[0]);
+  expect(cancel).toHaveBeenCalled();
   answer();
   await screen.findByRole("dialog", { name: "Copy your new key" });
   expect(sent()).toHaveLength(1);
@@ -396,3 +412,38 @@ test("leaving with the key shown asks first", async () => {
   guard()((n = nav()));
   expect(n.cancel).not.toHaveBeenCalled();
 });
+
+test("a create held for re-sign-in is never sent once you've left the page", async () => {
+  let posts = 0;
+  create = (b) => (++posts === 1 ? problem(401, {}) : json({ ...key(String(b.name), b.scopes as string[]), key: SECRET }, 201));
+  me = () => problem(401, {});
+  const { unmount } = render(Page);
+  const opener = (await screen.findByRole("button", { name: "Add key" })) as HTMLButtonElement;
+  await waitFor(() => expect(opener.disabled).toBe(false));
+  await fireEvent.click(opener);
+  await fillAndAdd(screen.getByRole("dialog", { name: "Add an API key" }));
+  await waitFor(() => expect(session.expired).toBe(true));
+  unmount();
+  me = () => json(session.me);
+  expect(await reSignIn("a@example.com", "pw")).toBe("same");
+  await new Promise((r) => setTimeout(r, 20));
+  expect(sent()).toHaveLength(1);
+});
+
+for (const [what, answer] of [
+  ["a garbled 201", () => new Response("{not json", { status: 201, headers: { "content-type": "application/json" } })],
+  ["a 201 without the key", () => json(key("Deploy", ["pages:read"]), 201)],
+] as const) {
+  test(`${what} reloads the list and says the key may have been added`, async () => {
+    create = answer;
+    const dialog = await openForm();
+    const before = lists();
+    await fillAndAdd(dialog);
+    const banner = await screen.findByRole("alert");
+    expect(banner.textContent).toContain("Your key may have been added anyway.");
+    await waitFor(() => expect(lists()).toBe(before + 1));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe("");
+    expect(sent()).toHaveLength(1);
+  });
+}
