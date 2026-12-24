@@ -97,6 +97,14 @@
   let invalid = $state(false);
   let editBtn = $state<HTMLButtonElement>();
   let statusEl = $state<HTMLElement>();
+  let headingEl = $state<HTMLElement>();
+  // Save is disabled while it saves and, once stored, until the next change, and a disabled
+  // button drops focus to the page: then the status line takes it, or the box's heading.
+  let wasSaving = false;
+  $effect(() => {
+    if (wasSaving && !saving && (!document.activeElement || document.activeElement === document.body)) (statusEl ?? headingEl)?.focus();
+    wasSaving = saving;
+  });
   let editing = $state(false);
   let pickPublish = $state<string | null>(null);
   let pickUnpublish = $state<string | null>(null);
@@ -164,7 +172,7 @@
   <p class="box publish">{global ? t("publish.readOnlyGlobal", { label }) : t("publish.readOnly", { label })}</p>
 {:else if drafts}
   <div class="box publish drafts" role="group" aria-labelledby="publish-heading">
-    <h2 id="publish-heading">{t("publish.heading")}</h2>
+    <h2 id="publish-heading" tabindex="-1" bind:this={headingEl}>{t("publish.heading")}</h2>
     <button type="submit" {disabled}>{saving && drafts.busy === "saveDraft" ? t("edit.saving") : t("publish.saveDraft")}</button>
     <LiveRegion text={status} />
     <div class="lines">
@@ -263,7 +271,7 @@
 {:else}
   <!-- A group, not a labelled section: axe on a region landmark here crashed Firefox. -->
   <div class="box publish" role="group" aria-labelledby="publish-heading">
-    <h2 id="publish-heading">{t("publish.heading")}</h2>
+    <h2 id="publish-heading" tabindex="-1" bind:this={headingEl}>{t("publish.heading")}</h2>
     <button class="primary" type="submit" {disabled}>
       {saving ? t("edit.saving") : mode === "create" ? t("publish.create") : t("edit.save")}
     </button>
