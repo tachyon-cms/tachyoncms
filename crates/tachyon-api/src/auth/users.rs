@@ -581,7 +581,11 @@ pub(crate) async fn create(
             sent,
         )
         .await
-        .map_err(|e| hide_errors(&users, unique_error(&users, e.into()), &caller, None))?;
+        .map_err(|e| match e {
+            // Only the accounts row's email can clash this way.
+            tachyon_db::DbError::Conflict(_) => ApiError::from(e).coded("email_taken"),
+            e => hide_errors(&users, unique_error(&users, e.into()), &caller, None),
+        })?;
         filtered_links(
             tx,
             &state,
@@ -814,6 +818,7 @@ pub(crate) async fn update(
             auth::set_email(tx, id, email).await.map_err(|e| match e {
                 tachyon_db::DbError::Conflict(_) => {
                     ApiError::Conflict("That email can't be used. Choose another.".into())
+                        .coded("email_taken")
                 }
                 e => e.into(),
             })?;
