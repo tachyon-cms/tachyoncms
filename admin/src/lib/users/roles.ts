@@ -113,4 +113,4 @@ export const addRole = (role: { slug: string; name: string; abilities: Abilities
   heldRequest<Role>("POST", "/api/admin/roles", { json: role, signal });
 export const changeRole = (slug: string, change: { name: string; abilities: Abilities }, signal?: AbortSignal): Promise<Role> =>
   heldRequest<Role>("PUT", path(slug), { json: change, signal });
-export const deleteRole = (slug: string): Promise<void> => heldRequest<void>("DELETE", path(slug));
+export const deleteRole = (slug: string, signal?: AbortSignal): Promise<void> => heldRequest<void>("DELETE", path(slug), { signal });

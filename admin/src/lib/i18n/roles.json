@@ -44,5 +44,15 @@
   "roles.dialog.builtin": "Built-in roles can't be changed.",
   "roles.dialog.adminSlug": "Only an Admin can use the slug admin.",
   "roles.dialog.changes_one": "Changes what {count} person can do, from their next click.",
-  "roles.dialog.changes_other": "Changes what {count} people can do, from their next click."
+  "roles.dialog.changes_other": "Changes what {count} people can do, from their next click.",
+  "roles.editRow": "Edit",
+  "roles.view": "View",
+  "roles.delete": "Delete",
+  "roles.held_one": "{count} person has this role. Give them another role first.",
+  "roles.held_other": "{count} people have this role. Give them another role first.",
+  "roles.ruled": "Access rules in {label} name this role. Change them first.",
+  "roles.deleteTitle": "Delete the {name} role?",
+  "roles.deleteBody": "Nobody has it, and it can't be undone.",
+  "roles.deleteRole": "Delete {name}",
+  "roles.deleted": "Deleted the {name} role."
 }

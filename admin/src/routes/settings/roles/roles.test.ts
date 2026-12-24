@@ -51,7 +51,7 @@ test("built-in roles show the admin's words and counts, no actions", async () =>
   expect(within(table).getAllByRole("link")).toHaveLength(4);
   expect(within(table).queryByRole("button")).toBeNull();
   // A custom role's words come from its abilities.
-  expect(rowsOf(screen.getByRole("table", { name: "Custom" }))).toEqual([["Reviewer", "Writes their own content; can't publish. Manages people.", "1 person"]]);
+  expect(rowsOf(screen.getByRole("table", { name: "Custom" }))).toEqual([["Reviewer", "Writes their own content; can't publish. Manages people.", "1 person", ""]]);
   expect(vi.mocked(fetch).mock.calls.map((c) => String(c[0]))).toEqual(["/api/admin/roles"]);
 });
 
@@ -104,7 +104,7 @@ test("Add role opens the dialog, and a saved role shows in Custom", async () => 
   await fireEvent.input(within(dialog).getByRole("textbox", { name: "Name" }), { target: { value: "Reviewer" } });
   await fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
   const custom = await screen.findByRole("table", { name: "Custom" });
-  expect(rowsOf(custom)).toEqual([["Reviewer", "Reads content; can't change anything", "0 people"]]);
+  expect(rowsOf(custom)).toEqual([["Reviewer", "Reads content; can't change anything", "0 people", "Edit Reviewer Delete Reviewer"]]);
   expect(screen.queryByRole("dialog")).toBeNull();
   // The button that opened it went with the empty state: focus lands on the heading.
   await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1, name: "Roles" })));
@@ -141,4 +141,162 @@ test("without the ability the roles route fetches nothing", async () => {
   // Your own account is on the users routes' refusal, not this one.
   expect(screen.queryByText(/Change your own account/)).toBeNull();
   expect(fetch).not.toHaveBeenCalled();
+});
+
+// Row actions (D12): Edit and Delete for a custom role you may change, View past your reach.
+const dialogs = () => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+};
+const problem = (status: number, detail: string) => new Response(JSON.stringify({ status, title: "Refused", detail }), { status, headers: { "content-type": "application/problem+json" } });
+const ALL = { content: "all", schemas: true, users: true } as const;
+const custom = () => screen.findByRole("table", { name: "Custom" });
+const unused: Role = { ...reviewer, abilities: { content: "read", schemas: false, users: false }, holders: 0 };
+const asAdmin = () => (session.me = { id: "u1", email: "a@example.com", role: "admin", abilities: ALL });
+/** Roles from `docs()`, and each DELETE answered by `del`. */
+const serveDelete = (docs: () => Role[], del: () => Response) =>
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url: string, init?: RequestInit) => (init?.method === "DELETE" ? del() : answer({ docs: docs() }))),
+  );
+
+test("a held role offers no Delete and says why", async () => {
+  asAdmin();
+  serve([...builtIn, reviewer, { ...unused, slug: "night", name: "Night", holders: 3 }]);
+  render(Roles);
+  const table = await custom();
+  expect(within(table).getByRole("button", { name: "Edit Reviewer" })).toBeTruthy();
+  expect(within(table).queryByRole("button", { name: "Delete Reviewer" })).toBeNull();
+  expect(table.textContent).toContain("1 person has this role. Give them another role first.");
+  expect(table.textContent).toContain("3 people have this role. Give them another role first.");
+  // Built-in rows have no actions at all.
+  expect(within(screen.getByRole("table", { name: "Built in" })).queryByRole("button")).toBeNull();
+});
+
+test("a role a rule names says where, for a Schemas holder", async () => {
+  asAdmin();
+  session.access = { collections: {}, globals: {}, schemas: true, users: true };
+  session.schemas = [
+    { id: "posts", schemaVersion: 1, builtin: false, dataOnly: [], schema: { slug: "posts", labels: { singular: "Post", plural: "Posts" }, fields: [], access: { read: { role: "reviewer" } } } },
+  ] as unknown as typeof session.schemas;
+  serve([...builtIn, unused]);
+  render(Roles);
+  const table = await custom();
+  expect(within(table).queryByRole("button", { name: "Delete Reviewer" })).toBeNull();
+  expect(table.textContent).toContain("Access rules in Posts name this role. Change them first.");
+  expect(within(table).getByRole("link", { name: "Posts" }).getAttribute("href")).toBe("/admin/content-types/edit/posts/?tab=settings");
+  session.schemas = [];
+});
+
+test("a 409 for anyone else shows the server's sentence", async () => {
+  dialogs();
+  asAdmin();
+  serveDelete(
+    () => [...builtIn, unused],
+    () => problem(409, "access rules in Posts name the role `reviewer`; change them first"),
+  );
+  render(Roles);
+  await fireEvent.click(within(await custom()).getByRole("button", { name: "Delete Reviewer" }));
+  const dialog = screen.getByRole("dialog", { name: "Delete the Reviewer role?" });
+  expect(dialog.textContent).toContain("Nobody has it, and it can't be undone.");
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Delete Reviewer" }));
+  // The Banner shows the server's backticks as code.
+  await vi.waitFor(() => expect(within(dialog).getByRole("alert").textContent).toContain("access rules in Posts name the role reviewer; change them first"));
+  expect(screen.getByRole("dialog")).toBe(dialog);
+});
+
+for (const status of [204, 404]) {
+  test(`a delete answered ${status} reloads the list and says so once`, async () => {
+    dialogs();
+    asAdmin();
+    let docs = [...builtIn, unused];
+    serveDelete(
+      () => docs,
+      () => ((docs = builtIn), status === 204 ? new Response(null, { status }) : problem(404, "Not found")),
+    );
+    render(Roles);
+    await fireEvent.click(within(await custom()).getByRole("button", { name: "Delete Reviewer" }));
+    await fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete Reviewer" }));
+    await vi.waitFor(() => expect(screen.queryByRole("table", { name: "Custom" })).toBeNull());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getAllByRole("status").filter((s) => s.textContent === "Deleted the Reviewer role.")).toHaveLength(1);
+    expect(vi.mocked(fetch).mock.calls.map((c) => [String(c[0]), (c[1] as RequestInit | undefined)?.method ?? "GET"]).filter(([u]) => u!.startsWith("/api/admin/roles"))).toEqual([
+      ["/api/admin/roles", "GET"],
+      ["/api/admin/roles/reviewer", "DELETE"],
+      ["/api/admin/roles", "GET"],
+    ]);
+    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1, name: "Roles" })));
+  });
+}
+
+test("Edit opens the dialog on that role, and a role past your reach gets View", async () => {
+  dialogs();
+  // A manager: their own content and people; a role that changes content types is past them.
+  session.me = { id: "u1", email: "a@example.com", role: "lead", abilities: { content: "own", schemas: false, users: true } };
+  const big: Role = { ...unused, slug: "big", name: "Big", abilities: { content: "all", schemas: true, users: false } };
+  serve([...builtIn, unused, big]);
+  render(Roles);
+  const table = await custom();
+  expect(within(table).queryByRole("button", { name: "Edit Big" })).toBeNull();
+  expect(within(table).queryByRole("button", { name: "Delete Big" })).toBeNull();
+  const view = within(table).getByRole("button", { name: "View Big" });
+  await fireEvent.click(view);
+  let dialog = screen.getByRole("dialog", { name: "Edit role" });
+  expect(within(dialog).getByText("Only an Admin can change this role.")).toBeTruthy();
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await vi.waitFor(() => expect(document.activeElement).toBe(view));
+
+  const edit = within(table).getByRole("button", { name: "Edit Reviewer" });
+  await fireEvent.click(edit);
+  dialog = screen.getByRole("dialog", { name: "Edit role" });
+  expect((within(dialog).getByRole("textbox", { name: "Name" }) as HTMLInputElement).value).toBe("Reviewer");
+  expect(within(dialog).getByRole("button", { name: "Save" })).toBeTruthy();
+});
+
+test("an Admin whose abilities aren't known still changes any custom role", async () => {
+  dialogs();
+  session.me = { id: "u1", email: "a@example.com", role: "admin" };
+  serve([...builtIn, { ...unused, abilities: ALL }]);
+  render(Roles);
+  const table = await custom();
+  expect(within(table).getByRole("button", { name: "Delete Reviewer" })).toBeTruthy();
+  await fireEvent.click(within(table).getByRole("button", { name: "Edit Reviewer" }));
+  const dialog = screen.getByRole("dialog", { name: "Edit role" });
+  expect(within(dialog).queryByText("Only an Admin can change this role.")).toBeNull();
+  for (const box of within(dialog).getAllByRole("checkbox")) expect((box as HTMLInputElement).disabled).toBe(false);
+  expect((within(dialog).getByRole("radio", { name: /Write and publish anything/ }) as HTMLInputElement).disabled).toBe(false);
+});
+
+test("taking Users from your own role ends on the permission text, with no banner left", async () => {
+  dialogs();
+  const mine: Role = { ...unused, slug: "lead", name: "Lead", abilities: { content: "own", schemas: false, users: true }, holders: 1 };
+  session.me = { id: "u1", email: "a@example.com", role: "lead", abilities: mine.abilities };
+  let lost = false;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, "https://cms.test").pathname;
+      if (init?.method === "PUT") {
+        lost = true;
+        return answer({ ...mine, ...(JSON.parse(String(init.body)) as object) });
+      }
+      if (path === "/api/auth/me") return answer({ ...session.me, abilities: { ...mine.abilities, users: !lost } });
+      if (path === "/api/access") return answer({ collections: {}, globals: {}, schemas: false, users: !lost });
+      if (path === "/api/admin/collections") return answer({ docs: [] });
+      return lost ? problem(403, "You don't have permission to do that.") : answer({ docs: [...builtIn, mine] });
+    }),
+  );
+  render(Roles);
+  await fireEvent.click(within(await custom()).getByRole("button", { name: "Edit Lead" }));
+  const dialog = screen.getByRole("dialog", { name: "Edit role" });
+  await fireEvent.click(within(dialog).getByRole("checkbox", { name: /Manage people and roles/ }));
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  expect(await screen.findByText("You don't have permission to manage users.")).toBeTruthy();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("table")).toBeNull();
 });

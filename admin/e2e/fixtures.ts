@@ -157,8 +157,8 @@ export async function signIn(page: Page, role: Role | { email: string }, base = 
   await expect(page).toHaveURL(/\/admin\/$/);
 }
 
-/** A new account of `role` that no other test uses, made through `/api/users`. */
-export async function newUser(admin: APIRequestContext, role: Role, name = uniqueTitle(role)) {
+/** A new account of `role` (built in or custom) that no other test uses, made through `/api/users`. */
+export async function newUser(admin: APIRequestContext, role: string, name = uniqueTitle(role)) {
   const email = `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}@e2e.test`;
   const res = await admin.post("/api/users", { data: { name, email, password: PASSWORD, role } });
   expect(res.status(), await res.text()).toBe(201);
