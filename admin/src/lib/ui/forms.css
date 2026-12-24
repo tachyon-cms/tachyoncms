@@ -82,8 +82,8 @@ fieldset.bare {
   font-weight: 600;
 }
 
-/* A radio or checkbox with its words beside it. */
-label.choice {
+/* A radio or checkbox in such a fieldset, with its words beside it. */
+.bare > label {
   display: flex;
   gap: 0.5rem;
   align-items: center;

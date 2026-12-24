@@ -138,8 +138,8 @@
       <legend>{t("account.keys.what")}</legend>
       {#if err("scopes")}<p id="{id}-scopes-err" class="field-error">{err("scopes")}</p>{/if}
       {#if session.access?.users}
-        <label class="choice"><input type="radio" bind:group={mode} value="ticks" /> {t("account.keys.ticksOnly")}</label>
-        <label class="choice"><input id="{id}-admin" type="radio" bind:group={mode} value="admin" aria-describedby="{id}-admin-note" /> {t("account.keys.adminChoice")}</label>
+        <label><input type="radio" bind:group={mode} value="ticks" /> {t("account.keys.ticksOnly")}</label>
+        <label><input id="{id}-admin" type="radio" bind:group={mode} value="admin" aria-describedby="{id}-admin-note" /> {t("account.keys.adminChoice")}</label>
         <p id="{id}-admin-note" class="hint">{t("account.keys.adminWarning")}</p>
       {/if}
       {#if !admin}
