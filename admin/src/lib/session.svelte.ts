@@ -1,11 +1,14 @@
 import { blockWrites, onFailure, request } from "#lib/api/client.ts";
 import { ApiError, networkError } from "#lib/api/errors.ts";
 import type { JobState } from "#lib/api/jobs.ts";
-import { checkMe, onMe, wasRead } from "#lib/api/watch.ts";
+import { checkMe, type MeSummary, onMe, wasRead } from "#lib/api/watch.ts";
+import { canonicalJson } from "#lib/form/canonical.ts";
 import { t } from "#lib/i18n/t.ts";
 import { navItems } from "#lib/nav.ts";
+import { humanise } from "#lib/schema/labels.ts";
+import type { Abilities } from "#lib/users/roles.ts";
 
-export type User = { id: string; email: string; role: string; name?: string } & Record<string, unknown>;
+export type User = { id: string; email: string; role: string; name?: string; abilities?: Abilities } & Record<string, unknown>;
 type Answer = boolean | "conditional";
 type FieldAnswers = { read?: boolean; create?: boolean; update?: boolean };
 type Entry = Record<string, Answer | undefined> & { fields?: Record<string, FieldAnswers> };
@@ -70,6 +73,8 @@ export const session = $state({
   modelChanged: false,
   /** The admin was rebuilt since this page loaded, so code it hasn't fetched yet is gone. */
   appUpdated: false,
+  /** Your role, or what it can do, changed since the session loaded; access is reloaded (D19). */
+  accessNotice: null as { role: string } | "abilities" | null,
 });
 
 // The schemas are read once per page load (D8), so these answers mean they're out of date.
@@ -99,10 +104,49 @@ export function announceSchemas(): void {
 }
 
 /** What `me` said after a hint, a focus or another tab's sign-in or sign-out. */
-function onAnswer(id: string | null) {
+function onAnswer(id: string | null, me?: MeSummary) {
   if (!session.me || switched) return;
   if (id === null) session.expired = true;
   else if (id !== session.me.id) switchedAway();
+  else if (me && accessChanged(session.me, me))
+    void refreshAccess().catch(() => {}); // A failed reload leaves the old access; the server still refuses.
+}
+
+// Every key of Abilities, so one added later can't be left out of the compare.
+const abilityKeys = Object.keys({ content: 0, schemas: 0, users: 0 } satisfies Record<keyof Abilities, 0>) as (keyof Abilities)[];
+const accessChanged = (a: Pick<User, "role" | "abilities">, b: Pick<User, "role" | "abilities">) =>
+  a.role !== b.role || abilityKeys.some((k) => a.abilities?.[k] !== b.abilities?.[k]);
+
+// Bumped by each access reload, so only the latest one's answers are applied.
+let reloads = 0;
+
+/** Reloads the session, then says what changed about your role. Steps 8 and 9 call it after
+ * their own changes. A dead session opens the re-sign-in dialog rather than clearing what's held. */
+export async function refreshAccess(): Promise<void> {
+  const n = ++reloads;
+  const before = session.me;
+  const me = await fetchMe();
+  if (!before || switched || n !== reloads) return;
+  if (!me) session.expired = true;
+  else if (me.id !== before.id) switchedAway(me);
+  else await reload(before, me);
+}
+
+/** Loads access and schemas for `me`, then says how its role differs from `before`'s. The
+ * schemas are pruned to what the role can read, so they change with it; the role banner says
+ * so, not the model-changed one. */
+async function reload(before: User, me: User) {
+  const n = ++reloads;
+  const [access, schemas] = await fetchAccess();
+  if (switched || n !== reloads) return;
+  // An entry or answer that reads the same keeps its object, so nothing that reads it runs again.
+  const old = new Map(session.schemas.map((e) => [canonicalJson(e), e]));
+  const next = schemas.docs.map((e) => old.get(canonicalJson(e)) ?? e);
+  if (next.length !== session.schemas.length || next.some((e, i) => e !== session.schemas[i])) session.schemas = next;
+  if (canonicalJson(access) !== canonicalJson(session.access)) session.access = access;
+  session.me = me;
+  if (me.role !== before.role) session.accessNotice = { role: humanise(me.role) };
+  else if (accessChanged(before, me)) session.accessNotice = "abilities";
 }
 
 /** Another account is signed in now: block writes at once, drop what's held, then say who. */
@@ -144,10 +188,16 @@ export async function loadSession(): Promise<"signed-out" | "ok"> {
     clear();
     return "signed-out";
   }
-  const [access, schemas] = await Promise.all([
-    request<Access>("GET", "/api/access"),
-    request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections"),
-  ]);
+  await loadFor(me);
+  return "ok";
+}
+
+const fetchAccess = () =>
+  Promise.all([request<Access>("GET", "/api/access"), request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections")]);
+
+/** Access and schemas for a signed-in `me`, then the watchers. */
+async function loadFor(me: User) {
+  const [access, schemas] = await fetchAccess();
   Object.assign(session, { me, access, schemas: schemas.docs });
   // Watch only while signed in: the watcher's focus checks would call a signed-out tab dead.
   unwatch ??= onMe(onAnswer);
@@ -156,7 +206,6 @@ export async function loadSession(): Promise<"signed-out" | "ok"> {
     // "schemas": another tab saved a content type; anything else: who is signed in changed.
     channel.onmessage = (e) => (e.data === "schemas" ? (session.modelChanged = true) : void checkMe());
   }
-  return "ok";
 }
 
 function clear() {
@@ -291,7 +340,10 @@ export async function reSignIn(password: string): Promise<"same" | "other" | "co
     switchedAway(me);
     return "other";
   }
-  session.me = me;
+  // The role may have changed while the session was dead: reload before the held writes go.
+  // On a failed reload `before` stays, so the next check still sees the change and retries.
+  if (accessChanged(before, me)) await reload(before, me).catch(() => {});
+  else session.me = me;
   session.expired = false;
   announce();
   settle("same");

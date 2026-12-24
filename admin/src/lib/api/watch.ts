@@ -1,10 +1,15 @@
 // A dead cookie reads as signed out, not as a 401, so a signed-out caller still gets 200 from
 // public reads. These are the hints that the session may have died; only `me` decides.
 
+import type { Abilities } from "#lib/users/roles.ts";
+
 const read = new Set<string>();
 /** `me`'s answer: the user's id, null when signed out, undefined when there was none. */
 export type MeAnswer = string | null | undefined;
-const listeners = new Set<(id: string | null) => void>();
+/** What `me` says beside the id, so a role or abilities change under the same id shows (D19). */
+export type MeSummary = { id: string; role: string; abilities?: Abilities };
+type Listener = (id: string | null, me?: MeSummary) => void;
+const listeners = new Set<Listener>();
 let checking: Promise<MeAnswer> | undefined;
 let lastFocusCheck = -Infinity;
 
@@ -14,8 +19,9 @@ export function noteRead(key: string): void {
 }
 
 /** Calls `cb` with each answer `GET /api/auth/me` gives after a hint: null when signed out,
- * else the user's id, which may not be the one this page has. Returns the unsubscribe. */
-export function onMe(cb: (id: string | null) => void): () => void {
+ * else the user's id, which may not be the one this page has, and their role and abilities.
+ * Returns the unsubscribe. */
+export function onMe(cb: Listener): () => void {
   listen();
   listeners.add(cb);
   return () => listeners.delete(cb);
@@ -33,18 +39,26 @@ export function wasRead(key: string): boolean {
   return read.has(key) || read.has(key.slice(0, key.lastIndexOf("/")));
 }
 
+/** `me`'s body as a summary, or undefined when it isn't one: a malformed answer is no answer. */
+function summary(v: unknown): MeSummary | undefined {
+  const me = (typeof v === "object" && v ? v : {}) as Record<string, unknown>;
+  const { abilities } = me;
+  const abilitiesOk = abilities === undefined || (typeof abilities === "object" && abilities !== null && !Array.isArray(abilities));
+  return typeof me.id === "string" && typeof me.role === "string" && abilitiesOk ? (me as MeSummary) : undefined;
+}
+
 /** Asks `GET /api/auth/me`, sharing a check already under way, and tells the listeners. */
 export function checkMe(): Promise<MeAnswer> {
   checking ??= fetch("/api/auth/me", { credentials: "same-origin", redirect: "error" })
-    .then(async (res): Promise<MeAnswer> => {
+    .then(async (res): Promise<MeSummary | null | undefined> => {
       if (res.status === 401) return null;
-      const id: unknown = res.ok ? (await res.json())?.id : undefined;
-      return typeof id === "string" ? id : undefined;
+      return res.ok ? summary(await res.json()) : undefined;
     })
     .catch(() => undefined) // No answer says nothing about the session.
-    .then((id) => {
-      if (id !== undefined) for (const cb of listeners) cb(id);
-      return id;
+    .then((me) => {
+      if (me === null) for (const cb of listeners) cb(null);
+      else if (me) for (const cb of listeners) cb(me.id, me);
+      return me && me.id;
     })
     .finally(() => (checking = undefined));
   return checking;

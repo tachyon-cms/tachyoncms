@@ -302,3 +302,144 @@ test("a sign-in message still only checks who is signed in", async () => {
   await vi.waitFor(() => expect(sent("GET /api/auth/me")).toBe(2));
   expect(s.session.modelChanged).toBe(false);
 });
+
+const editorAbilities = { content: "all", schemas: false, users: false };
+async function signedInWithAbilities() {
+  on("GET /api/auth/me", json(200, { ...ann, role: "editor", abilities: editorAbilities }));
+  on("GET /api/access", json(200, access));
+  on("GET /api/admin/collections", json(200, { docs: [posts] }));
+  expect(await s.loadSession()).toBe("ok");
+}
+async function checkMe() {
+  const watch = await import("#lib/api/watch.ts");
+  await watch.checkMe();
+}
+const reload = (me: object) => {
+  on("GET /api/auth/me", json(200, me), json(200, me)); // the check's, then the reload's
+  on("GET /api/access", json(200, access));
+  on("GET /api/admin/collections", json(200, { docs: [posts] }));
+};
+
+test("a role change under the same id reloads access and says the new role", async () => {
+  await signedInWithAbilities();
+  reload({ ...ann, role: "content_lead", abilities: editorAbilities });
+  await checkMe();
+  await vi.waitFor(() => expect(s.session.accessNotice).toEqual({ role: "Content lead" }));
+  expect(sent("GET /api/access")).toBe(2);
+  expect(s.session.me?.role).toBe("content_lead");
+});
+
+test("an abilities change under the same role says so", async () => {
+  await signedInWithAbilities();
+  reload({ ...ann, role: "editor", abilities: { ...editorAbilities, users: true } });
+  await checkMe();
+  await vi.waitFor(() => expect(s.session.accessNotice).toBe("abilities"));
+  expect(sent("GET /api/access")).toBe(2);
+  expect(s.session.me?.abilities).toEqual({ ...editorAbilities, users: true });
+});
+
+test("the same role and abilities change nothing", async () => {
+  await signedInWithAbilities();
+  on("GET /api/auth/me", json(200, { ...ann, role: "editor", abilities: { ...editorAbilities } }));
+  await checkMe();
+  await new Promise((r) => setTimeout(r, 0)); // room for a wrong refresh to start
+  expect(sent("GET /api/auth/me")).toBe(2);
+  expect(sent("GET /api/access")).toBe(1);
+  expect(s.session.accessNotice).toBeNull();
+});
+
+test("a role change found by a re-sign-in reloads access before the held write goes", async () => {
+  await signedInWithAbilities();
+  on("PATCH /api/posts/1", problem(401), json(200, { id: "1" }));
+  on("GET /api/auth/me", problem(401));
+  const held = s.heldRequest("PATCH", "/api/posts/1", { json: {} });
+  await vi.waitFor(() => expect(s.session.expired).toBe(true));
+  on("POST /api/auth/login", json(200, { user: ann }));
+  reload({ ...ann, role: "author", abilities: { ...editorAbilities, content: "own" } }); // the dialog's me, then the resend's
+  expect(await s.reSignIn("pw")).toBe("same");
+  expect(s.session.accessNotice).toEqual({ role: "Author" });
+  expect(sent("GET /api/access")).toBe(2);
+  await expect(held).resolves.toEqual({ id: "1" });
+  expect(sent("GET /api/access")).toBe(2);
+});
+
+test("a 401 in refreshAccess opens re-sign-in and keeps the role and access", async () => {
+  await signedInWithAbilities();
+  on("GET /api/auth/me", json(200, { ...ann, role: "author", abilities: editorAbilities }), problem(401));
+  await checkMe();
+  await vi.waitFor(() => expect(s.session.expired).toBe(true));
+  expect(s.session.me?.role).toBe("editor");
+  expect(s.session.access).toEqual(access);
+  expect(sent("GET /api/access")).toBe(1);
+  expect(s.session.accessNotice).toBeNull();
+});
+
+test("a re-sign-in whose access reload fails keeps the old role, so the next check retries", async () => {
+  await signedInWithAbilities();
+  on("PATCH /api/posts/1", problem(401), json(200, { id: "1" }));
+  on("GET /api/auth/me", problem(401));
+  const held = s.heldRequest("PATCH", "/api/posts/1", { json: {} });
+  await vi.waitFor(() => expect(s.session.expired).toBe(true));
+  const author = { ...ann, role: "author", abilities: editorAbilities };
+  on("POST /api/auth/login", json(200, { user: ann }));
+  on("GET /api/auth/me", json(200, author)); // the dialog's
+  on("GET /api/access", problem(500));
+  on("GET /api/admin/collections", json(200, { docs: [posts] }));
+  reload(author); // the resend's check, then the retry's reload
+  expect(await s.reSignIn("pw")).toBe("same");
+  expect(s.session.me?.role).toBe("editor");
+  expect(s.session.accessNotice).toBeNull();
+  await expect(held).resolves.toEqual({ id: "1" });
+  await vi.waitFor(() => expect(s.session.accessNotice).toEqual({ role: "Author" }));
+  expect(sent("GET /api/access")).toBe(3);
+});
+
+/** A route whose answer waits until `release` is called. */
+function later(route: Route) {
+  let release!: () => void;
+  const ready = new Promise<void>((r) => (release = r));
+  return { route: ((init: RequestInit) => ready.then(() => route(init))) as unknown as Route, release };
+}
+
+test("two refreshAccess calls at once: the older answer can't land last", async () => {
+  await signedInWithAbilities();
+  const slow = later(json(200, { ...ann, role: "author", abilities: editorAbilities }));
+  on("GET /api/auth/me", slow.route, json(200, { ...ann, role: "viewer", abilities: editorAbilities }));
+  on("GET /api/access", json(200, access), json(200, access));
+  on("GET /api/admin/collections", json(200, { docs: [posts] }), json(200, { docs: [posts] }));
+  const older = s.refreshAccess();
+  await s.refreshAccess();
+  slow.release();
+  await older;
+  expect(s.session.me?.role).toBe("viewer");
+  expect(s.session.accessNotice).toEqual({ role: "Viewer" });
+  expect(sent("GET /api/access")).toBe(2);
+});
+
+test("an access reload that ends after the tab switched accounts applies nothing", async () => {
+  await signedInWithAbilities();
+  const slow = later(json(200, access));
+  on("GET /api/auth/me", json(200, { ...ann, role: "author", abilities: editorAbilities }));
+  on("GET /api/access", slow.route);
+  on("GET /api/admin/collections", json(200, { docs: [posts] }));
+  const pending = s.refreshAccess();
+  await vi.waitFor(() => expect(sent("GET /api/access")).toBe(2));
+  on("GET /api/auth/me", json(200, bob));
+  await checkMe();
+  expect(s.session.switched).toBe(true);
+  slow.release();
+  await pending;
+  expect(s.session.me?.role).toBe("editor");
+  expect(s.session.accessNotice).toBeNull();
+});
+
+test("refreshAccess that finds another account signed in switches the tab away", async () => {
+  await signedInWithAbilities();
+  on("GET /api/auth/me", json(200, bob));
+  await s.refreshAccess();
+  expect(s.session.switched).toBe(true);
+  expect(s.session.otherUser).toBe("Bob");
+  expect(sent("GET /api/access")).toBe(1);
+  const { request } = await import("#lib/api/client.ts");
+  await expect(request("PATCH", "/api/posts/1", { json: {} })).rejects.toMatchObject({ status: 401 });
+});
