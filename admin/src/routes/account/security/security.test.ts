@@ -198,6 +198,17 @@ test("the change is announced in the live region that's always there", async () 
   await waitFor(() => expect(region.textContent).toBe("Password changed. Your other sessions ended, your API keys were revoked and your preview and share links ended."));
 });
 
+test("the change is said by one live region only, and the banner shows it", async () => {
+  render(Page);
+  await screen.findByRole("button", { name: "Change password" });
+  await fill("old-password-here", "a-brand-new-passphrase");
+  await fireEvent.click(submit());
+  const sentence = "Password changed. Your other sessions ended, your API keys were revoked and your preview and share links ended.";
+  await screen.findByText(sentence, { selector: ".banner p" });
+  const live = [...document.querySelectorAll('[role="status"], [role="alert"], [aria-live]')].filter((e) => e.textContent?.includes(sentence));
+  expect(live).toHaveLength(1);
+});
+
 test("a 429 shows the server's sentence", async () => {
   change = () => problem(429, { detail: "Too many tries. Wait a minute, then try again." });
   render(Page);

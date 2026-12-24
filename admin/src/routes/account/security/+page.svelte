@@ -7,7 +7,6 @@
   import { errorText, heldRequest, session, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
-  import LiveRegion from "#lib/ui/LiveRegion.svelte";
   import Password from "#lib/ui/Password.svelte";
   import { checkPassword, problemText } from "#lib/users/password.ts";
   import { listKeys, listSessions } from "#lib/users/sessions.ts";
@@ -120,8 +119,10 @@
     {#if errors.new}<p id="{id}-new-err" class="field-error">{errors.new}</p>{/if}
     <p>{warning}</p>
     <button class="primary" type="submit" disabled={sending}>{sending ? t("account.password.sending") : t("account.password.submit")}</button>
-    <LiveRegion text={changed ? t("account.password.changed") : ""} />
-    {#if changed}<Banner tone="info" text={t("account.password.changed")} />{/if}
+    <!-- Always mounted, so the change is read out; the banner shows it without saying it again.
+         Not LiveRegion: importing it here split its CSS into a chunk of its own. -->
+    <p role="status" class="vh">{changed ? t("account.password.changed") : ""}</p>
+    {#if changed}<Banner tone="info" live={false} text={t("account.password.changed")} />{/if}
     {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
   </form>
 {:catch e}
