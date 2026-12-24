@@ -232,9 +232,11 @@
   let busy = $state(false);
   let heading = $state<HTMLElement>();
   let searchBox = $state<HTMLInputElement>();
-  // Back, Clear and a tab put the box's text back in step with the address.
+  // Back, Clear and a tab put the box's text back in step with the address. A string, so a
+  // role change that re-derives `list` (D19) leaves half-typed text alone.
+  const searched = $derived(list.search);
   $effect(() => {
-    if (searchBox) searchBox.value = list.search;
+    if (searchBox) searchBox.value = searched;
   });
 
   const go = (s: Partial<ListState>) => listHref(slug, listUrl({ ...list, ...s }));

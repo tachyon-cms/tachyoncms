@@ -132,14 +132,17 @@ export async function refreshAccess(): Promise<void> {
   else await reload(before, me);
 }
 
-/** Loads access for `me`, then says how its role differs from `before`'s. The schemas stay as
- * they are: new ones would reset an open form, so a change gets the reload banner instead. */
+/** Loads access and schemas for `me`, then says how its role differs from `before`'s. The
+ * schemas are pruned to what the role can read, so they change with it; the role banner says
+ * so, not the model-changed one. */
 async function reload(before: User, me: User) {
   const n = ++reloads;
   const [access, schemas] = await fetchAccess();
   if (switched || n !== reloads) return;
-  if (canonicalJson(schemas.docs) !== canonicalJson(session.schemas)) session.modelChanged = true;
-  // The same answer keeps its object, so nothing that reads it runs again.
+  // An entry or answer that reads the same keeps its object, so nothing that reads it runs again.
+  const old = new Map(session.schemas.map((e) => [canonicalJson(e), e]));
+  const next = schemas.docs.map((e) => old.get(canonicalJson(e)) ?? e);
+  if (next.length !== session.schemas.length || next.some((e, i) => e !== session.schemas[i])) session.schemas = next;
   if (canonicalJson(access) !== canonicalJson(session.access)) session.access = access;
   session.me = me;
   if (me.role !== before.role) session.accessNotice = { role: humanise(me.role) };
