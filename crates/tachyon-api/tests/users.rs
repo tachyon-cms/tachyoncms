@@ -1318,11 +1318,23 @@ async fn a_unique_profile_clash_is_a_field_error_and_any_other_a_409(pool: PgPoo
         json!([{"path": "handle",
                 "message": "must be unique; another document already uses this value"}])
     );
-    // An index no field owns, as a schema change's leftovers could be.
-    sqlx::query("CREATE UNIQUE INDEX test_one_name ON documents ((published->>'name'))")
-        .execute(&pool)
-        .await
-        .unwrap();
+    // An index no field owns, as a schema change's leftovers could be. The server's own
+    // index builds (`CONCURRENTLY`, started at boot and by the schema change above) can
+    // deadlock with this plain build, and Postgres then aborts one of them: try again.
+    for attempt in 1.. {
+        match sqlx::query("CREATE UNIQUE INDEX test_one_name ON documents ((published->>'name'))")
+            .execute(&pool)
+            .await
+        {
+            Ok(_) => break,
+            Err(sqlx::Error::Database(e))
+                if e.code().as_deref() == Some("40P01") && attempt < 10 =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
     let res = send(
         &admin,
         "POST",
