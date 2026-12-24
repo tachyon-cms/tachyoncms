@@ -78,8 +78,13 @@
   const shown = $derived(local ?? errors);
   const err = (path: string) => shown.get(path)?.join(" ");
   let summary = $state<HTMLElement>();
+  let refusal = $state<HTMLElement>();
+  // The first box that isn't implied (All content's Write never is), so the summary's link can focus it.
+  const firstOpen = $derived(
+    rows.flatMap((r, i) => COLUMNS.filter((c) => (r.drafts || !DRAFTS_ONLY.includes(c)) && !implied(ticks, r.slug, c)).map((c) => `${id}-${i}-${c}`))[0],
+  );
   const target = (path: string) =>
-    path === "name" ? `${id}-name` : path === "scopes" ? (admin ? `${id}-admin` : `${id}-0-read`) : expiry === "date" ? `${id}-date` : `${id}-expires`;
+    path === "name" ? `${id}-name` : path === "scopes" ? (admin ? `${id}-admin` : firstOpen) : expiry === "date" ? `${id}-date` : `${id}-expires`;
   const LABELS: Record<string, string> = { name: t("account.keys.name"), scopes: t("account.keys.what"), expiresAt: t("account.keys.expires") };
   const items = $derived<SummaryItem[]>(
     Object.keys(LABELS)
@@ -89,7 +94,8 @@
   // A refusal, the form's or the server's, moves focus to the summary so it's read out. Only a
   // new refusal: changing the expiry or the admin choice meanwhile mustn't move it.
   $effect(() => {
-    if (shown.size) void tick().then(() => summary?.focus());
+    // A refusal with nothing to fix in a field (a 403) focuses its banner, so focus isn't left on a disabled button.
+    if (shown.size) void tick().then(() => (summary?.isConnected ? summary : refusal)?.focus());
   });
 
   const described = (...ids: (string | false)[]) => ids.filter(Boolean).join(" ") || undefined;
@@ -128,17 +134,17 @@
     />
     {#if err("name")}<p id="{id}-name-err" class="field-error">{err("name")}</p>{/if}
 
-    <fieldset aria-describedby={err("scopes") ? `${id}-scopes-err` : undefined}>
+    <fieldset class="bare" aria-describedby={err("scopes") ? `${id}-scopes-err` : undefined}>
       <legend>{t("account.keys.what")}</legend>
       {#if err("scopes")}<p id="{id}-scopes-err" class="field-error">{err("scopes")}</p>{/if}
       {#if session.access?.users}
-        <label><input type="radio" bind:group={mode} value="ticks" /> {t("account.keys.ticksOnly")}</label>
-        <label><input id="{id}-admin" type="radio" bind:group={mode} value="admin" aria-describedby="{id}-admin-note" /> {t("account.keys.adminChoice")}</label>
+        <label class="choice"><input type="radio" bind:group={mode} value="ticks" /> {t("account.keys.ticksOnly")}</label>
+        <label class="choice"><input id="{id}-admin" type="radio" bind:group={mode} value="admin" aria-describedby="{id}-admin-note" /> {t("account.keys.adminChoice")}</label>
         <p id="{id}-admin-note" class="hint">{t("account.keys.adminWarning")}</p>
       {/if}
       {#if !admin}
         <Table
-          label={t("account.keys.what")}
+          label={t("account.keys.grid")}
           columns={[{ key: "content", label: t("account.keys.content") }, ...COLUMNS.map((c) => ({ key: c, label: HEAD[c] }))]}
           rows={rows.map((r, i) => ({ ...r, i }))}
           key={(r) => r.slug}
@@ -193,7 +199,9 @@
     {/if}
     {#if err("expiresAt")}<p id="{id}-expires-err" class="field-error">{err("expiresAt")}</p>{/if}
 
-    {#if err("")}<Banner text={err("")!} />{/if}
+    {#if err("")}
+      <div tabindex="-1" bind:this={refusal}><Banner text={err("")!} /></div>
+    {/if}
     <div class="buttons">
       <button type="button" disabled={busy} onclick={oncancel}>{t("session.cancel")}</button>
       <button type="submit" class="primary" disabled={busy}>{busy ? t("account.keys.sending") : t("account.keys.add")}</button>

@@ -21,5 +21,4 @@ export const listSessions = async (signal?: AbortSignal): Promise<SessionInfo[]>
 
 /** Your API keys. A caller signed in through a key is refused (403) with the server's sentence,
  * which the keys tab shows and the password warning reads as no keys. */
-export const listKeys = async (signal?: AbortSignal): Promise<KeyInfo[]> =>
-  (await heldRequest<{ docs: KeyInfo[] }>("GET", "/api/auth/keys", { signal })).docs;
+export const listKeys = async (signal?: AbortSignal): Promise<KeyInfo[]> => (await heldRequest<{ docs: KeyInfo[] }>("GET", "/api/auth/keys", { signal })).docs;

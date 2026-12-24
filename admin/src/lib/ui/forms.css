@@ -11,6 +11,7 @@ input[type="search"],
 input[type="number"],
 input[type="text"],
 input[type="url"],
+input[type="date"],
 select {
   box-sizing: border-box;
   width: 100%;
@@ -66,6 +67,28 @@ button:disabled {
 
 a {
   color: var(--c-accent);
+}
+
+/* A fieldset that only groups, with its legend read like a label. */
+fieldset.bare {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.bare > legend {
+  margin-top: 1rem;
+  padding: 0;
+  font-weight: 600;
+}
+
+/* A radio or checkbox with its words beside it. */
+label.choice {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  margin: 0.5rem 0 0;
+  font-weight: 400;
 }
 
 /* Text for screen readers only, such as the title a row's Trash button acts on. */

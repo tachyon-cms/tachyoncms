@@ -112,5 +112,6 @@
   "account.keys.expiry.date": "On a date…",
   "account.keys.date": "Date",
   "account.keys.datePast": "Pick a date that hasn't passed yet.",
-  "account.keys.sending": "Adding the key…"
+  "account.keys.sending": "Adding the key…",
+  "account.keys.grid": "Content and what the key can do"
 }

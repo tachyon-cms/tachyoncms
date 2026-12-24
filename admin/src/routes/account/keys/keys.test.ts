@@ -248,7 +248,24 @@ test("a refused admin key says the server's sentence in the dialog", async () =>
   await fireEvent.input(within(dialog).getByRole("textbox", { name: "Name" }), { target: { value: "Ops" } });
   await fireEvent.click(within(dialog).getByRole("radio", { name: /^Everything you can do/ }));
   await fireEvent.click(within(dialog).getByRole("button", { name: "Add key" }));
-  expect(await within(dialog).findByText("Only a role that can manage users can make a key with the admin scope.")).toBeTruthy();
+  const sentence = await within(dialog).findByText("Only a role that can manage users can make a key with the admin scope.");
+  // Focus goes to the refusal, not left on the button that was disabled while sending.
+  await waitFor(() => expect(document.activeElement).not.toBe(document.body));
+  expect(document.activeElement?.contains(sentence)).toBe(true);
+});
+
+test("the scopes error's summary link focuses a box you can tick, and the grid is named apart from its legend", async () => {
+  const dialog = await openForm();
+  expect(within(dialog).getByRole("region", { name: "Content and what the key can do" })).toBeTruthy();
+  // Read drafts on All content makes its Read implied, so the first box is disabled.
+  await fireEvent.click(box(dialog, "All content (and any added later) Read drafts"));
+  await fireEvent.input(within(dialog).getByRole("textbox", { name: "Name" }), { target: { value: "X" } });
+  create = () => problem(422, { errors: [{ path: "scopes", message: "unknown scope" }] });
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Add key" }));
+  const link = await within(dialog).findByRole("link", { name: "What can it do?: unknown scope" });
+  await fireEvent.click(link);
+  expect(document.activeElement).toBe(box(dialog, "All content (and any added later) Read drafts"));
+  expect(box(dialog, "All content (and any added later) Read").disabled).toBe(true);
 });
 
 test("Cancel and a made key give focus back to Add key, and the list reads the new key", async () => {
