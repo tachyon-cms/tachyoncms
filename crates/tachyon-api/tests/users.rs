@@ -1942,3 +1942,53 @@ async fn a_create_racing_another_for_the_same_slug_doesnt_overwrite_it(pool: PgP
     assert_eq!(res.json["detail"], "role `lead` already exists");
     assert_eq!(abilities_of(&pool, "lead").await, strong);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_update_racing_a_delete_doesnt_bring_the_role_back(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let lead = json!({"slug": "lead", "name": "Lead",
+                      "abilities": {"content": "read", "schemas": false, "users": false}});
+    let res = send(&admin, "POST", "/api/admin/roles", Some(&lead.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    // Another Admin's delete of `lead`, not committed yet: the update still finds it.
+    let mut deleting = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM roles WHERE slug = 'lead'")
+        .execute(&mut *deleting)
+        .await
+        .unwrap();
+    let racing = tokio::spawn({
+        let admin = admin.clone();
+        async move {
+            let body = json!({"name": "Lead",
+                              "abilities": {"content": "all", "schemas": false, "users": false}});
+            send(
+                &admin,
+                "PUT",
+                "/api/admin/roles/lead",
+                Some(&body.to_string()),
+            )
+            .await
+        }
+    });
+    // Commit once the update waits on the row, or has already answered without waiting.
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting || racing.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    deleting.commit().await.unwrap();
+    assert_problem(&racing.await.unwrap(), 404);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM roles WHERE slug = 'lead'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}

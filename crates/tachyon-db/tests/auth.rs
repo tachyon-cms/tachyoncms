@@ -1463,6 +1463,17 @@ async fn roles_in_use_and_builtin_roles_cant_be_deleted(pool: PgPool) {
         auth::role_update(&pool, "admin", "Boss", &abilities).await,
         Err(DbError::Refused(_))
     ));
+    // An update never adds a role that isn't there.
+    assert!(matches!(
+        auth::role_update(&pool, "ghost", "Ghost", &abilities).await,
+        Err(DbError::NotFound)
+    ));
+    assert!(
+        auth::role_abilities(&pool, "ghost")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(matches!(
         auth::role_delete(&pool, "editor").await,
         Err(DbError::Refused(_))

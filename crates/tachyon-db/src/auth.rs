@@ -1074,7 +1074,8 @@ pub async fn role_create(
     Ok(())
 }
 
-/// Changes a custom role. Built-in roles can't be changed.
+/// Changes a custom role. Built-in roles can't be changed, and a role that's gone, even one
+/// deleted since the caller looked, stays gone.
 pub async fn role_update(
     pool: &PgPool,
     slug: &str,
@@ -1083,9 +1084,8 @@ pub async fn role_update(
 ) -> Result<(), DbError> {
     let value = serde_json::to_value(abilities).expect("abilities serialize");
     let done = sqlx::query!(
-        r#"INSERT INTO roles (tenant_id, slug, name, abilities) VALUES ($1, $2, $3, $4)
-           ON CONFLICT (tenant_id, slug) DO UPDATE SET name = $3, abilities = $4
-           WHERE NOT roles.builtin"#,
+        "UPDATE roles SET name = $3, abilities = $4
+         WHERE tenant_id = $1 AND slug = $2 AND NOT builtin",
         DEFAULT_TENANT,
         slug,
         name,
@@ -1093,12 +1093,23 @@ pub async fn role_update(
     )
     .execute(pool)
     .await?;
-    if done.rows_affected() == 0 {
-        return Err(DbError::Refused(format!(
-            "`{slug}` is a built-in role and can't be changed or removed."
-        )));
+    if done.rows_affected() > 0 {
+        return Ok(());
     }
-    Ok(())
+    // Nothing changed: either the role is built in (those are never deleted) or it's gone.
+    let builtin = sqlx::query_scalar!(
+        "SELECT builtin FROM roles WHERE tenant_id = $1 AND slug = $2",
+        DEFAULT_TENANT,
+        slug,
+    )
+    .fetch_optional(pool)
+    .await?;
+    match builtin {
+        Some(true) => Err(DbError::Refused(format!(
+            "`{slug}` is a built-in role and can't be changed or removed."
+        ))),
+        _ => Err(DbError::NotFound),
+    }
 }
 
 /// Taken inside the transaction by a role delete, and by a schema save from its role check to

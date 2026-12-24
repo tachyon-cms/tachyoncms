@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE roles SET name = $3, abilities = $4\n         WHERE tenant_id = $1 AND slug = $2 AND NOT builtin",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a5bb0cb39d7483e6886b21b02c73f91d0b8ebce85266016f05f687d5e7e8fabc"
+}
