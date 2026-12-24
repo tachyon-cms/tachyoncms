@@ -245,3 +245,35 @@ test("after Publish on a saved draft, focus goes to the status line, not the pag
   await rerender({ ...drafted("published", true, { onpublish: async () => true }), disabled: true });
   await waitFor(() => expect(document.activeElement).toBe(statusP()));
 });
+
+test("a save that dropped focus with its disabled button gives it to the box's heading", async () => {
+  const { rerender } = render(PublishBox, { props: base });
+  const save = screen.getByRole("button", { name: "Save" });
+  save.focus();
+  await rerender({ ...base, saving: true, disabled: true });
+  save.blur();
+  await rerender({ ...base, saving: false, disabled: true });
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Publish" }));
+});
+
+test("a save leaves focus alone when you've moved it", async () => {
+  const { rerender } = render(PublishBox, { props: base });
+  await rerender({ ...base, saving: true, disabled: true });
+  // Typing in a field while it saves, say.
+  const field = document.body.appendChild(document.createElement("input"));
+  field.focus();
+  await rerender({ ...base, saving: false, disabled: true });
+  expect(document.activeElement).toBe(field);
+  field.remove();
+});
+
+test("with drafts, a Save draft that dropped focus gives it to the status line", async () => {
+  const props = drafted("draft", true);
+  const { rerender } = render(PublishBox, { props });
+  const save = screen.getByRole("button", { name: "Save draft" });
+  save.focus();
+  await rerender({ ...props, saving: true, disabled: true });
+  save.blur();
+  await rerender({ ...props, saving: false, disabled: true });
+  expect(document.activeElement).toBe(screen.getByText("Status:", { exact: false }).closest("p"));
+});
