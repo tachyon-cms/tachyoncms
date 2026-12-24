@@ -423,8 +423,9 @@ mod lock_flag {
 
     pub fn serialize<S: Serializer>(l: &LockDocuments, s: S) -> Result<S::Ok, S::Error> {
         match l {
-            LockDocuments::Default => s.serialize_bool(true),
-            LockDocuments::Off => s.serialize_bool(false),
+            LockDocuments::Off | LockDocuments::Default => {
+                s.serialize_bool(*l == LockDocuments::Default)
+            }
             LockDocuments::For(n) => {
                 let mut m = s.serialize_map(Some(1))?;
                 m.serialize_entry("duration", n)?;
@@ -437,12 +438,13 @@ mod lock_flag {
         match Value::deserialize(d)? {
             Value::Null | Value::Bool(true) => Ok(LockDocuments::Default),
             Value::Bool(false) => Ok(LockDocuments::Off),
-            Value::Object(o) => match o.get("duration").and_then(Value::as_u64) {
-                Some(n) => u32::try_from(n)
-                    .map(LockDocuments::For)
-                    .map_err(|_| D::Error::custom(super::LOCK_DURATION)),
-                None => Err(D::Error::custom(super::LOCK_DURATION)),
-            },
+            // A missing or oversized duration reads as out of range, which `check` refuses
+            // at `lockDocuments.duration`.
+            Value::Object(o) => Ok(LockDocuments::For(
+                o.get("duration")
+                    .and_then(Value::as_u64)
+                    .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
+            )),
             _ => Err(D::Error::custom(
                 "lockDocuments is true, false or {\"duration\": 300}",
             )),
@@ -2458,10 +2460,17 @@ impl CollectionSchema {
             .collect()
     }
 
+    /// Users, folders (the built-in one when `builtin`) and shared blocks don't lock.
+    fn never_locks(&self, builtin: bool) -> bool {
+        self.slug == "users"
+            || (builtin && self.slug == FOLDERS)
+            || self.kind == CollectionKind::Block
+    }
+
     /// Seconds a document stays locked to whoever opened it; none when it never locks.
     /// Users, folders and shared blocks don't lock.
     pub fn lock_seconds(&self) -> Option<u32> {
-        if self.slug == "users" || self.slug == FOLDERS || self.kind == CollectionKind::Block {
+        if self.never_locks(true) {
             return None;
         }
         match self.lock_documents {
@@ -3076,10 +3085,7 @@ impl CollectionSchema {
         }
         match self.lock_documents {
             LockDocuments::Default => {}
-            _ if self.slug == "users"
-                || (builtin && self.slug == FOLDERS)
-                || self.kind == CollectionKind::Block =>
-            {
+            _ if self.never_locks(builtin) => {
                 return Err(SchemaError::InvalidOption(
                     "lockDocuments: users, folders and shared blocks don't lock documents".into(),
                 )
@@ -5388,10 +5394,12 @@ mod tests {
         assert!(schema(input.clone()).reject_unknown_options(&input).is_ok());
         let input =
             json!({"slug": "posts", "fields": [], "lockDocuments": {"duration": 90, "x": 1}});
-        assert!(
+        assert_eq!(
             schema(input.clone())
                 .reject_unknown_options(&input)
-                .is_err()
+                .unwrap_err(),
+            SchemaError::InvalidOption("lockDocuments: unknown option `x`".into())
+                .at("lockDocuments.x")
         );
     }
 
@@ -5419,16 +5427,40 @@ mod tests {
             ("folders", "collection"),
             ("hero", "block"),
         ] {
-            let s =
-                schema(json!({"slug": slug, "kind": kind, "fields": [], "lockDocuments": false}));
-            let e = if slug == "folders" {
-                s.check_as(true)
-            } else {
-                s.check()
-            };
-            let e = e.unwrap_err();
-            assert!(e.to_string().starts_with("lockDocuments"), "{slug}: {e}");
-            assert_eq!(s.lock_seconds(), None);
+            for lock in [json!(false), json!({"duration": 600})] {
+                let s = schema(
+                    json!({"slug": slug, "kind": kind, "fields": [], "lockDocuments": lock}),
+                );
+                assert_eq!(
+                    s.check_as(true).unwrap_err(),
+                    SchemaError::InvalidOption(
+                        "lockDocuments: users, folders and shared blocks don't lock documents"
+                            .into()
+                    )
+                    .at("lockDocuments"),
+                    "{slug} {lock}"
+                );
+                assert_eq!(s.lock_seconds(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_or_odd_duration_is_refused_at_the_duration() {
+        for lock in [
+            json!({}),
+            json!({"duration": "5"}),
+            json!({"duration": 99999999999u64}),
+        ] {
+            let s = schema(json!({"slug": "posts", "fields": [], "lockDocuments": lock}));
+            assert_eq!(
+                s.check().unwrap_err(),
+                SchemaError::InvalidOption(
+                    "lockDocuments.duration: must be from 60 to 86400 seconds".into()
+                )
+                .at("lockDocuments.duration"),
+                "{lock}"
+            );
         }
     }
 
