@@ -313,12 +313,13 @@ async function takeKey(page: Page, answer: Promise<Response>) {
   return key;
 }
 
-/** Adds a key that reads all content. */
+/** Adds a key that reads Topics, a seeded collection only a signed-in caller can read, so a
+ * 200 there is the key's doing. */
 async function addKey(page: Page, name: string) {
   await page.getByRole("main").getByRole("button", { name: "Add key" }).click();
   const form = page.getByRole("dialog", { name: "Add an API key" });
   await form.getByRole("textbox", { name: "Name" }).fill(name);
-  await form.getByRole("checkbox", { name: "All content (and any added later) Read", exact: true }).check();
+  await form.getByRole("checkbox", { name: "Topics Read", exact: true }).check();
   const created = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/auth/keys");
   await form.getByRole("button", { name: "Add key" }).click();
   return takeKey(page, created);
@@ -333,7 +334,7 @@ test("a revoked key gets a 401, and a rotated key's old secret does too", async 
   const kept = await addKey(page, "Deploy bot");
   // No cookie and no Origin: only the key says who's asking.
   const api = await request.newContext({ baseURL: BASE, ignoreHTTPSErrors: true });
-  const read = async (key: string) => (await api.get("/api/posts?limit=1", { headers: { authorization: `Bearer ${key}` } })).status();
+  const read = async (key: string) => (await api.get("/api/topics?limit=1", { headers: { authorization: `Bearer ${key}` } })).status();
   expect(await read(doomed)).toBe(200);
   expect(await read(kept)).toBe(200);
 
