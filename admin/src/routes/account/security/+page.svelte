@@ -1,15 +1,19 @@
 <script lang="ts">
-  // Your account › Password and sessions (D15). The password form; the sessions table joins in 5.3.
+  // Your account › Password and sessions (D15): the password form, and where you're signed in.
   import { tick } from "svelte";
   import { ApiError } from "#lib/api/errors.ts";
   import type { SummaryItem } from "#lib/form/errors.ts";
+  import { ago } from "#lib/i18n/ago.ts";
   import { LOCALE, t } from "#lib/i18n/t.ts";
-  import { errorText, heldRequest, session, type Problem } from "#lib/session.svelte.ts";
+  import { errorText, heldRequest, session, signOut, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
   import Password from "#lib/ui/Password.svelte";
+  import Table from "#lib/ui/Table.svelte";
+  import { deviceText, deviceWords } from "#lib/users/agent.ts";
+  import Confirm from "#lib/users/Confirm.svelte";
   import { checkPassword, problemText } from "#lib/users/password.ts";
-  import { listKeys, listSessions } from "#lib/users/sessions.ts";
+  import { listKeys, listSessions, type SessionInfo } from "#lib/users/sessions.ts";
   import { usersText } from "#lib/users/users.ts";
 
   const id = $props.id();
@@ -19,14 +23,22 @@
   // Unknown (loading, or a list that failed) leaves the count out rather than say a wrong one.
   let others = $state<number>();
   let keys = $state<number>();
+  // The table keeps its rows while a reload is out, so a row's button keeps its focus.
+  let rows = $state<SessionInfo[]>();
+  let listProblem = $state<Problem>();
   // Only the latest load writes, so an earlier answer arriving late can't put back an old count.
   let loads = 0;
   function load() {
     const n = ++loads;
     others = keys = undefined;
     listSessions().then(
-      (s) => n === loads && (others = s.filter((x) => !x.current).length),
-      () => {},
+      (s) => {
+        if (n !== loads) return;
+        rows = s;
+        others = s.filter((x) => !x.current).length;
+        listProblem = undefined;
+      },
+      (e) => n === loads && (listProblem = errorText(e)),
     );
     // An expired key has stopped already; only live ones stop because of the change.
     listKeys().then(
@@ -53,6 +65,8 @@
   let errors = $state<{ current?: string; new?: string }>({});
   let problem = $state<Problem>();
   let changed = $state(false);
+  // The page's one live region: a password change, or sessions ended.
+  let said = $state("");
   let sending = $state(false);
   let summary = $state<HTMLElement>();
   const items = $derived<SummaryItem[]>([
@@ -71,6 +85,7 @@
     if (sending) return;
     problem = undefined;
     changed = false;
+    said = "";
     const bad = checkPassword(next, session.me?.email ?? "");
     if (!current || bad) return refused({ current: current ? undefined : t("account.password.currentRequired"), new: bad ? problemText(bad) : undefined });
     errors = {};
@@ -79,6 +94,7 @@
       await heldRequest("POST", "/api/auth/password", { json: { current, new: next } });
       current = next = "";
       changed = true;
+      said = t("account.password.changed");
       load();
     } catch (err) {
       // S19: the code, never the sentence, says it's the current password.
@@ -90,7 +106,84 @@
       sending = false;
     }
   }
+
+  const device = (s: SessionInfo) => deviceText(deviceWords(s.userAgent));
+  const day = new Intl.DateTimeFormat(LOCALE, { day: "numeric", month: "short" });
+  const exact = new Intl.DateTimeFormat(LOCALE, { dateStyle: "medium", timeStyle: "short" });
+  const date = (iso: string) => day.format(new Date(iso));
+  // The server moves lastSeenAt at most once a minute, so two minutes still reads as now.
+  const activeNow = (s: SessionInfo) => s.current || Date.now() - Date.parse(s.lastSeenAt) < 120_000;
+  const elsewhere = $derived(rows?.filter((s) => !s.current) ?? []);
+
+  let heading = $state<HTMLElement>();
+  // The open confirm: one session, or every other one.
+  let asking = $state<SessionInfo | "others">();
+  let ending = $state(false);
+  let progress = $state("");
+  let refusal = $state<Problem>();
+
+  function ask(what: SessionInfo | "others") {
+    refusal = undefined;
+    asking = what;
+  }
+
+  async function leave() {
+    listProblem = undefined;
+    try {
+      await signOut();
+    } catch (e) {
+      listProblem = errorText(e);
+    }
+  }
+
+  /** Ends one session; 404 means it's gone already, which is what was asked. */
+  async function endOne(s: SessionInfo) {
+    try {
+      await heldRequest("DELETE", `/api/auth/sessions/${encodeURIComponent(s.id)}`);
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 404)) throw e;
+    }
+    rows = rows?.filter((x) => x.id !== s.id);
+  }
+
+  async function confirmEnd() {
+    if (ending || !asking) return;
+    const one = asking === "others" ? undefined : asking;
+    const list = one ? [one] : elsewhere;
+    // The row after the one ended takes the focus; ending them all leaves the heading.
+    // By id: a reload since the confirm opened holds fresh objects.
+    const at = one ? (rows?.findIndex((x) => x.id === one.id) ?? -1) : -1;
+    const after = at < 0 ? undefined : rows?.[at + 1];
+    ending = true;
+    refusal = undefined;
+    let done = 0;
+    try {
+      for (const s of list) {
+        if (!one) progress = t("account.sessions.progress", { n: done + 1, count: list.length });
+        await endOne(s);
+        done++;
+      }
+    } catch (e) {
+      const why = errorText(e);
+      const left = list.slice(done).map(device);
+      refusal = one ? why : { ...why, text: t("account.sessions.stopped", { count: left.length, left: new Intl.ListFormat(LOCALE).format(left), reason: why.text }) };
+      return;
+    } finally {
+      ending = false;
+      progress = "";
+      // Whatever ended, the table and the warning read the server again.
+      if (done) load();
+    }
+    asking = undefined;
+    said = one ? t("account.sessions.ended", { device: device(one) }) : t("account.sessions.endedAll", { count: done });
+    await tick();
+    (after ? document.querySelector<HTMLElement>(`[data-session="${after.id}"]`) : heading)?.focus();
+  }
 </script>
+
+{#snippet when(s: SessionInfo)}
+  {#if activeNow(s)}{t("account.sessions.activeNow")}{:else}<time datetime={s.lastSeenAt} title={exact.format(new Date(s.lastSeenAt))}>{ago(s.lastSeenAt)}</time>{/if}
+{/snippet}
 
 {#await ready then}
   <h2 id="{id}-heading">{t("account.password.heading")}</h2>
@@ -119,12 +212,64 @@
     {#if errors.new}<p id="{id}-new-err" class="field-error">{errors.new}</p>{/if}
     <p>{warning}</p>
     <button class="primary" type="submit" disabled={sending}>{sending ? t("account.password.sending") : t("account.password.submit")}</button>
-    <!-- Always mounted, so the change is read out; the banner shows it without saying it again.
-         Not LiveRegion: importing it here split its CSS into a chunk of its own. -->
-    <p role="status" class="vh">{changed ? t("account.password.changed") : ""}</p>
     {#if changed}<Banner tone="info" live={false} text={t("account.password.changed")} />{/if}
     {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
   </form>
+
+  <h2 id="{id}-sessions" tabindex="-1" bind:this={heading}>{t("account.sessions.heading")}</h2>
+  {#if listProblem}<Banner text={listProblem.text} requestId={listProblem.requestId} />{/if}
+  {#if !rows}
+    {#if !listProblem}<p>{t("account.sessions.loading")}</p>{/if}
+  {:else}
+    {#if elsewhere.length}<p><button type="button" onclick={() => ask("others")}>{t("account.sessions.endAll")}</button></p>{/if}
+    <Table
+      label={t("account.sessions.heading")}
+      columns={[
+        { key: "device", label: t("account.sessions.col.device") },
+        { key: "activity", label: t("account.sessions.col.activity") },
+        { key: "action", label: "" },
+      ]}
+      {rows}
+      key={(s) => s.id}
+    >
+      {#snippet row(s: SessionInfo)}
+        <td>
+          <span title={s.userAgent ?? undefined}>{device(s)}</span>
+          {#if s.ip}<br />{s.ip}{/if}
+          {#if s.current}<br /><strong>{t("account.sessions.thisDevice")}</strong>{/if}
+        </td>
+        <td>
+          {@render when(s)}<br />{t("account.sessions.signedIn", { date: date(s.createdAt) })}<br />{t("account.sessions.ends", { date: date(s.expiresAt) })}
+        </td>
+        <td>
+          {#if s.current}
+            <button type="button" data-session={s.id} onclick={leave}>{t("account.sessions.signOut")} <span class="vh">{device(s)}</span></button>
+          {:else}
+            <button type="button" data-session={s.id} onclick={() => ask(s)}>{t("account.sessions.end")} <span class="vh">{device(s)}</span></button>
+          {/if}
+        </td>
+      {/snippet}
+    </Table>
+  {/if}
+  <!-- Always mounted, so what happened is read out; a banner shows it without saying it again.
+       Not LiveRegion: importing it here split its CSS into a chunk of its own. -->
+  <p role="status" class="vh">{said}</p>
+
+  {#if asking}
+    {@const one = asking === "others" ? undefined : asking}
+    <Confirm
+      title={one ? t("account.sessions.endTitle", { device: device(one) }) : t("account.sessions.endAllTitle", { count: elsewhere.length })}
+      action={one ? t("account.sessions.end") : t("account.sessions.endAll")}
+      busy={ending}
+      problem={refusal}
+      danger
+      onconfirm={confirmEnd}
+      oncancel={() => (asking = undefined)}
+    >
+      <p>{one ? t("account.sessions.endBody") : t("account.sessions.endAllBody", { count: elsewhere.length })}</p>
+      <p role="status" class="vh">{progress}</p>
+    </Confirm>
+  {/if}
 {:catch e}
   <Banner text={errorText(e).text} />
 {/await}

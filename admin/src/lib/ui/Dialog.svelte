@@ -63,4 +63,19 @@
   dialog :global(button) {
     overflow-wrap: anywhere;
   }
+  /* A dialog's row of choices, and an action that ends or deletes something. Here once, not in
+     each dialog's own CSS. */
+  dialog :global(.buttons) {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0.5rem;
+    margin-top: 1rem;
+  }
+  dialog :global(.danger) {
+    border-color: var(--c-danger);
+    background: var(--c-danger);
+    color: #fff; /* 6.6:1 on --c-danger */
+    font-weight: 600;
+  }
 </style>

@@ -1,15 +1,18 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { createRawSnippet } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import text from "#lib/i18n/account.json";
 import { addText } from "#lib/i18n/t.ts";
-import { session } from "#lib/session.svelte.ts";
+import { ago } from "#lib/i18n/ago.ts";
+import { session, signOut } from "#lib/session.svelte.ts";
+import type { SessionInfo } from "#lib/users/sessions.ts";
 import Layout from "../+layout.svelte";
 import Page from "./+page.svelte";
 
 vi.mock("$app/state", () => ({ page: { state: {}, params: {}, url: new URL("https://cms.test/admin/account/security/") } }));
 vi.mock("$app/navigation", () => ({ goto: vi.fn(), beforeNavigate: vi.fn(), afterNavigate: vi.fn() }));
+vi.mock("#lib/session.svelte.ts", async (actual) => ({ ...(await actual<typeof import("#lib/session.svelte.ts")>()), signOut: vi.fn(async () => {}) }));
 
 addText(text); // the layout's text; the page renders inside it
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -17,12 +20,14 @@ const problem = (status: number, body: Record<string, unknown>) =>
   new Response(JSON.stringify({ status, title: "Refused", ...body }), { status, headers: { "content-type": "application/problem+json" } });
 const aubrey = { id: "u1", email: "aubrey@example.com", role: "author", name: "Aubrey" };
 const at = "2026-12-20T10:00:00Z";
-const sessionRow = (id: string, current = false) => ({ id, createdAt: at, lastSeenAt: at, expiresAt: "2099-01-01T00:00:00Z", userAgent: null, ip: null, current });
+const sessionRow = (id: string, current = false): SessionInfo => ({ id, createdAt: at, lastSeenAt: at, expiresAt: "2099-01-01T00:00:00Z", userAgent: null, ip: null, current });
 const key = (id: string, expiresAt: string | null = null) => ({ id, name: id, prefix: id, scopes: ["admin"], expiresAt, lastUsedAt: null, createdAt: at });
 
 let sessions = [sessionRow("s0", true), sessionRow("s1"), sessionRow("s2")];
 let keys: unknown[] | 403 = [key("k1"), key("k2"), key("k3"), key("old", "2020-01-01T00:00:00Z")];
 let change: () => Response | Promise<Response> = () => new Response(null, { status: 204 });
+// What `DELETE /api/auth/sessions/{id}` answers for each id; 204 unless set.
+let end: (id: string) => Response | Promise<Response> = () => new Response(null, { status: 204 });
 // A test that needs a list's answer held open sets this; undefined answers from the lists above.
 let lists: (path: string) => Promise<Response> | undefined = () => undefined;
 /** An answer held open until `release` is called. */
@@ -38,12 +43,26 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   if (path === "/api/auth/sessions") return json({ docs: sessions });
   if (path === "/api/auth/keys") return keys === 403 ? problem(403, { detail: "No keys for you." }) : json({ docs: keys });
   if (path === "/api/auth/password" && init?.method === "POST") return change();
+  if (path.startsWith("/api/auth/sessions/") && init?.method === "DELETE") {
+    const id = decodeURIComponent(path.split("/").at(-1)!);
+    const answer = await end(id);
+    if (answer.status === 204 || answer.status === 404) sessions = sessions.filter((s) => s.id !== id);
+    return answer;
+  }
   throw new Error(`unexpected ${url}`);
 });
+const deletes = () => fetchMock.mock.calls.filter(([, i]) => i?.method === "DELETE").map(([u]) => u);
 const posts = () => fetchMock.mock.calls.filter(([u, i]) => u === "/api/auth/password" && i?.method === "POST");
 
 beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
+  // jsdom has no modal dialogs.
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
   Object.assign(session, { me: aubrey });
 });
 afterEach(() => {
@@ -54,6 +73,8 @@ afterEach(() => {
   keys = [key("k1"), key("k2"), key("k3"), key("old", "2020-01-01T00:00:00Z")];
   change = () => new Response(null, { status: 204 });
   lists = () => undefined;
+  end = () => new Response(null, { status: 204 });
+  vi.mocked(signOut).mockClear();
 });
 
 const current = () => screen.getByLabelText("Current password", { selector: "input" }) as HTMLInputElement;
@@ -266,4 +287,152 @@ test("Change password sends once on a double click", async () => {
   expect(posts()).toHaveLength(1);
   release(new Response(null, { status: 204 }));
   await screen.findByText("Password changed.", { exact: false, selector: ".banner p" });
+});
+
+const safari = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1";
+const firefox = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14.2; rv:121.0) Gecko/20100101 Firefox/121.0";
+const chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const ago_ = (ms: number) => new Date(Date.now() - ms).toISOString();
+const day = (iso: string) => new Intl.DateTimeFormat("en", { day: "numeric", month: "short" }).format(new Date(iso));
+const three = () => [
+  { ...sessionRow("s0", true), userAgent: firefox, ip: "203.0.113.7" },
+  { ...sessionRow("s1"), userAgent: safari, ip: "198.51.100.4", lastSeenAt: ago_(3 * 3600_000) },
+  { ...sessionRow("s2"), userAgent: chrome, lastSeenAt: ago_(90_000) },
+];
+const table = async () => screen.findByRole("table");
+const rowOf = (name: string) => screen.getAllByRole("row").find((r) => r.textContent?.includes(name))!;
+const dialog = () => screen.getByRole("dialog");
+const liveRegion = () => [...document.querySelectorAll('p[role="status"].vh')].at(-1)!;
+
+test("rows read device, IP, activity, sign-in and end dates", async () => {
+  sessions = three();
+  render(Page);
+  await table();
+  const iphone = rowOf("Safari on iPhone");
+  expect(iphone.textContent).toContain("198.51.100.4");
+  const seen = iphone.querySelector("time")!;
+  expect(seen.getAttribute("datetime")).toBe(sessions[1].lastSeenAt);
+  expect(seen.textContent).toBe(ago(sessions[1].lastSeenAt));
+  expect(seen.getAttribute("title")).toBeTruthy(); // the exact time
+  expect(iphone.textContent).toContain(`Signed in ${day(at)}`);
+  expect(iphone.textContent).toContain(`Ends ${day("2099-01-01T00:00:00Z")}`);
+  // The raw agent is the device's tooltip, as text.
+  expect(screen.getByText("Safari on iPhone", { selector: "[title]" }).getAttribute("title")).toBe(safari);
+  // Seen 90 s ago is still now: the server moves lastSeenAt at most once a minute.
+  expect(rowOf("Chrome on Windows").textContent).toContain("Active now");
+  expect(rowOf("Chrome on Windows").querySelector("time")).toBeNull();
+  expect(screen.getByRole("region", { name: "Where you're signed in" })).toBeTruthy();
+});
+
+test("the current row says This device and signs out", async () => {
+  sessions = three();
+  render(Page);
+  await table();
+  const mine = rowOf("Firefox on macOS");
+  expect(mine.textContent).toContain("This device");
+  expect(mine.textContent).toContain("Active now");
+  await fireEvent.click(screen.getByRole("button", { name: "Sign out Firefox on macOS" }));
+  expect(signOut).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("button", { name: /End session Firefox/ })).toBeNull();
+});
+
+for (const status of [204, 404])
+  test(`End session confirms, then removes the row on ${status}`, async () => {
+    sessions = three();
+    end = () => new Response(status === 204 ? null : JSON.stringify({ status, title: "Not found" }), { status, headers: { "content-type": "application/problem+json" } });
+    render(Page);
+    await table();
+    const opener = screen.getByRole("button", { name: "End session Safari on iPhone" });
+    opener.focus();
+    await fireEvent.click(opener);
+    expect(dialog().getAttribute("aria-labelledby")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "End the session on Safari on iPhone?" })).toBe(document.activeElement);
+    expect(dialog().textContent).toContain("That browser is signed out at its next click.");
+    expect(deletes()).toHaveLength(0);
+    await fireEvent.click(within(dialog()).getByRole("button", { name: "End session" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(deletes()).toEqual(["/api/auth/sessions/s1"]);
+    expect(screen.queryByText("Safari on iPhone")).toBeNull();
+    await waitFor(() => expect(liveRegion().textContent).toBe("Ended the session on Safari on iPhone."));
+    // The list and the warning load again.
+    await screen.findByText("When you change it, your other session ends,", { exact: false });
+  });
+
+test("Cancel ends nothing and gives focus back", async () => {
+  sessions = three();
+  render(Page);
+  await table();
+  const opener = screen.getByRole("button", { name: "End session Safari on iPhone" });
+  opener.focus();
+  await fireEvent.click(opener);
+  await fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(opener);
+  expect(deletes()).toHaveLength(0);
+});
+
+test("a failed End session stays open and says why", async () => {
+  sessions = three();
+  end = () => problem(500, { detail: "Something broke." });
+  render(Page);
+  await table();
+  await fireEvent.click(screen.getByRole("button", { name: "End session Safari on iPhone" }));
+  await fireEvent.click(within(dialog()).getByRole("button", { name: "End session" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("Something broke.");
+  expect(dialog()).toBeTruthy();
+  expect(rowOf("Safari on iPhone")).toBeTruthy();
+});
+
+test("End all other sessions goes one by one and stops on a failure", async () => {
+  sessions = [...three(), { ...sessionRow("s3"), userAgent: "curl/8.4.0" }];
+  // s1 is already gone (404, done); s2 fails, so s2 and s3 are what's left.
+  end = (id) => (id === "s1" ? new Response(null, { status: 404 }) : id === "s2" ? problem(500, { detail: "Something broke." }) : new Response(null, { status: 204 }));
+  render(Page);
+  await table();
+  await fireEvent.click(screen.getByRole("button", { name: "End all other sessions" }));
+  expect(screen.getByRole("heading", { name: "End your 3 other sessions?" })).toBe(document.activeElement);
+  expect(dialog().textContent).toContain("Those browsers are signed out at their next click. This one stays signed in.");
+  const progress: string[] = [];
+  const watch = new MutationObserver(() => progress.push(dialog().querySelector('[role="status"]')?.textContent ?? ""));
+  watch.observe(dialog(), { subtree: true, childList: true, characterData: true });
+  await fireEvent.click(within(dialog()).getByRole("button", { name: "End all other sessions" }));
+  const alert = await screen.findByRole("alert");
+  watch.disconnect();
+  expect(deletes()).toEqual(["/api/auth/sessions/s1", "/api/auth/sessions/s2"]);
+  expect(alert.textContent).toContain("Chrome on Windows and curl are still signed in.");
+  expect(alert.textContent).toContain("Something broke.");
+  expect(progress).toContain("Ending session 1 of 3…");
+  expect(progress).toContain("Ending session 2 of 3…");
+  expect(screen.queryByText("Safari on iPhone")).toBeNull();
+  // Trying again goes on with what's left.
+  end = () => new Response(null, { status: 204 });
+  await fireEvent.click(within(dialog()).getByRole("button", { name: "End all other sessions" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(deletes()).toEqual(["/api/auth/sessions/s1", "/api/auth/sessions/s2", "/api/auth/sessions/s2", "/api/auth/sessions/s3"]);
+  await waitFor(() => expect(liveRegion().textContent).toBe("Ended your 2 other sessions."));
+  expect(screen.getAllByRole("row")).toHaveLength(2); // the header and this one
+  expect(screen.queryByRole("button", { name: "End all other sessions" })).toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Where you're signed in" }));
+});
+
+test("after a removal focus moves to the next row's action", async () => {
+  sessions = three();
+  render(Page);
+  await table();
+  await fireEvent.click(screen.getByRole("button", { name: "End session Safari on iPhone" }));
+  await fireEvent.click(within(dialog()).getByRole("button", { name: "End session" }));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "End session Chrome on Windows" })));
+  // The last row: nothing after it, so the section heading.
+  await fireEvent.click(screen.getByRole("button", { name: "End session Chrome on Windows" }));
+  await fireEvent.click(within(dialog()).getByRole("button", { name: "End session" }));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Where you're signed in" })));
+});
+
+test("a failed sessions list says so with the request id", async () => {
+  lists = (path) => (path === "/api/auth/sessions" ? Promise.resolve(problem(500, { detail: "The list broke.", requestId: "req-1" })) : undefined);
+  render(Page);
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("The list broke.");
+  expect(alert.textContent).toContain("req-1");
 });

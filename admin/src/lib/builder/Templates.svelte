@@ -116,11 +116,4 @@
     margin-top: 0.5rem;
     color: var(--c-muted);
   }
-  .buttons {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: 0.5rem;
-    margin-top: 1rem;
-  }
 </style>

@@ -19,6 +19,7 @@
   "session.emailHint": "Changed your email? Use the new one.",
   "session.someoneElse": "Sign in as someone else",
   "session.cancel": "Cancel",
+  "confirm.cancel": "Cancel",
   "session.reload": "Reload",
   "signIn.title": "Sign in",
   "signIn.brand": "TachyonCMS",

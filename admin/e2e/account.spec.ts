@@ -114,3 +114,69 @@ test("a password change signs the other context out", async ({ page, admin, newC
   await other.getByRole("link", { name: "Your account" }).click();
   await expect(expiredDialog(other)).toBeVisible();
 });
+
+/** Opens Password and sessions from Your account. */
+async function openSecurity(page: Page) {
+  await openAccount(page);
+  await page.getByRole("link", { name: "Password and sessions" }).click();
+  await expect(page).toHaveURL(/\/admin\/account\/security\/$/);
+}
+const sessionsTable = (page: Page) => page.getByRole("region", { name: "Where you're signed in" });
+
+test("ending another session gives that context the re-sign-in dialog", async ({ page, admin, newContext }) => {
+  const user = await newUser(admin, "author");
+  const other = await (await newContext()).newPage();
+  await signIn(other, user);
+  await signIn(page, user);
+  await openSecurity(page);
+
+  const table = sessionsTable(page);
+  await expect(table.getByRole("row")).toHaveCount(3); // the header, this one and the other
+  await expect(table.getByRole("row").filter({ hasText: "This device" })).toHaveCount(1);
+  const endOther = table.getByRole("button", { name: /^End session / });
+  await endOther.click();
+  const confirm = page.getByRole("dialog", { name: /^End the session on / });
+  await expect(confirm).toBeVisible();
+  await expect(confirm.getByRole("heading")).toBeFocused();
+  const ended = page.waitForResponse((r) => r.request().method() === "DELETE" && new URL(r.url()).pathname.startsWith("/api/auth/sessions/"));
+  await confirm.getByRole("button", { name: "End session" }).click();
+  expect((await ended).status()).toBe(204);
+  await expect(confirm).toBeHidden();
+  await expect(table.getByRole("row")).toHaveCount(2);
+  await expect(page.getByRole("status").filter({ hasText: /^Ended the session on / })).toHaveCount(1);
+  await expect(page.getByText("When you change it, every preview and share link you made ends.")).toBeVisible();
+
+  await accountMenu(other).click();
+  await other.getByRole("link", { name: "Your account" }).click();
+  await expect(expiredDialog(other)).toBeVisible();
+});
+
+test("the sessions dialogs pass axe", async ({ page, admin, newContext }) => {
+  const user = await newUser(admin, "author");
+  for (let i = 0; i < 2; i++) await signIn(await (await newContext()).newPage(), user);
+  await signIn(page, user);
+  await openSecurity(page);
+  const table = sessionsTable(page);
+  await expect(table.getByRole("row")).toHaveCount(4);
+  await expectAccessible(page);
+
+  const opener = table.getByRole("button", { name: /^End session / }).first();
+  await opener.click();
+  const one = page.getByRole("dialog", { name: /^End the session on / });
+  await expect(one).toBeVisible();
+  await expectAccessible(page);
+  await one.getByRole("button", { name: "Cancel" }).click();
+  await expect(one).toBeHidden();
+  await expect(opener).toBeFocused();
+
+  await page.getByRole("button", { name: "End all other sessions" }).click();
+  const all = page.getByRole("dialog", { name: "End your 2 other sessions?" });
+  await expect(all).toBeVisible();
+  await expectAccessible(page);
+  await all.getByRole("button", { name: "End all other sessions" }).click();
+  await expect(all).toBeHidden();
+  await expect(table.getByRole("row")).toHaveCount(2);
+  await expect(page.getByRole("status").filter({ hasText: "Ended your 2 other sessions." })).toHaveCount(1);
+  await expect(page.getByRole("heading", { name: "Where you're signed in" })).toBeFocused();
+  await expectAccessible(page);
+});
