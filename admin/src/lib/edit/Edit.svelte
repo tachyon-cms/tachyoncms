@@ -53,7 +53,7 @@
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
   import type { Role } from "#lib/users/roles.ts";
   import NoUsers from "#lib/users/NoUsers.svelte";
-  import { accountBody, type AccountChanges, isUsers, type Loaded, usersText } from "#lib/users/users.ts";
+  import { accountBody, type AccountChanges, isUsers, type Loaded } from "#lib/users/users.ts";
 
   // The edit and create screens (D15): the fields, and the publish box beside them.
   // shortcut: the kinds later steps edit are left out (what isn't shown isn't sent).
@@ -77,10 +77,12 @@
   const id = $derived(openedId || createdId);
   // The D2 gate, a permission gate outside D3's U table: without the users ability a user's
   // screen says so, and with no entry nothing is loaded. Not on Your account (C8).
-  const denied = $derived(isUsers(slug) && !account && !session.access?.users);
+  const users = $derived(isUsers(slug));
+  const denied = $derived(users && !account && !session.access?.users);
   // Hidden collections still open by address; globals, blocks and unknown slugs don't.
   const entry = $derived(
-    denied
+    // C10: adding a user gets its own screen in step 8; until then its address is Not found.
+    denied || (users && opened === "create")
       ? undefined
       : session.schemas.find(
       (e) =>
@@ -135,7 +137,7 @@
   const fieldErrors = new SvelteMap<string, string[]>();
   // Your own account (U5, U7): the Account box's email and role live outside the profile, so
   // they're kept here and go in the one Save. Other users edits keep the publish box (C9).
-  const accountMode = $derived(account && isUsers(slug));
+  const accountMode = $derived(account && users);
   let AccountBox = $state<typeof import("#lib/users/AccountBox.svelte").default>();
   let boxError = $state<Problem>();
   // Some browsers keep a failed import, so after a second failure only a reload can load it.
@@ -858,7 +860,7 @@
 <!-- Your account's layout holds the page's one main, with its h1 and tabs. -->
 <svelte:element this={accountMode ? "div" : "main"}>
   {#if denied}
-    {#await usersText() then}<NoUsers />{/await}
+    <NoUsers />
   {:else if !schema}
     <svelte:element this={accountMode ? "h2" : "h1"} class="title">{t("errors.notFound")}</svelte:element>
   {:else}

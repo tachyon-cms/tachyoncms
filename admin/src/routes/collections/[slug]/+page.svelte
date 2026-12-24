@@ -26,7 +26,7 @@
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import NoUsers from "#lib/users/NoUsers.svelte";
-  import { isUsers, usersText } from "#lib/users/users.ts";
+  import { isUsers } from "#lib/users/users.ts";
   import { can, errorText, fieldAccess, session, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import Icon from "#lib/ui/icons/Icon.svelte";
@@ -478,7 +478,7 @@
 
 <main>
   {#if denied}
-    {#await usersText() then}<NoUsers />{/await}
+    <NoUsers />
   {:else if !schema}
     <h1>{t("errors.notFound")}</h1>
   {:else}

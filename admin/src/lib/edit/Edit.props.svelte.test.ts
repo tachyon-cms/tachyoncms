@@ -232,8 +232,7 @@ test("C12: roles.ts comes with the Account box, never in the edit screen's own c
 
 test("C11: the account path loads no users.json, since it shows no users.* key", () => {
   // Only the D2 gate's NoUsers loads it, and the gate is never open on Your account (C8).
-  expect(source.match(/usersText\(/g)).toHaveLength(1);
-  expect(source).toMatch(/\{#if denied\}\s*\{#await usersText\(\) then\}<NoUsers \/>\{\/await\}/);
-  expect(source).toMatch(/const denied = \$derived\(isUsers\(slug\) && !account && !session\.access\?\.users\);/);
+  expect(source).not.toMatch(/usersText/);
+  expect(source).toMatch(/const denied = \$derived\(users && !account && !session\.access\?\.users\);/);
   expect(source).not.toMatch(/t\("users\./);
 });

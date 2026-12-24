@@ -253,3 +253,11 @@ test("the dashboard gives the users collection no panel of its own", async () =>
   expect(sent().filter((u) => u.includes("/api/users"))).toEqual([]);
   expect(screen.queryByRole("heading", { name: "Users" })).toBeNull();
 });
+
+test("until adding a user has its own screen, its address is Not found and asks for nothing", async () => {
+  onUsers(true);
+  render(Edit, { mode: "create", slug: "users" });
+  expect(await screen.findByRole("heading", { level: 1, name: "There's no admin page at this address." })).toBeTruthy();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(sent().filter((u) => u.includes("/api/users"))).toEqual([]);
+});
