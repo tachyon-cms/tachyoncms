@@ -42,6 +42,17 @@ jobs:
           tool: cargo-deny
       - run: cargo deny check
 
+  # A migration after the last shipped one builds no index on a table with rows inside its
+  # transaction, where it would block writes to that table for the whole build.
+  migrations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/check_migrations_test.py
+      - run: python3 scripts/check_migrations.py
+
   # vendor/avif-decode is the published crate plus vendor/avif-decode.patch, and nothing else.
   vendor:
     runs-on: ubuntu-latest
