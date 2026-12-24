@@ -3423,7 +3423,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3452,7 +3452,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-admin"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "rust-embed",
  "tempfile",
@@ -3460,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-api"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -3502,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "pluralizer",
  "pulldown-cmark",
@@ -3518,7 +3518,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-db"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "rustix",
  "serde",
@@ -3534,7 +3534,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-media"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "avif-decode",
