@@ -140,6 +140,7 @@
   "account.user.role": "Role",
   "account.user.roleNote": "{name}'s next click uses the new role. Share links they made stop working.",
   "account.user.cantGive": "Only an Admin can give this role.",
+  "account.user.eachRole": "What each role can do",
   "account.user.roleOption": "{role}: {reason}",
   "account.user.outOfReach": "Only an Admin can change this account.",
   "account.user.onlyAdmin": "{name} is the only Admin. Make someone else an Admin first.",

@@ -1,5 +1,5 @@
 import { type APIRequestContext, type Page, request as newRequest } from "@playwright/test";
-import { ADMIN, BASE, PASSWORD, accountMenu, apiAs, expect, expectAccessible, newUser, ownInstall, signIn, test, uniqueTitle } from "./fixtures.ts";
+import { ADMIN, BASE, PASSWORD, accountMenu, apiAs, expect, expectAccessible, managerRole, newUser, ownInstall, signIn, test, uniqueTitle } from "./fixtures.ts";
 
 // The Users screens (spec step 3). Each test makes the people it changes, and finds them by a
 // search for its own tag, since every other spec adds users too.
@@ -42,14 +42,6 @@ async function fresh(page: Page, env?: Record<string, string>) {
   const api = await apiAs(ADMIN.email, PASSWORD, own.base);
   await signIn(page, { email: ADMIN.email }, own.base);
   return { base: own.base, api, stop: async () => (await api.dispose(), await own.stop()) };
-}
-
-/** A role of its own that manages people but may only touch its own content. */
-async function managerRole(admin: APIRequestContext) {
-  const role = `people_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 4)}`;
-  const made = await admin.post("/api/admin/roles", { data: { slug: role, name: `People manager ${role}`, abilities: { content: "own", schemas: false, users: true } } });
-  expect(made.status(), await made.text()).toBe(201);
-  return role;
 }
 
 /** Two new users named after `tag`, and the Users list open on just them. */
@@ -178,7 +170,8 @@ test.describe("deleting users (D8)", () => {
 });
 
 test.describe("adding and changing users (D5, D6)", () => {
-  test("an Admin adds an Author with a temporary password, who signs in, then makes them an Editor", async ({ page, newContext }) => {
+  // D24: Ann is added as an Author, signs in, becomes an Editor, then a Reviewer who only reads.
+  test("the users test", async ({ page, newContext }) => {
     const name = uniqueTitle("Invited");
     const email = `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}@e2e.test`;
     await signIn(page, "admin");
@@ -236,22 +229,69 @@ test.describe("adding and changing users (D5, D6)", () => {
     await theirs.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await expect(theirs.getByText("Your role is now Editor. The admin shows what you can do now.")).toBeVisible();
     await expect(publishBox.getByRole("button", { name: "Publish", exact: true })).toBeVisible();
+
+    // The Admin adds a role that only reads: nobody has it yet.
+    const annUrl = page.url();
+    const reviewer = uniqueTitle("Reviewer");
+    await page.goto("/admin/settings/roles/");
+    await main.getByRole("button", { name: "Add role" }).first().click();
+    const add = page.getByRole("dialog", { name: "Add role" });
+    await add.getByRole("textbox", { name: "Name" }).fill(reviewer);
+    await expect(add.getByRole("radio", { name: "Read only" })).toBeChecked();
+    await add.getByRole("button", { name: "Add role" }).click();
+    await expect(add).toBeHidden();
+    const custom = main.getByRole("table", { name: "Custom" });
+    const reviewerRow = custom.getByRole("row").filter({ has: page.getByRole("rowheader", { name: reviewer, exact: true }) });
+    await expect(reviewerRow.getByRole("link", { name: "0 people" })).toBeVisible();
+    await expect(reviewerRow.getByRole("button", { name: `Delete ${reviewer}`, exact: true })).toBeVisible();
+
+    // Ann moves to it; the count follows, and Delete gives way to why it can't be.
+    await page.goto(annUrl);
+    await role.selectOption({ label: reviewer });
+    const moved = page.waitForResponse((r) => r.request().method() === "PATCH" && new URL(r.url()).pathname.startsWith("/api/users/"));
+    await box.getByRole("button", { name: "Save and change role" }).click();
+    expect((await moved).status()).toBe(200);
+    await page.goto("/admin/settings/roles/");
+    await expect(reviewerRow.getByRole("link", { name: "1 person" })).toBeVisible();
+    await expect(reviewerRow).toContainText("1 person has this role. Give them another role first.");
+    await expect(reviewerRow.getByRole("button", { name: `Delete ${reviewer}`, exact: true })).toHaveCount(0);
+
+    // Ann can only read now: her list offers no Add new.
+    await theirs.goto("/admin/collections/articles/");
+    // The h1 is named from the schemas, set together with access (loadFor): named, access is known.
+    await expect(theirs.getByRole("main").getByRole("heading", { level: 1, name: "Articles" })).toBeVisible();
+    await expect(theirs.getByRole("main").getByRole("link", { name: /^Add new/ })).toHaveCount(0);
   });
 });
 
 test.describe("without the users ability (D2)", () => {
-  test("an Editor sees no Users and the permission text at its URLs", async ({ page }) => {
+  test("an Editor sees no Users or Roles, the permission text at their URLs, and all of Your account", async ({ page }) => {
     await signIn(page, "editor");
-    await expect(page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Users", exact: true })).toHaveCount(0);
-    for (const url of ["/admin/collections/users/", "/admin/collections/users/new/"]) {
+    const nav = page.getByRole("navigation", { name: "Main" });
+    await expect(nav.getByRole("link", { name: "Users", exact: true })).toHaveCount(0);
+    await expect(nav.getByRole("link", { name: "Roles", exact: true })).toHaveCount(0);
+    for (const [url, heading] of [
+      ["/admin/collections/users/", "Users"],
+      ["/admin/collections/users/new/", "Users"],
+      ["/admin/settings/roles/", "Roles"],
+    ] as const) {
       await page.goto(url);
       const main = page.getByRole("main");
-      await expect(main.getByRole("heading", { level: 1, name: "Users" })).toBeVisible();
+      await expect(main.getByRole("heading", { level: 1, name: heading })).toBeVisible();
       await expect(main).toContainText("You don't have permission to manage users.");
       await expect(main.getByRole("table")).toHaveCount(0);
       await expect(main.getByRole("group", { name: "Account" })).toHaveCount(0);
     }
     await expectAccessible(page);
+
+    // Their own account is theirs, every tab of it.
+    await page.goto("/admin/account/");
+    const tabs = page.getByRole("main").getByRole("navigation", { name: "Your account" });
+    for (const name of ["Profile", "Password and sessions", "API keys"]) {
+      await tabs.getByRole("link", { name, exact: true }).click();
+      await expect(tabs.getByRole("link", { name, exact: true })).toHaveAttribute("aria-current", "page");
+      await expect(page.getByRole("main")).not.toContainText("You don't have permission");
+    }
   });
 });
 

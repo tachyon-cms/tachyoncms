@@ -54,6 +54,8 @@ export function screenOf(expr, file) {
   if (/\/globals\//.test(text)) return "global";
   if (/\/account\/security\//.test(text)) return "account security";
   if (/\/account\/keys\//.test(text)) return "account keys";
+  // Its own kind: without the users ability it's D2's permission text, as on the users list.
+  if (/\/settings\/roles\//.test(text)) return "roles";
   // Before the collections patterns: `edit/new/` is a content type called `new`, not create.
   if (/\/content-types\/edit\//.test(text)) return "builder";
   if (/\/content-types\/new\//.test(text)) return "content type create";

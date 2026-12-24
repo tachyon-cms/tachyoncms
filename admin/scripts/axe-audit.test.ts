@@ -45,6 +45,11 @@ test("the users list is its own screen kind, as without the ability it says so i
   expect(screenOf("`/admin/collections/users/${u.id}/`", "")).toBe("edit screen");
 });
 
+test("Roles is its own screen kind (D10)", () => {
+  expect(screenOf('"/admin/settings/roles/"', "")).toBe("roles");
+  expect(screenOf("/\\/admin\\/settings\\/roles\\/$/", "")).toBe("roles");
+});
+
 test("Your account's API keys tab is its own screen kind", () => {
   expect(screenOf("/\\/admin\\/account\\/keys\\/$/", "")).toBe("account keys");
   expect(screenOf('"/admin/account/keys/"', "")).toBe("account keys");

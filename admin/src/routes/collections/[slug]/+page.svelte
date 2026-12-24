@@ -22,7 +22,7 @@
   import Library from "#lib/media/Library.svelte";
   import { processing, uploadOf } from "#lib/media/upload.ts";
   import Uploads from "#lib/media/Uploads.svelte";
-  import { accountHref, builderHref, docHref, listHref } from "#lib/nav.ts";
+  import { accountHref, builderHref, docHref, listHref, rolesHref } from "#lib/nav.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import DeleteUser from "#lib/users/DeleteUser.svelte";
@@ -554,6 +554,8 @@
       {:else if mayCreate}
         <a class="button" href={docHref(slug, "new")}>{addNew}</a>
       {/if}
+      <!-- D2; once users.json is in (C11), which `staff` waits for. -->
+      {#if staff}<a class="button" href={rolesHref()}>{t("users.manageRoles")}</a>{/if}
       <!-- Not on folders: the built-in folders collection stays out of the builder (R7). -->
       {#if session.access?.schemas && slug !== FOLDERS}
         <a class="button" href={builderHref(slug, { tab: "fields" })}>{t("types.editFields")}</a>

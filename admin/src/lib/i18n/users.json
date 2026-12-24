@@ -8,6 +8,7 @@
   "users.column.email": "Email",
   "users.column.role": "Role",
   "users.search": "Search users by name",
+  "users.manageRoles": "Manage roles",
   "users.you": "{name} (you)",
   "users.delete": "Delete",
   "users.delete.title": "Delete {name}?",

@@ -12,6 +12,7 @@
   // may give and reach (D9). With nothing `loaded`, a new account (D6).
   import { tick, untrack } from "svelte";
   import { t } from "#lib/i18n/t.ts";
+  import { rolesHref } from "#lib/nav.ts";
   import { errorText, session, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import LiveRegion from "#lib/ui/LiveRegion.svelte";
@@ -257,6 +258,7 @@
         {/each}
       </select>
       {#if words && pickedRole}<p id="{id}-words" class="hint">{roleWords(pickedRole)}</p>{/if}
+      <p class="hint"><a href={rolesHref()}>{t("account.user.eachRole")}</a></p>
       {#if roleChanged}<p id="{id}-role-note" class="hint">{t("account.user.roleNote", { name })}</p>{/if}
       {#if onlyAdmin}<p id="{id}-only" class="hint">{t("account.user.onlyAdmin", { name })}</p>{/if}
       {#if roleErrors.length}<div id="{id}-role-err">{#each roleErrors as m (m)}<p class="field-error">{m}</p>{/each}</div>{/if}

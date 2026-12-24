@@ -300,6 +300,8 @@ test("users rows show email and role names after the title", async () => {
   expect((await row("Pat")).getByText("People manager")).toBeTruthy();
   expect((screen.getByRole("searchbox") as HTMLInputElement).placeholder).toBe("Search users by name");
   expect(sent().filter((u) => u === "/api/admin/roles")).toHaveLength(1);
+  // D2: beside Add new user.
+  expect(screen.getByRole("link", { name: "Manage roles" }).getAttribute("href")).toBe("/admin/settings/roles/");
 });
 
 test("email and role are neither sortable nor filters", async () => {

@@ -206,6 +206,8 @@ test("a role change notes the next click", async () => {
   expect(described(select())).toContain("Bob's next click uses the new role. Share links they made stop working.");
   // The chosen role's abilities in words, once roles.json is in.
   await vi.waitFor(() => expect(described(select())).toContain("Writes and publishes any content"));
+  // D5: under the words, where every role is set out.
+  expect(screen.getByRole("link", { name: "What each role can do" }).getAttribute("href")).toBe("/admin/settings/roles/");
 });
 
 test("roles beyond a manager are disabled with a reason", () => {

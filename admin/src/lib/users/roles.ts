@@ -108,6 +108,9 @@ export function rulesNaming(schemas: SchemaEntry[], role: string): SchemaEntry |
 const path = (slug: string) => `/api/admin/roles/${encodeURIComponent(slug)}`;
 
 export const listRoles = (signal?: AbortSignal): Promise<Role[]> => heldRequest<{ docs: Role[] }>("GET", "/api/admin/roles", { signal }).then((r) => r.docs);
-export const addRole = (role: { slug: string; name: string; abilities: Abilities }): Promise<Role> => heldRequest<Role>("POST", "/api/admin/roles", { json: role });
-export const changeRole = (slug: string, change: { name: string; abilities: Abilities }): Promise<Role> => heldRequest<Role>("PUT", path(slug), { json: change });
-export const deleteRole = (slug: string): Promise<void> => heldRequest<void>("DELETE", path(slug));
+// A `signal` aborts a write held for re-sign-in, so it isn't sent once its dialog has gone.
+export const addRole = (role: { slug: string; name: string; abilities: Abilities }, signal?: AbortSignal): Promise<Role> =>
+  heldRequest<Role>("POST", "/api/admin/roles", { json: role, signal });
+export const changeRole = (slug: string, change: { name: string; abilities: Abilities }, signal?: AbortSignal): Promise<Role> =>
+  heldRequest<Role>("PUT", path(slug), { json: change, signal });
+export const deleteRole = (slug: string, signal?: AbortSignal): Promise<void> => heldRequest<void>("DELETE", path(slug), { signal });
