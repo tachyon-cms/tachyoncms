@@ -3,8 +3,14 @@
 //! taker keeps and sends back to renew or release it; only the token's hash is stored.
 //!
 //! Every route needs the right to change the document, so a caller who may only read it
-//! never learns who is editing. They touch only `doc_locks`, never the document's row, and
-//! give up with a 503 after `busy_wait`'s 2 s on a lock row.
+//! never learns who is editing. They touch only `doc_locks`, never the document's row: a take
+//! and a release give up with a 503 after `busy_wait`'s 2 s on a lock row, and `GET` is a
+//! plain read that never waits.
+//!
+//! So a take checks the document outside its transaction, and one that races the document's
+//! trash, purge or collection delete can leave a row behind. No sweeper removes it, and none
+//! is needed: it lapses within one duration, names a document ID that is never used again,
+//! and a global made again under the same slug is at worst locked until it lapses.
 
 use std::collections::HashMap;
 
@@ -12,7 +18,9 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::Path;
 use axum::extract::State;
+use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
@@ -101,13 +109,18 @@ async fn locking(state: &AppState, access: &Access, d: &Doc) -> Result<(Uuid, u3
 /// again in a second.
 fn busy(e: DbError) -> ApiError {
     match locks::is_lock_timeout(&e) {
-        true => ApiError::Busy {
-            detail: "Someone else is changing this lock; try again.".into(),
-            retry_after: 1,
-        }
-        .coded("busy"),
+        true => busy_now(),
         false => e.into(),
     }
+}
+
+/// 503 `busy`, worth asking again in a second.
+fn busy_now() -> ApiError {
+    ApiError::Busy {
+        detail: "Someone else is changing this lock; try again.".into(),
+        retry_after: 1,
+    }
+    .coded("busy")
 }
 
 fn rfc3339(at: OffsetDateTime) -> Value {
@@ -150,6 +163,8 @@ enum Took {
     Locked(LockRow),
     /// The sent token's take was taken over by this row's.
     Taken(LockRow),
+    /// Lost to another take twice running.
+    Raced,
 }
 
 /// Takes, renews or takes over `d`'s lock, deciding on its row held `FOR UPDATE`.
@@ -158,58 +173,58 @@ async fn take_lock(
     access: &Access,
     d: Doc,
     body: Bytes,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let (user, seconds) = locking(state, access, &d).await?;
     let body = Take::read(&body)?;
     let key = lock_key(&d);
     let sent = body.lock_token.as_deref().map(token_hash);
     let took = in_tx::<_, DbError>(&state.pool, async |tx| {
         locks::busy_wait(tx).await?;
-        let row = locks::row_for_update(tx, &key).await?;
-        let took = match row.filter(|r| r.live) {
-            None => {
-                let token = new_lock_token();
-                let hash = token_hash(&token);
-                let mut took = None;
-                // A first take that raced this one landed first [P19]: theirs answers. Should
-                // their row be gone before it's read again (released), this take tries once
-                // more rather than call an existing document missing.
-                for _ in 0..2 {
-                    if let Some(until) = locks::put(tx, &key, user, &hash, seconds, None).await? {
-                        took = Some(Took::Held(token, until));
-                        break;
-                    }
-                    if let Some(r) = locks::row_for_update(tx, &key).await? {
-                        took = Some(Took::Locked(r));
-                        break;
-                    }
+        // A put loses only to a row that came or changed after the read (a racing first
+        // take [P19], or a row released and taken again): read it again and decide again,
+        // so a takeover takes over the winner. Twice lost is a busy row, not a missing one.
+        let mut took = Took::Raced;
+        for _ in 0..2 {
+            let row = locks::row_for_update(tx, &key).await?;
+            let from = match row.filter(|r| r.live) {
+                None => None,
+                Some(r) if same(sent.as_ref(), Some(&r.token_hash)) => {
+                    let until = locks::renew(tx, &key, seconds).await?;
+                    // `sent` is only `Some` with a token.
+                    took = Took::Held(body.lock_token.clone().unwrap_or_default(), until);
+                    break;
                 }
-                took.ok_or(DbError::NotFound)?
-            }
-            Some(r) if same(sent.as_ref(), Some(&r.token_hash)) => {
-                let until = locks::renew(tx, &key, seconds).await?;
-                // `sent` is only `Some` with a token.
-                Took::Held(body.lock_token.clone().unwrap_or_default(), until)
-            }
-            Some(r) if body.take_over => {
-                let token = new_lock_token();
-                let from = Some(r.token_hash.as_slice());
-                match locks::put(tx, &key, user, &token_hash(&token), seconds, from).await? {
-                    Some(until) => Took::Held(token, until),
-                    // Held `FOR UPDATE` since it was read, so the row is still `r`.
-                    None => Took::Locked(r),
+                Some(r) if body.take_over => Some(r.token_hash),
+                // Only a sent token learns it was taken over [P20].
+                Some(r) if same(sent.as_ref(), r.taken_from_token_hash.as_deref()) => {
+                    took = Took::Taken(r);
+                    break;
                 }
+                Some(r) => {
+                    took = Took::Locked(r);
+                    break;
+                }
+            };
+            let token = new_lock_token();
+            let hash = token_hash(&token);
+            if let Some(until) = locks::put(tx, &key, user, &hash, seconds, from.as_deref()).await?
+            {
+                took = Took::Held(token, until);
+                break;
             }
-            // Only a sent token learns it was taken over [P20].
-            Some(r) if same(sent.as_ref(), r.taken_from_token_hash.as_deref()) => Took::Taken(r),
-            Some(r) => Took::Locked(r),
-        };
+        }
         Ok(End::Commit(took))
     })
     .await
     .map_err(busy)?;
     match took {
-        Took::Held(token, until) => Ok(Json(json!({"lockToken": token, "until": rfc3339(until)}))),
+        // The token is a secret: never kept by a cache, as an API key's answer isn't.
+        Took::Held(token, until) => Ok((
+            [(CACHE_CONTROL, "no-store")],
+            Json(json!({"lockToken": token, "until": rfc3339(until)})),
+        )
+            .into_response()),
+        Took::Raced => Err(busy_now()),
         Took::Locked(r) => {
             let by = who(state, access, r.user_id).await?;
             let name = by["name"].as_str().unwrap_or("Someone");
@@ -250,12 +265,8 @@ async fn get_lock(
 ) -> Result<Json<Value>, ApiError> {
     locking(state, access, &d).await?;
     let key = lock_key(&d);
-    let row = in_tx::<_, DbError>(&state.pool, async |tx| {
-        locks::busy_wait(tx).await?;
-        Ok(End::Commit(locks::row_for_share(tx, &key).await?))
-    })
-    .await
-    .map_err(busy)?;
+    // A plain read: it decides nothing, so it neither waits on a take nor makes one wait.
+    let row = locks::row(&state.pool, &key).await?;
     Ok(Json(match row.filter(|r| r.live) {
         None => json!({"lockedBy": null, "until": null, "yours": false}),
         Some(r) => json!({
@@ -302,7 +313,7 @@ pub async fn take(
     access: Access,
     path: DocPath,
     body: Bytes,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let d = doc(&state, &access, path)?;
     take_lock(&state, &access, d, body).await
 }
@@ -332,7 +343,7 @@ pub async fn take_global(
     access: Access,
     path: GlobalPath,
     body: Bytes,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let d = global(&state, path)?;
     take_lock(&state, &access, d, body).await
 }

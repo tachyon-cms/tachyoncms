@@ -2,7 +2,7 @@
 //! and its token. A lapsed row stays until the next take replaces it.
 //!
 //! Lock routes touch only this table, and wait at most `busy_wait`'s 2 s on its rows. Every
-//! function but `live_in` runs in the caller's transaction.
+//! function but `row` and `live_in` runs in the caller's transaction.
 
 use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
@@ -79,8 +79,43 @@ pub async fn row_for_update(
     })
 }
 
-/// `key`'s row, lapsed or live, locked `FOR SHARE`: a write's check, which a take or a
-/// release waits for, and which waits for them.
+/// `key`'s row, lapsed or live, as a plain read: it never waits on a row lock, and never
+/// makes a take wait. What `GET …/lock` answers from.
+pub async fn row<'e>(
+    conn: impl sqlx::PgExecutor<'e>,
+    key: &LockKey<'_>,
+) -> Result<Option<LockRow>, DbError> {
+    Ok(match *key {
+        LockKey::Doc { collection, id } => {
+            sqlx::query_as!(
+                LockRow,
+                r#"SELECT user_id, doc_id, token_hash, taken_from_token_hash, taken_at,
+                          renewed_at, expires_at, expires_at > now() AS "live!"
+                   FROM doc_locks WHERE tenant_id = $1 AND collection = $2 AND doc_id = $3"#,
+                DEFAULT_TENANT,
+                collection,
+                id,
+            )
+            .fetch_optional(conn)
+            .await?
+        }
+        LockKey::Global(global) => {
+            sqlx::query_as!(
+                LockRow,
+                r#"SELECT user_id, doc_id, token_hash, taken_from_token_hash, taken_at,
+                          renewed_at, expires_at, expires_at > now() AS "live!"
+                   FROM doc_locks WHERE tenant_id = $1 AND global = $2"#,
+                DEFAULT_TENANT,
+                global,
+            )
+            .fetch_optional(conn)
+            .await?
+        }
+    })
+}
+
+/// `key`'s row, lapsed or live, locked `FOR SHARE`, so a take or a release waits for the
+/// transaction, and it for them. For a write's lock check (S25); no route uses it yet.
 pub async fn row_for_share(
     tx: &mut PgConnection,
     key: &LockKey<'_>,
