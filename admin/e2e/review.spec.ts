@@ -30,11 +30,9 @@ const row = (page: Page, label: string) => page.getByRole("button", { name: new 
 const rowBox = (page: Page, label: string) => page.locator("li.row", { has: row(page, label) });
 const reviewButton = (page: Page) => page.getByRole("button", { name: "Review and save" });
 const dialog = (page: Page) => page.getByRole("dialog", { name: /^Review changes to / });
-/** The review's lines, each its text. One at a time: Playwright's Firefox crashes the page on
- * `evaluateAll` (so `allTextContents` too) while this modal is open. */
+/** The review's lines, each its text. */
 async function said(box: Locator) {
-  const lines = box.locator("li > div");
-  return Promise.all(Array.from({ length: await lines.count() }, async (_, i) => ((await lines.nth(i).textContent()) ?? "").trim()));
+  return (await box.locator("li > div").allTextContents()).map((t) => t.trim());
 }
 
 async function open(page: Page, slug: string, tab = "fields") {
