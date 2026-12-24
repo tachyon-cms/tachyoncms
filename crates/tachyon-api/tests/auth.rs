@@ -246,6 +246,8 @@ async fn wrong_current_passwords_count_toward_the_lockout(pool: PgPool) {
     let right = json!({"current": PASSWORD, "new": "another long passphrase"});
     let res = as_cookie(&app, &session, "POST", "/api/auth/password", Some(right)).await;
     assert_problem(&res, 403);
+    // A lockout answers as a wrong password does, so it can't be told apart.
+    assert_eq!(res.json["code"], "current_password");
     assert_problem(&login(&app, "ed@example.com", PASSWORD, false).await, 401);
 }
 
