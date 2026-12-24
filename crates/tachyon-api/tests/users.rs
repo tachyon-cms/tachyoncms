@@ -1732,3 +1732,47 @@ async fn a_custom_user_manager_sees_holders(pool: PgPool) {
     assert!(got.contains(&("people".into(), Some(1))), "{got:?}");
     assert!(got.iter().all(|(_, h)| h.is_some()), "{got:?}");
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_wrong_or_missing_current_password_on_an_email_change_is_coded(pool: PgPool) {
+    let _admin = admin_app(pool.clone()).await;
+    let me_id = add_user(&pool, "au@example.com", "author").await;
+    let author = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "au@example.com",
+    )
+    .await;
+    let me = format!("/api/users/{me_id}");
+    for body in [
+        json!({"email": "new@example.com", "currentPassword": "wrong"}),
+        json!({"email": "new@example.com"}),
+    ] {
+        let res = send(&author, "PATCH", &me, Some(&body.to_string())).await;
+        assert_problem(&res, 403);
+        assert_eq!(res.json["code"], "current_password", "{body}");
+        assert_eq!(
+            res.json["detail"],
+            "Confirm your current password (currentPassword) to change your email."
+        );
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn other_self_edit_refusals_carry_no_code(pool: PgPool) {
+    let _admin = admin_app(pool.clone()).await;
+    let me_id = add_user(&pool, "au@example.com", "author").await;
+    let author = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "au@example.com",
+    )
+    .await;
+    let me = format!("/api/users/{me_id}");
+    for body in [
+        json!({"role": "editor"}),
+        json!({"password": "another long passphrase"}),
+    ] {
+        let res = send(&author, "PATCH", &me, Some(&body.to_string())).await;
+        assert_problem(&res, 403);
+        assert!(res.json.get("code").is_none(), "{body}: {}", res.json);
+    }
+}

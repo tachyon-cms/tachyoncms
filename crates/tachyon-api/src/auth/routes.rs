@@ -428,9 +428,9 @@ async fn change_password(
         .await?
         .ok_or(ApiError::NotFound)?;
     if !check_attempt(&state, &account, &client, &req.current).await? {
-        return Err(ApiError::Forbidden(
-            "Your current password is wrong.".into(),
-        ));
+        return Err(
+            ApiError::Forbidden("Your current password is wrong.".into()).coded("current_password"),
+        );
     }
     check_new_password(&state, "new", &req.new, &account.email).await?;
     let hash = state.auth.hasher.hash(&req.new).await?;
