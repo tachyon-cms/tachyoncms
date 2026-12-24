@@ -1,0 +1,120 @@
+<script lang="ts">
+  // Your account › API keys (D16): your keys, and adding one.
+  import { tick } from "svelte";
+  import { ApiError } from "#lib/api/errors.ts";
+  import { ago } from "#lib/i18n/ago.ts";
+  import { LOCALE, t } from "#lib/i18n/t.ts";
+  import { errorText, heldRequest, session, type Problem } from "#lib/session.svelte.ts";
+  import Banner from "#lib/ui/Banner.svelte";
+  import Table from "#lib/ui/Table.svelte";
+  import KeyForm from "#lib/users/KeyForm.svelte";
+  import { scopeWords } from "#lib/users/scopes.ts";
+  import { listKeys, type KeyInfo } from "#lib/users/sessions.ts";
+
+  const id = $props.id();
+  // A caller refused keys (one signed in through a key) gets none from listKeys: the empty text.
+  let rows = $state<KeyInfo[]>();
+  let listProblem = $state<Problem>();
+  // Only the latest load writes, so an earlier answer arriving late can't put back an old list.
+  let loads = 0;
+  function load() {
+    const n = ++loads;
+    listKeys().then(
+      (k) => {
+        if (n !== loads) return;
+        rows = k;
+        listProblem = undefined;
+      },
+      (e) => n === loads && (listProblem = errorText(e)),
+    );
+  }
+  load();
+
+  const day = new Intl.DateTimeFormat(LOCALE, { day: "numeric", month: "short", year: "numeric" });
+  const expired = (k: KeyInfo) => !!k.expiresAt && Date.parse(k.expiresAt) <= Date.now();
+
+  let adding = $state(false);
+  let sending = $state(false);
+  let errors = $state(new Map<string, string[]>());
+  // The page's one live region.
+  let said = $state("");
+
+  let opener = $state<HTMLButtonElement>();
+  function open() {
+    errors = new Map();
+    adding = true;
+  }
+  /** Focus goes back to Add key, which a click doesn't focus in Safari (D22). */
+  async function close() {
+    adding = false;
+    await tick();
+    opener?.focus();
+  }
+
+  async function add(body: { name: string; scopes: string[]; expiresAt?: string }) {
+    if (sending) return;
+    sending = true;
+    errors = new Map();
+    try {
+      // The answer holds the secret; showing it once is 6.3's dialog. Until then it isn't kept.
+      const made = await heldRequest<KeyInfo>("POST", "/api/auth/keys", { json: body });
+      void close();
+      said = "";
+      await tick();
+      said = t("account.keys.added", { name: made.name });
+      load();
+    } catch (e) {
+      // A 422 lands on its inputs; a path the form has no input for, or any other refusal, is
+      // said above its buttons.
+      const found: Record<string, string[]> = {};
+      for (const x of e instanceof ApiError && e.status === 422 ? e.errors : []) {
+        const at = ["name", "scopes", "expiresAt"].includes(x.path) ? x.path : "";
+        (found[at] ??= []).push(at ? x.message : `${x.path}: ${x.message}`);
+      }
+      errors = new Map(Object.keys(found).length ? Object.entries(found) : [["", [errorText(e).text]]]);
+    } finally {
+      sending = false;
+    }
+  }
+</script>
+
+<h2 id="{id}-heading">{t("account.tab.keys")}</h2>
+<p>{t("account.keys.intro")}</p>
+<p><button type="button" class="primary" bind:this={opener} disabled={!rows && !listProblem} onclick={open}>{t("account.keys.add")}</button></p>
+{#if listProblem}<Banner text={listProblem.text} requestId={listProblem.requestId} />{/if}
+{#if !rows}
+  {#if !listProblem}<p>{t("account.keys.loading")}</p>{/if}
+{:else if !rows.length}
+  <p>{t("account.keys.empty")}</p>
+{:else}
+  <Table
+    label={t("account.tab.keys")}
+    columns={[
+      { key: "name", label: t("account.keys.col.name") },
+      { key: "prefix", label: t("account.keys.col.prefix") },
+      { key: "scopes", label: t("account.keys.col.scopes") },
+      { key: "expires", label: t("account.keys.col.expires") },
+      { key: "used", label: t("account.keys.col.used") },
+    ]}
+    {rows}
+    key={(k) => k.id}
+  >
+    {#snippet row(k: KeyInfo)}
+      <td>{k.name}</td>
+      <td><code>tcy_{k.prefix}_…</code></td>
+      <td>{scopeWords(k.scopes, session.schemas)}</td>
+      <td>
+        {#if expired(k)}{t("account.keys.expired")}{:else if k.expiresAt}<time datetime={k.expiresAt}>{day.format(new Date(k.expiresAt))}</time>{:else}{t(
+            "account.keys.never",
+          )}{/if}
+      </td>
+      <td>{#if k.lastUsedAt}<time datetime={k.lastUsedAt}>{ago(k.lastUsedAt)}</time>{:else}{t("account.keys.neverUsed")}{/if}</td>
+    {/snippet}
+  </Table>
+{/if}
+<!-- Always mounted, so what happened is read out. -->
+<p role="status" class="vh">{said}</p>
+
+{#if adding}
+  <KeyForm busy={sending} {errors} onsubmit={add} oncancel={close} />
+{/if}

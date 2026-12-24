@@ -180,3 +180,86 @@ test("the sessions dialogs pass axe", async ({ page, admin, newContext }) => {
   await expect(page.getByRole("heading", { name: "Where you're signed in" })).toBeFocused();
   await expectAccessible(page);
 });
+
+/** Opens API keys from Your account. */
+async function openKeys(page: Page) {
+  await openAccount(page);
+  await page.getByRole("link", { name: "API keys" }).click();
+  await expect(page).toHaveURL(/\/admin\/account\/keys\/$/);
+  await expect(page.getByRole("link", { name: "API keys" })).toHaveAttribute("aria-current", "page");
+}
+
+test("you add an API key from Your account, and the form passes axe", async ({ page, admin }) => {
+  const user = await newUser(admin, "author");
+  await signIn(page, user);
+  await openKeys(page);
+  const main = page.getByRole("main");
+  await expect(main.getByText("No API keys yet. Add one for a build script or a server that reads your content.")).toBeVisible();
+  await expectAccessible(page);
+
+  const opener = main.getByRole("button", { name: "Add key" });
+  await opener.click();
+  const form = page.getByRole("dialog", { name: "Add an API key" });
+  const name = form.getByRole("textbox", { name: "Name" });
+  await expect(name).toBeFocused();
+  // An Author doesn't manage users, so the everything choice isn't offered.
+  await expect(form.getByRole("radio")).toHaveCount(0);
+  await expectAccessible(page);
+
+  // Nothing ticked: refused before sending, said where its aria-describedby points.
+  await name.fill("Website build");
+  await form.getByRole("button", { name: "Add key" }).click();
+  const what = form.getByRole("group", { name: "What can it do?" });
+  await expect(form.locator(`[id="${await what.getAttribute("aria-describedby")}"]`)).toHaveText("Pick at least one thing this key can do.");
+  await expectAccessible(page);
+
+  // Write includes Read and Read drafts: they show ticked and can't be changed.
+  await form
+    .getByRole("checkbox", {
+      name: "All content (and any added later) Write",
+      exact: true,
+    })
+    .check();
+  for (const column of ["Read", "Read drafts"]) {
+    const implied = form.getByRole("checkbox", {
+      name: `All content (and any added later) ${column}`,
+      exact: true,
+    });
+    await expect(implied).toBeChecked();
+    await expect(implied).toBeDisabled();
+  }
+  const created = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/auth/keys");
+  await form.getByRole("button", { name: "Add key" }).click();
+  const answer = await created;
+  expect(answer.status()).toBe(201);
+  expect(answer.request().postDataJSON()).toMatchObject({
+    name: "Website build",
+    scopes: ["*:write"],
+  });
+  await expect(form).toBeHidden();
+  await expect(opener).toBeFocused();
+  const table = page.getByRole("region", { name: "API keys" });
+  const row = table.getByRole("row").filter({ hasText: "Website build" });
+  await expect(row.getByRole("cell", { name: "All content: write", exact: true })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "Added the key Website build." })).toHaveCount(1);
+  await expectAccessible(page);
+});
+
+test("an Admin's key form offers everything you can do", async ({ page, admin }) => {
+  const user = await newUser(admin, "admin");
+  await signIn(page, user);
+  await openKeys(page);
+  await page.getByRole("main").getByRole("button", { name: "Add key" }).click();
+  const form = page.getByRole("dialog", { name: "Add an API key" });
+  const everything = form.getByRole("radio", {
+    name: "Everything you can do, including content types and people",
+  });
+  await everything.check();
+  await expect(form.getByRole("checkbox")).toHaveCount(0);
+  await expect(form.locator(`[id="${await everything.getAttribute("aria-describedby")}"]`)).toHaveText(
+    "Anyone holding this key can do everything you can. Prefer the ticks for a script.",
+  );
+  await expectAccessible(page);
+  await form.getByRole("button", { name: "Cancel" }).click();
+  await expect(form).toBeHidden();
+});

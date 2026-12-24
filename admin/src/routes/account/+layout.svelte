@@ -7,11 +7,11 @@
 
   addText(text);
   let { children }: { children: Snippet } = $props();
-  // No ability gate: every signed-in user has an account (D2). API keys joins here with its
-  // route (step 6).
+  // No ability gate: every signed-in user has an account (D2).
   const TABS = [
     { href: accountHref(), label: t("account.tab.profile") },
     { href: accountHref("security"), label: t("account.tab.security") },
+    { href: accountHref("keys"), label: t("account.tab.keys") },
   ];
 </script>
 
