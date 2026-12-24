@@ -734,8 +734,11 @@ pub(crate) async fn update(
         None
     };
 
-    // The profile's row first, then the account's: the order a delete locks them in.
+    // The profile's row first, then the account's: the order a delete locks them in. Taken
+    // for every caller, so an Admin's account-only change waits for a delete and then finds
+    // no one, rather than landing on the wiped login or deadlocking with it.
     in_tx::<_, ApiError>(&state.pool, async |tx| {
+        auth::lock_live_user(tx, id).await?;
         guard_locked(tx, &state, &principal, &users, id, &mine).await?;
         // Judged once the caller is known to reach this account, so it tells no one else a
         // thing. The profile's time is the account's `updatedAt`.

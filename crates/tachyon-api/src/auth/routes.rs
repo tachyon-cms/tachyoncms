@@ -434,7 +434,10 @@ async fn change_password(
     check_new_password(&state, "new", &req.new, &account.email).await?;
     let hash = state.auth.hasher.hash(&req.new).await?;
     // Together, so a new password never stands with the old sessions or keys still live.
+    // Their profile first, as a delete locks it: a delete mid-way wins, and no hash lands
+    // on the wiped login.
     in_tx::<_, ApiError>(&state.pool, async |tx| {
+        auth::lock_live_user(tx, identity.user_id).await?;
         auth::set_password(&mut *tx, identity.user_id, &hash).await?;
         auth::revoke_other_sessions(&mut *tx, identity.user_id, Some(*session)).await?;
         auth::revoke_api_keys(&mut *tx, identity.user_id).await?;

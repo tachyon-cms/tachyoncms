@@ -20,6 +20,10 @@ pub const USERS: &str = "users";
 /// Keys a user's account holds, which their profile can't use as field names.
 pub const ACCOUNT_KEYS: &[&str] = &["email", "role", "password", "currentPassword"];
 
+/// The password hash of a deleted user's account. It isn't a PHC string, so no password
+/// check accepts it.
+pub const DELETED_HASH: &str = "!deleted";
+
 /// The users collection keeps a text `name` (setup and sign-in fill it), no profile field
 /// may take a name its account uses, and it has no collection rules, which its fixed read
 /// model wouldn't enforce.
@@ -383,7 +387,9 @@ pub async fn emails_and_roles(
     ids: &[Uuid],
 ) -> Result<Vec<(Uuid, String, String)>, DbError> {
     Ok(sqlx::query!(
-        "SELECT user_id, email, role FROM accounts WHERE tenant_id = $1 AND user_id = ANY($2)",
+        r#"SELECT a.user_id, a.email, a.role
+           FROM accounts a JOIN documents d ON d.id = a.user_id AND d.deleted_at IS NULL
+           WHERE a.tenant_id = $1 AND a.user_id = ANY($2)"#,
         DEFAULT_TENANT,
         ids,
     )
@@ -653,6 +659,24 @@ pub async fn replace_hash(
     Ok(done.rows_affected() == 1)
 }
 
+/// Locks live user `user_id`'s profile document until `conn`'s transaction ends, or
+/// `NotFound` once it's deleted. Taken before any write to their account: a delete locks the
+/// document and then the account, so the same order can neither deadlock with one nor land
+/// after it on the wiped login. Key-share, so it blocks only a delete, not a save.
+pub async fn lock_live_user(conn: &mut PgConnection, user_id: Uuid) -> Result<(), DbError> {
+    sqlx::query_scalar!(
+        r#"SELECT 1 AS "one!" FROM documents
+           WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+           FOR KEY SHARE"#,
+        DEFAULT_TENANT,
+        user_id,
+    )
+    .fetch_optional(conn)
+    .await?
+    .ok_or(DbError::NotFound)?;
+    Ok(())
+}
+
 /// Changes a user's email and deletes their share links, as a new email ends their other
 /// sessions: whoever had the account before mustn't keep a way to show its drafts.
 pub async fn set_email(conn: &mut PgConnection, user_id: Uuid, email: &str) -> Result<(), DbError> {
@@ -891,8 +915,9 @@ pub(crate) async fn guard_last_admin(
     Ok(())
 }
 
-/// When the document being deleted is a user: keeps the last Admin, and ends their sessions
-/// and API keys. Runs inside the delete's transaction. Other documents pass straight through.
+/// When the document being deleted is a user: keeps the last Admin, wipes their login, and
+/// ends their sessions and API keys. Runs inside the delete's transaction. Other documents
+/// pass straight through.
 pub(crate) async fn before_removing(conn: &mut PgConnection, id: Uuid) -> Result<(), DbError> {
     let is_account = sqlx::query_scalar!(
         r#"SELECT EXISTS (SELECT 1 FROM accounts WHERE user_id = $1) AS "is!""#,
@@ -904,10 +929,40 @@ pub(crate) async fn before_removing(conn: &mut PgConnection, id: Uuid) -> Result
         return Ok(());
     }
     guard_last_admin(conn, id, None).await?;
+    wipe_login(conn, id).await?;
     sqlx::query!("DELETE FROM sessions WHERE user_id = $1", id)
         .execute(&mut *conn)
         .await?;
     revoke_api_keys(&mut *conn, id).await
+}
+
+/// Frees a deleted user's email for a new account and leaves a hash no password matches.
+/// Nothing keeps the old ones, so a restore must ask for both again.
+async fn wipe_login(conn: &mut PgConnection, user_id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        // The hash's time moves as a change's does, so a sign-in that checked the password
+        // just before starts no session.
+        "UPDATE accounts SET email = 'deleted:' || user_id, password_hash = $2,
+           password_changed_at = greatest(now(), password_changed_at + interval '1 microsecond')
+         WHERE user_id = $1",
+        user_id,
+        DELETED_HASH,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Wipes the logins of users an older server deleted and left alone. It runs the
+/// migration's own statement, whose `!deleted` literal a test in `tests/auth.rs` checks
+/// against [`DELETED_HASH`]. Returns how many were wiped.
+pub async fn wipe_deleted_logins(db: impl sqlx::PgExecutor<'_>) -> Result<u64, DbError> {
+    Ok(sqlx::raw_sql(include_str!(
+        "../migrations/20261223000000_deleted_logins.sql"
+    ))
+    .execute(db)
+    .await?
+    .rows_affected())
 }
 
 /// The role of account `user_id`, its row locked until `conn`'s transaction ends, so the
@@ -1059,7 +1114,7 @@ pub async fn rules_naming(
         .map(|s| s.0.slug))
 }
 
-/// Removes a custom role nobody has and no access rule names.
+/// Removes a custom role no live user has and no access rule names.
 pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
     in_tx(pool, async |tx| {
         lock_rule_roles(tx).await?;
@@ -1077,12 +1132,14 @@ pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
             )));
         }
         let used = sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM accounts WHERE tenant_id = $1 AND role = $2) AS "used!""#,
-        DEFAULT_TENANT,
-        slug,
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+            r#"SELECT EXISTS (SELECT 1 FROM accounts a JOIN documents d ON d.id = a.user_id
+                              WHERE a.tenant_id = $1 AND a.role = $2 AND d.deleted_at IS NULL)
+               AS "used!""#,
+            DEFAULT_TENANT,
+            slug,
+        )
+        .fetch_one(&mut *tx)
+        .await?;
         if used {
             return Err(DbError::Refused(format!(
                 "Some users have the role `{slug}`. Give them another role first."
@@ -1093,6 +1150,16 @@ pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
                 "access rules in {s} name the role `{slug}`; change them first"
             )));
         }
+        // Deleted accounts keep their row, and `accounts.role` references `roles`.
+        sqlx::query!(
+            "UPDATE accounts a SET role = 'viewer' FROM documents d
+             WHERE d.id = a.user_id AND d.deleted_at IS NOT NULL
+               AND a.tenant_id = $1 AND a.role = $2",
+            DEFAULT_TENANT,
+            slug
+        )
+        .execute(&mut *tx)
+        .await?;
         sqlx::query!(
             "DELETE FROM roles WHERE tenant_id = $1 AND slug = $2",
             DEFAULT_TENANT,

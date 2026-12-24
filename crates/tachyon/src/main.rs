@@ -188,6 +188,10 @@ async fn main() -> anyhow::Result<()> {
             };
             let app = tachyon_api::router_with(pool.clone(), options).await?;
             let listener = tokio::net::TcpListener::bind(config.listen).await?;
+            let count = tachyon_db::auth::wipe_deleted_logins(&pool).await?;
+            if count > 0 {
+                tracing::info!(count, "wiped the logins of users an older server deleted");
+            }
             tracing::info!(addr = %config.listen, "listening");
             if let Some(warning) =
                 config::setup_warning(tachyon_db::auth::has_accounts(&pool).await?, &public_url)
