@@ -3,6 +3,7 @@ import { cleanup, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { goto } from "$app/navigation";
 import { type Access, session, type SchemaEntry } from "#lib/session.svelte.ts";
+import { t } from "#lib/i18n/t.ts";
 import TopBar from "#lib/ui/TopBar.svelte";
 import Shell from "./Shell.test.svelte";
 
@@ -46,6 +47,20 @@ test("Profile is the current tab, under one Your account heading", () => {
   expect(profile.getAttribute("aria-current")).toBe("page");
 });
 
+test.each([
+  ["the form", () => {}],
+  ["the text-only profile", () => (session.schemas = [])],
+])("one main holds the heading, the tabs and %s", async (_, setup) => {
+  setup();
+  render(Shell);
+  await screen.findByRole("heading", { level: 2 });
+  const mains = screen.getAllByRole("main");
+  expect(mains).toHaveLength(1);
+  expect(mains[0].contains(screen.getByRole("heading", { level: 1, name: "Your account" }))).toBe(true);
+  expect(mains[0].contains(screen.getByRole("navigation", { name: "Your account" }))).toBe(true);
+  expect(mains[0].contains(screen.getByRole("heading", { level: 2 }))).toBe(true);
+});
+
 test("without the users ability, your own profile form shows (C8), and the page stays put (C7)", async () => {
   render(Shell);
   expect(((await screen.findByRole("textbox", { name: "Name" })) as HTMLInputElement).value).toBe("Aubrey");
@@ -74,4 +89,11 @@ test("the menu has Your account above Sign out", () => {
   expect(menu.contains(link)).toBe(true);
   expect(link.getAttribute("href")).toBe("/admin/account/");
   expect(link.compareDocumentPosition(out) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+test("a profile that can't be read says so under the one h1", () => {
+  session.access = { ...author, collections: {} };
+  render(Shell);
+  expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+  expect(screen.getByRole("heading", { level: 2 }).textContent).toBe(t("errors.notFound"));
 });

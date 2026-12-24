@@ -832,14 +832,16 @@
 <svelte:window {onkeydown} />
 
 <svelte:head>
-  <title>{account ? t("account.menu") : schema ? heading || label.singular : t("errors.notFound")} · {t("app.title")}</title>
+  <!-- Your account's layout titles the page instead. -->
+  {#if !accountMode}<title>{schema ? heading || label.singular : t("errors.notFound")} · {t("app.title")}</title>{/if}
 </svelte:head>
 
-<main>
+<!-- Your account's layout holds the page's one main, with its h1 and tabs. -->
+<svelte:element this={accountMode ? "div" : "main"}>
   {#if !schema}
-    <h1>{t("errors.notFound")}</h1>
+    <svelte:element this={accountMode ? "h2" : "h1"} class="title">{t("errors.notFound")}</svelte:element>
   {:else}
-    {#if !global && !account}
+    {#if !global && !accountMode}
       <p class="crumb">
         <a href={listHref(slug)}>{label.plural}</a>
         <span aria-hidden="true">›</span>
@@ -853,7 +855,7 @@
     {/if}
     <div class="head">
       <!-- Under Your account's own h1, the profile's name is the next level down. -->
-      <svelte:element this={account ? "h2" : "h1"} class="title" tabindex="-1" bind:this={title}>{heading}</svelte:element>
+      <svelte:element this={accountMode ? "h2" : "h1"} class="title" tabindex="-1" bind:this={title}>{heading}</svelte:element>
       {#if global && session.access?.schemas}
         <a class="button" href={builderHref(slug, { tab: "fields" })}>{t("types.editFields")}</a>
       {/if}
@@ -975,7 +977,7 @@
         />{/if}
     {/if}
   {/if}
-</main>
+</svelte:element>
 
 <style>
   main {

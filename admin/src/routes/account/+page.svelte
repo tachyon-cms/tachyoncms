@@ -14,17 +14,10 @@
   {#if form}
     <Edit mode="edit" slug="users" id={me.id} account />
   {:else}
-    <main>
-      <h2>{t("account.tab.profile")}</h2>
-      <p>{t("account.emailIs", { email: me.email })}</p>
-      <p>{t("account.role", { role: humanise(me.role) })}</p>
-      <p>{t("account.profile.hidden")}</p>
-    </main>
+    <h2>{t("account.tab.profile")}</h2>
+    <p>{t("account.emailIs", { email: me.email })}</p>
+    <p>{t("account.role", { role: humanise(me.role) })}</p>
+    <p>{t("account.profile.hidden")}</p>
   {/if}
 {/if}
 
-<style>
-  main {
-    padding: 0 1rem;
-  }
-</style>

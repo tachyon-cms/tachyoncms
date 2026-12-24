@@ -16,19 +16,20 @@
   <title>{t("account.menu")} · {t("app.title")}</title>
 </svelte:head>
 
-<div class="account">
+<main>
   <h1 id="account-heading">{t("account.menu")}</h1>
   <nav aria-labelledby="account-heading">
     {#each TABS as tab (tab.href)}
       <a href={tab.href} aria-current={page.url.pathname === tab.href ? "page" : undefined}>{tab.label}</a>
     {/each}
   </nav>
-</div>
-{@render children()}
+  {@render children()}
+</main>
 
 <style>
-  .account {
-    padding: 1.5rem 1rem 0;
+  main {
+    padding: 1.5rem 1rem;
+    max-width: 72rem;
   }
   h1 {
     margin: 0 0 0.5rem;
@@ -37,6 +38,7 @@
   nav {
     display: flex;
     gap: 1rem;
+    margin-bottom: 1.5rem;
   }
   [aria-current] {
     font-weight: 600;
