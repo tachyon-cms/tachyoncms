@@ -9,7 +9,8 @@ export function addText(more: Record<string, string>): void {
 /** The admin's one language until #291 translates it: every Intl formatter takes it. */
 export const LOCALE = "en";
 const plurals = new Intl.PluralRules(LOCALE);
-// In dev and tests a missing key is a bug to stop on; a shipped build shows the key instead.
+// In dev and tests a missing key is a bug to stop on; a shipped build shows its short id
+// (scripts/short-keys.mjs) instead.
 const strict = import.meta.env.DEV || import.meta.env.MODE === "test";
 
 /** The admin's text for `key`, with `{name}` placeholders filled from `values`.

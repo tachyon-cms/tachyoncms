@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, posix, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
+import { keyMap } from "./short-keys.mjs";
 
 const KB = 1024;
 
@@ -76,6 +77,7 @@ export function measure(buildDir) {
   }
   return {
     startStray: startStray(buildDir, files),
+    longKeys: longKeys(buildDir, files),
     signIn: sum(signInFiles),
     largest: Math.max(0, ...app.filter((f) => f.endsWith(".js")).map(size)),
     total: sum(app),
@@ -99,6 +101,17 @@ function startStray(buildDir, files) {
     .map((m) => posix.join(posix.dirname(start), m[1]))
     .filter((f) => !/^_app\/immutable\/entry\/payload\.[^/]+\.js$/.test(f))
     .filter((f) => !(files.includes(f) && readFileSync(join(buildDir, f), "utf8").includes("modulepreload") && !helpers++));
+}
+
+/** Text keys still spelled out in build/_app: the short-keys plugin (vite.config.ts) missed
+ * a file or a call. A quoted string that is a whole key counts; every key has a dot, so no
+ * ordinary word does. */
+function longKeys(buildDir, files) {
+  const keys = new Set(keyMap().keys);
+  const found = new Set();
+  for (const f of files.filter((f) => f.startsWith("_app/") && /\.(js|json)$/.test(f)))
+    for (const [, , s] of readFileSync(join(buildDir, f), "utf8").matchAll(/(["'`])([\w.-]+)\1/g)) if (keys.has(s)) found.add(`${s} (${f})`);
+  return [...found];
 }
 
 const EDIT = "/content-types/edit/[slug]";
@@ -148,6 +161,8 @@ export function overBudget(m) {
   if (m.noBuilderNode) out.push(`app.js names no ${EDIT} route, so the builder route could not be measured.`);
   if (m.startStray?.length)
     out.push(`entry/start.js imports ${m.startStray.join(", ")} statically; only entry/payload.js and the preload helper may load before init sets the payload, or a missing chunk reloads the page instead of offering to. Check the codeSplitting groups in vite.config.ts.`);
+  if (m.longKeys?.length)
+    out.push(`build/_app still spells out text keys: ${m.longKeys.slice(0, 5).join(", ")}${m.longKeys.length > 5 ? ` and ${m.longKeys.length - 5} more` : ""}. The short-keys plugin (scripts/short-keys.mjs) missed a text file or a t() call.`);
   for (const f of m.maps) out.push(`${f} is a source map, and build/ must not ship one.`);
   return out;
 }
