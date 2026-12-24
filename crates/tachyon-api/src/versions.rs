@@ -475,6 +475,11 @@ fn entry_error(i: usize, e: ApiError) -> ApiError {
             documents,
             error: Box::new(ApiError::Validation(under_entry(i, errors))),
         },
+        ApiError::Coded { code, extra, inner } => ApiError::Coded {
+            code,
+            extra,
+            inner: Box::new(entry_error(i, *inner)),
+        },
         ApiError::Conflict(d) if d == crate::error::TRY_AGAIN => ApiError::Conflict(d),
         e @ (ApiError::NotFound
         | ApiError::BadRequest(_)
@@ -1115,4 +1120,18 @@ pub async fn diff_global(
 ) -> Result<Json<Value>, ApiError> {
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
     diff_doc(&state, &access, of_global(&state, slug)?, raw).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_coded_refusal_names_its_entry() {
+        let e = ApiError::from(tachyon_db::DbError::Referenced(1));
+        let (status, body) = entry_error(2, e).problem();
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(body["code"], "linked");
+        assert_eq!(body["documents"], serde_json::json!([2]));
+    }
 }
