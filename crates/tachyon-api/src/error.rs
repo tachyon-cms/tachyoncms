@@ -97,6 +97,14 @@ pub enum ApiError {
         extra: Option<(&'static str, serde_json::Value)>,
         inner: Box<ApiError>,
     },
+    /// A document-lock answer (409 `locked`, 409 `lock_taken`, 423 `locked`): `extra`'s
+    /// entries sit at the top level of the body, e.g. `lockedBy`.
+    Lock {
+        status: StatusCode,
+        code: &'static str,
+        detail: String,
+        extra: serde_json::Map<String, serde_json::Value>,
+    },
 }
 
 /// `errors` as sent, logged or kept: at most `MAX_ERRORS` and a word that more were left
@@ -191,6 +199,7 @@ impl ApiError {
         // A machine word for refusals a client acts on, so it never matches message text.
         let mut code = None;
         let mut hidden_n = None;
+        let mut lock_extra = serde_json::Map::new();
         let (status, title, detail, errors) = match self {
             Self::NeedsConfirmation { detail, preview } => {
                 code = Some("confirm");
@@ -309,6 +318,21 @@ impl ApiError {
                     Some(capped(e)),
                 )
             }
+            Self::Lock {
+                status,
+                code: c,
+                detail,
+                extra,
+            } => {
+                code = Some(c);
+                lock_extra = extra;
+                let title = if status == StatusCode::LOCKED {
+                    "Locked"
+                } else {
+                    "Conflict"
+                };
+                (status, title, Some(detail), None)
+            }
             Self::InBatch { .. } | Self::Coded { .. } => unreachable!("answered above"),
             Self::Unchanged => {
                 tracing::error!("an unchanged update reached the client");
@@ -350,6 +374,9 @@ impl ApiError {
         if let Some((key, value)) = extra {
             body[key] = value;
         }
+        for (key, value) in lock_extra {
+            body[key] = value;
+        }
         (status, body)
     }
 }
@@ -364,9 +391,14 @@ impl IntoResponse for ApiError {
             Self::SchemaChanged(id) => Some(SchemaChangedIn(id)),
             _ => None,
         };
-        let retry = match self {
+        // A code wraps the error; the header belongs to what's inside.
+        let mut inner = &self;
+        while let Self::Coded { inner: i, .. } = inner {
+            inner = i;
+        }
+        let retry = match inner {
             Self::TooManyRequests { retry_after, .. } | Self::Busy { retry_after, .. } => {
-                Some(retry_after)
+                Some(*retry_after)
             }
             _ => None,
         };
@@ -435,6 +467,52 @@ mod tests {
             message: tachyon_core::validate::HIDDEN_ERRORS.into(),
         });
         assert_eq!(body(capped.clone()).await, json!(capped));
+    }
+
+    #[tokio::test]
+    async fn a_coded_busy_keeps_its_retry_after() {
+        let res = ApiError::Busy {
+            detail: "x".into(),
+            retry_after: 1,
+        }
+        .coded("busy")
+        .into_response();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res.headers()[header::RETRY_AFTER], "1");
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "busy");
+    }
+
+    #[test]
+    fn a_lock_error_carries_its_keys() {
+        let mut extra = serde_json::Map::new();
+        extra.insert("lockedBy".into(), json!({"id": "u1", "name": "Ann"}));
+        let (status, body) = ApiError::Lock {
+            status: StatusCode::LOCKED,
+            code: "locked",
+            detail: "Ann is editing this.".into(),
+            extra: extra.clone(),
+        }
+        .problem();
+        assert_eq!(status, StatusCode::LOCKED);
+        assert_eq!(body["title"], "Locked");
+        assert_eq!(body["code"], "locked");
+        assert_eq!(body["detail"], "Ann is editing this.");
+        assert_eq!(body["lockedBy"]["name"], "Ann");
+        let (status, body) = ApiError::Lock {
+            status: StatusCode::CONFLICT,
+            code: "lock_taken",
+            detail: "d".into(),
+            extra,
+        }
+        .problem();
+        assert_eq!(
+            (status, body["title"].clone()),
+            (StatusCode::CONFLICT, json!("Conflict"))
+        );
     }
 
     #[test]
