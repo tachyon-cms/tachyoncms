@@ -261,3 +261,104 @@ test("until adding a user has its own screen, its address is Not found and asks 
   expect(screen.queryByRole("textbox")).toBeNull();
   expect(sent().filter((u) => u.includes("/api/users"))).toEqual([]);
 });
+
+// U2-U4: the users list as a manager sees it. Ada is the Admin, Ann an Author, Pat manages people.
+const people = [
+  { id: "u1", name: "Ada", email: "ada@example.com", role: "admin", updatedAt: "2026-12-14T10:00:00.000Z" },
+  { id: "u2", name: "Ann", email: "ann@example.com", role: "author", updatedAt: "2026-12-14T09:00:00.000Z" },
+  { id: "u3", name: "Pat", email: "pat@example.com", role: "people", updatedAt: "2026-12-14T08:00:00.000Z" },
+];
+const managing = { content: "own", schemas: false, users: true } as const;
+const roleList = (admins: number) => [
+  { slug: "admin", name: "Admin", builtin: true, abilities: { content: "all", schemas: true, users: true }, holders: admins },
+  { slug: "author", name: "Author", builtin: true, abilities: { content: "own", schemas: false, users: false }, holders: 1 },
+  { slug: "people", name: "People manager", builtin: false, abilities: managing, holders: 1 },
+];
+const usersAs = (me: { id: string; role: string; abilities: object }, admins = 2) => {
+  onUsers(true);
+  session.access!.collections.users = { read: true, create: true, update: true, delete: true, fields: { name: { read: true } } } as never;
+  session.me = { email: "", ...me } as typeof session.me;
+  vi.mocked(fetch).mockImplementation(async (url) => {
+    const u = String(url);
+    if (u === "/api/admin/roles") return answer({ docs: roleList(admins) });
+    return answer(u.includes("zed") ? { docs: [], totalDocs: 0 } : { docs: people, totalDocs: 3 });
+  });
+};
+const asAdmin = (admins = 2) => usersAs({ id: "u1", role: "admin", abilities: { content: "all", schemas: true, users: true } }, admins);
+afterEach(() => {
+  session.me = null;
+});
+
+test("users rows show email and role names after the title", async () => {
+  asAdmin();
+  render(ListPage);
+  const ann = await row("Ann");
+  expect(screen.getAllByRole("columnheader").map((h) => h.textContent!.trim())).toEqual(["Select all on this page", "Name", "Email", "Role", expect.stringMatching(/^Updated/)]);
+  expect(ann.getByText("ann@example.com")).toBeTruthy();
+  expect(ann.getByText("Author")).toBeTruthy();
+  expect((await row("Pat")).getByText("People manager")).toBeTruthy();
+  expect((screen.getByRole("searchbox") as HTMLInputElement).placeholder).toBe("Search users by name");
+  expect(sent().filter((u) => u === "/api/admin/roles")).toHaveLength(1);
+});
+
+test("email and role are neither sortable nor filters", async () => {
+  asAdmin();
+  render(ListPage);
+  await row("Ann");
+  const head = (name: string) => within(screen.getAllByRole("columnheader").find((h) => h.textContent!.trim() === name)!);
+  expect(head("Name").queryByRole("link")).toBeTruthy();
+  expect(head("Email").queryByRole("link")).toBeNull();
+  expect(head("Role").queryByRole("link")).toBeNull();
+  screen.getByRole("button", { name: "Filter" }).click();
+  const field = (await screen.findAllByRole("combobox"))[0]!;
+  const offered = within(field).getAllByRole("option").map((o) => o.textContent);
+  expect(offered).not.toContain("Email");
+  expect(offered).not.toContain("Role");
+});
+
+test("your own row has no checkbox and edits on Your account", async () => {
+  asAdmin();
+  render(ListPage);
+  const own = await row("Ada (you)");
+  expect(own.getByRole("link", { name: "Ada (you)" }).getAttribute("href")).toBe("/admin/account/");
+  expect(own.getByRole("link", { name: "Edit Ada" }).getAttribute("href")).toBe("/admin/account/");
+  expect(own.queryByRole("checkbox")).toBeNull();
+  expect(own.queryByRole("button", { name: /Trash|Delete/ })).toBeNull();
+  const ann = await row("Ann");
+  expect(ann.getByRole("checkbox", { name: /Ann/ })).toBeTruthy();
+  expect(ann.getByRole("button", { name: /Trash|Delete/ })).toBeTruthy();
+});
+
+test("a manager sees Admin rows as View with no Delete", async () => {
+  usersAs({ id: "u3", role: "people", abilities: managing });
+  render(ListPage);
+  const ada = await row("Ada");
+  expect(ada.getByRole("link", { name: "View Ada" }).getAttribute("href")).toBe("/admin/collections/users/u1/");
+  expect(ada.queryByRole("link", { name: /^Edit/ })).toBeNull();
+  expect(ada.queryByRole("button", { name: /Trash|Delete/ })).toBeNull();
+  expect(ada.queryByRole("checkbox")).toBeNull();
+  // An Author is in a people manager's reach.
+  const ann = await row("Ann");
+  expect(ann.getByRole("link", { name: "Edit Ann" })).toBeTruthy();
+  expect(ann.getByRole("checkbox", { name: /Ann/ })).toBeTruthy();
+});
+
+test("the only Admin's row can't be picked or deleted", async () => {
+  // Another Admin, signed in, whose count is out of date: the rule follows the count.
+  usersAs({ id: "u9", role: "admin", abilities: { content: "all", schemas: true, users: true } }, 1);
+  render(ListPage);
+  const ada = await row("Ada");
+  expect(ada.getByRole("link", { name: "Edit Ada" })).toBeTruthy();
+  expect(ada.queryByRole("button", { name: /Trash|Delete/ })).toBeNull();
+  expect(ada.queryByRole("checkbox")).toBeNull();
+  expect((await row("Ann")).getByRole("checkbox", { name: /Ann/ })).toBeTruthy();
+});
+
+test("a search that finds no users says so and offers to clear it", async () => {
+  asAdmin();
+  page.url = new URL("https://cms.test/admin/collections/users/?search=zed");
+  render(ListPage);
+  const empty = (await screen.findByText("No users match.")).closest("div")!;
+  expect(within(empty).getByRole("link", { name: "Clear search and filters" })).toBeTruthy();
+  page.url = new URL("https://cms.test/admin/collections/posts/");
+});

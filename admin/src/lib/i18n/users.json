@@ -4,5 +4,9 @@
   "users.password.short": "A password needs at least 12 characters.",
   "users.password.long": "A password can be at most 256 characters.",
   "users.password.repeated": "A password can't be one character repeated.",
-  "users.password.email": "A password can't be the account's email."
+  "users.password.email": "A password can't be the account's email.",
+  "users.column.email": "Email",
+  "users.column.role": "Role",
+  "users.search": "Search users by name",
+  "users.you": "{name} (you)"
 }

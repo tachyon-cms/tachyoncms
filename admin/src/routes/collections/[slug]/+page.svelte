@@ -22,11 +22,12 @@
   import Library from "#lib/media/Library.svelte";
   import { processing, uploadOf } from "#lib/media/upload.ts";
   import Uploads from "#lib/media/Uploads.svelte";
-  import { builderHref, docHref, listHref } from "#lib/nav.ts";
+  import { accountHref, builderHref, docHref, listHref } from "#lib/nav.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import NoUsers from "#lib/users/NoUsers.svelte";
-  import { isUsers } from "#lib/users/users.ts";
+  import type { Role } from "#lib/users/roles.ts";
+  import { isSelf, isUsers, usersColumns, usersText, usersTitle } from "#lib/users/users.ts";
   import { can, errorText, fieldAccess, session, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import Icon from "#lib/ui/icons/Icon.svelte";
@@ -59,16 +60,19 @@
   const inWords = new Intl.ListFormat("en", { type: "conjunction" });
 
   const slug = $derived(page.params.slug ?? "");
+  const users = $derived(isUsers(slug));
   // The D2 gate, a permission gate outside D3's U table: without the users ability the users
   // list says so, and with no schema nothing below asks the server for anything.
-  const denied = $derived(isUsers(slug) && !session.access?.users);
+  const denied = $derived(users && !session.access?.users);
   // Hidden collections still open by address; globals, blocks and unknown slugs don't.
-  const schema = $derived(
+  const listed = $derived(
     denied
       ? undefined
       : session.schemas.find((e) => e.schema.slug === slug && (e.schema.kind ?? "collection") === "collection" && can(slug, "read"))
       ?.schema,
   );
+  // U3: users are named by `admin.useAsTitle`, else `name`; set here, the columns, search and row titles all follow.
+  const schema = $derived(users && listed ? { ...listed, admin: { ...listed.admin, useAsTitle: usersTitle(listed) } } : listed);
   // Built-ins are on every document; a field shows only when the caller may read it, and
   // `folder` only to someone who can read folders too, as they browse by it.
   const readable = (name: string) =>
@@ -81,8 +85,10 @@
   // What the address asks for, less what this collection can't take (a page size it doesn't
   // offer, a sort it can't do, a tab where there are no drafts).
   const list = $derived(schema ? forSchema(schema, listState(page.url), readDrafts, readable) : listState(page.url));
-  const columns = $derived(schema ? columnsFor(schema).filter(readable) : []);
   const title = $derived(schema && titleField(schema));
+  // U2: email and role come with every row the server lists; they aren't fields, so neither sorts nor filters.
+  const account = (c: string) => users && (c === "email" || c === "role");
+  const columns = $derived(schema ? (users ? usersColumns(columnsFor(schema), title!) : columnsFor(schema)).filter((c) => account(c) || readable(c)) : []);
   // The title links to the edit screen; without a title column, the first column does.
   const linkColumn = $derived(title && columns.includes(title) ? title : columns[0]);
   const searchable = $derived(schema ? searchFields(schema).filter(readable) : []);
@@ -108,7 +114,7 @@
     void goto(go(s), { replace: true, reset: false });
   }
   // C10: adding a user gets its own screen in step 8; until then, no Add new for users.
-  const mayCreate = $derived(can(slug, "create") && !isUsers(slug));
+  const mayCreate = $derived(can(slug, "create") && !users);
   const mayTrash = $derived(can(slug, "delete"));
   const browsing = $derived(!!schema && foldersOn(schema, readable));
   // A folder is a document of `folders`, and filing into it changes this collection's.
@@ -189,11 +195,15 @@
   let found = $state<string>();
   const ready = $derived(!list.folder || found === list.folder);
 
+  // U2-U4: role names and who is in reach, from the roles read once each time the users list
+  // opens. roles.ts loads only here, so no other list carries it (C12).
+  let staff = $state<{ name: (role: unknown) => string; outOfReach: (role: unknown) => boolean; onlyAdmin: boolean }>();
   // Each answer is tagged with its collection, so another collection's rows never show
   // while this one's load.
   // `key` is the query it answers, so a re-read of the same list can be told from another list.
   let answer = $state<Answer & { slug: string; key: string }>();
-  const rows = $derived(answer?.slug === slug && ready ? answer : undefined);
+  // Users rows wait for their text and roles (C11), so a row never shows a role it can't name.
+  const rows = $derived(answer?.slug === slug && ready && (!users || staff) ? answer : undefined);
   let counts = $state<Record<string, number>>({});
   // Bumped when a folder is made here, so the folders are read again.
   let madeFolder = $state(0);
@@ -311,12 +321,40 @@
     return () => ctl.abort();
   });
 
+  const usersOpen = $derived(users && !!schema);
+  $effect(() => {
+    staff = undefined;
+    if (!usersOpen) return;
+    const ctl = new AbortController();
+    Promise.all([usersText(), import("#lib/users/roles.ts")])
+      .then(async ([, r]) => {
+        // Without the roles, the server's slugs show and reach is left to the server's refusals.
+        const roles = await r.listRoles(ctl.signal).catch((e: unknown) => (fail(e), [] as Role[]));
+        if (ctl.signal.aborted) return;
+        const of = (role: unknown) => roles.find((x) => x.slug === role);
+        staff = {
+          name: (role) => of(role)?.name ?? String(role ?? ""),
+          outOfReach: (role) => !!session.me?.abilities && !r.inReach({ role: session.me.role, abilities: session.me.abilities }, of(role)),
+          onlyAdmin: r.adminCount(roles) === 1,
+        };
+      })
+      .catch(fail);
+    return () => ctl.abort();
+  });
+  // U4: rows with no checkbox and no Delete: your own, one out of reach, and the only Admin's.
+  const locked = (doc: Doc | undefined) =>
+    !!doc && !!staff && users && (isSelf(doc.id) || staff.outOfReach(doc.role) || (staff.onlyAdmin && doc.role === "admin"));
+  // Your own row edits on Your account (U4, U6); one out of reach is View.
+  const own = (doc: Doc) => users && isSelf(doc.id);
+  const hrefOf = (doc: Doc) => (own(doc) ? accountHref() : docHref(slug, doc.id));
+  const edits = (doc: Doc) => own(doc) || (may(slug, "update", rows?.own, doc.id) && !(users && staff?.outOfReach(doc.role)));
+
   // The query being read. While it's another list's, the rows still showing are the last
   // one's, so they can't be picked; a re-read of the same list (a file's sizes) leaves them live.
   let loading = $state<string>();
   const switching = $derived(loading !== undefined && loading !== answer?.key);
   // The rows that can be picked: one no bulk action on offer may touch has no checkbox.
-  const picksRow = (id: string) => pickable(slug, bulk, rows?.own, id);
+  const picksRow = (id: string) => pickable(slug, bulk, rows?.own, id) && !locked(rows?.docs.find((d) => d.id === id));
   const onPage = $derived((rows?.docs ?? []).filter((d) => picksRow(d.id)));
   // Picks are of the rows shown; a reload that drops one drops its pick (all matching aside).
   $effect(() => {
@@ -428,8 +466,8 @@
 
   function header(c: string): Column {
     const field = schema && fieldOf(schema, c);
-    const text = field ? fieldLabel(field) : (builtIn[c] ?? c);
-    if (!schema || !sortable(schema, c)) return { key: c, label: text };
+    const text = c === "email" && users ? t("users.column.email") : c === "role" && users ? t("users.column.role") : field ? fieldLabel(field) : (builtIn[c] ?? c);
+    if (!schema || account(c) || !sortable(schema, c)) return { key: c, label: text };
     const now = list.sort ?? "-updatedAt";
     const sort = now === c ? "ascending" : now === `-${c}` ? "descending" : undefined;
     return { key: c, label: text, sort, href: go({ sort: sort === "ascending" ? `-${c}` : c, page: 1 }) };
@@ -537,7 +575,7 @@
       {#if searchable.length}
           <form role="search" onsubmit={search}>
             <label class="vh" for="list-search">{t("list.search", { label: inline })}</label>
-            <input id="list-search" name="search" type="search" bind:this={searchBox} />
+            <input id="list-search" name="search" type="search" placeholder={users ? t("users.search") : undefined} bind:this={searchBox} />
             <button type="submit">{t("list.searchButton")}</button>
           </form>
       {/if}
@@ -725,14 +763,14 @@
               {#if c === linkColumn}
                 {@const name = titleOf(schema, doc)}
                 <td class="title">
-                  <a class="name" href={docHref(slug, doc.id)}>
-                    {#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}
+                  <a class="name" href={hrefOf(doc)}>
+                    {#if c === title}{own(doc) ? t("users.you", { name }) : name}{:else}<Cell {schema} column={c} {doc} />{/if}
                   </a>
                   <!-- Beside the link, so it isn't part of the file's name. -->
                   {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
                   <div class="actions">
-                    <a href={docHref(slug, doc.id)}>{may(slug, "update", rows.own, doc.id) ? t("list.edit") : t("list.view")} <span class="vh">{name}</span></a>
-                    {#if may(slug, "delete", rows.own, doc.id)}
+                    <a href={hrefOf(doc)}>{edits(doc) ? t("list.edit") : t("list.view")} <span class="vh">{name}</span></a>
+                    {#if may(slug, "delete", rows.own, doc.id) && !locked(doc)}
                       <span aria-hidden="true">|</span>
                       <button type="button" class="link" disabled={busy} onclick={() => trash(doc)}>
                         {t("list.trash")}<span class="vh"> {name}</span>
@@ -741,7 +779,7 @@
                   </div>
                 </td>
               {:else}
-                <td class="cell"><Cell {schema} column={c} {doc} /></td>
+                <td class="cell">{#if c === "role" && users}{staff?.name(doc.role)}{:else}<Cell {schema} column={c} {doc} />{/if}</td>
               {/if}
             {/each}
           {/if}

@@ -74,8 +74,8 @@ const EXPECTED: Record<string, number> = {
   // One `users`, read by account mode (U7), the D2 gate (a permission gate outside D3's
   // U table) and C10's Not found for the create screen until step 8.
   "lib/edit/Edit.svelte": 1,
-  // The D2 gate, and no Add new until step 8 (C10).
-  "routes/collections/[slug]/+page.svelte": 2,
+  // One `users`, read by the D2 gate, C10's missing Add new and U2-U4.
+  "routes/collections/[slug]/+page.svelte": 1,
 };
 
 test("every users special case goes through isUsers", () => {
