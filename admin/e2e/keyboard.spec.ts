@@ -792,9 +792,13 @@ test("Your account runs by keyboard alone", { tag: "@cross" }, async ({ page, ad
     await press(page, "Space");
     await expect(read).toBeChecked();
     const created = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/auth/keys");
-    // Enter in Name sends the form: the grid has three boxes per content type, too many to Tab
-    // past to Add key once the suite has made dozens of them.
+    // The grid has three boxes per content type, too many to Tab past once the suite has made
+    // dozens of them. Add key is the dialog's last stop, so Shift+Tab from its first (Name)
+    // goes round to it in a few presses, as the dialog keeps focus inside.
+    const submit = form.getByRole("button", { name: "Add key" });
     await tabTo(page, form.getByRole("textbox", { name: "Name" }));
+    for (let i = 0; i < 4 && !(await focused(submit)); i++) await shiftTab(page);
+    await expect(submit).toBeFocused();
     await press(page);
     expect((await created).status()).toBe(201);
 
