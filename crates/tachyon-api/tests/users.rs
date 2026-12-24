@@ -1776,3 +1776,51 @@ async fn other_self_edit_refusals_carry_no_code(pool: PgPool) {
         assert!(res.json.get("code").is_none(), "{body}: {}", res.json);
     }
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_linked_user_is_refused_with_a_code_and_a_count_for_an_admin_only(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let helper = json!({"slug": "helper", "name": "Helper",
+                        "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/roles",
+        Some(&helper.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let notes = json!({"slug": "notes", "fields": [
+        {"name": "about", "type": "relationship", "relationTo": "users"}
+    ]});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(&notes.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let vic = common::add_user(&pool, "vic@example.com", "viewer").await;
+    let note = json!({"about": vic}).to_string();
+    let res = send(&admin, "POST", "/api/notes", Some(&note)).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let vic = format!("/api/users/{vic}");
+
+    let res = send(&admin, "DELETE", &vic, None).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "linked", "{}", res.json);
+    assert_eq!(
+        res.json["detail"],
+        "1 other document links to this one; remove that link first"
+    );
+    // A user manager who isn't an Admin learns that links exist, not how many.
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    let res = send(&hal, "DELETE", &vic, None).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "linked", "{}", res.json);
+    assert_eq!(
+        res.json["detail"],
+        "Other documents link to this one; remove those links first"
+    );
+}

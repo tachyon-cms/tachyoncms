@@ -22,7 +22,9 @@ use super::principal::Principal;
 use super::routes::{check_attempt, check_new_password, user_json};
 use super::{actor, authorize};
 use crate::access::{Access, Reach, caller_of, hide_errors, refuse_fields, validate_as};
-use crate::documents::{any_collection, json_body, read_shaped, stale_in, unique_error};
+use crate::documents::{
+    any_collection, delete_error, json_body, read_shaped, stale_in, unique_error,
+};
 use crate::params::{if_updated_at, read_params};
 use crate::populate::{
     Held, Sent, Unseen, check_links, filtered_links, from_markdown, link_ids, link_targets,
@@ -849,11 +851,14 @@ pub(crate) async fn delete(
     }
     let users = any_collection(&state, auth::USERS)?;
     let who = actor(&principal, Decision::Allow);
+    let access = Access::new(&state, principal.clone(), Reach::From(&users)).await?;
     in_tx::<_, ApiError>(&state.pool, async |tx| {
         if account.is_some() {
             guard_locked(tx, &state, &principal, &users, id, &mine).await?;
         }
-        documents::delete_in(tx, users.id, id, who, None, DocCopy::Published).await?;
+        documents::delete_in(tx, users.id, id, who, None, DocCopy::Published)
+            .await
+            .map_err(|e| delete_error(&access, e))?;
         Ok(End::Commit(()))
     })
     .await?;
