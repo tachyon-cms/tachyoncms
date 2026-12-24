@@ -255,21 +255,25 @@ fn paths(
     let Some(f) = fields.iter().find(|f| f.name == k).filter(|f| !f.computed) else {
         return;
     };
-    let (x, y) = (
-        a.get(k).unwrap_or(&Value::Null),
-        b.get(k).unwrap_or(&Value::Null),
-    );
-    match (&f.kind, x, y) {
-        (FieldKind::Group { fields }, Value::Object(x), Value::Object(y)) => {
+    let x = a.get(k).unwrap_or(&Value::Null);
+    let empty = Map::new();
+    match (&f.kind, x, b.get(k)) {
+        (FieldKind::Group { fields }, Value::Object(x), y @ (Some(Value::Object(_)) | None)) => {
+            let y = y.and_then(Value::as_object).unwrap_or(&empty);
             let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
             for s in keys {
                 paths(&data_fields(fields), s, &join(at, s), (x, y), out);
             }
         }
-        // Nothing live to compare with: an empty value is untouched, as the server's
-        // publish compare judges it (`publish::empty`).
-        _ if y.is_null() && publish::empty(f, x) => {}
-        _ if !publish::same(x, y) => out.push(at.to_owned()),
+        // Nothing live to compare with: judged as the server's publish compare judges it,
+        // against the field's default, or untouched when it's empty (`publish::changes`).
+        (_, _, None) => {
+            let draft = Map::from_iter([(k.to_owned(), x.clone())]);
+            if !publish::changes(std::slice::from_ref(f), &draft, None, None).is_empty() {
+                out.push(at.to_owned());
+            }
+        }
+        (_, _, Some(y)) if !publish::same(x, y) => out.push(at.to_owned()),
         _ => {}
     }
 }
@@ -316,6 +320,36 @@ mod tests {
         assert_eq!(only_paths(&fields, &i, &only(&i)), ["seo"]);
         // Names the file doesn't set (an upload's server-set fields) pass as they are.
         assert_eq!(only_paths(&fields, &i, &["filename".into()]), ["filename"]);
+    }
+
+    #[test]
+    fn with_nothing_live_a_left_out_subfield_is_judged_against_its_default() {
+        let schema: CollectionSchema = serde_json::from_value(json!({"slug": "posts", "fields": [
+            {"name": "seo", "type": "group", "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "robots", "type": "text", "default": "index"}
+            ]}
+        ]}))
+        .unwrap();
+        let obj = |v: Value| v.as_object().unwrap().clone();
+        let published = obj(json!({"seo": {"title": "S"}}));
+        // Never published: the default the server filled in isn't a change.
+        let defaulted = obj(json!({"seo": {"title": "x", "robots": "index"}}));
+        assert!(left_out(&schema.fields, &published, &defaulted, None).is_empty());
+        let edited = obj(json!({"seo": {"title": "x", "robots": "noindex"}}));
+        assert_eq!(
+            left_out(&schema.fields, &published, &edited, None),
+            ["seo.robots"]
+        );
+        // A live copy whose group holds no value for it: the default stands in there too.
+        let live = obj(json!({"seo": {"title": "y"}}));
+        assert!(left_out(&schema.fields, &published, &defaulted, Some(&live)).is_empty());
+        // An explicit null is a value, and the default is a change from it.
+        let cleared = obj(json!({"seo": {"title": "y", "robots": null}}));
+        assert_eq!(
+            left_out(&schema.fields, &published, &defaulted, Some(&cleared)),
+            ["seo.robots"]
+        );
     }
 
     #[test]
