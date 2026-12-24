@@ -404,10 +404,19 @@ async fn a_share_key_mints_but_never_publishes(pool: PgPool) {
         "Only someone who can publish this document can share it."
     );
 
-    // Writing isn't sharing; sharing elsewhere isn't sharing here.
+    // Writing, reading drafts and publishing aren't sharing; sharing elsewhere isn't
+    // sharing here. admin_fixtures.rs leans on this for the scope grid's Share column.
     for (scope, detail) in [
         (
             "posts:write",
+            "This API key can't share `posts`; it needs the posts:share scope.",
+        ),
+        (
+            "posts:read:drafts",
+            "This API key can't share `posts`; it needs the posts:share scope.",
+        ),
+        (
+            "posts:publish",
             "This API key can't share `posts`; it needs the posts:share scope.",
         ),
         (

@@ -271,7 +271,7 @@ fn admin_scope_fixtures_match_parse_scopes_and_scope_allows() {
     }
     // What each column's own scope is for. Share links aren't an `Action`: `may_share`
     // (crate-private) grants them to `share` and `admin` alone, so no other column
-    // includes Share.
+    // includes Share. keys.rs:406 pins that over HTTP for every other column.
     let own = |column: &str| -> &[Action] {
         match column {
             "read" => &[Action::Read],

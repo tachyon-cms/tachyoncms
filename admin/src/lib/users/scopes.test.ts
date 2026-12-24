@@ -86,5 +86,8 @@ test("a date that isn't in the future throws past", () => {
   expect(() => expiresAt({ date: "2027-03-14" }, now)).toThrow("past");
   expect(() => expiresAt({ date: "2027-03-13" }, now)).toThrow("past");
   expect(() => expiresAt({ date: "" }, now)).toThrow("past");
+  // Not on the calendar, though Date would roll each over into a future day.
+  for (const date of ["2027-02-31", "2027-04-31", "2027-13-01", "2027-00-10", "2028-02-30"]) expect(() => expiresAt({ date }, now), date).toThrow("past");
+  expect(expiresAt({ date: "2028-02-29" }, now)).toBe(new Date(2028, 1, 29, 23, 59).toISOString());
   expect(expiresAt({ date: "2027-03-15" }, now)).toBe(new Date(2027, 2, 15, 23, 59).toISOString());
 });

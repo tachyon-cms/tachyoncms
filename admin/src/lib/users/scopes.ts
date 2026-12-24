@@ -58,7 +58,9 @@ export function scopeWords(scopes: string[], schemas: SchemaEntry[]): string {
 
 export type Expiry = "never" | 30 | 90 | 365 | { date: string };
 
-/** When a key ends, as RFC 3339 UTC: days from `now`, or 23:59 local on a date. Throws "past" unless after `now`. */
+/** When a key ends, as RFC 3339 UTC: days from `now`, or 23:59 local on a date. Throws "past" unless after `now`,
+ * and for a date that isn't on the calendar. The string has milliseconds (`.000Z`) and the server echoes it without
+ * (`Z`), so compare the two as `Date`s, never as strings. */
 export function expiresAt(e: Expiry, now = new Date()): string | undefined {
   if (e === "never") return undefined;
   let at: Date;
@@ -68,6 +70,8 @@ export function expiresAt(e: Expiry, now = new Date()): string | undefined {
   } else {
     const [y, m, d] = e.date.split("-").map(Number);
     at = new Date(y!, m! - 1, d, 23, 59);
+    // Date rolls 31 Feb over into March; a date that doesn't come back as itself isn't one.
+    if (at.getFullYear() !== y || at.getMonth() !== m! - 1 || at.getDate() !== d) at = new Date(NaN);
   }
   // An unreadable date is NaN, which isn't after now either.
   if (!(at.getTime() > now.getTime())) throw new Error("past");
