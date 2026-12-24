@@ -21,7 +21,6 @@
   "roles.people_other": "{count} people",
   "roles.none": "No custom roles yet. {add} when the four built-in ones don't fit.",
   "roles.add": "Add role",
-  "roles.loading": "Loading roles…",
   "roles.edit": "Edit role",
   "roles.viewTitle": "View role",
   "roles.dialog.name": "Name",

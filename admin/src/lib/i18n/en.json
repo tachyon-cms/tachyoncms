@@ -91,6 +91,7 @@
   "nav.roles": "Roles",
   "account.label": "{name} ({role})",
   "account.menu": "Your account",
+  "app.loading": "Loading…",
   "dashboard.heading": "Dashboard",
   "dashboard.glance": "At a glance",
   "dashboard.recent": "Recently edited",

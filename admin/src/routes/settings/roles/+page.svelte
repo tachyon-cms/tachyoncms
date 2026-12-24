@@ -32,8 +32,6 @@
   $effect(() => () => ctl?.abort());
   // Abilities not known: none beyond reading, so the dialog offers only what anyone may give.
   const me = $derived(session.me && { role: session.me.role, abilities: session.me.abilities ?? { content: "read" as const, schemas: false, users: false } });
-  // The skeleton's words (D20) are in roles.json, which can arrive before the list.
-  let worded = $state(false);
   // Bumped by a save, so the list is read again.
   let reads = $state(0);
   $effect(() => {
@@ -42,7 +40,6 @@
     if (!allowed) return;
     void reads;
     const ctl = new AbortController();
-    rolesText().then(() => (worded = true), () => {});
     // With roles.json (C11), so no row shows before its words can.
     Promise.all([listRoles(ctl.signal), rolesText()]).then(
       ([r]) => {
@@ -172,7 +169,7 @@
         <p>{before}<button type="button" onclick={(e) => (open = { role: null, opener: e.currentTarget })}>{t("roles.add")}</button>{after}</p>
       {/if}
     {:else}
-      <Skeleton label={worded ? t("roles.loading") : ""} rows={4} />
+      <Skeleton label={t("app.loading")} rows={4} />
     {/if}
   {/if}
   <!-- Always mounted, so what happened is read out. -->
