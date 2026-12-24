@@ -194,11 +194,19 @@
   const mayDelete = $derived(deletes && checks);
   let deleting = $state<{ opener: HTMLElement }>();
   const ids = (...list: (string | false)[]) => list.filter(Boolean).join(" ") || undefined;
+  // Save is disabled while it saves and until the next change, and a disabled button drops focus
+  // to the page: once saved, the box's heading takes it, as the publish box's status line does.
+  let heading: HTMLElement;
+  let wasSaving = false;
+  $effect(() => {
+    if (wasSaving && !saving && (!document.activeElement || document.activeElement === document.body)) heading.focus();
+    wasSaving = saving;
+  });
 </script>
 
 <!-- A group, not a labelled section, as the publish box: axe on a region here crashed Firefox. -->
 <div class="box publish" role="group" aria-labelledby="{id}-heading">
-  <h2 id="{id}-heading">{t("account.box.heading")}</h2>
+  <h2 id="{id}-heading" tabindex="-1" bind:this={heading}>{t("account.box.heading")}</h2>
   {#if fixed}
     <p>{t("account.emailIs", { email: loaded?.email ?? "" })}</p>
   {:else}
