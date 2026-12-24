@@ -1469,3 +1469,51 @@ async fn a_refused_delete_leaves_the_login_as_it_was(pool: PgPool) {
     let me = send(&still, "GET", "/api/auth/me", None).await;
     assert_eq!(me.json["id"], ann.to_string(), "{}", me.json);
 }
+
+/// Adds the custom role `reviewer` and a user holding it.
+async fn reviewer_held(pool: &PgPool) -> (axum::Router, uuid::Uuid) {
+    let admin = admin_app(pool.clone()).await;
+    let role = json!({"slug": "reviewer", "name": "Reviewer",
+                      "abilities": {"content": "read", "schemas": false, "users": false}});
+    let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let r = add_user(pool, "r@example.com", "reviewer").await;
+    (admin, r)
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_role_only_deleted_users_held_can_be_deleted(pool: PgPool) {
+    let (admin, r) = reviewer_held(&pool).await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{r}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let res = send(&admin, "DELETE", "/api/admin/roles/reviewer", None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let role: String = sqlx::query_scalar("SELECT role FROM accounts WHERE user_id = $1")
+        .bind(r)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(role, "viewer");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_live_holder_still_keeps_the_role(pool: PgPool) {
+    let (admin, _) = reviewer_held(&pool).await;
+    let res = send(&admin, "DELETE", "/api/admin/roles/reviewer", None).await;
+    assert_problem(&res, 409);
+    assert_eq!(
+        res.json["detail"],
+        "Some users have the role `reviewer`. Give them another role first."
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_builtin_role_still_refuses(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let res = send(&admin, "DELETE", "/api/admin/roles/editor", None).await;
+    assert_problem(&res, 409);
+    assert_eq!(
+        res.json["detail"],
+        "`editor` is a built-in role and can't be changed or removed."
+    );
+}

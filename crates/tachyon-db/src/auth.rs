@@ -1092,7 +1092,7 @@ pub async fn rules_naming(
         .map(|s| s.0.slug))
 }
 
-/// Removes a custom role nobody has and no access rule names.
+/// Removes a custom role no live user has and no access rule names.
 pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
     in_tx(pool, async |tx| {
         lock_rule_roles(tx).await?;
@@ -1110,12 +1110,14 @@ pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
             )));
         }
         let used = sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM accounts WHERE tenant_id = $1 AND role = $2) AS "used!""#,
-        DEFAULT_TENANT,
-        slug,
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+            r#"SELECT EXISTS (SELECT 1 FROM accounts a JOIN documents d ON d.id = a.user_id
+                              WHERE a.tenant_id = $1 AND a.role = $2 AND d.deleted_at IS NULL)
+               AS "used!""#,
+            DEFAULT_TENANT,
+            slug,
+        )
+        .fetch_one(&mut *tx)
+        .await?;
         if used {
             return Err(DbError::Refused(format!(
                 "Some users have the role `{slug}`. Give them another role first."
@@ -1126,6 +1128,14 @@ pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
                 "access rules in {s} name the role `{slug}`; change them first"
             )));
         }
+        // Deleted accounts keep their row, and `accounts.role` references `roles`.
+        sqlx::query!(
+            "UPDATE accounts SET role = 'viewer' WHERE tenant_id = $1 AND role = $2",
+            DEFAULT_TENANT,
+            slug
+        )
+        .execute(&mut *tx)
+        .await?;
         sqlx::query!(
             "DELETE FROM roles WHERE tenant_id = $1 AND slug = $2",
             DEFAULT_TENANT,
