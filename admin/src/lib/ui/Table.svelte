@@ -27,14 +27,16 @@
     /** A first header cell before the columns, such as the page's checkbox. */
     lead?: Snippet;
   } = $props();
+  const uid = $props.id();
 </script>
 
 <!-- A wide table scrolls inside its own box, so the page itself still reflows at 320 px; the box
      takes focus so the keyboard can scroll it. -->
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-<div class="scroll" role="region" aria-label={label} tabindex="0">
+<!-- With a caption, the region takes its name from it, so it isn't said twice. -->
+<div class="scroll" role="region" aria-label={caption ? undefined : label} aria-labelledby={caption ? `${uid}-caption` : undefined} tabindex="0">
   <table>
-    {#if caption}<caption>{caption}</caption>{/if}
+    {#if caption}<caption id="{uid}-caption">{caption}</caption>{/if}
     <thead>
       <tr>
         {#if lead}<th scope="col" class="lead">{@render lead()}</th>{/if}

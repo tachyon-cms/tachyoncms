@@ -35,6 +35,10 @@ test("built-in roles show the admin's words and counts, no actions", async () =>
   render(Roles);
   expect(screen.getByRole("heading", { level: 1, name: "Roles" })).toBeTruthy();
   const table = await screen.findByRole("table", { name: "Built in" });
+  // The caption names the table and its scrolling region, once each.
+  const region = screen.getByRole("region", { name: "Built in" });
+  expect(region.hasAttribute("aria-label")).toBe(false);
+  expect(region.contains(table)).toBe(true);
   expect(rowsOf(table)).toEqual([
     ["Admin", "Everything: all content, content types, people", "1 person"],
     ["Editor", "Writes and publishes any content", "2 people"],
@@ -58,6 +62,19 @@ test("no custom roles says when to add one", async () => {
   const empty = screen.getByText(/^No custom roles yet\./);
   expect(empty.textContent).toBe("No custom roles yet. Add role when the four built-in ones don't fit.");
   expect(within(empty).getByRole("button", { name: "Add role" })).toBeTruthy();
+});
+
+test("a re-read that takes focus with it puts it on the heading", async () => {
+  serve(builtIn);
+  render(Roles);
+  await screen.findByRole("table", { name: "Built in" });
+  screen.getAllByRole("button", { name: "Add role" })[0]!.focus();
+  // An access change swaps the page out and back (D19), so the focused button goes.
+  session.access = { collections: {}, globals: {}, schemas: false, users: false };
+  await screen.findByText("You don't have permission to manage users.");
+  session.access = { collections: {}, globals: {}, schemas: false, users: true };
+  await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1, name: "Roles" })));
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
 
 test("a failed load shows the server's sentence, not empty tables", async () => {

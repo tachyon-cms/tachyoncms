@@ -573,6 +573,18 @@ test("leaving while a new password is on its way asks first", async () => {
   answerNow(answer({ id: "u2", name: "Bob", email: "bob@example.com", role: "author", updatedAt: "2026-12-02T00:00:00.000Z" }));
 });
 
+test("an unsaved role change asks before What each role can do leaves the form", async () => {
+  const role = await openBob();
+  await fireEvent.change(role, { target: { value: "editor" } });
+  const href = screen.getByRole("link", { name: "What each role can do" }).getAttribute("href")!;
+  const ask = vi.fn(() => false);
+  vi.stubGlobal("confirm", ask);
+  const cancel = vi.fn();
+  vi.mocked(beforeNavigate).mock.calls.at(-1)![0]({ type: "link", to: { url: new URL(href, "https://cms.test") }, cancel } as never);
+  expect(ask).toHaveBeenCalledWith("Leave without saving? Your changes will be lost.");
+  expect(cancel).toHaveBeenCalled();
+});
+
 test("a box gone with the take-Admin confirm open leaves Save working", async () => {
   bobRole = "admin";
   roles = [admin, author_];

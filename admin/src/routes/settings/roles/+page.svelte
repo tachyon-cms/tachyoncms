@@ -1,6 +1,7 @@
 <script lang="ts">
   // Roles (D10): every role in words, with how many people hold it. Without the users ability
   // it's D2's refusal, and nothing is fetched.
+  import { tick } from "svelte";
   import { t } from "#lib/i18n/t.ts";
   import { usersHref } from "#lib/nav.ts";
   import { errorText, session, type Problem } from "#lib/session.svelte.ts";
@@ -11,6 +12,7 @@
 
   const allowed = $derived(!!session.access?.users);
   let roles = $state<Role[]>();
+  let heading = $state<HTMLElement>();
   let failed = $state<Problem>();
   // Add role's dialog (D11) opens from this; it comes with the next task, which reads it.
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -21,8 +23,12 @@
     // With roles.json (C11), so no row shows before its words can.
     Promise.all([listRoles(ctl.signal), rolesText()]).then(
       ([r]) => {
+        const again = !!roles;
         roles = r;
         failed = undefined;
+        // A re-read can take the focused control with it (an access change swaps the page);
+        // focus then lands on the heading rather than the whole page (WCAG 2.4.3), as on the list.
+        if (again) void tick().then(() => document.activeElement === document.body && heading?.focus({ preventScroll: true }));
       },
       (e: unknown) => {
         if (!ctl.signal.aborted) failed = errorText(e);
@@ -60,7 +66,7 @@
     <NoUsers ownAccount={false} heading={t("nav.roles")} />
   {:else}
     <div class="head">
-      <h1>{t("nav.roles")}</h1>
+      <h1 tabindex="-1" bind:this={heading}>{t("nav.roles")}</h1>
       {#if roles}<button type="button" onclick={() => (adding = true)}>{t("roles.add")}</button>{/if}
     </div>
     {#if failed}
