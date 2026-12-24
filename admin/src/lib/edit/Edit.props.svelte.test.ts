@@ -233,6 +233,21 @@ test("Delete user deletes Bob and goes back to the users list with the notice", 
   expect(fetchMock.mock.calls.some(([u, i]) => i?.method === "DELETE" && new URL(u, "https://cms.test").pathname === "/api/users/u2")).toBe(true);
 });
 
+test("Ctrl+S saves nothing while the delete dialog is open, so no PATCH races the DELETE", async () => {
+  await openBob();
+  await fireEvent.input(screen.getByRole("textbox", { name: "Email" }), { target: { value: "bob@new.example" } });
+  await fireEvent.click(await screen.findByRole("button", { name: "Delete user" }));
+  const dialog = await screen.findByRole("dialog", { name: "Delete Bob?" });
+  const patched = () => fetchMock.mock.calls.filter(([, i]) => i?.method === "PATCH").length;
+  await fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+  await new Promise((r) => setTimeout(r, 50));
+  expect(patched()).toBe(0);
+  // Once it's closed, Ctrl+S saves again.
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+  await vi.waitFor(() => expect(patched()).toBe(1));
+});
+
 /** Bob's edit screen, open, as the Admin Ann. */
 async function openBob() {
   roles = [author_, editor, reviewer];

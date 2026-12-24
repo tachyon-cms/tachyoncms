@@ -940,6 +940,8 @@
     if (e.key.toLowerCase() !== "s" || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
     // Not the browser's Save Page, even when there's nothing to save.
     e.preventDefault();
+    // A modal open (the delete dialog, say) owns the screen: a save now could race what it does.
+    if (document.querySelector("dialog.modal[open]")) return;
     if (editable && !blocked) formEl?.requestSubmit();
   }
 </script>

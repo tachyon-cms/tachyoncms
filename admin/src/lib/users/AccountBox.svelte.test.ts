@@ -10,6 +10,15 @@ import { type AccountChanges, usersText } from "./users.ts";
 import AccountBox from "./AccountBox.svelte";
 
 afterEach(cleanup);
+// users.json's chunk can fail to load once (a dropped connection, say), then load.
+let textFails = 0;
+vi.mock("#lib/i18n/users.json", async (original) => {
+  if (textFails > 0) {
+    textFails--;
+    throw new TypeError("Failed to fetch dynamically imported module");
+  }
+  return original();
+});
 // jsdom has no modal dialogs.
 HTMLDialogElement.prototype.showModal = function () {
   this.open = true;
@@ -48,6 +57,18 @@ function box(role: string, opts: { errors?: Map<string, string[]>; problem?: { t
 const described = (el: Element | null) => (el?.getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.textContent?.trim());
 const email = () => screen.getByRole("textbox", { name: "Email" }) as HTMLInputElement;
 const current = () => screen.queryByLabelText(/^Current password/) as HTMLInputElement | null;
+
+// First in the file: once users.json has loaded, it's kept and can't fail again.
+test("Delete user's words failing to load says so, and Try again brings Delete user", async () => {
+  textFails = 1;
+  bob("author");
+  const group = screen.getByRole("group", { name: "Account" });
+  const alert = await within(group).findByRole("alert");
+  expect(del()).toBeNull();
+  await fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+  expect(await screen.findByRole("button", { name: "Delete user" })).toBeTruthy();
+  expect(within(group).queryByRole("alert")).toBeNull();
+});
 
 test("changing the email reveals Current password for a non-manager", async () => {
   as(false);
@@ -240,6 +261,19 @@ test("Delete user asks first, and Cancel gives focus back to it", async () => {
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(document.activeElement).toBe(button);
   expect(ondeleted).not.toHaveBeenCalled();
+});
+
+test("without the roles list, an Admin has no Delete: they might be the last one", async () => {
+  await usersText();
+  session.me = { id: "u1", email: "ann@example.com", role: "admin", abilities };
+  const props = { roles: [], readOnly: false, saving: false, disabled: false, status: "", errors: new Map(), changes: {}, onedit: vi.fn(), self: false, name: "Bob", deletable: { id: "u2", ondeleted: vi.fn() } };
+  render(AccountBox, { ...props, loaded: { email: "bob@example.com", role: "admin" } });
+  await tick();
+  expect(del()).toBeNull();
+  cleanup();
+  render(AccountBox, { ...props, loaded: { email: "bob@example.com", role: "author" } });
+  await tick();
+  expect(del()).toBeTruthy();
 });
 
 test("Delete user isn't offered on your own box, a new account, or without the right to delete", async () => {

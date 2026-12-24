@@ -12,7 +12,7 @@
   // may give and reach (D9). With nothing `loaded`, a new account (D6).
   import { tick } from "svelte";
   import { t } from "#lib/i18n/t.ts";
-  import { session, type Problem } from "#lib/session.svelte.ts";
+  import { errorText, session, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import LiveRegion from "#lib/ui/LiveRegion.svelte";
   import Password from "#lib/ui/Password.svelte";
@@ -96,12 +96,21 @@
   let words = $state(false);
   // Also the delete dialog's words, so Delete user waits for them.
   let checks = $state(false);
+  // Why they didn't load: said, with Try again, where Delete user would be.
+  let textFailed = $state<Problem>();
   // svelte-ignore state_referenced_locally (a box keeps its mode)
   if (!self) {
     rolesText().then(() => (words = true), () => {});
-    // The password checks' words (C11). Until they're in, or if they can't load, the server
-    // checks alone: a save is never stopped by a message that can't be read.
-    usersText().then(() => (checks = true), () => {});
+    loadText();
+  }
+  /** The password checks' words (C11). Until they're in, or if they can't load, the server
+   * checks alone: a save is never stopped by a message that can't be read. */
+  function loadText() {
+    textFailed = undefined;
+    usersText().then(
+      () => (checks = true),
+      (e: unknown) => (textFailed = errorText(e)),
+    );
   }
   const roleErrors = $derived(errors.get("role") ?? []);
   // D5: Save names the costliest change; a new account is created.
@@ -168,7 +177,9 @@
   const emailErrors = $derived(errors.get("email") ?? []);
   const currentErrors = $derived(errors.get("currentPassword") ?? []);
   // D8 and D9: not yours (R2), not out of reach, and never the last Admin (guard_last_admin).
-  const mayDelete = $derived(!!deletable && !!loaded && !self && !outOfReach && !onlyAdmin && checks);
+  // An Admin with no count to go by might be the last one: the server would refuse.
+  const deletes = $derived(!!deletable && !!loaded && !self && !outOfReach && !onlyAdmin && !(loaded.role === "admin" && admins === undefined));
+  const mayDelete = $derived(deletes && checks);
   let deleting = $state<{ opener: HTMLElement }>();
   const ids = (...list: (string | false)[]) => list.filter(Boolean).join(" ") || undefined;
 </script>
@@ -280,6 +291,11 @@
       {/if}
       {#if !readOnly}<button class="primary" type="submit" {disabled}>{saving ? t("edit.saving") : label}</button>{/if}
     </div>
+  {/if}
+  {#if deletes && textFailed}
+    <Banner text={textFailed.text} requestId={textFailed.requestId}>
+      <button type="button" onclick={loadText}>{t("errors.retry")}</button>
+    </Banner>
   {/if}
   <LiveRegion text={status} />
   <!-- Under the button, so a message appearing can't move it from under the pointer. -->
