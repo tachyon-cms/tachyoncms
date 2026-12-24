@@ -57,5 +57,13 @@
   "account.sessions.seen": "seen {when}",
   "account.password.showCurrent": "Show current password",
   "account.password.showNew": "Show new password",
-  "account.sessions.nth": "{device}, {n}"
+  "account.sessions.nth": "{device}, {n}",
+  "account.keys.everything": "Everything you can do",
+  "account.keys.allContent": "All content",
+  "account.keys.words": "{what}: {verbs}",
+  "account.keys.verb.read": "read",
+  "account.keys.verb.readDrafts": "read drafts",
+  "account.keys.verb.write": "write",
+  "account.keys.verb.publish": "publish",
+  "account.keys.verb.share": "share links"
 }

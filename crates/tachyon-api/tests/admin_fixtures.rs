@@ -237,3 +237,87 @@ fn admin_rules_naming_matches_named_roles() {
         assert_eq!(serde_json::json!(named), f["named"], "{}", f["name"]);
     }
 }
+
+#[test]
+fn admin_scope_fixtures_match_parse_scopes_and_scope_allows() {
+    // scopes.ts mirrors `parse_scopes` and what each scope includes (`scope_allows`); both
+    // run this fixture so they can't drift.
+    use tachyon_core::auth::{Action, Scope, parse_scopes, scopes_allow};
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/users/fixtures/scopes.json"
+    );
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let scope = |column: &str, c: &str| match column {
+        "read" => Scope::Read(c.into()),
+        "readDrafts" => Scope::ReadDrafts(c.into()),
+        "write" => Scope::Write(c.into()),
+        "publish" => Scope::Publish(c.into()),
+        "share" => Scope::Share(c.into()),
+        _ => panic!("no column {column}"),
+    };
+    let rows = file["scopes"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    for f in rows {
+        let s = f["scope"].as_str().unwrap();
+        let parsed = parse_scopes(&[s.to_owned()]);
+        assert_eq!(parsed.is_ok(), f["valid"] == true, "{s}: {parsed:?}");
+        if let Some(row) = f["row"].as_str() {
+            let column = f["column"].as_str().unwrap();
+            assert_eq!(parsed.unwrap(), [scope(column, row)], "{s}");
+        } else if f["valid"] == true {
+            assert_eq!(parsed.unwrap(), [Scope::Admin], "{s}");
+        }
+    }
+    // What each column's own scope is for. Share links aren't an `Action`: `may_share`
+    // (crate-private) grants them to `share` and `admin` alone, so no other column
+    // includes Share.
+    let own = |column: &str| -> &[Action] {
+        match column {
+            "read" => &[Action::Read],
+            "readDrafts" => &[Action::ReadDrafts],
+            "write" => &[
+                Action::Create,
+                Action::Update,
+                Action::Delete,
+                Action::UpdateGlobal,
+                Action::ReadVersions,
+            ],
+            "publish" => &[Action::Publish],
+            "share" => &[],
+            _ => panic!("no column {column}"),
+        }
+    };
+    let implies = file["implies"].as_object().unwrap();
+    assert_eq!(implies.len(), 5);
+    for (col, includes) in implies {
+        for other in implies.keys().filter(|o| *o != col) {
+            let want = includes.as_array().unwrap().iter().any(|i| i == other);
+            let got = other != "share"
+                && own(other)
+                    .iter()
+                    .all(|a| scopes_allow(&[scope(col, "posts")], *a, "posts"));
+            assert_eq!(got, want, "{col} implies {other}");
+        }
+        // A tick on All content includes that column, and what it implies, everywhere.
+        for a in own(col).iter().chain(
+            includes
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|i| own(i.as_str().unwrap())),
+        ) {
+            assert!(
+                scopes_allow(&[scope(col, "*")], *a, "posts"),
+                "*:{col} {a:?}"
+            );
+        }
+        // And nothing on another collection.
+        for a in own(col) {
+            assert!(
+                !scopes_allow(&[scope(col, "pages")], *a, "posts"),
+                "pages:{col} {a:?}"
+            );
+        }
+    }
+}
