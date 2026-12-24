@@ -2371,3 +2371,15 @@ async fn a_sign_in_checked_before_a_delete_starts_no_session(pool: PgPool) {
         Err(DbError::NotFound)
     ));
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn emails_and_roles_skips_a_user_deleted_the_old_way(pool: PgPool) {
+    let ann = account(&pool, "ann@example.com", "editor").await;
+    // An older server's delete: the user trashed, the login not yet wiped.
+    sqlx::query("UPDATE documents SET deleted_at = now() WHERE id = $1")
+        .bind(ann)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(auth::emails_and_roles(&pool, &[ann]).await.unwrap(), []);
+}

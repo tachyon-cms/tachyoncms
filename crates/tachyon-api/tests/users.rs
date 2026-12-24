@@ -1626,3 +1626,19 @@ async fn an_account_change_racing_a_delete_finds_no_one(pool: PgPool) {
     );
     assert_eq!(login_row(&pool, ann).await, tombstone(ann));
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_tombstone_signs_in_as_nothing(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let ann = add_user(&pool, "ann@example.com", "author").await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{ann}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let wrong = json!({"email": "nobody@example.com", "password": PASSWORD}).to_string();
+    let wrong = send(&admin, "POST", "/api/auth/login", Some(&wrong)).await;
+    for password in [PASSWORD, tachyon_db::auth::DELETED_HASH] {
+        let body = json!({"email": format!("deleted:{ann}"), "password": password}).to_string();
+        let res = send(&admin, "POST", "/api/auth/login", Some(&body)).await;
+        assert_problem(&res, 401);
+        assert_eq!(res.json["detail"], wrong.json["detail"]);
+    }
+}
