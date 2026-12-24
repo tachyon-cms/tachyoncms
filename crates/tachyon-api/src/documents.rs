@@ -21,6 +21,7 @@ use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Document, FileChange, Reference};
 use tachyon_db::indexes::{IndexKind, index_name};
 use tachyon_db::jobs;
+use tachyon_db::locks::LockKey;
 use tachyon_db::query::{self, ListQuery, Readable, get_many_readable};
 use tachyon_db::versions::record_version;
 use tachyon_db::{DbError, End, in_tx};
@@ -1064,9 +1065,18 @@ pub async fn delete(
         Some(to) => {
             folders::delete_moving(&state, &access, &c, id, to, actor, guard.as_ref(), copy).await
         }
-        None => documents::delete_as(&state.pool, c.id, id, actor, guard.as_ref(), copy)
-            .await
-            .map_err(|e| delete_error(&access, e)),
+        None => in_tx(&state.pool, async |tx| {
+            documents::delete_in(tx, c.id, id, actor, guard.as_ref(), copy).await?;
+            // After the document's row lock, as every write takes them [B9].
+            let key = LockKey::Doc {
+                collection: &c.schema.slug,
+                id,
+            };
+            tachyon_db::locks::drop_in(tx, &key).await?;
+            Ok(End::Commit(()))
+        })
+        .await
+        .map_err(|e| delete_error(&access, e)),
     }?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -11,6 +11,7 @@ mod folders;
 mod globals;
 mod jobs;
 mod joins;
+mod locks;
 mod media_jobs;
 #[cfg(test)]
 mod multipart_fuzz;
@@ -285,6 +286,12 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             post(versions::restore_global),
         )
         .route("/api/globals/{slug}/diff", get(versions::diff_global))
+        .route(
+            "/api/globals/{slug}/lock",
+            post(locks::take_global)
+                .get(locks::get_global)
+                .delete(locks::release_global),
+        )
         .route("/api/globals/{slug}/access", get(access::global_report))
         .route("/api/globals/{slug}/preview", post(preview::global))
         .route(
@@ -356,6 +363,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             post(versions::restore),
         )
         .route("/api/{collection}/{id}/diff", get(versions::diff))
+        .route(
+            "/api/{collection}/{id}/lock",
+            post(locks::take).get(locks::get).delete(locks::release),
+        )
         .route(
             "/api/{collection}/{id}/access",
             get(access::document_report),
