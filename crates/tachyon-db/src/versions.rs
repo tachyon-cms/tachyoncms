@@ -79,6 +79,10 @@ pub struct Version {
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     pub created_by: Option<Uuid>,
+    /// The author's name, when the caller may read it; filled by the API.
+    pub created_by_name: Option<String>,
+    /// Whether the author's account was deleted; filled by the API.
+    pub created_by_gone: bool,
     /// The stored file the copy held then.
     #[serde(skip)]
     pub file_id: Option<Uuid>,
@@ -118,6 +122,8 @@ pub async fn list(
             kind: r.kind,
             created_at: r.created_at,
             created_by: r.created_by,
+            created_by_name: None,
+            created_by_gone: false,
             file_id: r.file_id,
             data: None,
         })
@@ -145,6 +151,8 @@ pub async fn get(pool: &PgPool, doc: Uuid, id: Uuid) -> Result<Version, DbError>
         kind: r.kind,
         created_at: r.created_at,
         created_by: r.created_by,
+        created_by_name: None,
+        created_by_gone: false,
         file_id: r.file_id,
         data: Some(r.data.0),
     })

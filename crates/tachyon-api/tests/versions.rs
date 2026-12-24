@@ -1071,3 +1071,120 @@ async fn a_global_nothing_published_still_refuses_its_history(pool: PgPool) {
     ok(&admin, "POST", "/api/globals/site/unpublish", None).await;
     assert_problem(&call(&viewer, "GET", versions, None).await, 403);
 }
+
+/// No key of `v`, at any depth, mentions an email.
+fn no_email(v: &Value) {
+    match v {
+        Value::Object(m) => m.iter().for_each(|(k, v)| {
+            assert!(!k.to_lowercase().contains("email"), "{k}");
+            no_email(v);
+        }),
+        Value::Array(a) => a.iter().for_each(no_email),
+        _ => {}
+    }
+}
+
+/// A post the editor saved, and its versions route.
+async fn edited_post(pool: &PgPool) -> (Router, Router, String) {
+    let admin = blog(pool).await;
+    let editor = app_as(pool, "editor@example.com", "editor").await;
+    let id = id_of(&ok(&editor, "POST", "/api/posts", Some(json!({"title": "v1"}))).await);
+    let one = format!("/api/posts/{id}");
+    ok(&editor, "PATCH", &one, Some(json!({"title": "v2"}))).await;
+    (admin, editor, format!("{one}/versions"))
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn versions_name_their_author(pool: PgPool) {
+    let (admin, _, versions) = edited_post(&pool).await;
+    let list = ok(&admin, "GET", &versions, None).await;
+    let v = &list["docs"][0];
+    assert_eq!(v["createdByName"], "editor", "{list}");
+    assert_eq!(v["createdByGone"], false, "{list}");
+    no_email(&list);
+    let one = ok(&admin, "GET", &format!("{versions}/{}", id_of(v)), None).await;
+    assert_eq!(one["createdByName"], "editor", "{one}");
+    assert_eq!(one["createdByGone"], false, "{one}");
+    no_email(&one);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_deleted_authors_version_says_gone(pool: PgPool) {
+    let (admin, _, versions) = edited_post(&pool).await;
+    let editor: Uuid =
+        sqlx::query_scalar("SELECT user_id FROM accounts WHERE email = 'editor@example.com'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let res = call(&admin, "DELETE", &format!("/api/users/{editor}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let list = ok(&admin, "GET", &versions, None).await;
+    assert_eq!(list["docs"][0]["createdByName"], "editor", "{list}");
+    assert_eq!(list["docs"][0]["createdByGone"], true, "{list}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_field_rule_on_users_name_withholds_it(pool: PgPool) {
+    let (admin, _, versions) = edited_post(&pool).await;
+    let mut schema =
+        ok(&admin, "GET", "/api/admin/collections/users", None).await["schema"].clone();
+    for f in schema["fields"].as_array_mut().unwrap() {
+        if f["name"] == "name" {
+            f["access"] = json!({"read": {"role": "admin"}});
+        }
+    }
+    ok(
+        &admin,
+        "PUT",
+        "/api/admin/collections/users",
+        Some(json!({"schema": schema})),
+    )
+    .await;
+    // Signed in after the change, so its schemas have it.
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let editor = common::signed_in(app, "editor@example.com").await;
+    let list = ok(&editor, "GET", &versions, None).await;
+    let v = &list["docs"][0];
+    assert!(v["createdByName"].is_null(), "{list}");
+    assert!(
+        v.as_object().unwrap().contains_key("createdByName"),
+        "{list}"
+    );
+    assert!(v["createdBy"].is_string(), "{list}");
+    let list = ok(&admin, "GET", &versions, None).await;
+    assert_eq!(list["docs"][0]["createdByName"], "editor", "{list}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_global_version_names_its_author_too(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "site", "kind": "global", "versions": {"drafts": true},
+                    "fields": [{"name": "title", "type": "text"}]}),
+        ),
+    )
+    .await;
+    ok(
+        &admin,
+        "PATCH",
+        "/api/globals/site",
+        Some(json!({"title": "One"})),
+    )
+    .await;
+    let list = ok(&admin, "GET", "/api/globals/site/versions", None).await;
+    assert_eq!(list["docs"][0]["createdByName"], "Ada", "{list}");
+    assert_eq!(list["docs"][0]["createdByGone"], false, "{list}");
+    let vid = id_of(&list["docs"][0]);
+    let one = ok(
+        &admin,
+        "GET",
+        &format!("/api/globals/site/versions/{vid}"),
+        None,
+    )
+    .await;
+    assert_eq!(one["createdByName"], "Ada", "{one}");
+}
