@@ -4,6 +4,7 @@
 import { addText, t } from "#lib/i18n/t.ts";
 import { dataFields } from "#lib/schema/data-fields.ts";
 import { heldRequest, type Field, type SchemaEntry } from "#lib/session.svelte.ts";
+import { trimWhiteSpace } from "#lib/users/whitespace.ts";
 
 export type Abilities = { content: "read" | "own" | "all"; schemas: boolean; users: boolean };
 /** A role as `GET /api/admin/roles` gives it; `holders` comes only to user managers (S15). */
@@ -68,8 +69,7 @@ export function deriveSlug(name: string): string {
 export function checkRole(slug: string, name: string): { path: "slug" | "name"; message: string }[] {
   const out: { path: "slug" | "name"; message: string }[] = [];
   if (slug.length > 64 || !/^[a-z][a-z0-9_]*$/.test(slug)) out.push({ path: "slug", message: t("roles.check.slug") });
-  // Rust's trim strips Unicode White_Space: U+0085 yes, U+FEFF no, unlike JS trim().
-  if (!name.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")) out.push({ path: "name", message: t("roles.check.name") });
+  if (!trimWhiteSpace(name)) out.push({ path: "name", message: t("roles.check.name") });
   return out;
 }
 

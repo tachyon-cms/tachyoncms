@@ -1,6 +1,7 @@
 // The client's mirror of tachyon_core::auth::check_password (spec D6), and the temporary password maker.
 // fixtures/password-checks.json runs against both, so a change to one side fails until the other follows.
 import { t } from "#lib/i18n/t.ts";
+import { trimWhiteSpace } from "#lib/users/whitespace.ts";
 
 /** 33 symbols, with no 0 O 1 l I to misread when a password is read out or copied by hand. */
 export const ALPHABET = "23456789abcdefghijkmnopqrstuvwxyz";
@@ -23,8 +24,7 @@ export function checkPassword(p: string, email: string): PasswordProblem | null 
   if (chars.length < 12) return "short";
   if (chars.length > 256) return "long";
   if (chars.every((c) => c === chars[0])) return "repeated";
-  // Rust's trim strips Unicode White_Space: U+0085 yes, U+FEFF no, unlike JS trim().
-  if (p.toLowerCase() === email.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "").toLowerCase()) return "email";
+  if (p.toLowerCase() === trimWhiteSpace(email).toLowerCase()) return "email";
   return null;
 }
 

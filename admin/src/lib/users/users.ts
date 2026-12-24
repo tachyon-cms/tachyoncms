@@ -1,6 +1,7 @@
 // The users collection's special cases in shared code (spec D3): each one calls isUsers().
 import { addText } from "#lib/i18n/t.ts";
 import { session, type Schema } from "#lib/session.svelte.ts";
+import { trimWhiteSpace } from "#lib/users/whitespace.ts";
 
 export const USERS = "users";
 export const isUsers = (slug: string): boolean => slug === USERS;
@@ -9,14 +10,14 @@ export const isUsers = (slug: string): boolean => slug === USERS;
 export type Loaded = { email: string; role: string };
 export type AccountChanges = { email?: string; role?: string; password?: string; currentPassword?: string };
 
-const normal = (email: string) => email.trim().toLowerCase();
+const normal = (email: string) => trimWhiteSpace(email).toLowerCase();
 
 /** The account keys a save sends: all given on create, only the changed ones on edit. */
 export function accountBody(loaded: Loaded | null, c: AccountChanges): Record<string, string> {
   if (!loaded) return Object.fromEntries(Object.entries({ email: c.email, role: c.role, password: c.password }).filter(([, v]) => v !== undefined)) as Record<string, string>;
   const body: Record<string, string> = {};
   if (c.email !== undefined && normal(c.email) !== normal(loaded.email)) {
-    body.email = c.email.trim();
+    body.email = trimWhiteSpace(c.email);
     if (c.currentPassword) body.currentPassword = c.currentPassword;
   }
   if (c.role !== undefined && c.role !== loaded.role) body.role = c.role;

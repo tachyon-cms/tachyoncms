@@ -2,7 +2,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test, vi } from "vitest";
 import { addText } from "#lib/i18n/t.ts";
-import { accountBody, saveLabel, usersColumns, usersText, usersTitle } from "./users.ts";
+import { session } from "#lib/session.svelte.ts";
+import { accountBody, isSelf, saveLabel, usersColumns, usersText, usersTitle } from "./users.ts";
 
 vi.mock("#lib/i18n/t.ts", async (actual) => ({ ...(await actual<typeof import("#lib/i18n/t.ts")>()), addText: vi.fn() }));
 
@@ -19,6 +20,21 @@ test("only changed account keys are sent", () => {
 test("an email that differs only in case or spaces isn't a change", () => {
   expect(accountBody(ann, { email: "  Ann@Example.com " })).toEqual({});
   expect(accountBody(ann, { email: " bob@example.com " })).toEqual({ email: "bob@example.com" });
+});
+
+test("the email is trimmed as the server's Rust trim does: U+0085 goes, U+FEFF stays", () => {
+  expect(accountBody({ email: "ann@x.io", role: "author" }, { email: "ann@x.io\u0085" })).toEqual({});
+  expect(accountBody({ email: "ann@x.io", role: "author" }, { email: "\u0085bob@x.io\u0085" })).toEqual({ email: "bob@x.io" });
+  expect(accountBody({ email: "ann@x.io", role: "author" }, { email: "ann@x.io\ufeff" })).toEqual({ email: "ann@x.io\ufeff" });
+});
+
+test("isSelf is true for the signed-in user's id only", () => {
+  session.me = null;
+  expect(isSelf("u1")).toBe(false);
+  session.me = { id: "u1", email: "ann@example.com", role: "admin" };
+  expect(isSelf("u1")).toBe(true);
+  expect(isSelf("u2")).toBe(false);
+  expect(isSelf("")).toBe(false);
 });
 
 test("create sends email, role and password", () =>
