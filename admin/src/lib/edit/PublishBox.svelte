@@ -112,8 +112,10 @@
   const shown = $derived(drafts ? buttons(drafts.state, { publish: drafts.mayPublish, future, live: !!drafts.live }) : []);
   const last = $derived(shown.at(-1));
   const primary = $derived(last === "saveDraft" || last === "unpublish" ? undefined : last);
-  // D15 gives a schedule line to a draft and to a scheduled document.
-  const schedulable = $derived(!!drafts?.mayPublish && !drafts.noSchedule && (drafts.state === "draft" || drafts.state === "scheduled"));
+  // D15 gives a schedule line to a draft and to a scheduled document. A new one shows the line
+  // its first save will, without Edit, as it can't be scheduled before it's stored: that save
+  // mustn't move Publish from under a pointer pressing it.
+  const schedulable = $derived(!!drafts?.mayPublish && !drafts.noSchedule && (drafts.state === "new" || drafts.state === "draft" || drafts.state === "scheduled"));
   const names = (): Partial<Record<Button, string>> => ({
     publish: t("publish.publish"),
     update: t("publish.update"),
@@ -122,6 +124,8 @@
     schedule: t("publish.schedule"),
   });
   const stateText = (): Record<string, string> => ({
+    // As WordPress says of a new post: what its first save makes it.
+    new: t("publish.state.draft"),
     draft: t("publish.state.draft"),
     published: t("publish.state.published"),
     changed: t("publish.state.changed"),
@@ -176,11 +180,9 @@
     <button type="submit" {disabled}>{saving && drafts.busy === "saveDraft" ? t("edit.saving") : t("publish.saveDraft")}</button>
     <LiveRegion text={status} />
     <div class="lines">
-      {#if drafts.state !== "new"}
-        <p tabindex="-1" bind:this={statusEl}>
-          {t("publish.status")} <strong>{stateText()[drafts.state === "scheduled" && drafts.live ? drafts.live : drafts.state]}</strong>
-        </p>
-      {/if}
+      <p tabindex="-1" bind:this={statusEl}>
+        {t("publish.status")} <strong>{stateText()[drafts.state === "scheduled" && drafts.live ? drafts.live : drafts.state]}</strong>
+      </p>
       {#if drafts.state === "scheduled" && drafts.schedule?.publishAt}
         <p>
           {t("publish.scheduledFor", { time: fmtZoned(drafts.schedule.publishAt) })}
@@ -208,14 +210,16 @@
         <p>
           {t("publish.when")}
           <strong>{future ? fmtZoned(pickPublish!) : t("publish.immediately")}</strong>
-          <button
-            type="button"
-            class="small"
-            aria-label={t("publish.editLabel")}
-            aria-expanded={editing}
-            bind:this={editBtn}
-            onclick={editing ? closed : edit}>{t("publish.edit")}</button
-          >
+          {#if drafts.state !== "new"}
+            <button
+              type="button"
+              class="small"
+              aria-label={t("publish.editLabel")}
+              aria-expanded={editing}
+              bind:this={editBtn}
+              onclick={editing ? closed : edit}>{t("publish.edit")}</button
+            >
+          {/if}
         </p>
       {/if}
       {#if drafts.schedule?.unpublishAt && !editing}
@@ -235,19 +239,6 @@
       {#if drafts.unknown}<p class="note">{t("publish.unknown")}</p>{/if}
       {#if drafts.diffUnknown}<p class="note">{t("publish.diffUnknown")}</p>{/if}
       {#if drafts.waiting}<p class="note">{t("publish.waiting")}</p>{/if}
-      {#if drafts.auto?.kind === "saving"}
-        <p class="meta">{t("autosave.saving")}</p>
-      {:else if drafts.auto?.kind === "saved"}
-        <p class="meta">{t("autosave.saved", { time: clock.format(Date.parse(drafts.auto.at)) })}</p>
-      {:else if drafts.auto?.kind === "held"}
-        <p class="note">{t("autosave.held")}</p>
-      {:else if drafts.auto?.kind === "failed"}
-        <!-- Said once, when it happens; quiet, since the form is still all here. -->
-        <p class="note" role="status">
-          {t("autosave.failed", { detail: drafts.auto.detail })}
-          <button type="button" class="small" disabled={saving} onclick={drafts.onretry}>{t("autosave.retry")}</button>
-        </p>
-      {:else if saved}<p class="meta">{t("publish.lastSaved", { time: saved })}</p>{/if}
     </div>
     <div class="foot">
       <span class="quiet">
@@ -265,7 +256,23 @@
         </button>
       {/if}
     </div>
-    <!-- Under the buttons, so a message appearing can't move them from under the pointer. -->
+    <!-- Under the buttons, so a message appearing can't move them from under the pointer:
+         an autosave starting is one. -->
+    <div class="lines">
+      {#if drafts.auto?.kind === "saving"}
+        <p class="meta">{t("autosave.saving")}</p>
+      {:else if drafts.auto?.kind === "saved"}
+        <p class="meta">{t("autosave.saved", { time: clock.format(Date.parse(drafts.auto.at)) })}</p>
+      {:else if drafts.auto?.kind === "held"}
+        <p class="note">{t("autosave.held")}</p>
+      {:else if drafts.auto?.kind === "failed"}
+        <!-- Said once, when it happens; quiet, since the form is still all here. -->
+        <p class="note" role="status">
+          {t("autosave.failed", { detail: drafts.auto.detail })}
+          <button type="button" class="small" disabled={saving} onclick={drafts.onretry}>{t("autosave.retry")}</button>
+        </p>
+      {:else if saved}<p class="meta">{t("publish.lastSaved", { time: saved })}</p>{/if}
+    </div>
     {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
   </div>
 {:else}

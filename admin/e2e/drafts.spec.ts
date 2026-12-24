@@ -662,6 +662,40 @@ test.describe("autosave on create", { tag: "@cross" }, () => {
     expect((await stored(admin, posts[0])).title).toBe(name);
   });
 
+  for (const how of ["clicked", "pressed"]) test(`Publish ${how} while the first autosave makes the document still publishes it`, async ({ page, admin }) => {
+    await signIn(page, "editor");
+    await page.goto("/admin/collections/articles/new/");
+    const posts: string[] = [];
+    page.on("response", async (r) => {
+      if (r.request().method() === "POST" && new URL(r.url()).pathname === "/api/articles") posts.push(((await r.json()) as { id: string }).id);
+    });
+    let release = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    await page.route("**/api/articles", async (route) => {
+      if (route.request().method() === "POST") await held;
+      await route.fallback();
+    });
+    const name = uniqueTitle("Pressed");
+    await page.getByLabel("Title").fill(name);
+    await expect(box(page).getByText("Saving…")).toBeVisible({ timeout: INTERVAL + 5000 });
+    if (how === "clicked") {
+      // Queued behind the autosave, it publishes the document the autosave made.
+      await button(page, "Publish").click();
+      release();
+    } else {
+      // A slow click: the box takes the stored document's lines between the press and the
+      // release, and Publish must still be under the pointer.
+      await button(page, "Publish").hover();
+      await page.mouse.down();
+      release();
+      await expect(autosaved(page)).toBeVisible();
+      await page.mouse.up();
+    }
+    await expect(statusLine(page)).toHaveText("Status: Published");
+    expect(posts).toHaveLength(1);
+    expect((await stored(admin, posts[0])).status).toBe("published");
+  });
+
   test("a role that can create but not update isn't autosaved into a read-only form", async ({ page, admin }) => {
     const slug = `jots${Date.now().toString(36)}${crypto.randomUUID().slice(0, 4)}`;
     const made = await admin.post("/api/admin/collections", {
