@@ -1103,6 +1103,7 @@ pub(crate) fn delete_error(access: &Access, e: DbError) -> ApiError {
     match e {
         DbError::Referenced(_) if !access.unscoped_admin() => {
             ApiError::Conflict("Other documents link to this one; remove those links first".into())
+                .coded("linked")
         }
         e => e.into(),
     }

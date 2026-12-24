@@ -138,6 +138,7 @@ async fn linked_documents_are_protected_and_listed(pool: PgPool) {
         res.json["detail"],
         "1 other document links to this one; remove that link first"
     );
+    assert_eq!(res.json["code"], "linked", "{}", res.json);
 
     let refs = send(&app, "GET", &format!("{ann_url}/references"), None)
         .await
