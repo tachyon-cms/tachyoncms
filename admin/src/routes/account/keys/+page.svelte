@@ -1,6 +1,7 @@
 <script lang="ts">
   // Your account › API keys (D16): your keys, and adding one.
   import { tick } from "svelte";
+  import { beforeNavigate } from "$app/navigation";
   import { ApiError } from "#lib/api/errors.ts";
   import { ago } from "#lib/i18n/ago.ts";
   import { LOCALE, t } from "#lib/i18n/t.ts";
@@ -8,6 +9,7 @@
   import Banner from "#lib/ui/Banner.svelte";
   import Table from "#lib/ui/Table.svelte";
   import KeyForm from "#lib/users/KeyForm.svelte";
+  import SecretDialog from "#lib/users/SecretDialog.svelte";
   import { scopeWords } from "#lib/users/scopes.ts";
   import { listKeys, type KeyInfo } from "#lib/users/sessions.ts";
 
@@ -39,9 +41,16 @@
   // The page's one live region.
   let said = $state("");
 
+  // A new key's secret, only while its dialog is open (D17): emptied when it closes, kept nowhere else.
+  let secret = $state("");
+  // A create whose answer never came (D20 Network): it may have happened, so the list reloads
+  // and says so; nothing is sent again by itself.
+  let lost = $state<Problem>();
+
   let opener = $state<HTMLButtonElement>();
   function open() {
     errors = new Map();
+    lost = undefined;
     adding = true;
   }
   /** Focus goes back to Add key, which a click doesn't focus in Safari (D22). */
@@ -51,19 +60,37 @@
     opener?.focus();
   }
 
+  beforeNavigate((nav) => {
+    if (!secret) return;
+    // Closing or reloading the tab: the browser asks, in its own words.
+    if (nav.type === "leave") return nav.cancel();
+    if (!confirm(t("account.keys.leave"))) nav.cancel();
+  });
+
   async function add(body: { name: string; scopes: string[]; expiresAt?: string }) {
     if (sending) return;
     sending = true;
     errors = new Map();
     try {
       // The answer holds the secret; showing it once is the secret dialog's job. Until then it isn't kept.
-      const made = await heldRequest<KeyInfo>("POST", "/api/auth/keys", { json: body });
-      void close();
+      // A 401 is held and sent again only after you sign in again as yourself; the server
+      // refused the first, so no key was made.
+      const made = await heldRequest<KeyInfo & { key: string }>("POST", "/api/auth/keys", { json: body });
+      adding = false;
+      secret = made.key;
       said = "";
       await tick();
       said = t("account.keys.added", { name: made.name });
       load();
     } catch (e) {
+      // No answer, or a gateway's instead of ours: the key may exist without its secret shown.
+      if (e instanceof ApiError && (e.status === 0 || e.status >= 500)) {
+        const p = errorText(e);
+        lost = { ...p, text: `${p.text} ${t("account.keys.lost")}` };
+        void close();
+        load();
+        return;
+      }
       // A 422 lands on its inputs; a path the form has no input for, or any other refusal, is
       // said above its buttons.
       const found: Record<string, string[]> = {};
@@ -81,6 +108,7 @@
 <h2 id="{id}-heading">{t("account.tab.keys")}</h2>
 <p>{t("account.keys.intro")}</p>
 <p><button type="button" class="primary" bind:this={opener} disabled={!rows && !listProblem} onclick={open}>{t("account.keys.add")}</button></p>
+{#if lost}<Banner text={lost.text} requestId={lost.requestId} />{/if}
 {#if listProblem}<Banner text={listProblem.text} requestId={listProblem.requestId} />{/if}
 {#if !rows}
   {#if !listProblem}<p>{t("account.keys.loading")}</p>{/if}
@@ -117,4 +145,13 @@
 
 {#if adding}
   <KeyForm busy={sending} {errors} onsubmit={add} oncancel={close} />
+{/if}
+{#if secret}
+  <SecretDialog
+    {secret}
+    onclose={() => {
+      secret = "";
+      void close();
+    }}
+  />
 {/if}

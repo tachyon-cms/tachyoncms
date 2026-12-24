@@ -113,5 +113,14 @@
   "account.keys.date": "Date",
   "account.keys.datePast": "Pick a date that hasn't passed yet.",
   "account.keys.sending": "Adding the key…",
-  "account.keys.grid": "Content and what the key can do"
+  "account.keys.grid": "Content and what the key can do",
+  "account.keys.lost": "Your key may have been added anyway. Check the list below before you add it again: if it's there, its secret is lost.",
+  "account.keys.leave": "Leave without copying your key? It won't be shown again.",
+  "account.keys.secret.title": "Copy your new key",
+  "account.keys.secret.warning": "This is the only time you'll see it. Store it somewhere safe, like your host's secret settings. If you lose it, rotate the key.",
+  "account.keys.secret.label": "Your new key",
+  "account.keys.secret.copy": "Copy",
+  "account.keys.secret.copied": "Copied",
+  "account.keys.secret.copyFailed": "Your browser didn't allow the copy. The key is selected in the box: copy it with Ctrl+C (⌘C on a Mac).",
+  "account.keys.secret.done": "I've copied it"
 }

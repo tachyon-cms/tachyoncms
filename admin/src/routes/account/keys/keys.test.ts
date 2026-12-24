@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import text from "#lib/i18n/account.json";
 import { addText } from "#lib/i18n/t.ts";
+import { beforeNavigate } from "$app/navigation";
 import { session, type Access, type SchemaEntry } from "#lib/session.svelte.ts";
 import type { KeyInfo } from "#lib/users/sessions.ts";
 import Page from "./+page.svelte";
@@ -47,17 +48,21 @@ const access = (users: boolean): Access => ({
 });
 
 let keys: KeyInfo[] = [];
-let create: (body: Record<string, unknown>) => Response = (b) => json({ ...key(String(b.name), b.scopes as string[]), key: "tcy_secret" }, 201);
+// Made up here and never printed: assertions compare it, they don't show it.
+const SECRET = "tcy_deploy01_notarealsecretvalue";
+let create: (body: Record<string, unknown>) => Response | Promise<Response> = (b) => json({ ...key(String(b.name), b.scopes as string[]), key: SECRET }, 201);
 const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   const path = new URL(url, "https://cms.test").pathname;
   if (path === "/api/auth/keys" && init?.method === "POST") return create(JSON.parse(String(init.body)));
   if (path === "/api/auth/keys") return json({ docs: keys });
   throw new Error(`unexpected ${url}`);
 });
+const lists = () => fetchMock.mock.calls.filter(([, i]) => i?.method !== "POST").length;
 const sent = () => fetchMock.mock.calls.filter(([, i]) => i?.method === "POST").map(([, i]) => JSON.parse(String(i!.body)) as Record<string, unknown>);
 
 beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText: vi.fn(async () => {}) } });
   // jsdom has no modal dialogs.
   HTMLDialogElement.prototype.showModal = function () {
     this.open = true;
@@ -72,7 +77,7 @@ afterEach(() => {
   fetchMock.mockClear();
   vi.unstubAllGlobals();
   keys = [];
-  create = (b) => json({ ...key(String(b.name), b.scopes as string[]), key: "tcy_secret" }, 201);
+  create = (b) => json({ ...key(String(b.name), b.scopes as string[]), key: SECRET }, 201);
 });
 
 async function openForm() {
@@ -156,7 +161,7 @@ test("implied ticks show ticked and disabled", async () => {
   await fireEvent.click(within(dialog).getByRole("button", { name: "Add key" }));
   // Only the widest goes, and never means no expiresAt at all.
   await waitFor(() => expect(sent()).toEqual([{ name: "Website build", scopes: ["*:read", "posts:write"] }]));
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add an API key" })).toBeNull());
 });
 
 test("column descriptions are exact", async () => {
@@ -287,8 +292,107 @@ test("Cancel and a made key give focus back to Add key, and the list reads the n
   await fireEvent.click(box(dialog, "Pages Read"));
   keys = [key("Deploy", ["pages:read"])];
   await fireEvent.click(within(dialog).getByRole("button", { name: "Add key" }));
+  // The secret dialog takes over from the form; focus comes back once it closes.
+  const secret = await screen.findByRole("dialog", { name: "Copy your new key" });
+  expect(screen.queryByRole("dialog", { name: "Add an API key" })).toBeNull();
+  await fireEvent.click(within(secret).getByRole("button", { name: "I've copied it" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   await waitFor(() => expect(document.activeElement).toBe(opener));
   expect(await within(await screen.findByRole("region", { name: "API keys" })).findByText("Pages: read")).toBeTruthy();
   await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Added the key Deploy."));
+});
+
+async function fillAndAdd(dialog: HTMLElement, name = "Deploy") {
+  await fireEvent.input(within(dialog).getByRole("textbox", { name: "Name" }), { target: { value: name } });
+  await fireEvent.click(box(dialog, "Pages Read"));
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Add key" }));
+}
+
+test("closing empties and unmounts the input", async () => {
+  const { container } = render(Page);
+  const opener = (await screen.findByRole("button", { name: "Add key" })) as HTMLButtonElement;
+  await waitFor(() => expect(opener.disabled).toBe(false));
+  await fireEvent.click(opener);
+  await fillAndAdd(screen.getByRole("dialog", { name: "Add an API key" }));
+  const secret = await screen.findByRole("dialog", { name: "Copy your new key" });
+  const input = within(secret).getByRole("textbox", { name: "Your new key" }) as HTMLInputElement;
+  expect(input.value === SECRET).toBe(true);
+  await fireEvent.click(within(secret).getByRole("button", { name: "Copy" }));
+  await fireEvent.click(await within(secret).findByRole("button", { name: "Close" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.queryByRole("textbox", { name: "Your new key" })).toBeNull();
+  // The markup (read, not parsed), and any field's value, which markup doesn't carry.
+  const markup = (n: Node) => new XMLSerializer().serializeToString(n);
+  expect(markup(container).includes(SECRET) || markup(document).includes(SECRET)).toBe(false);
+  expect([...document.querySelectorAll("input")].some((i) => i.value.includes(SECRET))).toBe(false);
+  expect(JSON.stringify(history.state ?? null).includes(SECRET)).toBe(false);
+  expect(Object.values({ ...localStorage, ...sessionStorage }).some((v) => String(v).includes(SECRET))).toBe(false);
+  await waitFor(() => expect(document.activeElement).toBe(opener));
+});
+
+test("a lost create answer reloads the list and never resends", async () => {
+  create = () => {
+    throw new TypeError("Failed to fetch");
+  };
+  const dialog = await openForm();
+  const before = lists();
+  await fillAndAdd(dialog);
+  const banner = await screen.findByRole("alert");
+  expect(banner.textContent).toContain("The server didn't answer. Check your connection, then try again.");
+  expect(banner.textContent).toContain("Your key may have been added anyway. Check the list below before you add it again: if it's there, its secret is lost.");
+  await waitFor(() => expect(lists()).toBe(before + 1));
+  expect(sent()).toHaveLength(1);
+  // The form has gone, so the list it may be in can be read.
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("Add key sends once on a double click", async () => {
+  let answer!: () => void;
+  create = (b) => {
+    const made = json({ ...key(String(b.name), b.scopes as string[]), key: SECRET }, 201);
+    return new Promise((r) => (answer = () => r(made)));
+  };
+  const dialog = await openForm();
+  await fireEvent.input(within(dialog).getByRole("textbox", { name: "Name" }), { target: { value: "Deploy" } });
+  await fireEvent.click(box(dialog, "Pages Read"));
+  // Submitted twice past the disabled button, so the form's and the page's own guards are what's tested.
+  const form = dialog.querySelector("form")!;
+  await fireEvent.submit(form);
+  await fireEvent.submit(form);
+  await waitFor(() => expect(sent()).toHaveLength(1));
+  answer();
+  await screen.findByRole("dialog", { name: "Copy your new key" });
+  expect(sent()).toHaveLength(1);
+});
+
+test("the add form still refuses Escape and has no Close", async () => {
+  const dialog = await openForm();
+  const e = new Event("cancel", { cancelable: true });
+  dialog.dispatchEvent(e);
+  expect(e.defaultPrevented).toBe(true);
+  expect(screen.getByRole("dialog", { name: "Add an API key" })).toBe(dialog);
+  expect(within(dialog).queryByRole("button", { name: "Close" })).toBeNull();
+});
+
+test("leaving with the key shown asks first", async () => {
+  type Nav = Parameters<Parameters<typeof beforeNavigate>[0]>[0];
+  const guard = () => vi.mocked(beforeNavigate).mock.calls.at(-1)![0];
+  const nav = (type = "link") => ({ type, cancel: vi.fn() }) as unknown as Nav & { cancel: ReturnType<typeof vi.fn> };
+  const dialog = await openForm();
+  let n = nav();
+  guard()(n);
+  expect(n.cancel).not.toHaveBeenCalled(); // nothing to lose yet
+  await fillAndAdd(dialog);
+  const secret = await screen.findByRole("dialog", { name: "Copy your new key" });
+  const ask = vi.fn(() => false);
+  vi.stubGlobal("confirm", ask);
+  guard()((n = nav()));
+  expect(ask).toHaveBeenCalledWith("Leave without copying your key? It won't be shown again.");
+  expect(n.cancel).toHaveBeenCalled();
+  // Closing the tab: the browser asks, in its own words.
+  guard()((n = nav("leave")));
+  expect(n.cancel).toHaveBeenCalled();
+  await fireEvent.click(within(secret).getByRole("button", { name: "I've copied it" }));
+  guard()((n = nav()));
+  expect(n.cancel).not.toHaveBeenCalled();
 });

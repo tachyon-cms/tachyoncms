@@ -237,7 +237,43 @@ test("you add an API key from Your account, and the form passes axe", async ({ p
     scopes: ["*:write"],
   });
   await expect(form).toBeHidden();
+  // Kept out of every message: compared, never printed.
+  const { key } = (await answer.json()) as { key: string };
+
+  // The secret, once (D17): focused and selected, and no way out until it's copied.
+  const shown = page.getByRole("dialog", { name: "Copy your new key" });
+  const field = shown.getByRole("textbox", { name: "Your new key" });
+  await expect(field).toBeFocused();
+  expect((await field.inputValue()) === key, "the dialog shows the key the server made").toBe(true);
+  expect(await field.evaluate((el: HTMLInputElement) => el.selectionStart === 0 && el.selectionEnd === el.value.length)).toBe(true);
+  await expect(shown.getByText("This is the only time you'll see it.", { exact: false })).toBeVisible();
+  await expect(shown.getByRole("button", { name: "Close" })).toHaveCount(0);
+  await expectAccessible(page);
+  await page.keyboard.press("Escape");
+  await expect(shown).toBeVisible();
+  // A browser's clipboard needs a permission the test can't give every engine; this stands in.
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: { writeText: async () => {} }, configurable: true }));
+  await shown.getByRole("button", { name: "Copy" }).click();
+  await expect(shown.getByRole("status")).toHaveText("Copied");
+  await expect(shown.getByRole("button", { name: "Close" })).toBeVisible();
+  await expectAccessible(page);
+  await field.focus();
+  await page.keyboard.press("Escape");
+  await expect(shown).toBeHidden();
   await expect(opener).toBeFocused();
+  // Gone from everywhere once closed: the markup, any field's value, history and storage.
+  const kept = await page.evaluate(
+    (k) =>
+      [
+        new XMLSerializer().serializeToString(document),
+        ...[...document.querySelectorAll("input, textarea")].map((i) => (i as HTMLInputElement).value),
+        JSON.stringify(history.state),
+        JSON.stringify(localStorage),
+        JSON.stringify(sessionStorage),
+      ].some((s) => s?.includes(k)),
+    key,
+  );
+  expect(kept, "the key stays somewhere after its dialog closed").toBe(false);
   const table = page.getByRole("region", { name: "API keys" });
   const row = table.getByRole("row").filter({ hasText: "Website build" });
   await expect(row.getByRole("cell", { name: "All content: write", exact: true })).toBeVisible();
