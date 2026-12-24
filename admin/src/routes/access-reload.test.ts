@@ -152,3 +152,18 @@ test("an access change on the create screen doesn't drop the autosave that's wai
   await refreshAccess();
   await vi.waitFor(() => expect(fetched("/api/posts", "POST")).toBe(1), { timeout: 1000 });
 });
+
+test("the right to autosave arriving mid-typing saves what's already waiting", async () => {
+  at.id = "";
+  // May create but not update: the create screen doesn't autosave (it creates by hand).
+  const createOnly = { ...editor, collections: { posts: { ...postsAccess, update: false } } } as unknown as Access;
+  Object.assign(session, { access: createOnly, schemas: [posts(["title"], 40)] });
+  render(NewPage);
+  await fireEvent.input(await box("Title"), { target: { value: "Typed" } });
+  await new Promise((r) => setTimeout(r, 100));
+  expect(fetched("/api/posts", "POST")).toBe(0);
+  // Promoted: update comes with the new role, and no keystroke follows.
+  served = { me: { ...ann, role: "lead" }, access: editor, schemas: [posts(["title"], 40)] };
+  await refreshAccess();
+  await vi.waitFor(() => expect(fetched("/api/posts", "POST")).toBe(1), { timeout: 1000 });
+});
