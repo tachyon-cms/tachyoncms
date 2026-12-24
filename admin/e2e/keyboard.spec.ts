@@ -792,12 +792,12 @@ test("Your account runs by keyboard alone", { tag: "@cross" }, async ({ page, ad
     await press(page, "Space");
     await expect(read).toBeChecked();
     const created = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/auth/keys");
-    // The grid has three boxes per content type, too many to Tab past once the suite has made
-    // dozens of them. Add key is the dialog's last stop, so Shift+Tab from its first (Name)
-    // goes round to it in a few presses, as the dialog keeps focus inside.
+    // The grid has three boxes per content type, dozens of them once the suite has made many
+    // types: too many stops for tabTo's checks on each, so plain Tab presses go on to Add key,
+    // the dialog's last stop. Shift+Tab from Name doesn't go round to it in Firefox, which
+    // stops on the page and then goes back to Name.
     const submit = form.getByRole("button", { name: "Add key" });
-    await tabTo(page, form.getByRole("textbox", { name: "Name" }));
-    for (let i = 0; i < 4 && !(await focused(submit)); i++) await shiftTab(page);
+    for (let i = 0; i < 1000 && !(await focused(submit)); i++) await tab(page);
     await expect(submit).toBeFocused();
     await press(page);
     expect((await created).status()).toBe(201);
