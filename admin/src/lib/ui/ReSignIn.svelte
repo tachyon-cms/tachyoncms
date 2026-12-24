@@ -6,7 +6,8 @@
   import Dialog from "./Dialog.svelte";
   import Password from "./Password.svelte";
 
-  const email = session.me?.email ?? "";
+  // Yours as this tab knows it; changed in another session, the new one is typed here.
+  let email = $state(session.me?.email ?? "");
   let password = $state("");
   let input = $state<HTMLInputElement>();
   let reload = $state<HTMLButtonElement>();
@@ -21,7 +22,7 @@
     busy = true;
     error = undefined;
     try {
-      if ((await reSignIn(password)) === "cookie") error = { text: t("errors.cookie") };
+      if ((await reSignIn(email, password)) === "cookie") error = { text: t("errors.cookie") };
     } catch (err) {
       error = errorText(err);
     } finally {
@@ -52,9 +53,10 @@
     {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
     <form method="post" onsubmit={submit}>
       <label for="re-email">{t("signIn.email")}</label>
-      <input id="re-email" type="email" value={email} readonly autocomplete="username" />
+      <input id="re-email" type="email" bind:value={email} required autocomplete="username" spellcheck="false" aria-describedby="re-email-hint" />
+      <p id="re-email-hint" class="hint">{t("session.emailHint")}</p>
       <label for="re-password">{t("signIn.password")}</label>
-      <!-- The dialog opens on the password: the email above is fixed. -->
+      <!-- The dialog opens on the password: the email above is most often still yours. -->
       <Password id="re-password" bind:value={password} bind:input autocomplete="current-password" required autofocus />
       <div class="actions">
         <button class="primary" type="submit" disabled={busy}>

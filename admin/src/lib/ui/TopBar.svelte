@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t } from "#lib/i18n/t.ts";
+  import { accountHref } from "#lib/nav.ts";
   import { humanise } from "#lib/schema/labels.ts";
   import { errorText, session, signOut, type Problem } from "#lib/session.svelte.ts";
   import Banner from "./Banner.svelte";
@@ -24,8 +25,9 @@
     <button class="account" type="button" popovertarget="account-menu">
       {t("account.label", { name: me.name || me.email, role: humanise(me.role) })}<Icon name="chevron" />
     </button>
-    <!-- Step 3 adds "Your profile" above Sign out. -->
     <div id="account-menu" popover>
+      <!-- The menu stays open across a client-side navigation unless closed here. -->
+      <a class="button" href={accountHref()} onclick={(e) => e.currentTarget.closest<HTMLElement>("[popover]")?.hidePopover()}>{t("account.menu")}</a>
       <button type="button" onclick={leave}>{t("signOut.button")}</button>
     </div>
   {/if}
@@ -77,6 +79,11 @@
     width: 100%;
     border: 0;
     text-align: left;
+  }
+  #account-menu a {
+    display: block;
+    border: 0;
+    text-decoration: none;
   }
   .error {
     padding: 1rem 1rem 0;

@@ -6,8 +6,9 @@ import type { Abilities } from "#lib/users/roles.ts";
 const read = new Set<string>();
 /** `me`'s answer: the user's id, null when signed out, undefined when there was none. */
 export type MeAnswer = string | null | undefined;
-/** What `me` says beside the id, so a role or abilities change under the same id shows (D19). */
-export type MeSummary = { id: string; role: string; abilities?: Abilities };
+/** What `me` says beside the id, so a role or abilities change under the same id shows (D19),
+ * and a new email or name follows. */
+export type MeSummary = { id: string; role: string; abilities?: Abilities; email?: string; name?: string };
 type Listener = (id: string | null, me?: MeSummary) => void;
 const listeners = new Set<Listener>();
 let checking: Promise<MeAnswer> | undefined;
