@@ -560,3 +560,26 @@ test("relative times move on once a minute", async () => {
     vi.useRealTimers();
   }
 });
+
+test("relative times catch up as soon as the tab is in view again", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "Date"] });
+  const state = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  try {
+    sessions = [sessionRow("s0", true), { ...sessionRow("s1"), userAgent: safari, lastSeenAt: ago_(3 * 3600_000) }];
+    render(Page);
+    for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(0);
+    const time = () => rowOf("Safari on iPhone").querySelector("time")!.textContent;
+    const before = time();
+    // Hidden: the minute's ticks don't move it.
+    await vi.advanceTimersByTimeAsync(2 * 3600_000 + 59_000);
+    expect(time()).toBe(before);
+    state.mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(time()).toBe(ago(sessions[1].lastSeenAt));
+    expect(time()).not.toBe(before);
+  } finally {
+    state.mockRestore();
+    vi.useRealTimers();
+  }
+});

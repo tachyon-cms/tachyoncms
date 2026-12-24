@@ -111,11 +111,17 @@
   const day = new Intl.DateTimeFormat(LOCALE, { day: "numeric", month: "short" });
   const exact = new Intl.DateTimeFormat(LOCALE, { dateStyle: "medium", timeStyle: "short" });
   const date = (iso: string) => day.format(new Date(iso));
-  // "3h ago" moves on while the page is open: once a minute, while it's in view.
+  // "3h ago" moves on while the page is open: once a minute while it's in view, and at once
+  // when it comes back into view.
   let now = $state(Date.now());
   $effect(() => {
-    const timer = setInterval(() => document.visibilityState === "visible" && (now = Date.now()), 60_000);
-    return () => clearInterval(timer);
+    const tickNow = () => document.visibilityState === "visible" && (now = Date.now());
+    const timer = setInterval(tickNow, 60_000);
+    document.addEventListener("visibilitychange", tickNow);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", tickNow);
+    };
   });
   // The server moves lastSeenAt at most once a minute, so two minutes still reads as now.
   const activeNow = (s: SessionInfo) => s.current || now - Date.parse(s.lastSeenAt) < 120_000;
