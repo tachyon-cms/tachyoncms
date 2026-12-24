@@ -45,7 +45,7 @@ function fixAttrs(node: Node): Record<string, unknown> | null {
 
 /** The most grid cells a pasted table may cover: the server's node limit. A wider one would have
  * the editor pad every row out to it. */
-const MAX_GRID = 50_000;
+export const MAX_GRID = 50_000;
 
 /** What `table` looks like to the server (`table` in `richtext/mod.rs`): whether it's `square`,
  * every row holding a cell and spanning as many columns, counting cells reaching down from

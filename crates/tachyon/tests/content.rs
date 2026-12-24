@@ -6207,6 +6207,47 @@ mod round_trip {
         admin.close().await;
     }
 
+    /// A collection with several rich text fields pulls as Markdown too: the body names its
+    /// field with `_body`, the rest are Markdown in front matter, and it pushes back as is.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn several_rich_text_fields_pull_as_markdown_and_push_back_unchanged(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "notes", "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "intro", "type": "richText"},
+                {"name": "body", "type": "richText"},
+            ]}),
+        )
+        .await;
+        let key = support::key(&admin, &["*:write"]).await;
+        let md = |v: &str| json!({"format": "markdown", "value": v});
+        create(
+            &admin,
+            "notes",
+            json!({"slug": "both", "intro": md("A *short* intro."), "body": md("The long part.")}),
+        )
+        .await;
+        create(
+            &admin,
+            "notes",
+            json!({"slug": "later", "body": md("Only the body.")}),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(port, &key, dir.path(), &["--markdown"]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        let both = std::fs::read_to_string(dir.path().join("notes/both.md")).unwrap();
+        assert!(both.contains("\n_body: intro\n"), "{both}");
+        assert!(both.contains("The long part."), "{both}");
+        assert!(both.ends_with("A *short* intro.\n"), "{both}");
+        let later = std::fs::read_to_string(dir.path().join("notes/later.md")).unwrap();
+        assert!(later.contains("\n_body: body\n"), "{later}");
+        nothing(&pool, port, &key, dir.path()).await;
+        admin.close().await;
+    }
+
     /// A group field named `id` and an array row field named `blockType` are fields, not a
     /// row's own keys: each is written once, in JSON and Markdown, and reads back.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

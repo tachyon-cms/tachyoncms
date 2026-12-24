@@ -283,3 +283,44 @@ test("a style picked by keyboard keeps focus on the list; one picked by pointer 
   await new Promise((r) => setTimeout(r, 50));
   expect(document.activeElement).toBe(style);
 });
+
+test("in a table, Table opens what changes it: rows, columns, the header row, the table", async () => {
+  const r = renderField("richText", {}, doc(para("a")));
+  const bar = await toolbar();
+  await fireEvent.click(within(bar).getByRole("button", { name: "Table" }));
+  const shape = () => {
+    const table = (r.emitted() as JSONContent).content!.find((n) => n.type === "table");
+    return table ? [table.content!.length, table.content![0].content!.length, table.content![0].content![0].type] : null;
+  };
+  expect(shape()).toEqual([3, 3, "tableHeader"]);
+  // The caret is in the new table, so Table is now a menu.
+  const menu = within(bar).getByRole("button", { name: "Table" });
+  expect(menu.getAttribute("aria-expanded")).toBe("false");
+  const pick = async (name: string) => {
+    await fireEvent.click(menu);
+    await fireEvent.click(within(bar).getByRole("button", { name }));
+  };
+  await pick("Add row below");
+  expect(shape()).toEqual([4, 3, "tableHeader"]);
+  await pick("Add column right");
+  expect(shape()).toEqual([4, 4, "tableHeader"]);
+  await pick("Delete column");
+  // The caret is in the header row, which goes.
+  await pick("Delete row");
+  expect(shape()).toEqual([3, 3, "tableCell"]);
+  await fireEvent.click(menu);
+  expect(within(bar).getByRole("button", { name: "Header row" }).getAttribute("aria-pressed")).toBe("false");
+  await fireEvent.click(within(bar).getByRole("button", { name: "Header row" }));
+  expect(shape()).toEqual([3, 3, "tableHeader"]);
+  await fireEvent.click(menu);
+  expect(within(bar).getByRole("button", { name: "Header row" }).getAttribute("aria-pressed")).toBe("true");
+  await fireEvent.keyDown(within(bar).getByRole("button", { name: "Header row" }), { key: "Escape" });
+  // Escape closes the menu and gives focus back to its button.
+  await fireEvent.click(menu);
+  await fireEvent.keyDown(within(bar).getByRole("button", { name: "Delete table" }), { key: "Escape" });
+  expect(menu.getAttribute("aria-expanded")).toBe("false");
+  expect(document.activeElement).toBe(menu);
+  await pick("Delete table");
+  expect(shape()).toBeNull();
+  expect(within(bar).getByRole("button", { name: "Table" }).getAttribute("aria-expanded")).toBeNull();
+});
