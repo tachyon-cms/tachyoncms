@@ -40,9 +40,8 @@ export const rolesText = (): Promise<void> =>
 export function abilityWords(a: Abilities): string {
   const more = [a.schemas && t("roles.ability.schemas"), a.users && t("roles.ability.users")].filter((w) => w !== false);
   // "can't change anything" would be untrue beside an ability that changes something.
-  const content = more.length
-    ? { read: t("roles.ability.read"), own: t("roles.ability.own"), all: t("roles.ability.all") }[a.content]
-    : { read: t("roles.ability.readOnly"), own: t("roles.ability.own"), all: t("roles.ability.all") }[a.content];
+  const content =
+    a.content === "read" && !more.length ? t("roles.ability.readOnly") : { read: t("roles.ability.read"), own: t("roles.ability.own"), all: t("roles.ability.all") }[a.content];
   return more.length ? `${[content, ...more].join(". ")}.` : content;
 }
 
