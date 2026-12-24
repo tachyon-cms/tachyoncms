@@ -78,7 +78,7 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
 let me = () => json(session.me);
 const ofKeys = (url: string) => new URL(url, "https://cms.test").pathname === "/api/auth/keys";
 const lists = () => fetchMock.mock.calls.filter(([u, i]) => ofKeys(u) && i?.method !== "POST").length;
-const ofOne = (url: string, method: string) => fetchMock.mock.calls.filter(([u, i]) => i?.method === method && /^\/api\/auth\/keys\/./.test(new URL(u, "https://cms.test").pathname)).length;
+const ofOne = (method: string) => fetchMock.mock.calls.filter(([u, i]) => i?.method === method && /^\/api\/auth\/keys\/./.test(new URL(u, "https://cms.test").pathname)).length;
 const sent = () => fetchMock.mock.calls.filter(([u, i]) => ofKeys(u) && i?.method === "POST").map(([, i]) => JSON.parse(String(i!.body)) as Record<string, unknown>);
 
 beforeEach(() => {
@@ -498,7 +498,7 @@ test("Rotate confirms with the spec's sentence and shows the new key", async () 
   await fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(document.activeElement).toBe(opener);
-  expect(ofOne("", "POST")).toBe(0);
+  expect(ofOne("POST")).toBe(0);
 
   await fireEvent.click(opener);
   confirm = screen.getByRole("dialog", { name: "Rotate Website build?" });
@@ -509,7 +509,7 @@ test("Rotate confirms with the spec's sentence and shows the new key", async () 
   const shown = await screen.findByRole("dialog", { name: "Copy your new key" });
   expect((within(shown).getByRole("textbox", { name: "Your new key" }) as HTMLInputElement).value === ROTATED).toBe(true);
   expect(screen.queryByRole("dialog", { name: "Rotate Website build?" })).toBeNull();
-  expect(ofOne("", "POST")).toBe(1);
+  expect(ofOne("POST")).toBe(1);
   // The answer's fields replace the row: the new key starts differently.
   expect(within(await rowOf("Website build")).getByText("tcy_rotated1_…")).toBeTruthy();
   const pageSaid = document.querySelector("p.vh[role=status]")!;
@@ -536,7 +536,7 @@ for (const status of [204, 404]) {
     await fireEvent.click(ok);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(within(await table()).queryByText("Website build", { selector: "td" })).toBeNull();
-    expect(ofOne("", "DELETE")).toBe(1);
+    expect(ofOne("DELETE")).toBe(1);
     // The list reads the server again, and the next row's Revoke takes the focus.
     await waitFor(() => expect(lists()).toBe(before + 2));
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Revoke Deploy" }));
@@ -612,7 +612,7 @@ for (const [what, answer] of [
     expect(banner.textContent).toContain("Your key may have been rotated anyway.");
     await waitFor(() => expect(lists()).toBe(before + 2));
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(ofOne("", "POST")).toBe(1);
+    expect(ofOne("POST")).toBe(1);
   });
 }
 
@@ -625,7 +625,7 @@ test("leaving while a rotate is out asks first, but not while it's held, and a h
   render(Page);
   await fireEvent.click(within(await rowOf("Deploy")).getByRole("button", { name: "Rotate Deploy" }));
   await fireEvent.click(within(screen.getByRole("dialog", { name: "Rotate Deploy?" })).getByRole("button", { name: "Rotate key" }));
-  await waitFor(() => expect(ofOne("", "POST")).toBe(1));
+  await waitFor(() => expect(ofOne("POST")).toBe(1));
   const ask = vi.fn(() => false);
   vi.stubGlobal("confirm", ask);
   const cancel = vi.fn();

@@ -181,6 +181,23 @@ test("the sessions dialogs pass axe", async ({ page, admin, newContext }) => {
   await expectAccessible(page);
 });
 
+/** Gone from everywhere once its dialog has closed: the markup, any field's value, history and
+ * storage. Compared in the page, so the key is never printed. */
+async function expectKeyGone(page: Page, key: string) {
+  const kept = await page.evaluate(
+    (k) =>
+      [
+        new XMLSerializer().serializeToString(document),
+        ...[...document.querySelectorAll("input, textarea")].map((i) => (i as HTMLInputElement).value),
+        JSON.stringify(history.state),
+        JSON.stringify(localStorage),
+        JSON.stringify(sessionStorage),
+      ].some((s) => s?.includes(k)),
+    key,
+  );
+  expect(kept, "the key stays somewhere after its dialog closed").toBe(false);
+}
+
 /** Opens API keys from Your account. */
 async function openKeys(page: Page) {
   await openAccount(page);
@@ -261,19 +278,7 @@ test("you add an API key from Your account, and the form passes axe", async ({ p
   await page.keyboard.press("Escape");
   await expect(shown).toBeHidden();
   await expect(opener).toBeFocused();
-  // Gone from everywhere once closed: the markup, any field's value, history and storage.
-  const kept = await page.evaluate(
-    (k) =>
-      [
-        new XMLSerializer().serializeToString(document),
-        ...[...document.querySelectorAll("input, textarea")].map((i) => (i as HTMLInputElement).value),
-        JSON.stringify(history.state),
-        JSON.stringify(localStorage),
-        JSON.stringify(sessionStorage),
-      ].some((s) => s?.includes(k)),
-    key,
-  );
-  expect(kept, "the key stays somewhere after its dialog closed").toBe(false);
+  await expectKeyGone(page, key);
   const table = page.getByRole("region", { name: "API keys" });
   const row = table.getByRole("row").filter({ hasText: "Website build" });
   await expect(row.getByRole("cell", { name: "All content: write", exact: true })).toBeVisible();
@@ -313,13 +318,12 @@ async function takeKey(page: Page, answer: Promise<Response>) {
   return key;
 }
 
-/** Adds a key that reads Topics, a seeded collection only a signed-in caller can read, so a
- * 200 there is the key's doing. */
+/** Adds a key that reads all content (`*:read`), which covers the seeded articles. */
 async function addKey(page: Page, name: string) {
   await page.getByRole("main").getByRole("button", { name: "Add key" }).click();
   const form = page.getByRole("dialog", { name: "Add an API key" });
   await form.getByRole("textbox", { name: "Name" }).fill(name);
-  await form.getByRole("checkbox", { name: "Topics Read", exact: true }).check();
+  await form.getByRole("checkbox", { name: "All content (and any added later) Read", exact: true }).check();
   const created = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/auth/keys");
   await form.getByRole("button", { name: "Add key" }).click();
   return takeKey(page, created);
@@ -334,9 +338,12 @@ test("a revoked key gets a 401, and a rotated key's old secret does too", async 
   const kept = await addKey(page, "Deploy bot");
   // No cookie and no Origin: only the key says who's asking.
   const api = await request.newContext({ baseURL: BASE, ignoreHTTPSErrors: true });
-  const read = async (key: string) => (await api.get("/api/topics?limit=1", { headers: { authorization: `Bearer ${key}` } })).status();
+  const read = async (key: string) => (await api.get("/api/articles?limit=1", { headers: { authorization: `Bearer ${key}` } })).status();
   expect(await read(doomed)).toBe(200);
   expect(await read(kept)).toBe(200);
+  // A read-only key can't write, though its owner can: the scope is checked before the body (D24).
+  const write = await api.post("/api/articles", { headers: { authorization: `Bearer ${kept}` }, data: { title: "Not allowed" } });
+  expect(write.status()).toBe(403);
 
   const table = page.getByRole("region", { name: "API keys" });
   await expect(table.getByRole("row")).toHaveCount(3);
@@ -372,6 +379,7 @@ test("a revoked key gets a 401, and a rotated key's old secret does too", async 
   await expect(confirmRotate).toBeHidden();
   const fresh = await takeKey(page, rotated);
   expect(fresh === kept, "the rotated key is a new one").toBe(false);
+  await expectKeyGone(page, fresh);
   // The new row's Rotate takes the focus back, and the old key has stopped.
   await expect(table.getByRole("button", { name: "Rotate Deploy bot", exact: true })).toBeFocused();
   await expect(page.getByRole("status").filter({ hasText: "Rotated the key Deploy bot." })).toHaveCount(1);
