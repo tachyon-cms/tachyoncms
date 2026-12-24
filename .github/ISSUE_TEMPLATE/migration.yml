@@ -19,7 +19,7 @@ body:
     id: version
     attributes:
       label: TachyonCMS version or commit
-      placeholder: v0.6.0
+      placeholder: v0.7.0
     validations:
       required: true
   - type: textarea
