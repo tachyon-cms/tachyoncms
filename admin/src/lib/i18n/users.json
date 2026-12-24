@@ -8,5 +8,21 @@
   "users.column.email": "Email",
   "users.column.role": "Role",
   "users.search": "Search users by name",
-  "users.you": "{name} (you)"
+  "users.you": "{name} (you)",
+  "users.delete": "Delete",
+  "users.delete.title": "Delete {name}?",
+  "users.delete.lead": "Their account is deleted. This can't be undone:",
+  "users.delete.ends": "They're signed out everywhere, their API keys stop working, and every preview and share link they made ends.",
+  "users.delete.freed": "Their email and password are wiped, so {email} is free again: you can invite them, or someone else, with it.",
+  "users.delete.kept": "Posts they wrote stay, and keep showing them as their creator.",
+  "users.delete.button": "Delete {name}",
+  "users.delete.linked": "{name} can't be deleted while other content links to them: {reason}. Change those links first.",
+  "users.deleted": "Deleted {title}.",
+  "users.bulk.delete": "Delete permanently",
+  "users.bulk.delete.title": "Delete {count} users?",
+  "users.bulk.delete.body": "Their accounts are deleted and can't be restored. Each is signed out everywhere, their API keys stop working, and every preview and share link they made ends.",
+  "users.bulk.delete.done_one": "Deleted {count} user.",
+  "users.bulk.delete.done_other": "Deleted {count} users.",
+  "users.bulk.delete.failed": "{count} couldn't be deleted: {failures}.",
+  "users.bulk.delete.running": "Deleting {done} of {count}…"
 }

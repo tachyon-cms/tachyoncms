@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { allMatching, failure, undoChange, move, pool, publish, restore, summary, trash, unpublish, type Item } from "./bulk.ts";
+import { addText } from "#lib/i18n/t.ts";
+import usersText from "#lib/i18n/users.json";
+import { allMatching, failure, undoChange, move, pool, publish, restore, running, summary, trash, unpublish, type Item } from "./bulk.ts";
 
 const fetchMock = vi.fn<typeof fetch>();
 const json = (status: number, body: unknown) =>
@@ -145,6 +147,27 @@ test("the summary reads as D16 says", () => {
   expect(summary("unpublish", { done: items(3), failed: [] }, label)).toBe("Unpublished 3 posts.");
   expect(summary("move", { done: items(2), failed: [] }, label, "Cakes")).toBe("Moved 2 posts to Cakes.");
   expect(summary("restore", { done: items(2), failed: [] }, label)).toBe("2 posts are back from the Trash.");
+});
+
+test("bulk delete words", () => {
+  // The users words load with the users list, not with every list (N5).
+  addText(usersText);
+  const label = { one: "user", other: "users" };
+  const failed = [{ item: { id: "x", title: "Ann" }, reason: "This is the last Admin. Make someone else an Admin first." }];
+  expect(summary("delete", { done: items(2), failed }, label)).toBe(
+    "Deleted 2 users. 1 couldn't be deleted: Ann (this is the last Admin. Make someone else an Admin first).",
+  );
+  expect(summary("delete", { done: items(1), failed: [] }, label)).toBe("Deleted 1 user.");
+  expect(running("delete", 1, 3)).toBe("Deleting 1 of 3…");
+});
+
+test("a delete someone else got to first counts as done only when asked", async () => {
+  fetchMock.mockImplementation(async (url) =>
+    String(url).endsWith("/id1") ? refused("Not found.", 404) : new Response(null, { status: 204 }),
+  );
+  expect((await trash("users", items(2), undefined, undefined, true)).done.map((i) => i.id)).toEqual(["id0", "id1"]);
+  // A trash keeps the 404 as a failure: Undo mustn't bring back what it didn't move.
+  expect((await trash("posts", items(2))).failed.map((f) => f.item.id)).toEqual(["id1"]);
 });
 
 test("a reason keeps an acronym's capitals", () => {

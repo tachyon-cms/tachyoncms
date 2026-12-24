@@ -9,7 +9,7 @@
   import { encodeQuery, type Where } from "#lib/api/where.ts";
   import { t } from "#lib/i18n/t.ts";
   import BulkBar from "#lib/list/BulkBar.svelte";
-  import { allMatching, undoChange, type Item } from "#lib/list/bulk.ts";
+  import { allMatching, undoChange, type Item, type Outcome } from "#lib/list/bulk.ts";
   import Cell from "#lib/list/Cell.svelte";
   import Filter from "#lib/list/Filter.svelte";
   import { afterRefusal, describe, filterableFields, fromWhere, toWhere, type Row } from "#lib/list/filters.ts";
@@ -25,6 +25,7 @@
   import { accountHref, builderHref, docHref, listHref } from "#lib/nav.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
+  import DeleteUser from "#lib/users/DeleteUser.svelte";
   import NoUsers from "#lib/users/NoUsers.svelte";
   import type { Role } from "#lib/users/roles.ts";
   import { isSelf, isUsers, usersColumns, usersText, usersTitle } from "#lib/users/users.ts";
@@ -225,7 +226,8 @@
   // caller can't read; the notice stays only while the list stays there.
   let missing = $state<string>();
   let error = $state<Problem>();
-  let trashed = $state<{ slug: string; id: string; title: string; restored?: boolean }>();
+  // `deleted`: a user, gone for good (D8), so no Undo.
+  let trashed = $state<{ slug: string; id: string; title: string; restored?: boolean; deleted?: boolean }>();
   // One trashed from its edit screen arrives with the navigation here. Read once, then taken
   // off the history entry, so Back to it later doesn't offer the Undo again.
   $effect(() => {
@@ -496,6 +498,26 @@
     }
   }
 
+  // D8: the users being asked about, and who hears the answer (nothing on Cancel).
+  let deleting = $state<{ users: { id: string; name: string; email: string }[]; then: (out?: Outcome) => void }>();
+  const ask = (items: Item[]) =>
+    new Promise<Outcome | undefined>((then) => {
+      const email = (id: string) => String(rows?.docs.find((d) => d.id === id)?.email ?? "");
+      deleting = { users: items.map((i) => ({ id: i.id, name: i.title, email: email(i.id) })), then };
+    });
+  const answered = (out?: Outcome) => {
+    deleting?.then(out);
+    deleting = undefined;
+  };
+
+  async function remove(doc: Doc) {
+    error = undefined;
+    const gone = (await ask([{ id: doc.id, title: titleOf(schema!, doc) }]))?.done[0];
+    if (!gone) return;
+    trashed = { slug, ...gone, deleted: true };
+    recount();
+  }
+
   async function undo() {
     if (!trashed || busy) return;
     busy = true;
@@ -615,9 +637,9 @@
     {#if trashed?.slug === slug}
       <Banner
         tone="info"
-        text={trashed.restored ? t("list.restored", { title: trashed.title }) : t("list.trashed", { title: trashed.title })}
+        text={trashed.deleted ? t("users.deleted", { title: trashed.title }) : trashed.restored ? t("list.restored", { title: trashed.title }) : t("list.trashed", { title: trashed.title })}
       >
-        {#if !trashed.restored}<button type="button" disabled={busy} onclick={undo}>{t("list.undo")}</button>{/if}
+        {#if !trashed.restored && !trashed.deleted}<button type="button" disabled={busy} onclick={undo}>{t("list.undo")}</button>{/if}
       </Banner>
     {/if}
 
@@ -647,6 +669,7 @@
             recount();
           }}
           lead={upload && view === "grid" ? gridBox : undefined}
+          remove={users ? ask : undefined}
         />
       {/key}
     {/if}
@@ -775,8 +798,8 @@
                     <a href={hrefOf(doc)}>{edits(doc) ? t("list.edit") : t("list.view")} <span class="vh">{name}</span></a>
                     {#if may(slug, "delete", rows.own, doc.id) && !locked(doc)}
                       <span aria-hidden="true">|</span>
-                      <button type="button" class="link" disabled={busy} onclick={() => trash(doc)}>
-                        {t("list.trash")}<span class="vh"> {name}</span>
+                      <button type="button" class="link" disabled={busy} onclick={() => (users ? remove(doc) : trash(doc))}>
+                        {users ? t("users.delete") : t("list.trash")} <span class="vh">{name}</span>
                       </button>
                     {/if}
                   </div>
@@ -797,6 +820,7 @@
       />
     {/if}
   {/if}
+  {#if deleting}<DeleteUser users={deleting.users} ondone={answered} oncancel={() => answered()} />{/if}
 </main>
 
 <style>

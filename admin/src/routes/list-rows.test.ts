@@ -410,3 +410,79 @@ test("the users search hint waits for its text, whatever loaded it before", asyn
     freshPage.params.slug = "posts";
   }
 });
+
+// D8: deleting users from the list.
+const deletes = () => vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "DELETE").map(([url]) => String(url));
+/** As `asAdmin`, with each DELETE answered by `reply` for the user's ID. */
+const deletingAs = (reply: (id: string) => Response) => {
+  asAdmin();
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+  const fetched = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) => (init?.method === "DELETE" ? reply(String(url).split("/").pop()!) : fetched(url, init)));
+};
+const problem = (status: number, detail: string) =>
+  new Response(JSON.stringify({ title: "No", status, detail }), { status, headers: { "content-type": "application/problem+json" } });
+
+test("the single delete names what it ends", async () => {
+  deletingAs(() => new Response(null, { status: 204 }));
+  render(ListPage);
+  const ann = await row("Ann");
+  (await ann.findByRole("button", { name: "Delete Ann" })).click();
+  expect(ann.queryByRole("button", { name: /Trash/ })).toBeNull();
+  let dialog = within(await screen.findByRole("dialog", { name: "Delete Ann?" }));
+  expect(dialog.getByText(/This can't be undone/)).toBeTruthy();
+  expect(dialog.getByText(/ann@example.com is free again/)).toBeTruthy();
+  dialog.getByRole("button", { name: "Cancel" }).click();
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(deletes()).toEqual([]);
+
+  ann.getByRole("button", { name: "Delete Ann" }).click();
+  dialog = within(await screen.findByRole("dialog", { name: "Delete Ann?" }));
+  dialog.getByRole("button", { name: "Delete Ann" }).click();
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(deletes()).toEqual(["/api/users/u2"]);
+  // Gone for good: said once, and no Undo.
+  expect(await screen.findByText("Deleted Ann.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+});
+
+test("a linked refusal shows the server's sentence inside the spec's", async () => {
+  let answer = problem(409, "2 other documents link to this one; remove those links first");
+  deletingAs(() => answer);
+  render(ListPage);
+  (await (await row("Ann")).findByRole("button", { name: "Delete Ann" })).click();
+  const dialog = within(await screen.findByRole("dialog", { name: "Delete Ann?" }));
+  dialog.getByRole("button", { name: "Delete Ann" }).click();
+  expect((await dialog.findByRole("alert")).textContent!.trim()).toBe("Ann can't be deleted while other content links to them: 2 other documents link to this one; remove those links first. Change those links first.");
+  // Any other refusal is the server's own sentence; the dialog stays for another go or Cancel.
+  answer = problem(403, "Only an Admin can change or delete an account able to do more than yours.");
+  dialog.getByRole("button", { name: "Delete Ann" }).click();
+  await vi.waitFor(() => expect(dialog.getByRole("alert").textContent!.trim()).toBe("Only an Admin can change or delete an account able to do more than yours."));
+  expect(screen.queryByText("Deleted Ann.")).toBeNull();
+});
+
+test("bulk delete asks first, then names each one it couldn't delete", async () => {
+  deletingAs((id) => (id === "u3" ? problem(409, "This is the last Admin. Make someone else an Admin first.") : new Response(null, { status: 204 })));
+  render(ListPage);
+  (await (await row("Ann")).findByRole("checkbox", { name: /Ann/ })).click();
+  (await row("Pat")).getByRole("checkbox", { name: /Pat/ }).click();
+  const bar = within(screen.getByRole("region", { name: "Bulk actions" }));
+  expect(bar.queryByRole("button", { name: "Move to Trash" })).toBeNull();
+  await vi.waitFor(() => expect(bar.getByText("2 selected")).toBeTruthy());
+  bar.getByRole("button", { name: "Delete permanently" }).click();
+  const dialog = within(await screen.findByRole("dialog", { name: "Delete 2 users?" }));
+  expect(dialog.getByText(/can't be restored/)).toBeTruthy();
+  expect(deletes()).toEqual([]);
+  dialog.getByRole("button", { name: "Delete permanently" }).click();
+  await vi.waitFor(() =>
+    expect(bar.getByRole("status").textContent).toBe("Deleted 1 user. 1 couldn't be deleted: Pat (this is the last Admin. Make someone else an Admin first)."),
+  );
+  expect(deletes().sort()).toEqual(["/api/users/u2", "/api/users/u3"]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+});

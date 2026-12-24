@@ -10,7 +10,7 @@ export type Item = { id: string; title: string };
 export type Result<T> = { ok: true; value: T } | { ok: false; error: unknown };
 /** What a bulk action did: the ones it changed, and each one it couldn't with the reason. */
 export type Outcome = { done: Item[]; failed: { item: Item; reason: string }[] };
-export type Kind = "trash" | "restore" | "publish" | "unpublish" | "move";
+export type Kind = "trash" | "restore" | "publish" | "unpublish" | "move" | "delete";
 
 /** At most this many writes at once (D16), so a big selection doesn't swamp the server. */
 const AT_ONCE = 4;
@@ -56,9 +56,18 @@ const reason = (e: unknown) => (e instanceof DOMException && e.name === "AbortEr
 
 const doc = (slug: string, id: string) => `/api/${slug}/${encodeURIComponent(id)}`;
 
-/** Moves each to the Trash. */
-export const trash = (slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal) =>
-  each(items, (i) => request("DELETE", doc(slug, i.id)), onProgress, signal);
+/** Moves each to the Trash, or deletes it where there's none (users). With `gone`, one
+ * already deleted (404) counts as done; a trash leaves it failed, so Undo won't touch it. */
+export const trash = (slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal, gone = false) =>
+  each(
+    items,
+    (i) =>
+      request("DELETE", doc(slug, i.id)).catch((e: unknown) => {
+        if (!gone || !(e instanceof ApiError) || e.status !== 404) throw e;
+      }),
+    onProgress,
+    signal,
+  );
 
 /** Brings each back from the Trash: Undo passes only the ones the trash moved. */
 export const restore = (slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal) =>
@@ -158,6 +167,12 @@ const words: Record<Kind, { done: (v: Values) => string; failed: (v: Values) => 
     running: (v) => t("bulk.unpublish.running", v),
   },
   move: { done: (v) => t("bulk.move.done", v), failed: (v) => t("bulk.move.failed", v), running: (v) => t("bulk.move.running", v) },
+  // In users.json, which the users list loads before it shows a row.
+  delete: {
+    done: (v) => t("users.bulk.delete.done", v),
+    failed: (v) => t("users.bulk.delete.failed", v),
+    running: (v) => t("users.bulk.delete.running", v),
+  },
 };
 
 /** "Moving 3 of 12 to the Trash…" while `kind` runs. */
