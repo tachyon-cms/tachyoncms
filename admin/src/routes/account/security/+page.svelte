@@ -111,15 +111,27 @@
   const day = new Intl.DateTimeFormat(LOCALE, { day: "numeric", month: "short" });
   const exact = new Intl.DateTimeFormat(LOCALE, { dateStyle: "medium", timeStyle: "short" });
   const date = (iso: string) => day.format(new Date(iso));
+  // "3h ago" moves on while the page is open: once a minute, while it's in view.
+  let now = $state(Date.now());
+  $effect(() => {
+    const timer = setInterval(() => document.visibilityState === "visible" && (now = Date.now()), 60_000);
+    return () => clearInterval(timer);
+  });
   // The server moves lastSeenAt at most once a minute, so two minutes still reads as now.
-  const activeNow = (s: SessionInfo) => s.current || Date.now() - Date.parse(s.lastSeenAt) < 120_000;
+  const activeNow = (s: SessionInfo) => s.current || now - Date.parse(s.lastSeenAt) < 120_000;
+  const seen = (s: SessionInfo) => (activeNow(s) ? t("time.justNow") : ago(s.lastSeenAt, now));
+  // This device first, then the server's order: most recently seen first (D15).
+  const ordered = $derived(rows ? [...rows.filter((s) => s.current), ...rows.filter((s) => !s.current)] : undefined);
   const elsewhere = $derived(rows?.filter((s) => !s.current) ?? []);
-  // Two rows with the same device words are told apart by the IP, else by when each was seen.
+  // Two rows with the same device words are told apart by the IP, else by when each was seen,
+  // else by their place in the table.
   function named(s: SessionInfo): string {
-    const same = (rows ?? []).filter((x) => x.id !== s.id && device(x) === device(s));
-    if (!same.length) return device(s);
-    const detail = s.ip && !same.some((x) => x.ip === s.ip) ? s.ip : t("account.sessions.seen", { when: activeNow(s) ? t("time.justNow") : ago(s.lastSeenAt) });
-    return t("account.sessions.named", { device: device(s), detail });
+    const same = (ordered ?? []).filter((x) => device(x) === device(s));
+    if (same.length < 2) return device(s);
+    const detail = (x: SessionInfo) => (x.ip && same.filter((y) => y.ip === x.ip).length === 1 ? x.ip : t("account.sessions.seen", { when: seen(x) }));
+    const twins = same.filter((x) => detail(x) === detail(s));
+    if (twins.length < 2) return t("account.sessions.named", { device: device(s), detail: detail(s) });
+    return t("account.sessions.nth", { device: device(s), n: twins.findIndex((x) => x.id === s.id) + 1 });
   }
 
   let heading = $state<HTMLElement>();
@@ -129,12 +141,35 @@
   let progress = $state("");
   let refusal = $state<Problem>();
   let opener = $state<HTMLElement>();
+  // Ended since this confirm opened, across a failure and a retry.
+  let ended = 0;
 
   function ask(what: SessionInfo | "others", e: MouseEvent) {
     refusal = undefined;
+    ended = 0;
     opener = e.currentTarget as HTMLElement;
     asking = what;
   }
+
+  /** Emptied first, so the same sentence twice in a row is read out twice. */
+  async function announce(text: string) {
+    said = "";
+    await tick();
+    said = text;
+  }
+
+  /** Cancel, or nothing left to end: says what did end before it closed. */
+  async function close() {
+    asking = undefined;
+    if (ended) void announce(t("account.sessions.endedAll", { count: ended }));
+    ended = 0;
+    await tick();
+    if (!opener?.isConnected) heading?.focus();
+  }
+  // A reload that finds no other sessions while End all is open leaves nothing to ask about.
+  $effect(() => {
+    if (asking === "others" && !ending && rows && !elsewhere.length) void close();
+  });
 
   async function leave() {
     listProblem = undefined;
@@ -161,8 +196,8 @@
     const list = one ? [one] : elsewhere;
     // The row after the one ended takes the focus; ending them all leaves the heading.
     // By id: a reload since the confirm opened holds fresh objects.
-    const at = one ? (rows?.findIndex((x) => x.id === one.id) ?? -1) : -1;
-    const after = at < 0 ? undefined : rows?.[at + 1];
+    const at = one ? (ordered?.findIndex((x) => x.id === one.id) ?? -1) : -1;
+    const after = at < 0 ? undefined : ordered?.[at + 1];
     // Before it's gone: told apart from rows that are still there.
     const name = one && named(one);
     ending = true;
@@ -173,6 +208,7 @@
         if (!one) progress = t("account.sessions.progress", { n: done + 1, count: list.length });
         await endOne(s);
         done++;
+        ended++;
       }
     } catch (e) {
       const why = errorText(e);
@@ -186,17 +222,15 @@
       if (done) load();
     }
     asking = undefined;
-    // Emptied first, so the same sentence twice in a row is read out twice.
-    said = "";
-    await tick();
-    said = name ? t("account.sessions.ended", { device: name }) : t("account.sessions.endedAll", { count: done });
+    await announce(name ? t("account.sessions.ended", { device: name }) : t("account.sessions.endedAll", { count: ended }));
+    ended = 0;
     await tick();
     (after ? document.querySelector<HTMLElement>(`[data-session="${after.id}"]`) : heading)?.focus();
   }
 </script>
 
 {#snippet when(s: SessionInfo)}
-  {#if activeNow(s)}{t("account.sessions.activeNow")}{:else}<time datetime={s.lastSeenAt} title={exact.format(new Date(s.lastSeenAt))}>{ago(s.lastSeenAt)}</time>{/if}
+  {#if activeNow(s)}{t("account.sessions.activeNow")}{:else}<time datetime={s.lastSeenAt} title={exact.format(new Date(s.lastSeenAt))}>{ago(s.lastSeenAt, now)}</time>{/if}
 {/snippet}
 
 {#await ready then}
@@ -207,6 +241,7 @@
     <Password
       id="{id}-current"
       autocomplete="current-password"
+      showLabel={t("account.password.showCurrent")}
       required
       aria-invalid={errors.current ? "true" : undefined}
       aria-describedby={errors.current ? `${id}-current-err` : undefined}
@@ -217,6 +252,7 @@
     <Password
       id="{id}-new"
       autocomplete="new-password"
+      showLabel={t("account.password.showNew")}
       required
       aria-invalid={errors.new ? "true" : undefined}
       aria-describedby={errors.new ? `${id}-hint ${id}-new-err` : `${id}-hint`}
@@ -232,7 +268,7 @@
 
   <h2 id="{id}-sessions" tabindex="-1" bind:this={heading}>{t("account.sessions.heading")}</h2>
   {#if listProblem}<Banner text={listProblem.text} requestId={listProblem.requestId} />{/if}
-  {#if !rows}
+  {#if !ordered}
     {#if !listProblem}<p>{t("account.sessions.loading")}</p>{/if}
   {:else}
     {#if elsewhere.length}<p><button type="button" onclick={(e) => ask("others", e)}>{t("account.sessions.endAll")}</button></p>{/if}
@@ -243,7 +279,7 @@
         { key: "activity", label: t("account.sessions.col.activity") },
         { key: "action", label: "" },
       ]}
-      {rows}
+      rows={ordered}
       key={(s) => s.id}
     >
       {#snippet row(s: SessionInfo)}
@@ -279,7 +315,7 @@
       danger
       {opener}
       onconfirm={confirmEnd}
-      oncancel={() => (asking = undefined)}
+      oncancel={close}
     >
       <p>{one ? t("account.sessions.endBody") : t("account.sessions.endAllBody", { count: elsewhere.length })}</p>
       <p role="status" class="vh">{progress}</p>

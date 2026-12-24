@@ -32,18 +32,19 @@
     onconfirm: () => void;
     oncancel: () => void;
   } = $props();
-  // svelte-ignore state_referenced_locally -- the opener when it opened, on purpose
+  const id = $props.id();
+  // svelte-ignore state_referenced_locally (the opener when it opened, on purpose)
   const back = opener ?? (document.activeElement as HTMLElement | null);
   $effect(() => () => {
     if (back?.isConnected) back.focus();
   });
 </script>
 
-<Dialog {title} focusTitle>
-  {@render children()}
+<Dialog {title} focusTitle describedby="{id}-body">
+  <div id="{id}-body">{@render children()}</div>
   {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
   <div class="buttons">
-    <button type="button" disabled={busy} onclick={oncancel}>{t("confirm.cancel")}</button>
+    <button type="button" disabled={busy} onclick={oncancel}>{t("session.cancel")}</button>
     <button type="button" class={danger ? "danger" : "primary"} disabled={busy} onclick={onconfirm}>{action}</button>
   </div>
 </Dialog>

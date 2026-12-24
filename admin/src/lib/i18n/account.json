@@ -54,5 +54,8 @@
   "account.sessions.stopped_one": "{left} is still signed in. {reason}",
   "account.sessions.stopped_other": "{left} are still signed in. {reason}",
   "account.sessions.named": "{device} ({detail})",
-  "account.sessions.seen": "seen {when}"
+  "account.sessions.seen": "seen {when}",
+  "account.password.showCurrent": "Show current password",
+  "account.password.showNew": "Show new password",
+  "account.sessions.nth": "{device}, {n}"
 }

@@ -349,6 +349,7 @@ for (const status of [204, 404])
     expect(dialog().getAttribute("aria-labelledby")).toBeTruthy();
     expect(screen.getByRole("heading", { name: "End the session on Safari on iPhone?" })).toBe(document.activeElement);
     expect(dialog().textContent).toContain("That browser is signed out at its next click.");
+    expect(document.getElementById(dialog().getAttribute("aria-describedby")!)?.textContent).toContain("That browser is signed out at its next click.");
     expect(deletes()).toHaveLength(0);
     await fireEvent.click(within(dialog()).getByRole("button", { name: "End session" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -411,7 +412,8 @@ test("End all other sessions goes one by one and stops on a failure", async () =
   await fireEvent.click(within(dialog()).getByRole("button", { name: "End all other sessions" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(deletes()).toEqual(["/api/auth/sessions/s1", "/api/auth/sessions/s2", "/api/auth/sessions/s2", "/api/auth/sessions/s3"]);
-  await waitFor(() => expect(liveRegion().textContent).toBe("Ended your 2 other sessions."));
+  // Counted across both tries: s1 (404), then s2 and s3.
+  await waitFor(() => expect(liveRegion().textContent).toBe("Ended your 3 other sessions."));
   expect(screen.getAllByRole("row")).toHaveLength(2); // the header and this one
   expect(screen.queryByRole("button", { name: "End all other sessions" })).toBeNull();
   expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Where you're signed in" }));
@@ -486,4 +488,75 @@ test("rows with the same device words are told apart by IP, else by when they we
   await waitFor(() => expect(liveRegion().textContent).toBe("Ended the session on Chrome on Windows (198.51.100.2)."));
   // The one left is the only Chrome on Windows now.
   expect(screen.getByRole("button", { name: "End session Chrome on Windows" })).toBeTruthy();
+});
+
+test("Cancel after a partial failure says how many ended", async () => {
+  sessions = three();
+  end = (id) => (id === "s1" ? new Response(null, { status: 204 }) : problem(500, { detail: "Something broke." }));
+  render(Page);
+  await table();
+  await fireEvent.click(screen.getByRole("button", { name: "End all other sessions" }));
+  await fireEvent.click(within(dialog()).getByRole("button", { name: "End all other sessions" }));
+  await screen.findByRole("alert");
+  await fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await waitFor(() => expect(liveRegion().textContent).toBe("Ended your other session."));
+});
+
+test("End all closes when a reload finds nothing left to end", async () => {
+  sessions = three();
+  // s2's answer is lost, but the server ended it: the reload after s1 finds none left.
+  end = (id) => {
+    if (id === "s1") return new Response(null, { status: 204 });
+    sessions = sessions.filter((x) => x.id !== id);
+    return problem(500, { detail: "Something broke." });
+  };
+  render(Page);
+  await table();
+  await fireEvent.click(screen.getByRole("button", { name: "End all other sessions" }));
+  await fireEvent.click(within(dialog()).getByRole("button", { name: "End all other sessions" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(liveRegion().textContent).toBe("Ended your other session."));
+  expect(document.body.textContent).not.toMatch(/\b0 other/);
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Where you're signed in" }));
+});
+
+test("This device comes first, then the server's order", async () => {
+  sessions = [{ ...sessionRow("s1"), userAgent: safari }, { ...sessionRow("s0", true), userAgent: firefox }, { ...sessionRow("s2"), userAgent: chrome }];
+  render(Page);
+  await table();
+  const order = screen.getAllByRole("row").slice(1).map((r) => r.querySelector("[title]")?.textContent);
+  expect(order).toEqual(["Firefox on macOS", "Safari on iPhone", "Chrome on Windows"]);
+});
+
+test("rows alike in device, IP and time are numbered", async () => {
+  sessions = [sessionRow("s0", true), { ...sessionRow("s1"), userAgent: chrome, ip: "198.51.100.1" }, { ...sessionRow("s2"), userAgent: chrome, ip: "198.51.100.1" }];
+  render(Page);
+  await table();
+  expect(screen.getByRole("button", { name: "End session Chrome on Windows, 1" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "End session Chrome on Windows, 2" })).toBeTruthy();
+});
+
+test("the two Show buttons say which password", async () => {
+  render(Page);
+  expect(await screen.findByRole("button", { name: "Show current password" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Show new password" })).toBeTruthy();
+});
+
+test("relative times move on once a minute", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "Date"] });
+  try {
+    sessions = [sessionRow("s0", true), { ...sessionRow("s1"), userAgent: safari, lastSeenAt: ago_(3 * 3600_000) }];
+    render(Page);
+    // The testing library's waits poll with setInterval, faked here: settle the loads by hand.
+    for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(0);
+    const time = () => rowOf("Safari on iPhone").querySelector("time")!.textContent;
+    const before = time();
+    expect(before).toBe(ago(sessions[1].lastSeenAt));
+    await vi.advanceTimersByTimeAsync(2 * 3600_000);
+    expect(time()).toBe(ago(sessions[1].lastSeenAt));
+    expect(time()).not.toBe(before);
+  } finally {
+    vi.useRealTimers();
+  }
 });

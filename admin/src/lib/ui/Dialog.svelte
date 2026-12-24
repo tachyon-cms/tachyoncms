@@ -5,12 +5,15 @@
     title,
     wide = false,
     focusTitle = false,
+    describedby,
     children,
   }: {
     title: string;
     wide?: boolean;
     /** The title takes the first focus, as a confirmation's does (D22); else the browser's first control. */
     focusTitle?: boolean;
+    /** The id of the text that says what the dialog is about, read with its title. */
+    describedby?: string;
     children: Snippet;
   } = $props();
   const id = $props.id();
@@ -41,11 +44,12 @@
   bind:this={el}
   class:wide
   aria-labelledby="{id}-title"
+  aria-describedby={describedby}
   closedby="none"
   oncancel={(e) => e.preventDefault()}
   onclose={reopen}
 >
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex -- it's only ever -1: focusable by script, not by Tab. -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex (it's only ever -1: focusable by script, not by Tab) -->
   <h2 id="{id}-title" tabindex={focusTitle ? -1 : undefined} bind:this={heading}>{title}</h2>
   {@render children()}
 </dialog>
