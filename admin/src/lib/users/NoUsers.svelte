@@ -8,10 +8,10 @@
   import Banner from "#lib/ui/Banner.svelte";
   import { usersText } from "#lib/users/users.ts";
 
-  let { ownAccount = true }: { ownAccount?: boolean } = $props();
+  let { ownAccount = true, heading = t("nav.users") }: { ownAccount?: boolean; heading?: string } = $props();
 </script>
 
-<h1>{t("nav.users")}</h1>
+<h1>{heading}</h1>
 {#await usersText() then}
   {@const [before, after] = t("users.ownAccount").split("{link}")}
   <p>{t("users.noPermission")}</p>

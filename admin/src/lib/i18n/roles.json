@@ -10,5 +10,15 @@
   "roles.ability.schemas": "Changes content types",
   "roles.ability.users": "Manages people",
   "roles.check.slug": "Use lowercase letters, digits and underscores, starting with a letter, at most 64 characters.",
-  "roles.check.name": "Give the role a name."
+  "roles.check.name": "Give the role a name.",
+  "roles.lead": "What each person can do depends on their role. Access rules on a content type can give a role more or less there.",
+  "roles.builtIn": "Built in",
+  "roles.custom": "Custom",
+  "roles.col.name": "Role",
+  "roles.col.what": "What they can do",
+  "roles.col.people": "People",
+  "roles.people_one": "{count} person",
+  "roles.people_other": "{count} people",
+  "roles.none": "No custom roles yet. {add} when the four built-in ones don't fit.",
+  "roles.add": "Add role"
 }

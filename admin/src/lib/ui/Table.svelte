@@ -15,8 +15,11 @@
     key,
     row,
     lead,
+    caption,
   }: {
     label: string;
+    /** A visible title, which then names the table too. */
+    caption?: string;
     columns: Column[];
     rows: T[];
     key: (r: T) => string;
@@ -31,6 +34,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <div class="scroll" role="region" aria-label={label} tabindex="0">
   <table>
+    {#if caption}<caption>{caption}</caption>{/if}
     <thead>
       <tr>
         {#if lead}<th scope="col" class="lead">{@render lead()}</th>{/if}
@@ -65,6 +69,12 @@
   table {
     width: 100%;
     border-collapse: collapse;
+  }
+  caption {
+    padding: 0.5rem 0.75rem;
+    text-align: left;
+    font-weight: 600;
+    border-bottom: 1px solid var(--c-line);
   }
   /* The table's own headers, and a row's own (`<th scope="row">` in a row snippet). */
   tr :global(th) {

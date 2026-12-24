@@ -88,6 +88,7 @@
   "nav.menu": "Menu",
   "nav.contentTypes": "Content types",
   "nav.users": "Users",
+  "nav.roles": "Roles",
   "account.label": "{name} ({role})",
   "account.menu": "Your account",
   "dashboard.heading": "Dashboard",
