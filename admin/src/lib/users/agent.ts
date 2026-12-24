@@ -4,10 +4,16 @@ export type Device = { browser: string; system: string | null };
 
 // Order matters: real agents carry several tokens (Edge says Chrome and Safari too).
 const browsers: [string, RegExp][] = [
-  ["Edge", /Edg\//],
-  ["Opera", /OPR\//],
-  ["Chrome", /Chrome\/|CriOS\//],
+  ["Edge", /Edg(?:e|A|iOS)?\//],
+  ["Opera", /OPR\/|OPT\/|OPiOS\//],
+  ["Samsung Internet", /SamsungBrowser\//],
+  ["Vivaldi", /Vivaldi\//],
+  ["Yandex", /YaBrowser\//],
+  ["UC Browser", /UCBrowser\//],
+  ["Headless Chrome", /HeadlessChrome\//],
+  ["Chrome", /\bChrome\/|CriOS\//],
   ["Firefox", /Firefox\/|FxiOS\//],
+  ["Android Browser", /Android.*Version\/[\w.]+/],
   ["Safari", /Version\/[\w.]+.*Safari\//],
 ];
 // iPhone and Android before macOS and Linux, whose words their agents also carry.
@@ -26,7 +32,7 @@ const systems: [string, RegExp][] = [
 export function deviceWords(ua: string | null): Device | null {
   if (!ua || ua.length > 300) return null;
   const system = systems.find(([, re]) => re.test(ua))?.[0] ?? null;
-  const browser = browsers.find(([, re]) => re.test(ua))?.[0] ?? /^([A-Za-z][\w.-]*)\/[\w.]+/.exec(ua)?.[1];
+  const browser = browsers.find(([, re]) => re.test(ua))?.[0] ?? /^(?!Mozilla\/)([A-Za-z][\w.-]{0,39})\/[\w.]+/.exec(ua)?.[1];
   return browser ? { browser, system } : null;
 }
 
