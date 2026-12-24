@@ -1152,7 +1152,9 @@ pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
         }
         // Deleted accounts keep their row, and `accounts.role` references `roles`.
         sqlx::query!(
-            "UPDATE accounts SET role = 'viewer' WHERE tenant_id = $1 AND role = $2",
+            "UPDATE accounts a SET role = 'viewer' FROM documents d
+             WHERE d.id = a.user_id AND d.deleted_at IS NOT NULL
+               AND a.tenant_id = $1 AND a.role = $2",
             DEFAULT_TENANT,
             slug
         )
