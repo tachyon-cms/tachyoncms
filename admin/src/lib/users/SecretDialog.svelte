@@ -6,6 +6,7 @@
   import { t } from "#lib/i18n/t.ts";
   import Dialog from "#lib/ui/Dialog.svelte";
   import LiveRegion from "#lib/ui/LiveRegion.svelte";
+  import { selectAll } from "#lib/ui/selectAll.ts";
 
   let { secret, onclose }: { secret: string; onclose: () => void } = $props();
   const id = $props.id();
@@ -16,14 +17,6 @@
   $effect(() => {
     input?.focus();
   });
-  // Safari drops a selection made in `focus` (and a click's mouseup clears it), so it's made
-  // again a frame later, and the mouseup that focused the field is kept from clearing it.
-  let fresh = false;
-  function selectAll(el: HTMLInputElement) {
-    fresh = true;
-    el.select();
-    requestAnimationFrame(() => el.setSelectionRange(0, el.value.length));
-  }
   // Inside the dialog, as the page's own live region is inert behind it.
   let said = $state("");
 
@@ -61,13 +54,9 @@
     bind:this={input}
     aria-label={t("account.keys.secret.label")}
     aria-describedby={refused ? `${id}-refused` : undefined}
-    onfocus={(e) => selectAll(e.currentTarget)}
-    onmouseup={(e) => {
-      if (fresh) e.preventDefault();
-      fresh = false;
-    }}
+    {@attach selectAll}
   />
-  {#if refused}<p id="{id}-refused" class="field-error">{t("account.keys.secret.copyFailed")}</p>{/if}
+  {#if refused}<p id="{id}-refused" class="field-error">{t("account.copyFailed")}</p>{/if}
   <LiveRegion text={said} />
   <div class="buttons">
     <button type="button" onclick={copy}>{t("account.keys.secret.copy")}</button>

@@ -67,6 +67,7 @@ export async function save(
     onProgress = () => {},
     extra,
     state,
+    signal,
   }: {
     slug: string;
     id?: string;
@@ -83,8 +84,12 @@ export async function save(
      * write of a manual save only: the create's POST or the edit's PATCH. Never with the patches
      * after it, never with an autosave, never to a global. */
     extra?: Record<string, string>;
-    /** On create, page state the new document's screen arrives with. */
-    state?: App.PageState;
+    /** On create, page state the new document's screen arrives with, or made from the
+     * stored document. */
+    state?: App.PageState | ((doc: Obj) => App.PageState);
+    /** Aborts the write that carries `extra` (the create's POST, or the first PATCH): one held for
+     * re-sign-in is then never sent after its screen has gone, with a password in it. */
+    signal?: AbortSignal;
   },
 ): Promise<Obj> {
   if (global) return patch(form, globalPath(slug), draft, autosave);
@@ -93,7 +98,7 @@ export async function save(
     // Account keys aren't schema fields, so they can't clash with the form's keys.
     const json = { ...form.patch(), ...extra };
     const doc = (
-      file ? await sendFile(slug, file, json, { onProgress }) : await heldRequest<Obj & { id: string }>("POST", `/api/${slug}`, { json })
+      file ? await sendFile(slug, file, json, { onProgress, signal }) : await heldRequest<Obj & { id: string }>("POST", `/api/${slug}`, { json, signal })
     ) as Obj & { id: string };
     await form.markSaved(doc, sent);
     let unsaved: Unsaved;
@@ -121,21 +126,21 @@ export async function save(
     moving = docHref(slug, doc.id);
     try {
       // eslint-disable-next-line svelte/no-navigation-without-resolve
-      await goto(moving, { replace: true, state: { ...state, created: true, unsaved, published: published || undefined } });
+      await goto(moving, { replace: true, state: { ...(typeof state === "function" ? state(doc) : state), created: true, unsaved, published: published || undefined } });
     } finally {
       moving = null;
     }
     return doc;
   }
-  return patch(form, docPath(slug, id), draft, autosave, autosave ? undefined : extra);
+  return patch(form, docPath(slug, id), draft, autosave, autosave ? undefined : extra, extra && !autosave ? signal : undefined);
 }
 
-async function patch(form: Form, path: string, draft: boolean, autosave = false, extra?: Record<string, string>): Promise<Obj> {
+async function patch(form: Form, path: string, draft: boolean, autosave = false, extra?: Record<string, string>, signal?: AbortSignal): Promise<Obj> {
   const sent = form.beginSave();
   const json = { ...form.patch(), ...extra };
   // Without a known `updatedAt` no precondition can be right, so none is sent.
   const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
-  const answer = await heldRequest<Obj>("PATCH", path, { json, headers, query: autosave ? { autosave: true } : undefined });
+  const answer = await heldRequest<Obj>("PATCH", path, { json, headers, query: autosave ? { autosave: true } : undefined, signal });
   await form.markSaved(answer, sent, () => request<Obj>("GET", path, { query: { depth: 1, draft: draft || undefined } }));
   return answer;
 }

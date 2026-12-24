@@ -67,7 +67,7 @@ test("a refused copy says so in words, keeps the key selectable and the dialog s
   writeText.mockRejectedValue(new DOMException("denied", "NotAllowedError"));
   const { onclose, dialog } = open();
   await fireEvent.click(within(dialog).getByRole("button", { name: "Copy" }));
-  const why = await within(dialog).findByText("Your browser didn't allow the copy. The key is selected in the box: copy it with Ctrl+C (⌘C on a Mac).");
+  const why = await within(dialog).findByText("Your browser didn't allow the copy. It's selected in the box: copy it with Ctrl+C (⌘C on a Mac).");
   const input = within(dialog).getByRole("textbox", { name: "Your new key" }) as HTMLInputElement;
   // Focus is back on the key, which names why with its description.
   await waitFor(() => expect(document.activeElement).toBe(input));

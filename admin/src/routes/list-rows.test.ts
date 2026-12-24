@@ -239,13 +239,13 @@ test.each([
   expect(sent().filter((u) => u.includes("/api/users"))).toEqual([]);
 });
 
-test("a user manager's users list offers no Add new until adding a user has its own screen", async () => {
+test("a user manager's users list offers Add new user (C10)", async () => {
   onUsers(true);
   vi.mocked(fetch).mockImplementation(async () => answer({ docs: [{ id: "u1", name: "Aubrey" }], totalDocs: 1 }));
   render(ListPage);
   expect(await screen.findByRole("link", { name: "Aubrey" })).toBeTruthy();
   expect(screen.queryByText(/permission/)).toBeNull();
-  expect(screen.queryByRole("link", { name: "Add new" })).toBeNull();
+  expect(within(screen.getByRole("main")).getByRole("link", { name: "Add new user" }).getAttribute("href")).toBe("/admin/collections/users/new/");
 });
 
 test("the dashboard gives the users collection no panel of its own", async () => {
@@ -256,11 +256,10 @@ test("the dashboard gives the users collection no panel of its own", async () =>
   expect(screen.queryByRole("heading", { name: "Users" })).toBeNull();
 });
 
-test("until adding a user has its own screen, its address is Not found and asks for nothing", async () => {
+test("adding a user has its own screen (C10), which reads no user", async () => {
   onUsers(true);
   render(Edit, { mode: "create", slug: "users" });
-  expect(await screen.findByRole("heading", { level: 1, name: "There's no admin page at this address." })).toBeTruthy();
-  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(await screen.findByRole("heading", { level: 1, name: "Add new user" })).toBeTruthy();
   expect(sent().filter((u) => u.includes("/api/users"))).toEqual([]);
 });
 

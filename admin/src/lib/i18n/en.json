@@ -237,6 +237,7 @@
   "combobox.options": "Suggestions",
   "edit.heading": "Edit {label}",
   "edit.addNew": "Add new {label}",
+  "edit.addUser": "Add new user",
   "edit.view": "View {label}",
   "edit.liveCopy": "You're reading the published copy, as it stands on the site. The draft behind it is hidden from you.",
   "edit.save": "Save",
