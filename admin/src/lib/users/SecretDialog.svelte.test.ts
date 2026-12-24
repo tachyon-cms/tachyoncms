@@ -78,3 +78,20 @@ test("a refused copy says so in words, keeps the key selectable and the dialog s
   expect(escape(dialog)).toBe(true);
   expect(onclose).not.toHaveBeenCalled();
 });
+
+test("the key is focused and all selected on open, and stays so after Safari's late clear and the focusing click", async () => {
+  const { dialog } = open();
+  const input = within(dialog).getByRole("textbox", { name: "Your new key" }) as HTMLInputElement;
+  const all = () => input.selectionStart === 0 && input.selectionEnd === input.value.length;
+  await waitFor(() => expect(document.activeElement).toBe(input));
+  expect(all()).toBe(true);
+  input.blur();
+  input.focus();
+  input.setSelectionRange(0, 0); // what Safari does after the focus handler
+  await new Promise((r) => requestAnimationFrame(r));
+  expect(all()).toBe(true);
+  // The mouseup that focused it doesn't clear the selection; a later one may place the caret.
+  const up = () => input.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+  expect(up()).toBe(false);
+  expect(up()).toBe(true);
+});

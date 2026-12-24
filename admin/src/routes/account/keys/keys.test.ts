@@ -423,6 +423,12 @@ test("a create held for re-sign-in is never sent once you've left the page", asy
   await fireEvent.click(opener);
   await fillAndAdd(screen.getByRole("dialog", { name: "Add an API key" }));
   await waitFor(() => expect(session.expired).toBe(true));
+  // Held, the create was refused: leaving (Sign in again, say) loses nothing, so isn't stopped.
+  for (const type of ["leave", "link"]) {
+    const cancel = vi.fn();
+    vi.mocked(beforeNavigate).mock.calls.at(-1)![0]({ type, cancel } as unknown as Parameters<Parameters<typeof beforeNavigate>[0]>[0]);
+    expect(cancel).not.toHaveBeenCalled();
+  }
   unmount();
   me = () => json(session.me);
   expect(await reSignIn("a@example.com", "pw")).toBe("same");

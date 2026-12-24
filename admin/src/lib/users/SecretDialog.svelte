@@ -16,6 +16,14 @@
   $effect(() => {
     input?.focus();
   });
+  // Safari drops a selection made in `focus` (and a click's mouseup clears it), so it's made
+  // again a frame later, and the mouseup that focused the field is kept from clearing it.
+  let fresh = false;
+  function selectAll(el: HTMLInputElement) {
+    fresh = true;
+    el.select();
+    requestAnimationFrame(() => el.setSelectionRange(0, el.value.length));
+  }
   // Inside the dialog, as the page's own live region is inert behind it.
   let said = $state("");
 
@@ -33,7 +41,6 @@
       refused = true;
       await tick();
       input?.focus();
-      input?.select();
     }
   }
 </script>
@@ -52,7 +59,11 @@
     bind:this={input}
     aria-label={t("account.keys.secret.label")}
     aria-describedby={refused ? `${id}-refused` : undefined}
-    onfocus={(e) => e.currentTarget.select()}
+    onfocus={(e) => selectAll(e.currentTarget)}
+    onmouseup={(e) => {
+      if (fresh) e.preventDefault();
+      fresh = false;
+    }}
   />
   {#if refused}<p id="{id}-refused" class="field-error">{t("account.keys.secret.copyFailed")}</p>{/if}
   <LiveRegion text={said} />

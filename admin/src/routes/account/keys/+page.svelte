@@ -73,8 +73,9 @@
   }
 
   beforeNavigate((nav) => {
-    // While a create is out too: leaving would lose its answer, and with it the secret.
-    if (!secret && !sending) return;
+    // While a create is out too: leaving would lose its answer, and with it the secret. Not
+    // while it's held for re-sign-in: the server refused it, and leaving aborts it unsent.
+    if (!secret && !(sending && !session.expired)) return;
     // Closing or reloading the tab: the browser asks, in its own words.
     if (nav.type === "leave") return nav.cancel();
     if (!confirm(t("account.keys.leave"))) nav.cancel();
