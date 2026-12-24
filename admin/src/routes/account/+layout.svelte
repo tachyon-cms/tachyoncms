@@ -7,9 +7,12 @@
 
   addText(text);
   let { children }: { children: Snippet } = $props();
-  // No ability gate: every signed-in user has an account (D2). Password and sessions, and API
-  // keys, join here with their routes (steps 5 and 6).
-  const TABS = [{ href: accountHref(), label: t("account.tab.profile") }];
+  // No ability gate: every signed-in user has an account (D2). API keys joins here with its
+  // route (step 6).
+  const TABS = [
+    { href: accountHref(), label: t("account.tab.profile") },
+    { href: accountHref("security"), label: t("account.tab.security") },
+  ];
 </script>
 
 <svelte:head>

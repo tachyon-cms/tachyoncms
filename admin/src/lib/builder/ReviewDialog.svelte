@@ -374,11 +374,4 @@
     display: inline-block;
     min-height: 24px;
   }
-  .buttons {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: 0.5rem;
-    margin-top: 1rem;
-  }
 </style>
