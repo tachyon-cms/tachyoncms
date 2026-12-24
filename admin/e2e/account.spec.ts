@@ -101,7 +101,10 @@ test("a password change signs the other context out", async ({ page, admin, newC
   const changed = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/auth/password");
   await page.getByRole("button", { name: "Change password" }).click();
   expect((await changed).status()).toBe(204);
-  await expect(page.getByText("Password changed.", { exact: false })).toBeVisible();
+  // Shown by the banner, said by the one live region (a visually hidden status), not twice.
+  const changedText = "Password changed. Your other sessions ended, your API keys were revoked and your preview and share links ended.";
+  await expect(page.locator(".banner").getByText(changedText)).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: changedText })).toHaveCount(1);
   await expect(current).toHaveValue("");
   await expect(fresh).toHaveValue("");
   await expect(page.getByText("When you change it, every preview and share link you made ends.")).toBeVisible();
