@@ -326,7 +326,8 @@
     staff = undefined;
     if (!usersOpen) return;
     const ctl = new AbortController();
-    Promise.all([usersText(), import("#lib/users/roles.ts")])
+    // Only these three, so the chunk carries no more of roles.ts than the list uses.
+    Promise.all([usersText(), import("#lib/users/roles.ts").then(({ listRoles, inReach, adminCount }) => ({ listRoles, inReach, adminCount }))])
       .then(async ([, r]) => {
         // Without the roles, the server's slugs show and reach is left to the server's refusals.
         const roles = await r.listRoles(ctl.signal).catch((e: unknown) => (fail(e), [] as Role[]));
@@ -342,8 +343,8 @@
     return () => ctl.abort();
   });
   // U4: rows with no checkbox and no Delete: your own, one out of reach, and the only Admin's.
-  const locked = (doc: Doc | undefined) =>
-    !!doc && !!staff && users && (isSelf(doc.id) || staff.outOfReach(doc.role) || (staff.onlyAdmin && doc.role === "admin"));
+  const locked = (doc: Doc) =>
+    !!staff && users && (isSelf(doc.id) || staff.outOfReach(doc.role) || (staff.onlyAdmin && doc.role === "admin"));
   // Your own row edits on Your account (U4, U6); one out of reach is View.
   const own = (doc: Doc) => users && isSelf(doc.id);
   const hrefOf = (doc: Doc) => (own(doc) ? accountHref() : docHref(slug, doc.id));
@@ -354,8 +355,8 @@
   let loading = $state<string>();
   const switching = $derived(loading !== undefined && loading !== answer?.key);
   // The rows that can be picked: one no bulk action on offer may touch has no checkbox.
-  const picksRow = (id: string) => pickable(slug, bulk, rows?.own, id) && !locked(rows?.docs.find((d) => d.id === id));
-  const onPage = $derived((rows?.docs ?? []).filter((d) => picksRow(d.id)));
+  const picksRow = (doc: Doc) => pickable(slug, bulk, rows?.own, doc.id) && !locked(doc);
+  const onPage = $derived((rows?.docs ?? []).filter(picksRow));
   // Picks are of the rows shown; a reload that drops one drops its pick (all matching aside).
   $effect(() => {
     const ids = new Set(onPage.map((d) => d.id));
@@ -392,7 +393,8 @@
     const root = title?.split(".")[0];
     const select = { id: true, ...(root && readable(root) ? { [root]: true } : {}), ...(upload ? { filename: true } : {}) };
     const docs = await allMatching(slug, { ...listQuery(schema, list, readDrafts, readable), select }, undefined, signal);
-    return docs === "too-many" ? docs : docs.map((d) => ({ id: d.id, title: titleOf(schema, d) }));
+    // Users rows come with their role, so a locked one is left out here too (U4).
+    return docs === "too-many" ? docs : docs.filter((d) => !locked(d)).map((d) => ({ id: d.id, title: titleOf(schema, d) }));
   }
 
   /** Reads page `p` of the folders in `parent` (for the key `at`), then each one's count, a
@@ -575,7 +577,7 @@
       {#if searchable.length}
           <form role="search" onsubmit={search}>
             <label class="vh" for="list-search">{t("list.search", { label: inline })}</label>
-            <input id="list-search" name="search" type="search" placeholder={users ? t("users.search") : undefined} bind:this={searchBox} />
+            <input id="list-search" name="search" type="search" placeholder={users && staff ? t("users.search") : undefined} bind:this={searchBox} />
             <button type="submit">{t("list.searchButton")}</button>
           </form>
       {/if}
@@ -621,13 +623,14 @@
 
     {#if selectable && rows && subsReady && (rows.docs.length || acted)}
       {#key slug}
+        <!-- No "Select all N" for users: locked rows (U4) on other pages can't be counted without reading them all. -->
         <BulkBar
           {slug}
           label={{ one: sentence(label.singular), other: inline }}
           actions={bulk}
           count={matching ? rows.totalDocs : picks.size}
           onPage={onPage.length}
-          pageFull={pageFull && onPage.length === rows.docs.length && !conditional(slug)}
+          pageFull={pageFull && onPage.length === rows.docs.length && !conditional(slug) && !users}
           total={rows.totalDocs}
           {matching}
           onselectall={() => (matching = true)}
@@ -702,7 +705,7 @@
         {busy}
         ontrash={trash}
         picked={selectable ? (id) => picks.has(id) : undefined}
-        pickable={picksRow}
+        pickable={(id) => picksRow({ id })}
         inert={switching}
         onpick={pick}
       />
@@ -744,7 +747,7 @@
             {/each}
           {:else}
             {@const doc = r as Doc}
-            {#if selectable && !picksRow(doc.id)}
+            {#if selectable && !picksRow(doc)}
               <td></td>
             {:else if selectable}
               <td>

@@ -220,6 +220,7 @@ const onUsers = (users: boolean) => {
 };
 afterEach(() => {
   page.params.slug = "posts";
+  page.url = new URL("https://cms.test/admin/collections/posts/");
 });
 
 test.each([
@@ -360,5 +361,52 @@ test("a search that finds no users says so and offers to clear it", async () => 
   render(ListPage);
   const empty = (await screen.findByText("No users match.")).closest("div")!;
   expect(within(empty).getByRole("link", { name: "Clear search and filters" })).toBeTruthy();
-  page.url = new URL("https://cms.test/admin/collections/posts/");
+});
+
+test("a users page offers no Select all that would reach rows it can't pick", async () => {
+  // Another Admin, so every row on this page can be picked; rows on other pages may not be.
+  usersAs({ id: "u9", role: "admin", abilities: { content: "all", schemas: true, users: true } });
+  const fetched = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) =>
+    String(url).startsWith("/api/users?") ? answer({ docs: people, totalDocs: 30, hasNextPage: true }) : fetched(url, init),
+  );
+  render(ListPage);
+  await (await row("Ann")).findByRole("checkbox", { name: /Ann/ });
+  pageBox().click();
+  await vi.waitFor(() => expect(pageBox().checked).toBe(true));
+  expect(screen.getByText("3 selected")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^Select all \d/ })).toBeNull();
+});
+
+test("the users search hint waits for its text, whatever loaded it before", async () => {
+  // Fresh modules: users.json not yet loaded, as on a direct visit.
+  vi.resetModules();
+  // The library too, so it mounts with the same fresh Svelte the page compiles against.
+  const [lib, { session: fresh }, { page: freshPage }, { default: Fresh }] = await Promise.all([
+    import("@testing-library/svelte"),
+    import("#lib/session.svelte.ts"),
+    import("$app/state"),
+    import("./collections/[slug]/+page.svelte"),
+  ]);
+  fresh.schemas = [usersEntry] as typeof fresh.schemas;
+  fresh.access = { collections: { users: { read: true, create: true, update: true, delete: true, fields: { name: { read: true } } } }, globals: {}, schemas: false, users: true } as never;
+  fresh.me = { id: "u1", email: "", role: "admin", abilities: { content: "all", schemas: true, users: true } } as typeof fresh.me;
+  freshPage.params.slug = "users";
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  vi.mocked(fetch).mockImplementation(async (url) => {
+    if (String(url) !== "/api/admin/roles") return answer({ docs: people, totalDocs: 3 });
+    await held;
+    return answer({ docs: roleList(2) });
+  });
+  try {
+    lib.render(Fresh);
+    const box = (await lib.screen.findByRole("searchbox")) as HTMLInputElement;
+    expect(box.placeholder).toBe("");
+    release();
+    await vi.waitFor(() => expect(box.placeholder).toBe("Search users by name"));
+  } finally {
+    lib.cleanup();
+    freshPage.params.slug = "posts";
+  }
 });
