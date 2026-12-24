@@ -45,7 +45,10 @@
     onedit: (key: keyof AccountChanges) => void;
   } = $props();
   const set = (key: keyof AccountChanges, v: string) => {
-    changes = { ...changes, [key]: v };
+    const next = { ...changes, [key]: v };
+    // The current password goes with its field: an email changed back needs none.
+    if (!accountBody(loaded, next).email) delete next.currentPassword;
+    changes = next;
     onedit(key);
   };
 
@@ -53,11 +56,13 @@
   const emailChanged = $derived(!!accountBody(loaded, changes).email);
   // A users holder isn't asked: the server doesn't check it, so the field would take anything.
   const asked = $derived(emailChanged && session.access?.users !== true);
-  const role = $derived(roles.find((r) => r.slug === loaded?.role)?.name ?? loaded?.role ?? "");
+  // The session's role, which follows a role change (D19); what was loaded doesn't.
+  const mine = $derived(session.me?.role ?? loaded?.role ?? "");
+  const role = $derived(roles.find((r) => r.slug === mine)?.name ?? mine);
   // Without the roles list the Admin count is unknown, so neither Admin sentence can be said.
   const admins = $derived(adminCount(roles));
   const roleLine = $derived(
-    loaded?.role !== "admin" ? t("account.profile.adminOnly") : admins === undefined ? "" : admins === 1 ? t("account.profile.onlyAdmin") : t("account.profile.otherAdmin"),
+    mine !== "admin" ? t("account.profile.adminOnly") : admins === undefined ? "" : admins === 1 ? t("account.profile.onlyAdmin") : t("account.profile.otherAdmin"),
   );
   const emailErrors = $derived(errors.get("email") ?? []);
   const currentErrors = $derived(errors.get("currentPassword") ?? []);

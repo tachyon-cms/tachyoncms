@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // The Account box in account mode (D14): your own email and role beside your profile.
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { tick } from "svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import { type Access, session } from "#lib/session.svelte.ts";
 import type { Role } from "./roles.ts";
@@ -19,6 +20,7 @@ const as = (users: boolean) => {
 };
 
 function box(role: string, opts: { errors?: Map<string, string[]>; problem?: { text: string }; admins?: number; changes?: AccountChanges; roles?: Role[]; readOnly?: boolean } = {}) {
+  session.me = { id: "u1", email: "ann@example.com", role };
   return render(AccountBox, {
     loaded: { email: "ann@example.com", role },
     roles: opts.roles ?? roles(opts.admins ?? 2),
@@ -106,4 +108,25 @@ test("a read-only box shows the email as text, with no input and no Save", () =>
   expect(screen.getByText("Email: ann@example.com")).toBeTruthy();
   expect(screen.queryByRole("textbox")).toBeNull();
   expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+});
+
+test("an email changed back drops the current password, so it can't come back prefilled", async () => {
+  as(false);
+  box("author");
+  await fireEvent.input(email(), { target: { value: "ann@new.example" } });
+  await fireEvent.input(current()!, { target: { value: "hunter2-hunter2" } });
+  await fireEvent.input(email(), { target: { value: "ann@example.com" } });
+  expect(current()).toBeNull();
+  await fireEvent.input(email(), { target: { value: "ann@new.example" } });
+  expect(current()?.value).toBe("");
+});
+
+test("the role follows the session after a role change (D19), not what was loaded", async () => {
+  as(true);
+  box("author");
+  expect(screen.getByText("Role: Author")).toBeTruthy();
+  session.me = { id: "u1", email: "ann@example.com", role: "admin" };
+  await tick();
+  expect(screen.getByText("Role: Admin")).toBeTruthy();
+  expect(screen.getByText("Another Admin can change your role on the Users screen.")).toBeTruthy();
 });
