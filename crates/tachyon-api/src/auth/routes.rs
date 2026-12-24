@@ -354,9 +354,10 @@ async fn logout(State(state): State<AppState>, principal: Principal) -> Result<R
 
 async fn me(State(state): State<AppState>, principal: Principal) -> Result<Json<Value>, ApiError> {
     let identity = principal.require()?;
-    Ok(Json(
-        user_json(&state, identity.user_id, &caller_of(&principal)).await?,
-    ))
+    let mut value = user_json(&state, identity.user_id, &caller_of(&principal)).await?;
+    // Only here: the admin compares them to notice a change to the caller's own role.
+    value["abilities"] = json!(identity.abilities);
+    Ok(Json(value))
 }
 
 async fn sessions(
@@ -427,14 +428,17 @@ async fn change_password(
         .await?
         .ok_or(ApiError::NotFound)?;
     if !check_attempt(&state, &account, &client, &req.current).await? {
-        return Err(ApiError::Forbidden(
-            "Your current password is wrong.".into(),
-        ));
+        return Err(
+            ApiError::Forbidden("Your current password is wrong.".into()).coded("current_password"),
+        );
     }
     check_new_password(&state, "new", &req.new, &account.email).await?;
     let hash = state.auth.hasher.hash(&req.new).await?;
     // Together, so a new password never stands with the old sessions or keys still live.
+    // Their profile first, as a delete locks it: a delete mid-way wins, and no hash lands
+    // on the wiped login.
     in_tx::<_, ApiError>(&state.pool, async |tx| {
+        auth::lock_live_user(tx, identity.user_id).await?;
         auth::set_password(&mut *tx, identity.user_id, &hash).await?;
         auth::revoke_other_sessions(&mut *tx, identity.user_id, Some(*session)).await?;
         auth::revoke_api_keys(&mut *tx, identity.user_id).await?;

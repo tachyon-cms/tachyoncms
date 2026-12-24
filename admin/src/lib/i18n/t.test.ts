@@ -4,6 +4,9 @@ import { expect, test } from "vitest";
 import builder from "./builder.json";
 import deleting from "./builder-delete.json";
 import en from "./en.json";
+import roles from "./roles.json";
+import account from "./account.json";
+import users from "./users.json";
 import { t } from "./t.ts";
 
 test("fills placeholders", () => expect(t("test.hello", { name: "Ann" })).toBe("Hello, Ann"));
@@ -30,7 +33,7 @@ test("every literal key exists and every key is used", () => {
       used.add(key);
     }
   }
-  const keys = new Set([...Object.keys(en), ...Object.keys(builder), ...Object.keys(deleting)].map((key) => key.replace(/_(one|other)$/, "")));
+  const keys = new Set([...Object.keys(en), ...Object.keys(builder), ...Object.keys(deleting), ...Object.keys(users), ...Object.keys(roles), ...Object.keys(account)].map((key) => key.replace(/_(one|other)$/, "")));
   expect([...used].filter((key) => !keys.has(key))).toEqual([]);
   expect([...keys].filter((key) => !used.has(key))).toEqual([]);
 });
@@ -42,6 +45,17 @@ test("the builder's text is kept apart from the rest, so sign-in doesn't load it
   expect(Object.keys(builder).filter((key) => !key.startsWith("builder.") || key.startsWith("builder.delete."))).toEqual([]);
   expect(Object.keys(deleting).filter((key) => !key.startsWith("builder.delete."))).toEqual([]);
   expect(Object.keys(builder).filter((key) => key in en)).toEqual([]);
+});
+
+test("the users, roles and account text each live in their own file", () => {
+  // So the list and sign-in don't carry them; account.label and account.menu stay in en.json,
+  // since the header shows them on every screen.
+  const shared = new Set(["account.label", "account.menu"]);
+  const files: [string, Record<string, string>][] = [["users.", users], ["roles.", roles], ["account.", account]];
+  for (const [prefix, own] of files) {
+    expect(Object.keys(en).filter((key) => key.startsWith(prefix) && !shared.has(key.replace(/_(one|other)$/, "")))).toEqual([]);
+    expect(Object.keys(own).filter((key) => !key.startsWith(prefix) || shared.has(key.replace(/_(one|other)$/, "")))).toEqual([]);
+  }
 });
 
 test("every file using the builder's text loads it first", () => {

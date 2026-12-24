@@ -1449,7 +1449,7 @@ async fn roles_in_use_and_builtin_roles_cant_be_deleted(pool: PgPool) {
         schemas: false,
         users: false,
     };
-    auth::role_upsert(&pool, "reviewer", "Reviewer", &abilities)
+    auth::role_create(&pool, "reviewer", "Reviewer", &abilities)
         .await
         .unwrap();
     assert!(
@@ -1460,24 +1460,52 @@ async fn roles_in_use_and_builtin_roles_cant_be_deleted(pool: PgPool) {
             .any(|r| r.slug == "reviewer")
     );
     assert!(matches!(
-        auth::role_upsert(&pool, "admin", "Boss", &abilities).await,
+        auth::role_update(&pool, "admin", "Boss", &abilities, &abilities).await,
         Err(DbError::Refused(_))
     ));
+    // An update never adds a role that isn't there.
     assert!(matches!(
-        auth::role_delete(&pool, "editor").await,
+        auth::role_update(&pool, "ghost", "Ghost", &abilities, &abilities).await,
+        Err(DbError::NotFound)
+    ));
+    assert!(
+        auth::role_abilities(&pool, "ghost")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // A change judged against abilities the role no longer has is stale.
+    let other = Abilities {
+        content: Content::All,
+        ..abilities.clone()
+    };
+    for stale in [
+        auth::role_update(&pool, "reviewer", "Reviewer", &other, &other).await,
+        auth::role_delete(&pool, "reviewer", &other).await,
+    ] {
+        assert!(matches!(stale, Err(DbError::Stale { .. })), "{stale:?}");
+    }
+    assert_eq!(
+        auth::role_abilities(&pool, "reviewer").await.unwrap(),
+        Some(abilities.clone())
+    );
+    assert!(matches!(
+        auth::role_delete(&pool, "editor", &abilities).await,
         Err(DbError::Refused(_))
     ));
     let id = account(&pool, "a@b.co", "reviewer").await;
     assert!(matches!(
-        auth::role_delete(&pool, "reviewer").await,
+        auth::role_delete(&pool, "reviewer", &abilities).await,
         Err(DbError::Refused(_))
     ));
     auth::set_role(&mut pool.acquire().await.unwrap(), id, "viewer")
         .await
         .unwrap();
-    auth::role_delete(&pool, "reviewer").await.unwrap();
+    auth::role_delete(&pool, "reviewer", &abilities)
+        .await
+        .unwrap();
     assert!(matches!(
-        auth::role_delete(&pool, "reviewer").await,
+        auth::role_delete(&pool, "reviewer", &abilities).await,
         Err(DbError::NotFound)
     ));
 }
@@ -1543,7 +1571,7 @@ async fn rules_and_the_roles_they_name_stay_in_step(pool: PgPool) {
         schemas: false,
         users: false,
     };
-    auth::role_upsert(&pool, "reviewer", "Reviewer", &abilities)
+    auth::role_create(&pool, "reviewer", "Reviewer", &abilities)
         .await
         .unwrap();
     let schema = |slug: &str, role: &str| {
@@ -1588,7 +1616,7 @@ async fn rules_and_the_roles_they_name_stay_in_step(pool: PgPool) {
 
     // And a role a rule names can't go.
     assert_eq!(
-        refused(auth::role_delete(&pool, "reviewer").await),
+        refused(auth::role_delete(&pool, "reviewer", &abilities).await),
         "access rules in posts name the role `reviewer`; change them first"
     );
     tachyon_db::schema_change::apply(
@@ -1601,7 +1629,9 @@ async fn rules_and_the_roles_they_name_stay_in_step(pool: PgPool) {
     )
     .await
     .unwrap();
-    auth::role_delete(&pool, "reviewer").await.unwrap();
+    auth::role_delete(&pool, "reviewer", &abilities)
+        .await
+        .unwrap();
 }
 
 /// Every preview token's prefix, in order.
@@ -2230,4 +2260,156 @@ async fn a_share_mint_waits_for_a_collection_being_deleted_before_its_document(p
         .unwrap();
     delete.commit().await.unwrap();
     assert!(matches!(minting.await.unwrap(), Ok(Minted::Gone)));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn emails_and_roles_never_returns_a_tombstone(pool: PgPool) {
+    account(&pool, "admin@example.com", "admin").await;
+    let live = account(&pool, "live@example.com", "author").await;
+    let gone = account(&pool, "gone@example.com", "author").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    tachyon_db::documents::delete(&pool, users.id, gone)
+        .await
+        .unwrap();
+    let rows = auth::emails_and_roles(&pool, &[live, gone]).await.unwrap();
+    assert_eq!(
+        rows,
+        [(live, "live@example.com".to_owned(), "author".to_owned())]
+    );
+    assert!(
+        rows.iter()
+            .all(|(_, email, _)| !email.starts_with("deleted:"))
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_guard_refused_user_delete_leaves_the_login_as_it_was(pool: PgPool) {
+    account(&pool, "admin@example.com", "admin").await;
+    let ann = account(&pool, "ann@example.com", "author").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    let schema: tachyon_core::CollectionSchema = serde_json::from_value(
+        serde_json::json!({"slug": "users", "fields": [{"name": "name", "type": "text"}]}),
+    )
+    .unwrap();
+    let params = tachyon_core::query::parse_query("where[name][equals]=Nobody").unwrap();
+    let guard = tachyon_core::query::parse_filter(&schema.fields, &params["where"]).unwrap();
+    let login = async || -> (String, String) {
+        sqlx::query_as("SELECT email, password_hash FROM accounts WHERE user_id = $1")
+            .bind(ann)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = login().await;
+    let refused = tachyon_db::documents::delete_as(
+        &pool,
+        users.id,
+        ann,
+        None,
+        Some(&guard),
+        tachyon_db::DocCopy::Published,
+    )
+    .await;
+    assert!(matches!(refused, Err(DbError::Forbidden)), "{refused:?}");
+    assert_eq!(login().await, before);
+    assert_eq!(before.0, "ann@example.com");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn old_deletes_are_wiped_once_by_the_migration_and_the_repair(pool: PgPool) {
+    let ann = account(&pool, "ann@example.com", "editor").await;
+    let bob = account(&pool, "bob@example.com", "editor").await;
+    // An older server's delete trashes the user and leaves the login alone.
+    let old_delete = |id: Uuid| {
+        sqlx::query("UPDATE documents SET deleted_at = now() WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+    };
+    let login = async |id: Uuid| -> (String, String) {
+        sqlx::query_as("SELECT email, password_hash FROM accounts WHERE user_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let tombstone = |id: Uuid| (format!("deleted:{id}"), auth::DELETED_HASH.to_owned());
+
+    old_delete(ann).await.unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/20261223000000_deleted_logins.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(login(ann).await, tombstone(ann));
+    assert_eq!(
+        login(bob).await,
+        ("bob@example.com".to_owned(), "hash".to_owned())
+    );
+
+    old_delete(bob).await.unwrap();
+    assert_eq!(auth::wipe_deleted_logins(&pool).await.unwrap(), 1);
+    assert_eq!(auth::wipe_deleted_logins(&pool).await.unwrap(), 0);
+    assert_eq!(login(ann).await, tombstone(ann));
+    assert_eq!(login(bob).await, tombstone(bob));
+
+    // A real address can start the way a tombstone does.
+    assert!(tachyon_core::validate::is_email("deleted:ann@example.com"));
+    let cat = account(&pool, "deleted:ann@example.com", "editor").await;
+    old_delete(cat).await.unwrap();
+    assert_eq!(auth::wipe_deleted_logins(&pool).await.unwrap(), 1);
+    assert_eq!(login(cat).await, tombstone(cat));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_password_on_a_wiped_login_is_wiped_again(pool: PgPool) {
+    let ann = account(&pool, "ann@example.com", "editor").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    tachyon_db::documents::delete(&pool, users.id, ann)
+        .await
+        .unwrap();
+    // A hash that landed after the delete, the email still the tombstone.
+    sqlx::query("UPDATE accounts SET password_hash = 'real' WHERE user_id = $1")
+        .bind(ann)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(auth::wipe_deleted_logins(&pool).await.unwrap(), 1);
+    let login: (String, String) =
+        sqlx::query_as("SELECT email, password_hash FROM accounts WHERE user_id = $1")
+            .bind(ann)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        login,
+        (format!("deleted:{ann}"), auth::DELETED_HASH.to_owned())
+    );
+    assert_eq!(auth::wipe_deleted_logins(&pool).await.unwrap(), 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_sign_in_checked_before_a_delete_starts_no_session(pool: PgPool) {
+    let ann = account(&pool, "ann@example.com", "editor").await;
+    let checked = common::changed_at(&pool, ann).await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    tachyon_db::documents::delete(&pool, users.id, ann)
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth::create_session(&pool, ann, checked, b"late", &limits(), None, None).await,
+        Err(DbError::NotFound)
+    ));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn emails_and_roles_skips_a_user_deleted_the_old_way(pool: PgPool) {
+    let ann = account(&pool, "ann@example.com", "editor").await;
+    // An older server's delete: the user trashed, the login not yet wiped.
+    sqlx::query("UPDATE documents SET deleted_at = now() WHERE id = $1")
+        .bind(ann)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(auth::emails_and_roles(&pool, &[ann]).await.unwrap(), []);
 }

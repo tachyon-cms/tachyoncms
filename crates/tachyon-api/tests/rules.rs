@@ -4279,11 +4279,13 @@ async fn rich_text_links_respect_read_rules(pool: PgPool) {
         res.json["detail"],
         "Other documents link to this one; remove those links first"
     );
+    assert_eq!(res.json["code"], "linked", "{}", res.json);
     let res = send(&admin, "DELETE", &url, None).await;
     assert_eq!(
         res.json["detail"],
         "2 other documents link to this one; remove those links first"
     );
+    assert_eq!(res.json["code"], "linked", "{}", res.json);
     let gone = send(&admin, "DELETE", &format!("/api/pages/{row_page}"), None).await;
     assert_eq!(gone.status, 204, "{}", gone.json);
     let res = send(&admin, "DELETE", &url, None).await;

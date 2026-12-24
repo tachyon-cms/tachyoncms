@@ -103,6 +103,57 @@ test("a refused follow-up patch hands what was typed to the new screen", async (
   });
 });
 
+test("extra account keys ride the create POST only", async () => {
+  const users: SchemaEntry = { ...entry, id: "users", schema: { slug: "users", fields: [{ name: "name", type: "text" }] } };
+  const form = createForm(users, null, "create", () => session.schemas);
+  form.values.name = "Ann";
+  let answer: (r: Response) => void = () => {};
+  fetchMock.mockReturnValueOnce(new Promise<Response>((r) => (answer = r)));
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, name: "Ann Lee", updatedAt: "2026-12-05T10:01:00.000Z" }));
+  const extra = { email: "ann@example.com", role: "editor", password: "correct horse" };
+  const saving = save(form, { slug: "users", draft: false, extra, state: { invited: { name: "Ann", email: extra.email } } });
+  form.values.name = "Ann Lee";
+  answer(json(201, { id: ID, name: "Ann", updatedAt: "2026-12-05T10:00:00.000Z" }));
+  await saving;
+  expect([sent(0)[0], sent(0)[1].method, JSON.parse(String(sent(0)[1].body))]).toEqual(["/api/users", "POST", { name: "Ann", ...extra }]);
+  // What was typed meanwhile goes on its own: the account keys were sent once, with the create.
+  expect([sent(1)[0], sent(1)[1].method, JSON.parse(String(sent(1)[1].body))]).toEqual([`/api/users/${ID}`, "PATCH", { name: "Ann Lee" }]);
+  // Whatever page state the caller hands over goes with the move to the new document (C13):
+  // who was invited, never the password, which the browser would keep in session history.
+  expect(goto).toHaveBeenCalledWith(`/admin/collections/users/${ID}/`, { replace: true, state: { invited: { name: "Ann", email: "ann@example.com" }, created: true } });
+  expect(JSON.stringify(vi.mocked(goto).mock.calls[0])).not.toContain(extra.password);
+});
+
+test("the caller's page state can't say the create was published or left typing", async () => {
+  const form = createForm(entry, null, "create", () => session.schemas);
+  form.values.title = "Hello";
+  fetchMock.mockResolvedValueOnce(json(201, { id: ID, title: "Hello", updatedAt: "2026-12-05T10:00:00.000Z" }));
+  const unsaved = { values: { title: "Stale" }, updatedAt: null, error: { status: 422, title: "x", detail: "", code: "", errors: [], requestId: "" } };
+  await save(form, { slug: "pages", draft: false, state: { deleted: "Pages", published: true, unsaved, created: false } });
+  const state = vi.mocked(goto).mock.calls[0]?.[1]?.state as App.PageState;
+  expect([state.created, state.published, state.unsaved, state.deleted]).toEqual([true, undefined, undefined, "Pages"]);
+});
+
+test("an autosave never sends the extra keys", async () => {
+  const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", () => session.schemas);
+  form.values.title = "New";
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "New", updatedAt: "2026-12-05T10:05:00.000Z" }));
+  await save(form, { slug: "pages", id: ID, draft: true, autosave: true, extra: { role: "editor" } });
+  expect(JSON.parse(String(sent(0)[1].body))).toEqual({ title: "New" });
+});
+
+test("extra account keys ride the edit PATCH", async () => {
+  const users: SchemaEntry = { ...entry, id: "users", schema: { slug: "users", fields: [{ name: "bio", type: "text" }] } };
+  const form = createForm(users, { id: "u1", bio: "", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", () => session.schemas);
+  form.values.bio = "x";
+  fetchMock.mockResolvedValueOnce(json(200, { id: "u1", bio: "x", role: "editor", updatedAt: "2026-12-05T10:05:00.000Z" }));
+  await save(form, { slug: "users", id: "u1", draft: false, extra: { role: "editor" } });
+  const [url, init] = sent(0);
+  expect([url, init.method, JSON.parse(String(init.body))]).toEqual(["/api/users/u1", "PATCH", { bio: "x", role: "editor" }]);
+  expect(new Headers(init.headers).get("tachyon-if-updated-at")).toBe("2026-12-05T10:00:00.000Z");
+  expect(form.dirty).toBe(false);
+});
+
 test("PATCH carries Tachyon-If-Updated-At and takes the answer's updatedAt", async () => {
   const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", () => session.schemas);
   form.values.title = "New";

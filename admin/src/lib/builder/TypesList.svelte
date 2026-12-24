@@ -217,18 +217,10 @@
     background: var(--c-accent-soft);
     text-decoration: underline;
   }
-  /* A row header, styled as the table's own cells are (Table.svelte). */
+  /* A row header: Table.svelte styles it as its own cells. */
   .name {
-    padding: 0.5rem 0.75rem;
-    border-bottom: 1px solid var(--c-line);
-    vertical-align: top;
-    font-weight: 600;
-    text-align: left;
     /* Not `anywhere`: that lets a narrow table split "Articles" mid-word; the table scrolls instead. */
     overflow-wrap: break-word;
-  }
-  :global(tbody tr:last-child) .name {
-    border-bottom: 0;
   }
   .name a {
     display: inline-block;

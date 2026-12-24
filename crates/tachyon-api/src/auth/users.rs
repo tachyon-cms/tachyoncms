@@ -22,7 +22,9 @@ use super::principal::Principal;
 use super::routes::{check_attempt, check_new_password, user_json};
 use super::{actor, authorize};
 use crate::access::{Access, Reach, caller_of, hide_errors, refuse_fields, validate_as};
-use crate::documents::{any_collection, json_body, read_shaped, stale_in, unique_error};
+use crate::documents::{
+    any_collection, delete_error, json_body, read_shaped, stale_in, unique_error,
+};
 use crate::params::{if_updated_at, read_params};
 use crate::populate::{
     Held, Sent, Unseen, check_links, filtered_links, from_markdown, link_ids, link_targets,
@@ -579,7 +581,11 @@ pub(crate) async fn create(
             sent,
         )
         .await
-        .map_err(|e| hide_errors(&users, unique_error(&users, e.into()), &caller, None))?;
+        .map_err(|e| match e {
+            // Only the accounts row's email can clash this way.
+            tachyon_db::DbError::Conflict(_) => ApiError::from(e).coded("email_taken"),
+            e => hide_errors(&users, unique_error(&users, e.into()), &caller, None),
+        })?;
         filtered_links(
             tx,
             &state,
@@ -672,7 +678,8 @@ pub(crate) async fn update(
             if !confirmed {
                 return Err(ApiError::Forbidden(
                     "Confirm your current password (currentPassword) to change your email.".into(),
-                ));
+                )
+                .coded("current_password"));
             }
             // The same rule `check_password` keeps, from the email's side.
             if given.is_some_and(|p| p.to_lowercase() == email.to_lowercase()) {
@@ -734,8 +741,11 @@ pub(crate) async fn update(
         None
     };
 
-    // The profile's row first, then the account's: the order a delete locks them in.
+    // The profile's row first, then the account's: the order a delete locks them in. Taken
+    // for every caller, so an Admin's account-only change waits for a delete and then finds
+    // no one, rather than landing on the wiped login or deadlocking with it.
     in_tx::<_, ApiError>(&state.pool, async |tx| {
+        auth::lock_live_user(tx, id).await?;
         guard_locked(tx, &state, &principal, &users, id, &mine).await?;
         // Judged once the caller is known to reach this account, so it tells no one else a
         // thing. The profile's time is the account's `updatedAt`.
@@ -808,6 +818,7 @@ pub(crate) async fn update(
             auth::set_email(tx, id, email).await.map_err(|e| match e {
                 tachyon_db::DbError::Conflict(_) => {
                     ApiError::Conflict("That email can't be used. Choose another.".into())
+                        .coded("email_taken")
                 }
                 e => e.into(),
             })?;
@@ -845,11 +856,14 @@ pub(crate) async fn delete(
     }
     let users = any_collection(&state, auth::USERS)?;
     let who = actor(&principal, Decision::Allow);
+    let access = Access::new(&state, principal.clone(), Reach::From(&users)).await?;
     in_tx::<_, ApiError>(&state.pool, async |tx| {
         if account.is_some() {
             guard_locked(tx, &state, &principal, &users, id, &mine).await?;
         }
-        documents::delete_in(tx, users.id, id, who, None, DocCopy::Published).await?;
+        documents::delete_in(tx, users.id, id, who, None, DocCopy::Published)
+            .await
+            .map_err(|e| delete_error(&access, e))?;
         Ok(End::Commit(()))
     })
     .await?;

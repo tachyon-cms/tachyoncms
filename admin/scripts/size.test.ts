@@ -24,6 +24,16 @@ test("a build within budget passes", () => {
   expect(overBudget(m)).toEqual([]);
 });
 
+test("a text key left spelled out in build/_app fails; a short id passes", () => {
+  const html = modulepreload("_app/x.js");
+  expect(overBudget(measure(fixture({ "index.html": html, "_app/x.js": 'f("xl");' })))).toEqual([]);
+  const problems = overBudget(measure(fixture({ "index.html": html, "_app/x.js": 'f("time.justNow");', "_app/v.json": '{"nav.dashboard":1}' })));
+  expect(problems).toHaveLength(1);
+  expect(problems[0]).toMatch(/^build\/_app still spells out text keys: /);
+  expect(problems[0]).toContain("time.justNow (_app/x.js)");
+  expect(problems[0]).toContain("nav.dashboard (_app/v.json)");
+});
+
 test("a .map file in build fails", () => {
   const m = measure(fixture({ "a.js.map": "{}" }));
   expect(m.maps).toEqual(["a.js.map"]);
@@ -158,4 +168,18 @@ test("an over-budget builder route fails, and an app.js with no builder route fa
   expect(overBudget(big).join("\n")).toMatch(/builder route is .* over its 50 KB budget/);
   const none = measure(fixture({ ...app('"/sign-in":[4]'), "_app/immutable/nodes/4.b.js": "" }));
   expect(overBudget(none)).toEqual(["app.js names no /content-types/edit/[slug] route, so the builder route could not be measured."]);
+});
+
+test("entry/start importing anything but payload and the preload helper fails", () => {
+  const e = "_app/immutable/entry/";
+  const build = (start: string) =>
+    fixture({
+      [`${e}start.A1.js`]: start,
+      [`${e}payload.B2.js`]: "export let p = 1;",
+      [`${e}../chunks/H3.js`]: "export const preload = () => 'modulepreload';",
+      [`${e}../chunks/S4.js`]: "export let s = 1;",
+    });
+  expect(overBudget(measure(build('import{p}from"./payload.B2.js";import{preload}from"../chunks/H3.js";')))).toEqual([]);
+  const bad = overBudget(measure(build('import{p}from"./payload.B2.js";import{s}from"../chunks/S4.js";')));
+  expect(bad.join()).toMatch(/entry\/start\.js imports _app\/immutable\/chunks\/S4\.js/);
 });

@@ -5,7 +5,9 @@
 
 mod common;
 
-use common::{ADMIN, PASSWORD, add_user, admin_app, app_as, assert_problem, send, signed_in};
+use common::{
+    ADMIN, PASSWORD, add_user, admin_app, app_as, assert_problem, send, signed_in, with_key,
+};
 use serde_json::json;
 use sqlx::PgPool;
 
@@ -1345,4 +1347,723 @@ async fn a_unique_profile_clash_is_a_field_error_and_any_other_a_409(pool: PgPoo
         res.json["detail"],
         "a document with this value already exists"
     );
+}
+
+/// The email and password hash on `id`'s account row.
+async fn login_row(pool: &PgPool, id: uuid::Uuid) -> (String, String) {
+    sqlx::query_as("SELECT email, password_hash FROM accounts WHERE user_id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_deleted_users_email_can_be_invited_again(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let ann = add_user(&pool, "ann@example.com", "author").await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{ann}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let body = json!({"email": "ann@example.com", "password": PASSWORD, "name": "Ann 2"});
+    let res = send(&admin, "POST", "/api/users", Some(&body.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let again = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "ann@example.com",
+    )
+    .await;
+    let me = send(&again, "GET", "/api/auth/me", None).await;
+    assert_eq!(me.json["id"], res.json["id"], "{}", me.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_deleted_users_old_password_signs_in_nothing(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let ann = add_user(&pool, "ann@example.com", "author").await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{ann}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let body = json!({"email": "ann@example.com", "password": PASSWORD}).to_string();
+    let res = send(&admin, "POST", "/api/auth/login", Some(&body)).await;
+    assert_problem(&res, 401);
+    assert_eq!(
+        login_row(&pool, ann).await,
+        (
+            format!("deleted:{ann}"),
+            tachyon_db::auth::DELETED_HASH.to_owned()
+        )
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_email_change_to_a_freed_address_goes_through(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let ann = add_user(&pool, "ann@example.com", "author").await;
+    let bob = add_user(&pool, "bob@example.com", "author").await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{ann}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let res = send(
+        &admin,
+        "PATCH",
+        &format!("/api/users/{bob}"),
+        Some(r#"{"email": "ann@example.com"}"#),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["email"], "ann@example.com");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_out_of_reach_delete_leaves_the_login_as_it_was(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    for role in [
+        json!({"slug": "helper", "name": "Helper",
+               "abilities": {"content": "read", "schemas": false, "users": true}}),
+        json!({"slug": "developer", "name": "Developer",
+               "abilities": {"content": "read", "schemas": true, "users": false}}),
+    ] {
+        let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    let dev = add_user(&pool, "dev@example.com", "developer").await;
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    let before = login_row(&pool, dev).await;
+    let res = send(&hal, "DELETE", &format!("/api/users/{dev}"), None).await;
+    assert_problem(&res, 403);
+    assert_eq!(login_row(&pool, dev).await, before);
+    let still = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "dev@example.com",
+    )
+    .await;
+    let me = send(&still, "GET", "/api/auth/me", None).await;
+    assert_eq!(me.json["id"], dev.to_string(), "{}", me.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_refused_delete_leaves_the_login_as_it_was(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let me: uuid::Uuid = send(&admin, "GET", "/api/auth/me", None).await.json["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let before = login_row(&pool, me).await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{me}"), None).await;
+    assert_problem(&res, 409);
+    assert_eq!(
+        res.json["detail"],
+        "This is the last Admin. Make someone else an Admin first."
+    );
+    assert_eq!(login_row(&pool, me).await, before);
+
+    let ann = add_user(&pool, "ann@example.com", "author").await;
+    let posts = json!({"slug": "posts", "fields": [
+        {"name": "author", "type": "relationship", "relationTo": "users"}
+    ]});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(&posts.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let post = json!({"author": ann}).to_string();
+    let res = send(&admin, "POST", "/api/posts", Some(&post)).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let before = login_row(&pool, ann).await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{ann}"), None).await;
+    assert_problem(&res, 409);
+    assert_eq!(login_row(&pool, ann).await, before);
+    let still = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "ann@example.com",
+    )
+    .await;
+    let me = send(&still, "GET", "/api/auth/me", None).await;
+    assert_eq!(me.json["id"], ann.to_string(), "{}", me.json);
+}
+
+/// Adds the custom role `reviewer` and a user holding it.
+async fn reviewer_held(pool: &PgPool) -> (axum::Router, uuid::Uuid) {
+    let admin = admin_app(pool.clone()).await;
+    let role = json!({"slug": "reviewer", "name": "Reviewer",
+                      "abilities": {"content": "read", "schemas": false, "users": false}});
+    let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let r = add_user(pool, "r@example.com", "reviewer").await;
+    (admin, r)
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_role_only_deleted_users_held_can_be_deleted(pool: PgPool) {
+    let (admin, r) = reviewer_held(&pool).await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{r}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let res = send(&admin, "DELETE", "/api/admin/roles/reviewer", None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let role: String = sqlx::query_scalar("SELECT role FROM accounts WHERE user_id = $1")
+        .bind(r)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(role, "viewer");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_live_holder_still_keeps_the_role(pool: PgPool) {
+    let (admin, _) = reviewer_held(&pool).await;
+    let res = send(&admin, "DELETE", "/api/admin/roles/reviewer", None).await;
+    assert_problem(&res, 409);
+    assert_eq!(
+        res.json["detail"],
+        "Some users have the role `reviewer`. Give them another role first."
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_builtin_role_still_refuses(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let res = send(&admin, "DELETE", "/api/admin/roles/editor", None).await;
+    assert_problem(&res, 409);
+    assert_eq!(
+        res.json["detail"],
+        "`editor` is a built-in role and can't be changed or removed."
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_refused_role_delete_moves_no_deleted_holder(pool: PgPool) {
+    let (admin, r) = reviewer_held(&pool).await;
+    add_user(&pool, "live@example.com", "reviewer").await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{r}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let res = send(&admin, "DELETE", "/api/admin/roles/reviewer", None).await;
+    assert_problem(&res, 409);
+    assert_eq!(
+        res.json["detail"],
+        "Some users have the role `reviewer`. Give them another role first."
+    );
+    let role: String = sqlx::query_scalar("SELECT role FROM accounts WHERE user_id = $1")
+        .bind(r)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(role, "reviewer");
+    let kept: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM roles WHERE slug = 'reviewer')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(kept);
+}
+
+/// Sends `body` to `uri` as `app` while a delete of user `id` is open in another transaction,
+/// commits the delete once the request waits on it, and returns the answer.
+async fn while_deleting(
+    pool: &PgPool,
+    app: &axum::Router,
+    method: &'static str,
+    uri: String,
+    body: String,
+    id: uuid::Uuid,
+) -> common::Res {
+    let users: uuid::Uuid = sqlx::query_scalar("SELECT id FROM collections WHERE slug = 'users'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    tachyon_db::documents::delete_in(
+        &mut tx,
+        users,
+        id,
+        None,
+        None,
+        tachyon_db::DocCopy::Published,
+    )
+    .await
+    .unwrap();
+    let app = app.clone();
+    let req = tokio::spawn(async move { send(&app, method, &uri, Some(&body)).await });
+    common::until_lock_wait(pool, "%").await;
+    tx.commit().await.unwrap();
+    // Only a real hang runs out this long.
+    tokio::time::timeout(std::time::Duration::from_secs(60), req)
+        .await
+        .expect("the request never finished")
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_account_change_racing_a_delete_finds_no_one(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let tombstone = |id: uuid::Uuid| {
+        (
+            format!("deleted:{id}"),
+            tachyon_db::auth::DELETED_HASH.to_owned(),
+        )
+    };
+    for body in [
+        json!({"email": "new@example.com"}),
+        json!({"password": "another long passphrase"}),
+    ] {
+        let ann = add_user(&pool, "ann@example.com", "author").await;
+        let uri = format!("/api/users/{ann}");
+        let res = while_deleting(&pool, &admin, "PATCH", uri, body.to_string(), ann).await;
+        assert_problem(&res, 404);
+        assert_eq!(login_row(&pool, ann).await, tombstone(ann), "{body}");
+    }
+    // The address the email change asked for is still free.
+    let res = send(
+        &admin,
+        "POST",
+        "/api/users",
+        Some(&json!({"email": "new@example.com", "password": PASSWORD, "name": "N"}).to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+
+    // Their own password change, racing the same delete, leaves the wiped hash too.
+    let ann = add_user(&pool, "ann@example.com", "author").await;
+    let own = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "ann@example.com",
+    )
+    .await;
+    let body = json!({"current": PASSWORD, "new": "another long passphrase"}).to_string();
+    let res = while_deleting(&pool, &own, "POST", "/api/auth/password".into(), body, ann).await;
+    assert!(
+        res.status == 401 || res.status == 404,
+        "{} {}",
+        res.status,
+        res.json
+    );
+    assert_eq!(login_row(&pool, ann).await, tombstone(ann));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_tombstone_signs_in_as_nothing(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let ann = add_user(&pool, "ann@example.com", "author").await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{ann}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let wrong = json!({"email": "nobody@example.com", "password": PASSWORD}).to_string();
+    let wrong = send(&admin, "POST", "/api/auth/login", Some(&wrong)).await;
+    for password in [PASSWORD, tachyon_db::auth::DELETED_HASH] {
+        let body = json!({"email": format!("deleted:{ann}"), "password": password}).to_string();
+        let res = send(&admin, "POST", "/api/auth/login", Some(&body)).await;
+        assert_problem(&res, 401);
+        assert_eq!(res.json["detail"], wrong.json["detail"]);
+    }
+}
+
+/// Each role's `holders` from `GET /api/admin/roles`, by slug; `None` where the key is absent.
+async fn holders(app: &axum::Router) -> Vec<(String, Option<i64>)> {
+    let res = send(app, "GET", "/api/admin/roles", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    res.json["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let slug = r["slug"].as_str().unwrap().to_owned();
+            (slug, r.get("holders").map(|h| h.as_i64().unwrap()))
+        })
+        .collect()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_roles_list_counts_live_holders(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    add_user(&pool, "al@example.com", "author").await;
+    let gone = add_user(&pool, "bo@example.com", "author").await;
+    let reviewer = json!({"slug": "reviewer", "name": "Reviewer",
+                          "abilities": {"content": "read", "schemas": false, "users": false}});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/roles",
+        Some(&reviewer.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let res = send(&admin, "DELETE", &format!("/api/users/{gone}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+
+    assert_eq!(
+        holders(&admin).await,
+        [
+            ("admin".into(), Some(1)),
+            ("author".into(), Some(1)),
+            ("editor".into(), Some(0)),
+            ("viewer".into(), Some(0)),
+            ("reviewer".into(), Some(0)),
+        ]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_admin_key_sees_holders(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let made = send(
+        &admin,
+        "POST",
+        "/api/auth/keys",
+        Some(&json!({"name": "k", "scopes": ["admin"]}).to_string()),
+    )
+    .await;
+    assert_eq!(made.status, 201, "{}", made.json);
+    let key = with_key(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        made.json["key"].as_str().unwrap(),
+    );
+    let got = holders(&key).await;
+    assert_eq!(got[0], ("admin".into(), Some(1)));
+    assert!(got.iter().all(|(_, h)| h.is_some()), "{got:?}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_editor_gets_the_roles_without_holders(pool: PgPool) {
+    let _admin = admin_app(pool.clone()).await;
+    let editor = app_as(&pool, "ed@example.com", "editor").await;
+    let got = holders(&editor).await;
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert!(got.iter().all(|(_, h)| h.is_none()), "{got:?}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_custom_user_manager_sees_holders(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let role = json!({"slug": "people", "name": "People",
+                      "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let manager = app_as(&pool, "pm@example.com", "people").await;
+    let got = holders(&manager).await;
+    assert!(got.contains(&("admin".into(), Some(1))), "{got:?}");
+    assert!(got.contains(&("people".into(), Some(1))), "{got:?}");
+    assert!(got.iter().all(|(_, h)| h.is_some()), "{got:?}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_wrong_or_missing_current_password_on_an_email_change_is_coded(pool: PgPool) {
+    let _admin = admin_app(pool.clone()).await;
+    let me_id = add_user(&pool, "au@example.com", "author").await;
+    let author = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "au@example.com",
+    )
+    .await;
+    let me = format!("/api/users/{me_id}");
+    for body in [
+        json!({"email": "new@example.com", "currentPassword": "wrong"}),
+        json!({"email": "new@example.com"}),
+    ] {
+        let res = send(&author, "PATCH", &me, Some(&body.to_string())).await;
+        assert_problem(&res, 403);
+        assert_eq!(res.json["code"], "current_password", "{body}");
+        assert_eq!(
+            res.json["detail"],
+            "Confirm your current password (currentPassword) to change your email."
+        );
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn other_self_edit_refusals_carry_no_code(pool: PgPool) {
+    let _admin = admin_app(pool.clone()).await;
+    let me_id = add_user(&pool, "au@example.com", "author").await;
+    let author = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "au@example.com",
+    )
+    .await;
+    let me = format!("/api/users/{me_id}");
+    for body in [
+        json!({"role": "editor"}),
+        json!({"password": "another long passphrase"}),
+    ] {
+        let res = send(&author, "PATCH", &me, Some(&body.to_string())).await;
+        assert_problem(&res, 403);
+        assert!(res.json.get("code").is_none(), "{body}: {}", res.json);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_linked_user_is_refused_with_a_code_and_a_count_for_an_admin_only(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let helper = json!({"slug": "helper", "name": "Helper",
+                        "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/roles",
+        Some(&helper.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let notes = json!({"slug": "notes", "fields": [
+        {"name": "about", "type": "relationship", "relationTo": "users"}
+    ]});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(&notes.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let vic = common::add_user(&pool, "vic@example.com", "viewer").await;
+    let note = json!({"about": vic}).to_string();
+    let res = send(&admin, "POST", "/api/notes", Some(&note)).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let vic = format!("/api/users/{vic}");
+
+    let res = send(&admin, "DELETE", &vic, None).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "linked", "{}", res.json);
+    assert_eq!(
+        res.json["detail"],
+        "1 other document links to this one; remove that link first"
+    );
+    // A user manager who isn't an Admin learns that links exist, not how many.
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    let res = send(&hal, "DELETE", &vic, None).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "linked", "{}", res.json);
+    assert_eq!(
+        res.json["detail"],
+        "Other documents link to this one; remove those links first"
+    );
+}
+
+/// A new account with a taken email answers with a code the admin can put under the Email
+/// field, whatever the sentence.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_new_account_with_a_taken_email_answers_with_its_code(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    add_user(&pool, "ed@example.com", "editor").await;
+    let body =
+        json!({"email": "ED@example.com", "name": "Ed", "password": PASSWORD, "role": "editor"});
+    let res = send(&admin, "POST", "/api/users", Some(&body.to_string())).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "email_taken", "{}", res.json);
+}
+
+/// An Admin moving someone onto a taken email gets the same code.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_admin_giving_a_taken_email_answers_with_its_code(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let ed = add_user(&pool, "ed@example.com", "editor").await;
+    let body = json!({"email": ADMIN}).to_string();
+    let res = send(&admin, "PATCH", &format!("/api/users/{ed}"), Some(&body)).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "email_taken", "{}", res.json);
+}
+
+/// So does changing your own email to one that's taken.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn your_own_taken_email_answers_with_its_code(pool: PgPool) {
+    let _admin = admin_app(pool.clone()).await;
+    let ed = add_user(&pool, "ed@example.com", "editor").await;
+    let own = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "ed@example.com",
+    )
+    .await;
+    let body = json!({"email": ADMIN, "currentPassword": PASSWORD}).to_string();
+    let res = send(&own, "PATCH", &format!("/api/users/{ed}"), Some(&body)).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "email_taken", "{}", res.json);
+}
+
+/// The stored abilities of `slug`.
+async fn abilities_of(pool: &PgPool, slug: &str) -> serde_json::Value {
+    sqlx::query_scalar("SELECT abilities FROM roles WHERE slug = $1")
+        .bind(slug)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn creating_a_role_that_exists_changes_nothing(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let lead = json!({"slug": "lead", "name": "Lead",
+                      "abilities": {"content": "all", "schemas": false, "users": true}});
+    let res = send(&admin, "POST", "/api/admin/roles", Some(&lead.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let again = json!({"slug": "lead", "name": "Lesser",
+                       "abilities": {"content": "read", "schemas": false, "users": false}});
+    let res = send(&admin, "POST", "/api/admin/roles", Some(&again.to_string())).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], "role `lead` already exists");
+    assert_eq!(abilities_of(&pool, "lead").await, lead["abilities"]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_create_racing_another_for_the_same_slug_doesnt_overwrite_it(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let helper = json!({"slug": "helper", "name": "Helper",
+                        "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/roles",
+        Some(&helper.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    // An Admin's create of `lead`, not committed yet: Hal's create sees the slug free.
+    let strong = json!({"content": "all", "schemas": false, "users": true});
+    let mut creating = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO roles (tenant_id, slug, name, abilities) VALUES ($1, 'lead', 'Lead', $2)",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(&strong)
+    .execute(&mut *creating)
+    .await
+    .unwrap();
+    let racing = tokio::spawn({
+        let hal = hal.clone();
+        async move {
+            let body = json!({"slug": "lead", "name": "Lead",
+                              "abilities": {"content": "read", "schemas": false, "users": false}});
+            send(&hal, "POST", "/api/admin/roles", Some(&body.to_string())).await
+        }
+    });
+    // Commit once Hal's create waits on the slug, or has already answered without waiting.
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting || racing.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    creating.commit().await.unwrap();
+    let res = racing.await.unwrap();
+    assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], "role `lead` already exists");
+    assert_eq!(abilities_of(&pool, "lead").await, strong);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_update_racing_a_delete_doesnt_bring_the_role_back(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let lead = json!({"slug": "lead", "name": "Lead",
+                      "abilities": {"content": "read", "schemas": false, "users": false}});
+    let res = send(&admin, "POST", "/api/admin/roles", Some(&lead.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    // Another Admin's delete of `lead`, not committed yet: the update still finds it.
+    let mut deleting = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM roles WHERE slug = 'lead'")
+        .execute(&mut *deleting)
+        .await
+        .unwrap();
+    let racing = tokio::spawn({
+        let admin = admin.clone();
+        async move {
+            let body = json!({"name": "Lead",
+                              "abilities": {"content": "all", "schemas": false, "users": false}});
+            send(
+                &admin,
+                "PUT",
+                "/api/admin/roles/lead",
+                Some(&body.to_string()),
+            )
+            .await
+        }
+    });
+    // Commit once the update waits on the row, or has already answered without waiting.
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting || racing.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    deleting.commit().await.unwrap();
+    assert_problem(&racing.await.unwrap(), 404);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM roles WHERE slug = 'lead'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// Returns once a query waits on a lock, or `task` has answered without waiting.
+async fn until_waiting<T>(pool: &PgPool, task: &tokio::task::JoinHandle<T>) {
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting || task.is_finished() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// Hal, a user manager who can't grant `content: all`, sends `method` to `lead` while an
+/// Admin's raise of it to `content: all` is not committed yet. The write must not land.
+async fn write_racing_a_raise(pool: PgPool, method: &str, body: Option<String>) {
+    let admin = admin_app(pool.clone()).await;
+    for role in [
+        json!({"slug": "helper", "name": "Helper",
+               "abilities": {"content": "read", "schemas": false, "users": true}}),
+        json!({"slug": "lead", "name": "Lead",
+               "abilities": {"content": "read", "schemas": false, "users": false}}),
+    ] {
+        let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    let raised = json!({"content": "all", "schemas": false, "users": false});
+    let mut raising = pool.begin().await.unwrap();
+    sqlx::query("UPDATE roles SET abilities = $1 WHERE slug = 'lead'")
+        .bind(&raised)
+        .execute(&mut *raising)
+        .await
+        .unwrap();
+    let method = method.to_owned();
+    let racing =
+        tokio::spawn(
+            async move { send(&hal, &method, "/api/admin/roles/lead", body.as_deref()).await },
+        );
+    until_waiting(&pool, &racing).await;
+    raising.commit().await.unwrap();
+    let res = racing.await.unwrap();
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "stale", "{}", res.json);
+    assert_eq!(abilities_of(&pool, "lead").await, raised);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_manager_cant_cut_down_a_role_raised_meanwhile(pool: PgPool) {
+    let cut = json!({"name": "Lead",
+                     "abilities": {"content": "read", "schemas": false, "users": false}});
+    write_racing_a_raise(pool, "PUT", Some(cut.to_string())).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_manager_cant_delete_a_role_raised_meanwhile(pool: PgPool) {
+    write_racing_a_raise(pool, "DELETE", None).await;
 }

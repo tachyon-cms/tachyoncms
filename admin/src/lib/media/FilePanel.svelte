@@ -262,7 +262,7 @@
           {/if}
           {#if phase !== "sizing"}
             <button type="button" class="link danger" onclick={() => ctl?.abort()}>
-              {t("media.cancel")}<span class="vh"> {t("media.cancelReplace")}</span>
+              {t("media.cancel")} <span class="vh">{t("media.cancelReplace")}</span>
             </button>
           {/if}
         {/if}

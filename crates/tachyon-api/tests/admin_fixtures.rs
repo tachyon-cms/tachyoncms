@@ -127,3 +127,197 @@ fn admin_settings_fixture_is_a_schema_the_server_takes() {
         serde_json::from_value(file["schema"].clone()).unwrap();
     assert_eq!(schema.to_compact_json(), file["schema"]);
 }
+
+#[test]
+fn admin_password_checks_match_check_password() {
+    // password.ts mirrors `check_password`; both run this fixture so they can't drift.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/users/fixtures/password-checks.json"
+    );
+    let fixtures: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert!(!fixtures.is_empty());
+    for f in fixtures {
+        let got = match tachyon_core::auth::check_password(
+            f["password"].as_str().unwrap(),
+            f["email"].as_str().unwrap(),
+        ) {
+            Ok(()) => Value::Null,
+            Err("a password needs at least 12 characters") => "short".into(),
+            Err("a password can be at most 256 characters") => "long".into(),
+            Err("a password can't be one character repeated") => "repeated".into(),
+            Err("a password can't be the account's email") => "email".into(),
+            Err(e) => panic!("no fixture name for {e:?}"),
+        };
+        assert_eq!(got, f["problem"], "{}", f["password"]);
+    }
+}
+
+#[test]
+fn admin_ability_covers_match_covers() {
+    // roles.ts mirrors `Abilities::covers`; both run this fixture so they can't drift.
+    use tachyon_core::auth::Abilities;
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/users/fixtures/abilities-cover.json"
+    );
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let all: Vec<Abilities> = serde_json::from_value(file["abilities"].clone()).unwrap();
+    let covers: Vec<Vec<bool>> = serde_json::from_value(file["covers"].clone()).unwrap();
+    assert_eq!(all.len(), 12);
+    assert_eq!(covers.len(), 12);
+    for (i, a) in all.iter().enumerate() {
+        assert_eq!(covers[i].len(), 12);
+        for (j, b) in all.iter().enumerate() {
+            assert_eq!(covers[i][j], a.covers(b), "{a:?} covers {b:?}");
+        }
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn admin_role_checks_match_the_servers_check(pool: PgPool) {
+    // roles.ts `checkRole` mirrors roles.rs `check`; both run this fixture so they can't
+    // drift. `check` is private, so each row goes through the add-role route it guards.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/users/fixtures/role-checks.json"
+    );
+    let fixtures: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert!(!fixtures.is_empty());
+    let app = admin_app(pool).await;
+    for f in fixtures {
+        let body = serde_json::json!({
+            "slug": f["slug"],
+            "name": f["name"],
+            "abilities": {"content": "read", "schemas": false, "users": false},
+        });
+        let res = send(&app, "POST", "/api/admin/roles", Some(&body.to_string())).await;
+        let errors: Vec<&Value> = f["errors"].as_array().unwrap().iter().collect();
+        if errors.is_empty() {
+            assert_eq!(res.status, 201, "{f}: {}", res.json);
+        } else {
+            assert_eq!(res.status, 422, "{f}: {}", res.json);
+            let paths: Vec<&Value> = res.json["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| &e["path"])
+                .collect();
+            assert_eq!(paths, errors, "{f}");
+        }
+    }
+}
+
+#[test]
+fn admin_rules_naming_matches_named_roles() {
+    // roles.ts `rulesNaming` mirrors `named_roles`; both run this fixture so they can't
+    // drift. A row the server refuses to parse names nobody, as it can never be stored.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/users/fixtures/named-roles.json"
+    );
+    let fixtures: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert!(!fixtures.is_empty());
+    for f in fixtures {
+        let parsed =
+            serde_json::from_value::<tachyon_core::schema::CollectionSchema>(f["schema"].clone());
+        if f["refused"] == true {
+            let e = parsed.expect_err(f["name"].as_str().unwrap()).to_string();
+            assert!(e.contains("unknown field"), "{}: {e}", f["name"]);
+            assert_eq!(f["named"], serde_json::json!([]), "{}", f["name"]);
+            continue;
+        }
+        let schema = parsed.unwrap_or_else(|e| panic!("{}: {e}", f["name"]));
+        let named: Vec<String> = tachyon_core::access::named_roles(&schema)
+            .into_iter()
+            .collect();
+        assert_eq!(serde_json::json!(named), f["named"], "{}", f["name"]);
+    }
+}
+
+#[test]
+fn admin_scope_fixtures_match_parse_scopes_and_scope_allows() {
+    // scopes.ts mirrors `parse_scopes` and what each scope includes (`scope_allows`); both
+    // run this fixture so they can't drift.
+    use tachyon_core::auth::{Action, Scope, parse_scopes, scopes_allow};
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/users/fixtures/scopes.json"
+    );
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let scope = |column: &str, c: &str| match column {
+        "read" => Scope::Read(c.into()),
+        "readDrafts" => Scope::ReadDrafts(c.into()),
+        "write" => Scope::Write(c.into()),
+        "publish" => Scope::Publish(c.into()),
+        "share" => Scope::Share(c.into()),
+        _ => panic!("no column {column}"),
+    };
+    let rows = file["scopes"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    for f in rows {
+        let s = f["scope"].as_str().unwrap();
+        let parsed = parse_scopes(&[s.to_owned()]);
+        assert_eq!(parsed.is_ok(), f["valid"] == true, "{s}: {parsed:?}");
+        if let Some(row) = f["row"].as_str() {
+            let column = f["column"].as_str().unwrap();
+            assert_eq!(parsed.unwrap(), [scope(column, row)], "{s}");
+        } else if f["valid"] == true {
+            assert_eq!(parsed.unwrap(), [Scope::Admin], "{s}");
+        }
+    }
+    // What each column's own scope is for. Share links aren't an `Action`: `may_share`
+    // (crate-private) grants them to `share` and `admin` alone, so no other column
+    // includes Share. keys.rs:406 pins that over HTTP for every other column.
+    let own = |column: &str| -> &[Action] {
+        match column {
+            "read" => &[Action::Read],
+            "readDrafts" => &[Action::ReadDrafts],
+            "write" => &[
+                Action::Create,
+                Action::Update,
+                Action::Delete,
+                Action::UpdateGlobal,
+                Action::ReadVersions,
+            ],
+            "publish" => &[Action::Publish],
+            "share" => &[],
+            _ => panic!("no column {column}"),
+        }
+    };
+    let implies = file["implies"].as_object().unwrap();
+    assert_eq!(implies.len(), 5);
+    for (col, includes) in implies {
+        for other in implies.keys().filter(|o| *o != col) {
+            let want = includes.as_array().unwrap().iter().any(|i| i == other);
+            let got = other != "share"
+                && own(other)
+                    .iter()
+                    .all(|a| scopes_allow(&[scope(col, "posts")], *a, "posts"));
+            assert_eq!(got, want, "{col} implies {other}");
+        }
+        // A tick on All content includes that column, and what it implies, everywhere.
+        for a in own(col).iter().chain(
+            includes
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|i| own(i.as_str().unwrap())),
+        ) {
+            assert!(
+                scopes_allow(&[scope(col, "*")], *a, "posts"),
+                "*:{col} {a:?}"
+            );
+        }
+        // And nothing on another collection.
+        for a in own(col) {
+            assert!(
+                !scopes_allow(&[scope(col, "pages")], *a, "posts"),
+                "pages:{col} {a:?}"
+            );
+        }
+    }
+}

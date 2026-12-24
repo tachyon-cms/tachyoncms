@@ -4,11 +4,4 @@
   let { text }: { text: string } = $props();
 </script>
 
-<p role="status">{text}</p>
-
-<style>
-  p {
-    margin: 0;
-    color: var(--c-ok);
-  }
-</style>
+<p class="live" role="status">{text}</p>

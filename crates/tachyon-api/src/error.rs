@@ -117,10 +117,12 @@ impl From<DbError> for ApiError {
             DbError::UniqueViolation(constraint) => Self::Unique(constraint),
             DbError::Referenced(1) => {
                 Self::Conflict("1 other document links to this one; remove that link first".into())
+                    .coded("linked")
             }
             DbError::Referenced(n) => Self::Conflict(format!(
                 "{n} other documents link to this one; remove those links first"
-            )),
+            ))
+            .coded("linked"),
             DbError::InvalidQuery(message) => Self::BadRequest(message.to_owned()),
             DbError::Refused(why) => Self::Conflict(why),
             DbError::NotOwner => {

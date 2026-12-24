@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, posix, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
+import { keyMap } from "./short-keys.mjs";
 
 const KB = 1024;
 
@@ -21,8 +22,10 @@ export const CEILINGS = {
  * to 22) when the builder's settings tab filled them with half the step to go, and kept at its
  * end (builder 49.6, total 397.5, CSS 21.4): more room now needs a saving or a ruling, not a
  * re-measure. Sign-in is unaffected: only an Admin loads the builder. On 2026-12-23 the total
- * had grown to 399.9, and dropping TipTap's unused extensions (vite.config.ts) took it to 397.8. */
-export const BUDGETS = { signIn: 67, largest: 148, total: 400, css: 22, builder: 50 };
+ * had grown to 399.9, and dropping TipTap's unused extensions (vite.config.ts) took it to 397.8.
+ * On 2026-12-24 admin step 3's screens (spec D23, M1) raised the total from 400 to 420 when
+ * Your account's Password and sessions tab took it to 403.1; the other budgets stay. */
+export const BUDGETS = { signIn: 67, largest: 148, total: 420, css: 22, builder: 50 };
 const gz = (p) => gzipSync(readFileSync(p), { level: 9 }).length;
 
 function* walk(dir) {
@@ -73,6 +76,8 @@ export function measure(buildDir) {
     if (builderFiles) builderFiles = builderFiles.filter((f) => !signInFiles.includes(f));
   }
   return {
+    startStray: startStray(buildDir, files),
+    longKeys: longKeys(buildDir, files),
     signIn: sum(signInFiles),
     largest: Math.max(0, ...app.filter((f) => f.endsWith(".js")).map(size)),
     total: sum(app),
@@ -83,6 +88,30 @@ export function measure(buildDir) {
     noSignInNode,
     noBuilderNode,
   };
+}
+
+/** What entry/start.*.js imports statically besides entry/payload.* and the one preload-helper
+ * chunk (the one that mentions modulepreload). Anything else means the shell group swallowed
+ * Kit's payload.js, and a missing chunk would reload the page instead of offering to. */
+function startStray(buildDir, files) {
+  const start = files.find((f) => /^_app\/immutable\/entry\/start\.[^/]+\.js$/.test(f));
+  if (!start) return []; // not a SvelteKit build (a test fixture)
+  let helpers = 0;
+  return [...readFileSync(join(buildDir, start), "utf8").matchAll(/\bfrom\s*["']([^"']+\.js)["']/g)]
+    .map((m) => posix.join(posix.dirname(start), m[1]))
+    .filter((f) => !/^_app\/immutable\/entry\/payload\.[^/]+\.js$/.test(f))
+    .filter((f) => !(files.includes(f) && readFileSync(join(buildDir, f), "utf8").includes("modulepreload") && !helpers++));
+}
+
+/** Text keys still spelled out in build/_app: the short-keys plugin (vite.config.ts) missed
+ * a file or a call. A quoted string that is a whole key counts; every key has a dot, so no
+ * ordinary word does. */
+function longKeys(buildDir, files) {
+  const keys = new Set(keyMap().keys);
+  const found = new Set();
+  for (const f of files.filter((f) => f.startsWith("_app/") && /\.(js|json)$/.test(f)))
+    for (const [, , s] of readFileSync(join(buildDir, f), "utf8").matchAll(/(["'`])([\w.-]+)\1/g)) if (keys.has(s)) found.add(`${s} (${f})`);
+  return [...found];
 }
 
 const EDIT = "/content-types/edit/[slug]";
@@ -130,6 +159,10 @@ export function overBudget(m) {
   if (m.noPreload) out.push("index.html has no modulepreload links, so the sign-in JS could not be measured.");
   if (m.noSignInNode) out.push("app.js names no /sign-in route, so the sign-in JS could not be measured.");
   if (m.noBuilderNode) out.push(`app.js names no ${EDIT} route, so the builder route could not be measured.`);
+  if (m.startStray?.length)
+    out.push(`entry/start.js imports ${m.startStray.join(", ")} statically; only entry/payload.js and the preload helper may load before init sets the payload, or a missing chunk reloads the page instead of offering to. Check the codeSplitting groups in vite.config.ts.`);
+  if (m.longKeys?.length)
+    out.push(`build/_app still spells out text keys: ${m.longKeys.slice(0, 5).join(", ")}${m.longKeys.length > 5 ? ` and ${m.longKeys.length - 5} more` : ""}. The short-keys plugin (scripts/short-keys.mjs) missed a text file or a t() call.`);
   for (const f of m.maps) out.push(`${f} is a source map, and build/ must not ship one.`);
   return out;
 }

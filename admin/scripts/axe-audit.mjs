@@ -52,11 +52,18 @@ export function screenOf(expr, file) {
   if (/sign-in/.test(text)) return "sign-in";
   if (/\/setup\//.test(text)) return "setup";
   if (/\/globals\//.test(text)) return "global";
+  if (/\/account\/security\//.test(text)) return "account security";
+  if (/\/account\/keys\//.test(text)) return "account keys";
+  // Its own kind: without the users ability it's D2's permission text, as on the users list.
+  if (/\/settings\/roles\//.test(text)) return "roles";
   // Before the collections patterns: `edit/new/` is a content type called `new`, not create.
   if (/\/content-types\/edit\//.test(text)) return "builder";
   if (/\/content-types\/new\//.test(text)) return "content type create";
   if (/\/content-types\//.test(text)) return "content types";
   const upload = UPLOAD_SLUGS.test(text) || (/\$\{slug\}/.test(text) && /\bslug\s*=\s*await\s+pics\(/.test(file));
+  // Its own kind: without the users ability it's D2's permission text, not a list. `$/` ends
+  // a regular expression's text.
+  if (/\/collections\/users\/(?:\?|`|"|'|\$\/$|$)/.test(text)) return "users list";
   if (/\/collections\/[^/`"']+\/new\//.test(text)) return upload ? "file create screen" : "create screen";
   if (/\/collections\/[^/`"']+\/(?!new\/)[^/?`"']+\//.test(text)) return upload ? "file edit screen" : "edit screen";
   if (/\/collections\/[^/`"']+\/(?:\?|`|"|'|$)/.test(text)) return upload ? "media library" : "list";

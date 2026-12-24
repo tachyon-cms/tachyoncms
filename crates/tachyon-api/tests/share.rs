@@ -603,23 +603,17 @@ async fn a_mint_racing_what_ends_a_link_leaves_no_live_row(pool: PgPool) {
     assert_problem(&mint_while(&pool, &editor, &share, tx).await, 404);
     assert_eq!(live_shares(&pool).await, 0);
 
-    // A user delete locks nothing a non-Admin's mint waits on, so the mint lands a row;
-    // it's dead from birth, since the lookup needs the minter's user document live.
+    // A user delete: wiping the login locks the account, so the mint waits, then finds
+    // its session gone.
     let other = post(&admin, "b").await;
     let users = auth::ensure_users_collection(&pool).await.unwrap();
     let mut tx = pool.begin().await.unwrap();
     documents::delete_in(&mut tx, users.id, editor_id, None, None, DocCopy::Published)
         .await
         .unwrap();
-    let res = call(&editor, "POST", &format!("/api/posts/{other}/share"), None).await;
-    assert_eq!(res.status, 201, "{}", res.json);
-    tx.commit().await.unwrap();
+    let uri = format!("/api/posts/{other}/share");
+    refused_stale(&mint_while(&pool, &editor, &uri, tx).await);
     assert_eq!(live_shares(&pool).await, 0);
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM preview_tokens WHERE scope = 'share'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(rows, 1, "the row landed, and is dead");
 }
 
 /// `app`'s server as a share link's holder calls it: `token` as the bearer, and each of

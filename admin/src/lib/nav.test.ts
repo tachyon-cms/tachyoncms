@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { builderHref, docHref, globalHref, navItems, newTypeHref, typesHref } from "./nav.ts";
+import { accountHref, builderHref, docHref, globalHref, navItems, newTypeHref, rolesHref, typesHref, usersHref } from "./nav.ts";
 import type { Access, Schema, SchemaEntry } from "./session.svelte.ts";
 
 const entry = (schema: Partial<Schema> & { slug: string }, builtin = false): SchemaEntry => ({
@@ -81,7 +81,8 @@ test("hidden, blocks, builtin and unreadable are left out", () => {
     schemas: true,
     users: true,
   };
-  expect(navItems(schemas, access).map((i) => i.href)).toEqual(["/admin/collections/posts/", "/admin/content-types/"]);
+  // The users collection is no collection item; Users is its own (U1).
+  expect(navItems(schemas, access).map((i) => i.href)).toEqual(["/admin/collections/posts/", "/admin/settings/roles/", "/admin/collections/users/", "/admin/content-types/"]);
   expect(navItems(schemas, null)).toEqual([]);
 });
 
@@ -114,4 +115,34 @@ test("builderHref puts the builder under edit/", () => {
   );
   for (const bad of ["..", "."]) expect(() => builderHref(bad)).toThrow("not a content type");
   expect(newTypeHref("block")).toBe("/admin/content-types/new/?kind=block");
+});
+
+test("accountHref is Your account's Profile tab", () => {
+  expect(accountHref()).toBe("/admin/account/");
+  expect(accountHref("security")).toBe("/admin/account/security/");
+});
+
+test("Users joins the last section above Content types for user managers", () => {
+  const schemas = [entry({ slug: "posts" }), entry({ slug: "users" }, true), entry({ slug: "site", kind: "global" })];
+  const access: Access = { collections: readable("posts", "users"), globals: readable("site"), schemas: true, users: true };
+  expect(usersHref()).toBe("/admin/collections/users/");
+  expect(navItems(schemas, access).slice(-2)).toEqual([
+    { href: "/admin/collections/users/", label: "Users", icon: "users", group: "" },
+    { href: "/admin/content-types/", label: "Content types", icon: "blocks", group: "" },
+  ]);
+  // Without Schemas, Users is the section on its own; without the users ability, it's gone,
+  // though the users collection itself is readable to anyone signed in.
+  expect(navItems(schemas, { ...access, schemas: false }).at(-1)).toEqual({ href: "/admin/collections/users/", label: "Users", icon: "users", group: "" });
+  expect(navItems(schemas, { ...access, users: false }).map((i) => i.label)).toEqual(["Posts", "Site", "Content types"]);
+});
+
+test("Roles follows the globals in Settings for user managers", () => {
+  const schemas = [entry({ slug: "posts" }), entry({ slug: "site", kind: "global" }), entry({ slug: "menu", kind: "global" })];
+  const access: Access = { collections: readable("posts"), globals: readable("site", "menu"), schemas: false, users: true };
+  expect(rolesHref()).toBe("/admin/settings/roles/");
+  expect(navItems(schemas, access).map((i) => `${i.group}: ${i.label}`)).toEqual(["null: Posts", "Settings: Site", "Settings: Menu", "Settings: Roles", ": Users"]);
+  expect(navItems(schemas, access).find((i) => i.label === "Roles")).toEqual({ href: "/admin/settings/roles/", label: "Roles", icon: "key", group: "Settings" });
+  // With no globals it's Settings on its own; without the users ability, it's gone.
+  expect(navItems([], access)).toContainEqual({ href: "/admin/settings/roles/", label: "Roles", icon: "key", group: "Settings" });
+  expect(navItems(schemas, { ...access, users: false }).map((i) => i.label)).toEqual(["Posts", "Site", "Menu"]);
 });

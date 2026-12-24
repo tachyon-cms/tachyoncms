@@ -35,12 +35,26 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-test("the email is the current user's and can't be changed", () => {
+test("the email starts as the current user's, and can be changed", () => {
   render(ReSignIn);
   const email = screen.getByLabelText<HTMLInputElement>("Email");
   expect(email.value).toBe("ann@example.com");
-  expect(email.readOnly).toBe(true);
+  expect(email.readOnly).toBe(false);
+  expect(email.autocomplete).toBe("username");
+  expect(document.getElementById(email.getAttribute("aria-describedby") ?? "")?.textContent).toBe("Changed your email? Use the new one.");
   expect(screen.getByRole("dialog").getAttribute("aria-labelledby")).toBeTruthy();
+});
+
+test("an email changed in another session signs back in with the new one", async () => {
+  const moved = { id: "u1", email: "ann@new.example", role: "admin" };
+  fetchMock.mockResolvedValueOnce(answer(200, { user: moved })).mockResolvedValueOnce(answer(200, moved));
+  render(ReSignIn);
+  await fireEvent.input(screen.getByLabelText("Email"), { target: { value: "ann@new.example" } });
+  await fireEvent.input(screen.getByLabelText("Password"), { target: { value: "pw" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  await vi.waitFor(() => expect(session.expired).toBe(false));
+  expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ email: "ann@new.example", password: "pw" });
+  expect(session.me?.email).toBe("ann@new.example");
 });
 
 test("another user signing in is said, with a reload", async () => {

@@ -34,6 +34,27 @@ test("the content types routes are their own screen kinds", () => {
   expect(screenOf("/\\/admin\\/content-types\\/edit\\/new\\/$/", "")).toBe("builder");
 });
 
+test("Your account's Password and sessions tab is its own screen kind", () => {
+  expect(screenOf("/\\/admin\\/account\\/security\\/$/", "")).toBe("account security");
+  expect(screenOf('"/admin/account/security/"', "")).toBe("account security");
+});
+
+test("the users list is its own screen kind, as without the ability it says so instead (D2)", () => {
+  expect(screenOf('"/admin/collections/users/"', "")).toBe("users list");
+  expect(screenOf("/\\/admin\\/collections\\/users\\/$/", "")).toBe("users list");
+  expect(screenOf("`/admin/collections/users/${u.id}/`", "")).toBe("edit screen");
+});
+
+test("Roles is its own screen kind (D10)", () => {
+  expect(screenOf('"/admin/settings/roles/"', "")).toBe("roles");
+  expect(screenOf("/\\/admin\\/settings\\/roles\\/$/", "")).toBe("roles");
+});
+
+test("Your account's API keys tab is its own screen kind", () => {
+  expect(screenOf("/\\/admin\\/account\\/keys\\/$/", "")).toBe("account keys");
+  expect(screenOf('"/admin/account/keys/"', "")).toBe("account keys");
+});
+
 test("a screen or dialog with axe after it is checked; one without, or with axe only before it, isn't", () => {
   const src = `
 test("a", async ({ page }) => {

@@ -9,7 +9,7 @@
   import { encodeQuery, type Where } from "#lib/api/where.ts";
   import { t } from "#lib/i18n/t.ts";
   import BulkBar from "#lib/list/BulkBar.svelte";
-  import { allMatching, undoChange, type Item } from "#lib/list/bulk.ts";
+  import { allMatching, undoChange, type Item, type Outcome } from "#lib/list/bulk.ts";
   import Cell from "#lib/list/Cell.svelte";
   import Filter from "#lib/list/Filter.svelte";
   import { afterRefusal, describe, filterableFields, fromWhere, toWhere, type Row } from "#lib/list/filters.ts";
@@ -22,9 +22,13 @@
   import Library from "#lib/media/Library.svelte";
   import { processing, uploadOf } from "#lib/media/upload.ts";
   import Uploads from "#lib/media/Uploads.svelte";
-  import { builderHref, docHref, listHref } from "#lib/nav.ts";
+  import { accountHref, builderHref, docHref, listHref, rolesHref } from "#lib/nav.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
+  import DeleteUser from "#lib/users/DeleteUser.svelte";
+  import NoUsers from "#lib/users/NoUsers.svelte";
+  import type { Role } from "#lib/users/roles.ts";
+  import { isSelf, isUsers, usersColumns, usersText, usersTitle } from "#lib/users/users.ts";
   import { can, errorText, fieldAccess, session, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import Icon from "#lib/ui/icons/Icon.svelte";
@@ -57,11 +61,19 @@
   const inWords = new Intl.ListFormat("en", { type: "conjunction" });
 
   const slug = $derived(page.params.slug ?? "");
+  const users = $derived(isUsers(slug));
+  // The D2 gate, a permission gate outside D3's U table: without the users ability the users
+  // list says so, and with no schema nothing below asks the server for anything.
+  const denied = $derived(users && !session.access?.users);
   // Hidden collections still open by address; globals, blocks and unknown slugs don't.
-  const schema = $derived(
-    session.schemas.find((e) => e.schema.slug === slug && (e.schema.kind ?? "collection") === "collection" && can(slug, "read"))
+  const listed = $derived(
+    denied
+      ? undefined
+      : session.schemas.find((e) => e.schema.slug === slug && (e.schema.kind ?? "collection") === "collection" && can(slug, "read"))
       ?.schema,
   );
+  // U3: users are named by `admin.useAsTitle`, else `name`; set here, the columns, search and row titles all follow.
+  const schema = $derived(users && listed ? { ...listed, admin: { ...listed.admin, useAsTitle: usersTitle(listed) } } : listed);
   // Built-ins are on every document; a field shows only when the caller may read it, and
   // `folder` only to someone who can read folders too, as they browse by it.
   const readable = (name: string) =>
@@ -74,8 +86,10 @@
   // What the address asks for, less what this collection can't take (a page size it doesn't
   // offer, a sort it can't do, a tab where there are no drafts).
   const list = $derived(schema ? forSchema(schema, listState(page.url), readDrafts, readable) : listState(page.url));
-  const columns = $derived(schema ? columnsFor(schema).filter(readable) : []);
   const title = $derived(schema && titleField(schema));
+  // U2: email and role come with every row the server lists; they aren't fields, so neither sorts nor filters.
+  const account = (c: string) => users && (c === "email" || c === "role");
+  const columns = $derived(schema ? (users ? usersColumns(columnsFor(schema), title!) : columnsFor(schema)).filter((c) => account(c) || readable(c)) : []);
   // The title links to the edit screen; without a title column, the first column does.
   const linkColumn = $derived(title && columns.includes(title) ? title : columns[0]);
   const searchable = $derived(schema ? searchFields(schema).filter(readable) : []);
@@ -101,6 +115,7 @@
     void goto(go(s), { replace: true, reset: false });
   }
   const mayCreate = $derived(can(slug, "create"));
+  const addNew = $derived(users ? t("edit.addUser") : t("dashboard.addNew"));
   const mayTrash = $derived(can(slug, "delete"));
   const browsing = $derived(!!schema && foldersOn(schema, readable));
   // A folder is a document of `folders`, and filing into it changes this collection's.
@@ -127,6 +142,8 @@
       picks.clear();
       matching = false;
       acted = false;
+      // A Back past an open delete dialog: it asked about another list's people.
+      answered();
     });
   });
 
@@ -181,11 +198,15 @@
   let found = $state<string>();
   const ready = $derived(!list.folder || found === list.folder);
 
+  // U2-U4: role names and who is in reach, from the roles read once each time the users list
+  // opens. roles.ts loads only here, so no other list carries it (C12).
+  let staff = $state<{ name: (role: unknown) => string; outOfReach: (role: unknown) => boolean; onlyAdmin: boolean }>();
   // Each answer is tagged with its collection, so another collection's rows never show
   // while this one's load.
   // `key` is the query it answers, so a re-read of the same list can be told from another list.
   let answer = $state<Answer & { slug: string; key: string }>();
-  const rows = $derived(answer?.slug === slug && ready ? answer : undefined);
+  // Users rows wait for their text and roles (C11), so a row never shows a role it can't name.
+  const rows = $derived(answer?.slug === slug && ready && (!users || staff) ? answer : undefined);
   let counts = $state<Record<string, number>>({});
   // Bumped when a folder is made here, so the folders are read again.
   let madeFolder = $state(0);
@@ -207,13 +228,15 @@
   // caller can't read; the notice stays only while the list stays there.
   let missing = $state<string>();
   let error = $state<Problem>();
-  let trashed = $state<{ slug: string; id: string; title: string; restored?: boolean }>();
+  // `deleted`: a user, gone for good (D8), so no Undo.
+  let trashed = $state<{ slug: string; id: string; title: string; restored?: boolean; deleted?: boolean }>();
   // One trashed from its edit screen arrives with the navigation here. Read once, then taken
   // off the history entry, so Back to it later doesn't offer the Undo again.
   $effect(() => {
     const from = page.state.trashed;
     if (!from) return;
-    trashed = { ...from };
+    // Users have no Trash (D8), so an entry that says otherwise never offers Undo.
+    trashed = { ...from, deleted: users };
     // Same address, so `resolve` has nothing to add.
     // eslint-disable-next-line svelte/no-navigation-without-resolve
     void goto(page.url.href, { shallow: true, replace: true, state: {} });
@@ -232,9 +255,11 @@
   let busy = $state(false);
   let heading = $state<HTMLElement>();
   let searchBox = $state<HTMLInputElement>();
-  // Back, Clear and a tab put the box's text back in step with the address.
+  // Back, Clear and a tab put the box's text back in step with the address: any navigation
+  // does, and only that, so a role change that re-derives `list` (D19) leaves typing alone.
   $effect(() => {
-    if (searchBox) searchBox.value = list.search;
+    void page.url.href;
+    if (searchBox) searchBox.value = untrack(() => list.search);
   });
 
   const go = (s: Partial<ListState>) => listHref(slug, listUrl({ ...list, ...s }));
@@ -301,13 +326,42 @@
     return () => ctl.abort();
   });
 
+  const usersOpen = $derived(users && !!schema);
+  $effect(() => {
+    staff = undefined;
+    if (!usersOpen) return;
+    const ctl = new AbortController();
+    // Only these three, so the chunk carries no more of roles.ts than the list uses.
+    Promise.all([usersText(), import("#lib/users/roles.ts").then(({ listRoles, inReach, adminCount }) => ({ listRoles, inReach, adminCount }))])
+      .then(async ([, r]) => {
+        // Without the roles, the server's slugs show and reach is left to the server's refusals.
+        const roles = await r.listRoles(ctl.signal).catch((e: unknown) => (fail(e), [] as Role[]));
+        if (ctl.signal.aborted) return;
+        const of = (role: unknown) => roles.find((x) => x.slug === role);
+        staff = {
+          name: (role) => of(role)?.name ?? String(role ?? ""),
+          outOfReach: (role) => !!session.me?.abilities && !r.inReach({ role: session.me.role, abilities: session.me.abilities }, of(role)),
+          onlyAdmin: r.adminCount(roles) === 1,
+        };
+      })
+      .catch(fail);
+    return () => ctl.abort();
+  });
+  // U4: rows with no checkbox and no Delete: your own, one out of reach, and the only Admin's.
+  const locked = (doc: Doc) =>
+    !!staff && users && (isSelf(doc.id) || staff.outOfReach(doc.role) || (staff.onlyAdmin && doc.role === "admin"));
+  // Your own row edits on Your account (U4, U6); one out of reach is View.
+  const own = (doc: Doc) => users && isSelf(doc.id);
+  const hrefOf = (doc: Doc) => (own(doc) ? accountHref() : docHref(slug, doc.id));
+  const edits = (doc: Doc) => own(doc) || (may(slug, "update", rows?.own, doc.id) && !(users && staff?.outOfReach(doc.role)));
+
   // The query being read. While it's another list's, the rows still showing are the last
   // one's, so they can't be picked; a re-read of the same list (a file's sizes) leaves them live.
   let loading = $state<string>();
   const switching = $derived(loading !== undefined && loading !== answer?.key);
   // The rows that can be picked: one no bulk action on offer may touch has no checkbox.
-  const picksRow = (id: string) => pickable(slug, bulk, rows?.own, id);
-  const onPage = $derived((rows?.docs ?? []).filter((d) => picksRow(d.id)));
+  const picksRow = (doc: Doc) => pickable(slug, bulk, rows?.own, doc.id) && !locked(doc);
+  const onPage = $derived((rows?.docs ?? []).filter(picksRow));
   // Picks are of the rows shown; a reload that drops one drops its pick (all matching aside).
   $effect(() => {
     const ids = new Set(onPage.map((d) => d.id));
@@ -344,7 +398,8 @@
     const root = title?.split(".")[0];
     const select = { id: true, ...(root && readable(root) ? { [root]: true } : {}), ...(upload ? { filename: true } : {}) };
     const docs = await allMatching(slug, { ...listQuery(schema, list, readDrafts, readable), select }, undefined, signal);
-    return docs === "too-many" ? docs : docs.map((d) => ({ id: d.id, title: titleOf(schema, d) }));
+    // Users rows come with their role, so a locked one is left out here too (U4).
+    return docs === "too-many" ? docs : docs.filter((d) => !locked(d)).map((d) => ({ id: d.id, title: titleOf(schema, d) }));
   }
 
   /** Reads page `p` of the folders in `parent` (for the key `at`), then each one's count, a
@@ -418,8 +473,8 @@
 
   function header(c: string): Column {
     const field = schema && fieldOf(schema, c);
-    const text = field ? fieldLabel(field) : (builtIn[c] ?? c);
-    if (!schema || !sortable(schema, c)) return { key: c, label: text };
+    const text = c === "email" && users ? t("users.column.email") : c === "role" && users ? t("users.column.role") : field ? fieldLabel(field) : (builtIn[c] ?? c);
+    if (!schema || account(c) || !sortable(schema, c)) return { key: c, label: text };
     const now = list.sort ?? "-updatedAt";
     const sort = now === c ? "ascending" : now === `-${c}` ? "descending" : undefined;
     return { key: c, label: text, sort, href: go({ sort: sort === "ascending" ? `-${c}` : c, page: 1 }) };
@@ -446,6 +501,26 @@
     }
   }
 
+  // D8: the users being asked about, and who hears the answer (nothing on Cancel).
+  let deleting = $state<{ users: { id: string; name: string; email: string }[]; opener?: HTMLElement; then: (out?: Outcome) => void }>();
+  const ask = (items: Item[], opener?: HTMLElement) =>
+    new Promise<Outcome | undefined>((then) => {
+      const email = (id: string) => String(rows?.docs.find((d) => d.id === id)?.email ?? "");
+      deleting = { users: items.map((i) => ({ id: i.id, name: i.title, email: email(i.id) })), opener, then };
+    });
+  const answered = (out?: Outcome) => {
+    deleting?.then(out);
+    deleting = undefined;
+  };
+
+  async function remove(doc: Doc, opener: HTMLElement) {
+    error = undefined;
+    const gone = (await ask([{ id: doc.id, title: titleOf(schema!, doc) }], opener))?.done[0];
+    if (!gone) return;
+    trashed = { slug, ...gone, deleted: true };
+    recount();
+  }
+
   async function undo() {
     if (!trashed || busy) return;
     busy = true;
@@ -463,11 +538,13 @@
 </script>
 
 <svelte:head>
-  <title>{schema ? label.plural : t("errors.notFound")} · {t("app.title")}</title>
+  <title>{schema ? label.plural : denied ? t("nav.users") : t("errors.notFound")} · {t("app.title")}</title>
 </svelte:head>
 
 <main>
-  {#if !schema}
+  {#if denied}
+    <NoUsers />
+  {:else if !schema}
     <h1>{t("errors.notFound")}</h1>
   {:else}
     <div class="head">
@@ -475,8 +552,10 @@
       {#if mayCreate && upload}
         <button type="button" onclick={() => uploader?.open()}>{t("media.upload")}</button>
       {:else if mayCreate}
-        <a class="button" href={docHref(slug, "new")}>{t("dashboard.addNew")}</a>
+        <a class="button" href={docHref(slug, "new")}>{addNew}</a>
       {/if}
+      <!-- D2; once users.json is in (C11), which `staff` waits for. -->
+      {#if staff}<a class="button" href={rolesHref()}>{t("users.manageRoles")}</a>{/if}
       <!-- Not on folders: the built-in folders collection stays out of the builder (R7). -->
       {#if session.access?.schemas && slug !== FOLDERS}
         <a class="button" href={builderHref(slug, { tab: "fields" })}>{t("types.editFields")}</a>
@@ -525,7 +604,7 @@
       {#if searchable.length}
           <form role="search" onsubmit={search}>
             <label class="vh" for="list-search">{t("list.search", { label: inline })}</label>
-            <input id="list-search" name="search" type="search" bind:this={searchBox} />
+            <input id="list-search" name="search" type="search" placeholder={users && staff ? t("users.search") : undefined} bind:this={searchBox} />
             <button type="submit">{t("list.searchButton")}</button>
           </form>
       {/if}
@@ -563,21 +642,22 @@
     {#if trashed?.slug === slug}
       <Banner
         tone="info"
-        text={trashed.restored ? t("list.restored", { title: trashed.title }) : t("list.trashed", { title: trashed.title })}
+        text={trashed.deleted ? t("users.deleted", { title: trashed.title }) : trashed.restored ? t("list.restored", { title: trashed.title }) : t("list.trashed", { title: trashed.title })}
       >
-        {#if !trashed.restored}<button type="button" disabled={busy} onclick={undo}>{t("list.undo")}</button>{/if}
+        {#if !trashed.restored && !trashed.deleted}<button type="button" disabled={busy} onclick={undo}>{t("list.undo")}</button>{/if}
       </Banner>
     {/if}
 
     {#if selectable && rows && subsReady && (rows.docs.length || acted)}
       {#key slug}
+        <!-- No "Select all N" for users: locked rows (U4) on other pages can't be counted without reading them all. -->
         <BulkBar
           {slug}
           label={{ one: sentence(label.singular), other: inline }}
           actions={bulk}
           count={matching ? rows.totalDocs : picks.size}
           onPage={onPage.length}
-          pageFull={pageFull && onPage.length === rows.docs.length && !conditional(slug)}
+          pageFull={pageFull && onPage.length === rows.docs.length && !conditional(slug) && !users}
           total={rows.totalDocs}
           {matching}
           onselectall={() => (matching = true)}
@@ -594,6 +674,7 @@
             recount();
           }}
           lead={upload && view === "grid" ? gridBox : undefined}
+          remove={users ? ask : undefined}
         />
       {/key}
     {/if}
@@ -634,7 +715,7 @@
         {:else}
           <p>{list.folder ? t("list.folders.empty") : t("list.empty", { label: inline })}</p>
           {#if mayCreate && !upload}
-            <a class="button" href={docHref(slug, "new")}>{t("dashboard.addNew")}</a>
+            <a class="button" href={docHref(slug, "new")}>{addNew}</a>
           {/if}
         {/if}
       </div>
@@ -652,7 +733,7 @@
         {busy}
         ontrash={trash}
         picked={selectable ? (id) => picks.has(id) : undefined}
-        pickable={picksRow}
+        pickable={(id) => picksRow({ id })}
         inert={switching}
         onpick={pick}
       />
@@ -694,7 +775,7 @@
             {/each}
           {:else}
             {@const doc = r as Doc}
-            {#if selectable && !picksRow(doc.id)}
+            {#if selectable && !picksRow(doc)}
               <td></td>
             {:else if selectable}
               <td>
@@ -713,23 +794,23 @@
               {#if c === linkColumn}
                 {@const name = titleOf(schema, doc)}
                 <td class="title">
-                  <a class="name" href={docHref(slug, doc.id)}>
-                    {#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}
+                  <a class="name" href={hrefOf(doc)}>
+                    {#if c === title}{own(doc) ? t("users.you", { name }) : name}{:else}<Cell {schema} column={c} {doc} />{/if}
                   </a>
                   <!-- Beside the link, so it isn't part of the file's name. -->
                   {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
                   <div class="actions">
-                    <a href={docHref(slug, doc.id)}>{may(slug, "update", rows.own, doc.id) ? t("list.edit") : t("list.view")} <span class="vh">{name}</span></a>
-                    {#if may(slug, "delete", rows.own, doc.id)}
+                    <a href={hrefOf(doc)}>{edits(doc) ? t("list.edit") : t("list.view")} <span class="vh">{name}</span></a>
+                    {#if may(slug, "delete", rows.own, doc.id) && !locked(doc)}
                       <span aria-hidden="true">|</span>
-                      <button type="button" class="link" disabled={busy} onclick={() => trash(doc)}>
-                        {t("list.trash")}<span class="vh"> {name}</span>
+                      <button type="button" class="link" disabled={busy} onclick={(e) => (users ? remove(doc, e.currentTarget) : trash(doc))}>
+                        {users ? t("users.delete") : t("list.trash")} <span class="vh">{name}</span>
                       </button>
                     {/if}
                   </div>
                 </td>
               {:else}
-                <td class="cell"><Cell {schema} column={c} {doc} /></td>
+                <td class="cell">{#if c === "role" && users}{staff?.name(doc.role)}{:else}<Cell {schema} column={c} {doc} />{/if}</td>
               {/if}
             {/each}
           {/if}
@@ -744,6 +825,7 @@
       />
     {/if}
   {/if}
+  {#if deleting && users}<DeleteUser users={deleting.users} opener={deleting.opener} ondone={answered} oncancel={() => answered()} />{/if}
 </main>
 
 <style>

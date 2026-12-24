@@ -15,8 +15,11 @@
     key,
     row,
     lead,
+    caption,
   }: {
     label: string;
+    /** A visible title, which then names the table too. */
+    caption?: string;
     columns: Column[];
     rows: T[];
     key: (r: T) => string;
@@ -24,13 +27,16 @@
     /** A first header cell before the columns, such as the page's checkbox. */
     lead?: Snippet;
   } = $props();
+  const uid = $props.id();
 </script>
 
 <!-- A wide table scrolls inside its own box, so the page itself still reflows at 320 px; the box
      takes focus so the keyboard can scroll it. -->
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-<div class="scroll" role="region" aria-label={label} tabindex="0">
+<!-- With a caption, the region takes its name from it, so it isn't said twice. -->
+<div class="scroll" role="region" aria-label={caption ? undefined : label} aria-labelledby={caption ? `${uid}-caption` : undefined} tabindex="0">
   <table>
+    {#if caption}<caption id="{uid}-caption">{caption}</caption>{/if}
     <thead>
       <tr>
         {#if lead}<th scope="col" class="lead">{@render lead()}</th>{/if}
@@ -66,13 +72,21 @@
     width: 100%;
     border-collapse: collapse;
   }
-  th {
+  caption {
+    padding: 0.5rem 0.75rem;
     text-align: left;
     font-weight: 600;
+    border-bottom: 1px solid var(--c-line);
+  }
+  /* The table's own headers, and a row's own (`<th scope="row">` in a row snippet). */
+  tr :global(th) {
+    text-align: left;
+    font-weight: 600;
+  }
+  thead th {
     white-space: nowrap;
   }
-  th,
-  tr :global(td) {
+  tr :global(:is(th, td)) {
     padding: 0.5rem 0.75rem;
     border-bottom: 1px solid var(--c-line);
     vertical-align: top;
@@ -80,7 +94,7 @@
   .lead {
     width: 1.5rem;
   }
-  tbody tr:last-child :global(td) {
+  tbody tr:last-child :global(:is(th, td)) {
     border-bottom: 0;
   }
   th a {

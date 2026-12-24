@@ -246,6 +246,8 @@ async fn wrong_current_passwords_count_toward_the_lockout(pool: PgPool) {
     let right = json!({"current": PASSWORD, "new": "another long passphrase"});
     let res = as_cookie(&app, &session, "POST", "/api/auth/password", Some(right)).await;
     assert_problem(&res, 403);
+    // A lockout answers as a wrong password does, so it can't be told apart.
+    assert_eq!(res.json["code"], "current_password");
     assert_problem(&login(&app, "ed@example.com", PASSWORD, false).await, 401);
 }
 
@@ -963,4 +965,132 @@ async fn parallel_logins_get_no_more_checks_than_the_ceilings_allow(pool: PgPool
     let refused = all_at_once(&app, &vec!["192.0.2.1".to_owned(); 40], &emails).await;
     assert!(refused <= 20, "{refused}");
     assert_eq!(failures(&pool, nil, "192.0.2.1").await, refused as i32);
+}
+
+async fn add_reviewer(admin: &Router) {
+    let role = json!({"slug": "reviewer", "name": "Reviewer",
+        "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+}
+
+/// The admin compares these with what it last saw, so it notices a change to the caller's role.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn me_carries_the_roles_abilities(pool: PgPool) {
+    let admin = common::admin_app(pool.clone()).await;
+    add_reviewer(&admin).await;
+    let admin_me = send(&admin, "GET", "/api/auth/me", None).await;
+    assert_eq!(admin_me.status, 200, "{}", admin_me.json);
+    assert_eq!(admin_me.json["role"], "admin");
+    assert_eq!(
+        admin_me.json["abilities"],
+        json!({"content": "all", "schemas": true, "users": true})
+    );
+    for (role, abilities) in [
+        (
+            "editor",
+            json!({"content": "all", "schemas": false, "users": false}),
+        ),
+        (
+            "author",
+            json!({"content": "own", "schemas": false, "users": false}),
+        ),
+        (
+            "viewer",
+            json!({"content": "read", "schemas": false, "users": false}),
+        ),
+        (
+            "reviewer",
+            json!({"content": "read", "schemas": false, "users": true}),
+        ),
+    ] {
+        let app = common::app_as(&pool, &format!("{role}@example.com"), role).await;
+        let res = send(&app, "GET", "/api/auth/me", None).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        assert_eq!(res.json["role"], role);
+        assert_eq!(res.json["abilities"], abilities, "{role}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn me_abilities_follow_a_change_to_the_role(pool: PgPool) {
+    let admin = common::admin_app(pool.clone()).await;
+    add_reviewer(&admin).await;
+    let reviewer = common::app_as(&pool, "r@example.com", "reviewer").await;
+    let before = send(&reviewer, "GET", "/api/auth/me", None).await;
+    assert_eq!(
+        before.json["abilities"]["content"], "read",
+        "{}",
+        before.json
+    );
+    let change = json!({"name": "Reviewer",
+        "abilities": {"content": "own", "schemas": false, "users": true}});
+    let res = send(
+        &admin,
+        "PUT",
+        "/api/admin/roles/reviewer",
+        Some(&change.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let after = send(&reviewer, "GET", "/api/auth/me", None).await;
+    assert_eq!(after.status, 200, "{}", after.json);
+    assert_eq!(
+        after.json["abilities"],
+        json!({"content": "own", "schemas": false, "users": true})
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn other_user_reads_have_no_abilities(pool: PgPool) {
+    let admin = common::admin_app(pool.clone()).await;
+    let ed = common::add_user(&pool, "ed@example.com", "editor").await;
+    let res = send(&admin, "GET", &format!("/api/users/{ed}"), None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["role"], "editor");
+    assert!(res.json.get("abilities").is_none(), "{}", res.json);
+    let list = send(&admin, "GET", "/api/users", None).await;
+    assert_eq!(list.status, 200, "{}", list.json);
+    for user in list.json["docs"].as_array().unwrap() {
+        assert!(user.get("abilities").is_none(), "{user}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_wrong_current_password_on_a_password_change_is_coded(pool: PgPool) {
+    let app = tachyon_api::router(pool).await.unwrap();
+    setup(&app).await;
+    let session = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
+    let body = json!({"current": "wrong passphrase here", "new": "another long passphrase"});
+    let res = as_cookie(&app, &session, "POST", "/api/auth/password", Some(body)).await;
+    assert_problem(&res, 403);
+    assert_eq!(res.json["code"], "current_password");
+    assert_eq!(res.json["detail"], "Your current password is wrong.");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_changing_a_password_carries_no_code(pool: PgPool) {
+    let app = tachyon_api::router(pool).await.unwrap();
+    setup(&app).await;
+    let session = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
+    let made = as_cookie(
+        &app,
+        &session,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "k", "scopes": ["users:read"]})),
+    )
+    .await;
+    assert_eq!(made.status, 201, "{}", made.json);
+    let keyed = common::with_key(app, made.json["key"].as_str().unwrap());
+    let body = json!({"current": "wrong passphrase here", "new": "another long passphrase"});
+    let res = send(
+        &keyed,
+        "POST",
+        "/api/auth/password",
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_problem(&res, 403);
+    assert!(res.json.get("code").is_none(), "{}", res.json);
 }

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE accounts a SET role = 'viewer' FROM documents d\n             WHERE d.id = a.user_id AND d.deleted_at IS NOT NULL\n               AND a.tenant_id = $1 AND a.role = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "593e1593ab7590de7e321e2243d04f7b6b1383effc4da0a64dfaeeff164fb3d9"
+}
