@@ -153,8 +153,22 @@ async function reload(before: User, me: User, seq = meSeq) {
   if (canonicalJson(access) !== canonicalJson(session.access)) session.access = access;
   // A newer answer's email and name win over this older `me`'s.
   session.me = seq === meSeq || !session.me ? me : { ...me, email: session.me.email, name: session.me.name };
-  if (me.role !== before.role) session.accessNotice = { role: humanise(me.role) };
-  else if (accessChanged(before, me)) session.accessNotice = "abilities";
+  if (me.role !== before.role) {
+    const role = await roleName(me.role);
+    // A later answer may have changed the role again; that one says so itself.
+    if (!switched && session.me?.role === me.role) session.accessNotice = { role };
+  } else if (accessChanged(before, me)) session.accessNotice = "abilities";
+}
+
+/** The role's name as the roles list gives it, which every signed-in account may read; its slug
+ * in words when the list can't be read. */
+async function roleName(slug: string): Promise<string> {
+  try {
+    const { docs } = await request<{ docs: { slug: string; name: string }[] }>("GET", "/api/admin/roles");
+    return docs.find((r) => r.slug === slug)?.name ?? humanise(slug);
+  } catch {
+    return humanise(slug);
+  }
 }
 
 /** Another account is signed in now: block writes at once, drop what's held, then say who. */

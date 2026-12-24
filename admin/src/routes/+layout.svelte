@@ -36,7 +36,9 @@
         text={session.accessNotice === "abilities"
           ? t("session.abilitiesChanged")
           : t("session.roleChanged", { role: session.accessNotice.role })}
-      />
+      >
+        <button type="button" onclick={() => (session.accessNotice = null)}>{t("session.dismiss")}</button>
+      </Banner>
     </div>
   {/if}
 {/snippet}

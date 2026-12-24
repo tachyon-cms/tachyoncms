@@ -79,6 +79,7 @@
   "app.modelChanged": "The content model changed since this page loaded. Reload to see it.",
   "session.roleChanged": "Your role is now {role}. The admin shows what you can do now.",
   "session.abilitiesChanged": "What your role can do has changed. The admin shows what you can do now.",
+  "session.dismiss": "Dismiss",
   "doc.untitled": "Untitled {id}",
   "nav.label": "Main",
   "nav.brand": "TachyonCMS",

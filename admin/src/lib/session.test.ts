@@ -350,6 +350,14 @@ test("a role change under the same id reloads access and says the new role", asy
   expect(s.session.me?.role).toBe("content_lead");
 });
 
+test("the role banner names the role as the roles list does", async () => {
+  await signedInWithAbilities();
+  on("GET /api/admin/roles", json(200, { docs: [{ slug: "content_lead", name: "Content team lead", builtin: false, abilities: editorAbilities }] }));
+  reload({ ...ann, role: "content_lead", abilities: editorAbilities });
+  await checkMe();
+  await vi.waitFor(() => expect(s.session.accessNotice).toEqual({ role: "Content team lead" }));
+});
+
 test("an abilities change under the same role says so", async () => {
   await signedInWithAbilities();
   reload({ ...ann, role: "editor", abilities: { ...editorAbilities, users: true } });

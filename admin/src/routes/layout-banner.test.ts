@@ -39,3 +39,12 @@ test("an abilities change says what the role can do has changed", () => {
   show();
   expect(screen.getByRole("status").textContent).toContain("What your role can do has changed.");
 });
+
+test("Dismiss takes the role banner away", async () => {
+  session.accessNotice = { role: "Author" };
+  show();
+  screen.getByRole("button", { name: "Dismiss" }).click();
+  flushSync();
+  expect(session.accessNotice).toBeNull();
+  expect(screen.queryByRole("status")).toBeNull();
+});
