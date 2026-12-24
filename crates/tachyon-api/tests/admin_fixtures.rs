@@ -127,3 +127,29 @@ fn admin_settings_fixture_is_a_schema_the_server_takes() {
         serde_json::from_value(file["schema"].clone()).unwrap();
     assert_eq!(schema.to_compact_json(), file["schema"]);
 }
+
+#[test]
+fn admin_password_checks_match_check_password() {
+    // password.ts mirrors `check_password`; both run this fixture so they can't drift.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/users/fixtures/password-checks.json"
+    );
+    let fixtures: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert!(!fixtures.is_empty());
+    for f in fixtures {
+        let got = match tachyon_core::auth::check_password(
+            f["password"].as_str().unwrap(),
+            f["email"].as_str().unwrap(),
+        ) {
+            Ok(()) => Value::Null,
+            Err("a password needs at least 12 characters") => "short".into(),
+            Err("a password can be at most 256 characters") => "long".into(),
+            Err("a password can't be one character repeated") => "repeated".into(),
+            Err("a password can't be the account's email") => "email".into(),
+            Err(e) => panic!("no fixture name for {e:?}"),
+        };
+        assert_eq!(got, f["problem"], "{}", f["password"]);
+    }
+}
