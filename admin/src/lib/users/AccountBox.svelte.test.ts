@@ -203,8 +203,8 @@ test("an out-of-reach account is read-only", () => {
   expect(screen.queryByRole("combobox")).toBeNull();
 });
 
-test("the only Admin's role and Delete are disabled", () => {
-  // Delete user comes with D8's step; the role select is the part here.
+test("the only Admin's role select is disabled, with why", () => {
+  // 8.3 adds Delete user, and its disabled state, here.
   bob("admin", { admins: 1 });
   expect(select().disabled).toBe(true);
   expect(described(select())).toContain("Bob is the only Admin. Make someone else an Admin first.");
@@ -239,4 +239,15 @@ test("no confirm when nobody moves off Admin", async () => {
   const { component } = bob("author", { changes: { role: "editor" } });
   expect(await (component as unknown as { confirmed: () => Promise<boolean> }).confirmed()).toBe(true);
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("Save names a role change, the costliest one here (D5)", async () => {
+  bob("author");
+  expect(screen.getByRole("button", { name: "Save" })).toBeTruthy();
+  await fireEvent.change(select(), { target: { value: "editor" } });
+  expect(screen.getByRole("button", { name: "Save and change role" })).toBeTruthy();
+  await fireEvent.input(email(), { target: { value: "bob@new.example" } });
+  expect(screen.getByRole("button", { name: "Save and change role" })).toBeTruthy();
+  await fireEvent.change(select(), { target: { value: "author" } });
+  expect(screen.getByRole("button", { name: "Save" })).toBeTruthy();
 });

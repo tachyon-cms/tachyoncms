@@ -137,9 +137,11 @@
   const fieldErrors = new SvelteMap<string, string[]>();
   // Your own account (U7): the page's layout is the Account page's.
   const accountMode = $derived(account && users);
-  // U6 (R2): your own account is changed on Your account, never from the users screens.
+  // U6 (R2): your own account is changed on Your account, never from the users screens. Until
+  // the move lands, your box is your own: your role is text, never a choice.
+  const own = $derived(users && isSelf(id));
   $effect(() => {
-    if (users && !account && isSelf(id)) void goto(accountHref(), { replaceState: true });
+    if (own && !account) void goto(accountHref(), { replaceState: true });
   });
   // Every users edit (U5): the Account box's email and role live outside the profile, so
   // they're kept here and go in the one Save, in place of the publish box (C9).
@@ -319,10 +321,8 @@
     // S19 [Q5]: matched by its code, never its sentence; any other 403 is the server's to word.
     if (accountMode && err instanceof ApiError && err.status === 403 && err.code === "current_password")
       return showErrors([{ path: "currentPassword", message: t("account.profile.wrongPassword") }]);
-    // A 409 with no code on an email change alone is the address in use: said under Email (D5).
-    // shortcut: matched by being uncoded, so a rare uncoded retry 409 lands there too; match a code once the server sends one.
-    if (users && err instanceof ApiError && err.status === 409 && !err.code && accountKeys.email && !accountKeys.role)
-      return showErrors([{ path: "email", message: errorText(err).text }]);
+    // The address is in use: said under Email (D5), whatever else went with it.
+    if (users && err instanceof ApiError && err.status === 409 && err.code === "email_taken") return showErrors([{ path: "email", message: errorText(err).text }]);
     // A role deleted elsewhere: the list is read again, so the select stops offering it (D5).
     if (users && err instanceof ApiError && err.errors.some((e) => e.path === "role")) void readRoles();
     problem = err instanceof ApiError && err.status === 0 ? { text: t("save.failed") } : errorText(err);
@@ -966,7 +966,7 @@
               {#if AccountBox}
                 <AccountBox
                   bind:this={accountBox}
-                  self={accountMode}
+                  self={own}
                   name={heading}
                   {loaded}
                   {roles}

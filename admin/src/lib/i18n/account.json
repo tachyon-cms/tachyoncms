@@ -146,5 +146,6 @@
   "account.user.onlyAdmin": "{name} is the only Admin. Make someone else an Admin first.",
   "account.user.takeAdmin": "Take Admin away from {name}?",
   "account.user.takeAdminBody": "They can no longer manage people or content types.",
-  "account.user.changeRole": "Change role"
+  "account.user.changeRole": "Change role",
+  "account.user.saveAndChangeRole": "Save and change role"
 }

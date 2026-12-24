@@ -17,7 +17,7 @@
   import Password from "#lib/ui/Password.svelte";
   import Confirm from "./Confirm.svelte";
   import { adminCount, grantable, inReach, type Me, type Role, roleWords, rolesText } from "./roles.ts";
-  import { accountBody, type AccountChanges, type Loaded } from "./users.ts";
+  import { accountBody, type AccountChanges, type Loaded, saveLabel } from "./users.ts";
 
   let {
     loaded,
@@ -83,6 +83,8 @@
   // svelte-ignore state_referenced_locally (a box keeps its mode)
   if (!self) rolesText().then(() => (words = true), () => {});
   const roleErrors = $derived(errors.get("role") ?? []);
+  // D5: Save names the costliest change; D7's password adds its own words here.
+  const label = $derived(saveLabel(loaded, changes) === "saveAndChangeRole" ? t("account.user.saveAndChangeRole") : t("edit.save"));
 
   let ask = $state<{ opener?: HTMLElement; answer: (ok: boolean) => void }>();
   /** Saving may go on: true unless it moves someone off Admin and you cancel (D5). */
@@ -170,7 +172,7 @@
   {/if}
   {#if !readOnly}
     <div class="foot">
-      <button class="primary" type="submit" {disabled}>{saving ? t("edit.saving") : t("edit.save")}</button>
+      <button class="primary" type="submit" {disabled}>{saving ? t("edit.saving") : label}</button>
     </div>
   {/if}
   <LiveRegion text={status} />
