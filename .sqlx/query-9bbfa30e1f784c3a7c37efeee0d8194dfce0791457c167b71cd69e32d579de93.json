@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE roles SET name = $3, abilities = $4\n         WHERE tenant_id = $1 AND slug = $2 AND NOT builtin",
+  "query": "UPDATE roles SET name = $3, abilities = $4 WHERE tenant_id = $1 AND slug = $2",
   "describe": {
     "columns": [],
     "parameters": {
@@ -13,5 +13,5 @@
     },
     "nullable": []
   },
-  "hash": "a5bb0cb39d7483e6886b21b02c73f91d0b8ebce85266016f05f687d5e7e8fabc"
+  "hash": "9bbfa30e1f784c3a7c37efeee0d8194dfce0791457c167b71cd69e32d579de93"
 }

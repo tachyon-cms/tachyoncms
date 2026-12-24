@@ -1992,3 +1992,66 @@ async fn an_update_racing_a_delete_doesnt_bring_the_role_back(pool: PgPool) {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+/// Returns once a query waits on a lock, or `task` has answered without waiting.
+async fn until_waiting<T>(pool: &PgPool, task: &tokio::task::JoinHandle<T>) {
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting || task.is_finished() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// Hal, a user manager who can't grant `content: all`, sends `method` to `lead` while an
+/// Admin's raise of it to `content: all` is not committed yet. The write must not land.
+async fn write_racing_a_raise(pool: PgPool, method: &str, body: Option<String>) {
+    let admin = admin_app(pool.clone()).await;
+    for role in [
+        json!({"slug": "helper", "name": "Helper",
+               "abilities": {"content": "read", "schemas": false, "users": true}}),
+        json!({"slug": "lead", "name": "Lead",
+               "abilities": {"content": "read", "schemas": false, "users": false}}),
+    ] {
+        let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    let raised = json!({"content": "all", "schemas": false, "users": false});
+    let mut raising = pool.begin().await.unwrap();
+    sqlx::query("UPDATE roles SET abilities = $1 WHERE slug = 'lead'")
+        .bind(&raised)
+        .execute(&mut *raising)
+        .await
+        .unwrap();
+    let method = method.to_owned();
+    let racing =
+        tokio::spawn(
+            async move { send(&hal, &method, "/api/admin/roles/lead", body.as_deref()).await },
+        );
+    until_waiting(&pool, &racing).await;
+    raising.commit().await.unwrap();
+    let res = racing.await.unwrap();
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "stale", "{}", res.json);
+    assert_eq!(abilities_of(&pool, "lead").await, raised);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_manager_cant_cut_down_a_role_raised_meanwhile(pool: PgPool) {
+    let cut = json!({"name": "Lead",
+                     "abilities": {"content": "read", "schemas": false, "users": false}});
+    write_racing_a_raise(pool, "PUT", Some(cut.to_string())).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_manager_cant_delete_a_role_raised_meanwhile(pool: PgPool) {
+    write_racing_a_raise(pool, "DELETE", None).await;
+}

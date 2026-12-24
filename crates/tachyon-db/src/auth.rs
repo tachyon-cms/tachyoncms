@@ -1074,42 +1074,59 @@ pub async fn role_create(
     Ok(())
 }
 
-/// Changes a custom role. Built-in roles can't be changed, and a role that's gone, even one
-/// deleted since the caller looked, stays gone.
+/// Locks the custom role `slug` for a change the caller judged against `checked`, its
+/// abilities when the caller looked. Missing is not found, built in is refused, and abilities
+/// changed since then are stale: the caller's judgement no longer holds.
+async fn lock_custom_role(
+    conn: &mut PgConnection,
+    slug: &str,
+    checked: &Abilities,
+) -> Result<(), DbError> {
+    let row = sqlx::query!(
+        "SELECT builtin, abilities FROM roles WHERE tenant_id = $1 AND slug = $2 FOR UPDATE",
+        DEFAULT_TENANT,
+        slug,
+    )
+    .fetch_optional(conn)
+    .await?
+    .ok_or(DbError::NotFound)?;
+    if row.builtin {
+        return Err(DbError::Refused(format!(
+            "`{slug}` is a built-in role and can't be changed or removed."
+        )));
+    }
+    if abilities(row.abilities)? != *checked {
+        return Err(DbError::Stale {
+            label: format!("The role `{slug}`"),
+        });
+    }
+    Ok(())
+}
+
+/// Changes a custom role whose abilities are still `checked`. Built-in roles can't be
+/// changed, and a role that's gone, even one deleted since the caller looked, stays gone.
 pub async fn role_update(
     pool: &PgPool,
     slug: &str,
     name: &str,
     abilities: &Abilities,
+    checked: &Abilities,
 ) -> Result<(), DbError> {
     let value = serde_json::to_value(abilities).expect("abilities serialize");
-    let done = sqlx::query!(
-        "UPDATE roles SET name = $3, abilities = $4
-         WHERE tenant_id = $1 AND slug = $2 AND NOT builtin",
-        DEFAULT_TENANT,
-        slug,
-        name,
-        value,
-    )
-    .execute(pool)
-    .await?;
-    if done.rows_affected() > 0 {
-        return Ok(());
-    }
-    // Nothing changed: either the role is built in (those are never deleted) or it's gone.
-    let builtin = sqlx::query_scalar!(
-        "SELECT builtin FROM roles WHERE tenant_id = $1 AND slug = $2",
-        DEFAULT_TENANT,
-        slug,
-    )
-    .fetch_optional(pool)
-    .await?;
-    match builtin {
-        Some(true) => Err(DbError::Refused(format!(
-            "`{slug}` is a built-in role and can't be changed or removed."
-        ))),
-        _ => Err(DbError::NotFound),
-    }
+    in_tx(pool, async |tx| {
+        lock_custom_role(tx, slug, checked).await?;
+        sqlx::query!(
+            "UPDATE roles SET name = $3, abilities = $4 WHERE tenant_id = $1 AND slug = $2",
+            DEFAULT_TENANT,
+            slug,
+            name,
+            value,
+        )
+        .execute(&mut *tx)
+        .await?;
+        Ok(End::Commit(()))
+    })
+    .await
 }
 
 /// Taken inside the transaction by a role delete, and by a schema save from its role check to
@@ -1166,23 +1183,12 @@ pub async fn rules_naming(
         .map(|s| s.0.slug))
 }
 
-/// Removes a custom role no live user has and no access rule names.
-pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
+/// Removes a custom role whose abilities are still `checked`, that no live user has and no
+/// access rule names.
+pub async fn role_delete(pool: &PgPool, slug: &str, checked: &Abilities) -> Result<(), DbError> {
     in_tx(pool, async |tx| {
         lock_rule_roles(tx).await?;
-        let builtin = sqlx::query_scalar!(
-            "SELECT builtin FROM roles WHERE tenant_id = $1 AND slug = $2 FOR UPDATE",
-            DEFAULT_TENANT,
-            slug,
-        )
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(DbError::NotFound)?;
-        if builtin {
-            return Err(DbError::Refused(format!(
-                "`{slug}` is a built-in role and can't be changed or removed."
-            )));
-        }
+        lock_custom_role(tx, slug, checked).await?;
         let used = sqlx::query_scalar!(
             r#"SELECT EXISTS (SELECT 1 FROM accounts a JOIN documents d ON d.id = a.user_id
                               WHERE a.tenant_id = $1 AND a.role = $2 AND d.deleted_at IS NULL)
