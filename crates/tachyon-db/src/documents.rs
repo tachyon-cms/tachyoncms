@@ -1076,6 +1076,14 @@ pub async fn purge_in(
     )
     .fetch_all(&mut *tx)
     .await?;
+    // `doc_locks` has no key to `documents`; only purged ids, so a live one named keeps its lock.
+    sqlx::query!(
+        "DELETE FROM doc_locks WHERE tenant_id = $1 AND doc_id = ANY($2)",
+        DEFAULT_TENANT,
+        &purged,
+    )
+    .execute(&mut *tx)
+    .await?;
     delete_preview_tokens(&mut *tx, collection_id, &purged).await?;
     crate::files::release_in(tx, &held).await?;
     Ok(purged.len() as u64)
