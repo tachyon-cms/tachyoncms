@@ -1543,3 +1543,86 @@ async fn a_refused_role_delete_moves_no_deleted_holder(pool: PgPool) {
             .unwrap();
     assert!(kept);
 }
+
+/// Sends `body` to `uri` as `app` while a delete of user `id` is open in another transaction,
+/// commits the delete once the request waits on it, and returns the answer.
+async fn while_deleting(
+    pool: &PgPool,
+    app: &axum::Router,
+    method: &'static str,
+    uri: String,
+    body: String,
+    id: uuid::Uuid,
+) -> common::Res {
+    let users: uuid::Uuid = sqlx::query_scalar("SELECT id FROM collections WHERE slug = 'users'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    tachyon_db::documents::delete_in(
+        &mut tx,
+        users,
+        id,
+        None,
+        None,
+        tachyon_db::DocCopy::Published,
+    )
+    .await
+    .unwrap();
+    let app = app.clone();
+    let req = tokio::spawn(async move { send(&app, method, &uri, Some(&body)).await });
+    common::until_lock_wait(pool, "%").await;
+    tx.commit().await.unwrap();
+    // Only a real hang runs out this long.
+    tokio::time::timeout(std::time::Duration::from_secs(60), req)
+        .await
+        .expect("the request never finished")
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_account_change_racing_a_delete_finds_no_one(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let tombstone = |id: uuid::Uuid| {
+        (
+            format!("deleted:{id}"),
+            tachyon_db::auth::DELETED_HASH.to_owned(),
+        )
+    };
+    for body in [
+        json!({"email": "new@example.com"}),
+        json!({"password": "another long passphrase"}),
+    ] {
+        let ann = add_user(&pool, "ann@example.com", "author").await;
+        let uri = format!("/api/users/{ann}");
+        let res = while_deleting(&pool, &admin, "PATCH", uri, body.to_string(), ann).await;
+        assert_problem(&res, 404);
+        assert_eq!(login_row(&pool, ann).await, tombstone(ann), "{body}");
+    }
+    // The address the email change asked for is still free.
+    let res = send(
+        &admin,
+        "POST",
+        "/api/users",
+        Some(&json!({"email": "new@example.com", "password": PASSWORD, "name": "N"}).to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+
+    // Their own password change, racing the same delete, leaves the wiped hash too.
+    let ann = add_user(&pool, "ann@example.com", "author").await;
+    let own = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "ann@example.com",
+    )
+    .await;
+    let body = json!({"current": PASSWORD, "new": "another long passphrase"}).to_string();
+    let res = while_deleting(&pool, &own, "POST", "/api/auth/password".into(), body, ann).await;
+    assert!(
+        res.status == 401 || res.status == 404,
+        "{} {}",
+        res.status,
+        res.json
+    );
+    assert_eq!(login_row(&pool, ann).await, tombstone(ann));
+}

@@ -2330,3 +2330,30 @@ async fn old_deletes_are_wiped_once_by_the_migration_and_the_repair(pool: PgPool
     assert_eq!(auth::wipe_deleted_logins(&pool).await.unwrap(), 1);
     assert_eq!(login(cat).await, tombstone(cat));
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_password_on_a_wiped_login_is_wiped_again(pool: PgPool) {
+    let ann = account(&pool, "ann@example.com", "editor").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    tachyon_db::documents::delete(&pool, users.id, ann)
+        .await
+        .unwrap();
+    // A hash that landed after the delete, the email still the tombstone.
+    sqlx::query("UPDATE accounts SET password_hash = 'real' WHERE user_id = $1")
+        .bind(ann)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(auth::wipe_deleted_logins(&pool).await.unwrap(), 1);
+    let login: (String, String) =
+        sqlx::query_as("SELECT email, password_hash FROM accounts WHERE user_id = $1")
+            .bind(ann)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        login,
+        (format!("deleted:{ann}"), auth::DELETED_HASH.to_owned())
+    );
+    assert_eq!(auth::wipe_deleted_logins(&pool).await.unwrap(), 0);
+}

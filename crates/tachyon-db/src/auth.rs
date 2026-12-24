@@ -659,6 +659,24 @@ pub async fn replace_hash(
     Ok(done.rows_affected() == 1)
 }
 
+/// Locks live user `user_id`'s profile document until `conn`'s transaction ends, or
+/// `NotFound` once it's deleted. Taken before any write to their account: a delete locks the
+/// document and then the account, so the same order can neither deadlock with one nor land
+/// after it on the wiped login. Key-share, so it blocks only a delete, not a save.
+pub async fn lock_live_user(conn: &mut PgConnection, user_id: Uuid) -> Result<(), DbError> {
+    sqlx::query_scalar!(
+        r#"SELECT 1 AS "one!" FROM documents
+           WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+           FOR KEY SHARE"#,
+        DEFAULT_TENANT,
+        user_id,
+    )
+    .fetch_optional(conn)
+    .await?
+    .ok_or(DbError::NotFound)?;
+    Ok(())
+}
+
 /// Changes a user's email and deletes their share links, as a new email ends their other
 /// sessions: whoever had the account before mustn't keep a way to show its drafts.
 pub async fn set_email(conn: &mut PgConnection, user_id: Uuid, email: &str) -> Result<(), DbError> {
