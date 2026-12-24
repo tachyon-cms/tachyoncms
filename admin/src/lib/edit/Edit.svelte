@@ -435,10 +435,12 @@
     // Only an unconditional yes: "conditional" (an Author's own, a filter) is answered by the
     // stored document, so Save draft makes it and its screen autosaves from then on.
     // A new file goes with the first save by hand: an autosave can't send it.
-    const [f, ms, may] = [form, interval, editable && (mode !== "create" || (!upload && session.access?.collections[slug]?.update === true))];
+    const [f, ms, may] = [form, interval, mayAutosave];
     if (!f || !ms || !may) return;
     const a = autosaver(f, ms, autosend);
     saver = a;
+    // A restart (the right to autosave came back) mustn't strand what's waiting.
+    if (untrack(() => f.dirty)) a.poke();
     return () => {
       a.stop();
       if (saver === a) saver = undefined;
@@ -712,6 +714,8 @@
   }
 
   const editable = $derived(!!form && (mode === "create" || access?.update === true));
+  // A boolean, so an access reload (D19) that leaves the answer as it was keeps the autosaver.
+  const mayAutosave = $derived(editable && (mode !== "create" || (!upload && session.access?.collections[slug]?.update === true)));
   // On create nothing is stored for a document's own answer to judge, so the collection's says.
   const mayPublish = $derived(mode === "create" ? can(slug, "publish") : access?.publish === true);
   const where = $derived(schema ? publishState(mode === "create" ? null : stored, diff, schema, legacy ? null : sched) : "new");

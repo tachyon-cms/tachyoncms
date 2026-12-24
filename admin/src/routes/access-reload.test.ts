@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { navItems } from "#lib/nav.ts";
 import { refreshAccess, session, type Access, type SchemaEntry } from "#lib/session.svelte.ts";
 import EditPage from "./collections/[slug]/[id]/+page.svelte";
+import NewPage from "./collections/[slug]/new/+page.svelte";
 import ListPage from "./collections/[slug]/+page.svelte";
 
 const at = vi.hoisted(() => ({ id: "1" }));
@@ -138,4 +139,16 @@ test("an abilities change that leaves access and schemas as they were doesn't re
   expect(session.accessNotice).toBe("abilities");
   await settle();
   expect(fetched("/api/posts")).toBe(reads);
+});
+
+test("an access change on the create screen doesn't drop the autosave that's waiting", async () => {
+  at.id = "";
+  served.schemas = [posts(["title"], 40)];
+  session.schemas = [posts(["title"], 40)];
+  render(NewPage);
+  await fireEvent.input(await box("Title"), { target: { value: "Typed" } });
+  // Access alone changes, so nothing else pokes the autosaver again.
+  served = { me: { ...ann, role: "author" }, access: wider, schemas: [posts(["title"], 40)] };
+  await refreshAccess();
+  await vi.waitFor(() => expect(fetched("/api/posts", "POST")).toBe(1), { timeout: 1000 });
 });
