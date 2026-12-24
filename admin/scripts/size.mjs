@@ -104,13 +104,13 @@ function startStray(buildDir, files) {
 }
 
 /** Text keys still spelled out in build/_app: the short-keys plugin (vite.config.ts) missed
- * a file or a call. A quoted string that is a whole key counts; keys under 6 characters are
- * too likely to be ordinary words. */
+ * a file or a call. A quoted string that is a whole key counts; every key has a dot, so no
+ * ordinary word does. */
 function longKeys(buildDir, files) {
-  const wanted = new Set(keyMap().keys.filter((k) => k.length >= 6));
+  const keys = new Set(keyMap().keys);
   const found = new Set();
   for (const f of files.filter((f) => f.startsWith("_app/") && /\.(js|json)$/.test(f)))
-    for (const [, s] of readFileSync(join(buildDir, f), "utf8").matchAll(/["'`]([\w.-]+)["'`]/g)) if (wanted.has(s)) found.add(`${s} (${f})`);
+    for (const [, , s] of readFileSync(join(buildDir, f), "utf8").matchAll(/(["'`])([\w.-]+)\1/g)) if (keys.has(s)) found.add(`${s} (${f})`);
   return [...found];
 }
 

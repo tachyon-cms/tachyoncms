@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
@@ -63,9 +63,10 @@ test("dev and tests keep the real keys: the plugin runs in `vite build` only", (
   expect(t("time.justNow")).toBe(en["time.justNow"]);
 });
 
-test("the text files are found from the code: t.ts's and every addText() caller's", () => {
-  const found = textFiles().map((f) => f.replace(/^.*\/src\//, ""));
-  expect(found).toContain("lib/i18n/en.json");
-  expect(found).toContain("lib/i18n/builder.json");
-  expect(found).toContain("lib/i18n/users.json"); // a dynamic import()
+test("the text files found from the code are exactly src/lib/i18n/*.json", () => {
+  // t.ts's and every addText() caller's JSON imports, users.json by a dynamic import(). A data
+  // JSON imported next to addText(), or a text file loaded some other way, fails here.
+  const dir = new URL("../src/lib/i18n/", import.meta.url);
+  const all = readdirSync(dir).filter((f) => f.endsWith(".json")).map((f) => `lib/i18n/${f}`).sort();
+  expect(textFiles().map((f) => f.replace(/^.*\/src\//, ""))).toEqual(all);
 });

@@ -1,7 +1,13 @@
 // Short text keys (vite.config.ts): a key like `account.keys.about.readDrafts` is spelled out
-// in its text file and at every t() call, and gzips poorly. The build gives each key a one- or
-// two-character id instead; dev and Vitest keep the real keys, so a missing key still names
-// itself there. t.ts is untouched: a plural keeps its `_one`/`_other` suffix, only the base changes.
+// in its text file and at every t() call, and gzips poorly. The build gives each key a short id
+// instead (base 36 of its place in the sorted keys: one or two characters up to 1,296 keys, three
+// past that); dev and Vitest keep the real keys, so a missing key still names itself there. t.ts
+// is untouched: a plural keeps its `_one`/`_other` suffix, only the base changes.
+//
+// The ids exist only inside one build: the same key may get another id in the next. The id map
+// and the guard against two files giving one key different text both assume one locale. When
+// #291 translates the admin, run keyMap() once per locale over the same base list, or switch this
+// plugin off: a locale file fetched at run time with full keys won't match any id.
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,15 +78,25 @@ export function rewrite(/** @type {string} */ code, /** @type {(k: string) => st
 }
 
 /** The Vite plugin: build only, before Svelte and the JSON loader see the sources. */
-export function shortKeys(files = textFiles()) {
-  const { short } = keyMap(files);
-  const texts = new Set(files);
+/** @param {string[]} [files] the text files; found from the code when left out */
+export function shortKeys(files) {
+  // Read at the build's start, not at config load: dev and Vitest never pay for it.
+  /** @type {{ short: (k: string) => string | undefined, texts: Set<string> } | undefined} */
+  let map;
+  const load = () => {
+    const list = files ?? textFiles();
+    return (map ??= { short: keyMap(list).short, texts: new Set(list) });
+  };
   return {
     name: "short-text-keys",
     apply: /** @type {const} */ ("build"),
     enforce: /** @type {const} */ ("pre"),
+    buildStart() {
+      load();
+    },
     /** @param {string} code @param {string} id */
     transform(code, id) {
+      const { short, texts } = load();
       const path = posix(id.split("?")[0]);
       if (texts.has(path) && !id.includes("?"))
         return JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(code)).map(([k, v]) => [short(k), v])));
