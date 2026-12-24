@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeNavigate } from "$app/navigation";
 import { page } from "$app/state";
 import { session } from "#lib/session.svelte.ts";
 import Edit from "#lib/edit/Edit.svelte";
@@ -513,4 +514,32 @@ test("Cancel gives focus back to the Delete clicked, though Safari left it on th
   within(await screen.findByRole("dialog", { name: "Delete Ann?" })).getByRole("button", { name: "Cancel" }).click();
   await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(document.activeElement).toBe(bulk);
+});
+
+test("no leaving while a bulk delete runs, so the ones deleted are always reported", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  deletingAs(() => new Response(null, { status: 204 }));
+  const fetched = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) => (init?.method === "DELETE" ? held.then(() => fetched(url, init)) : fetched(url, init)));
+  render(ListPage);
+  (await (await row("Ann")).findByRole("checkbox", { name: /Ann/ })).click();
+  (await row("Pat")).getByRole("checkbox", { name: /Pat/ }).click();
+  const bar = within(screen.getByRole("region", { name: "Bulk actions" }));
+  await vi.waitFor(() => expect(bar.getByText("2 selected")).toBeTruthy());
+  bar.getByRole("button", { name: "Delete permanently" }).click();
+  const dialog = within(await screen.findByRole("dialog", { name: "Delete 2 users?" }));
+  const guard = vi.mocked(beforeNavigate).mock.lastCall![0];
+  const nav = () => ({ type: "popstate", cancel: vi.fn() }) as unknown as Parameters<typeof guard>[0];
+  // Still asking: a navigation may go, and the page cancels the ask.
+  const asking = nav();
+  guard(asking);
+  expect(asking.cancel).not.toHaveBeenCalled();
+  dialog.getByRole("button", { name: "Delete permanently" }).click();
+  await vi.waitFor(() => expect(deletes()).toHaveLength(2));
+  const running = nav();
+  guard(running);
+  expect(running.cancel).toHaveBeenCalled();
+  release();
+  await vi.waitFor(() => expect(bar.getByRole("status").textContent).toBe("Deleted 2 users."));
 });

@@ -2,6 +2,7 @@
   // D8: the confirm before users are deleted, and the deletes. One user gets their own
   // dialog, which stays open on a refusal to show why; several get the bulk one, and
   // `ondone` hears each refusal for the summary.
+  import { beforeNavigate } from "$app/navigation";
   import { t } from "#lib/i18n/t.ts";
   import { inSentence, running, trash, type Outcome } from "#lib/list/bulk.ts";
   import type { Problem } from "#lib/session.svelte.ts";
@@ -28,6 +29,11 @@
   // Closed by a navigation, it starts no more deletes.
   const ctl = new AbortController();
   $effect(() => () => ctl.abort());
+  // No leaving while deletes run: those done would go unreported, and they can't be undone.
+  // A close or reload of the tab gets the browser's own question.
+  beforeNavigate((nav) => {
+    if (busy) nav.cancel();
+  });
 
   async function go() {
     [busy, done, problem] = [true, 0, undefined];
