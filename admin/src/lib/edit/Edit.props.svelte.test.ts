@@ -166,7 +166,7 @@ test("a 403 coded current_password lands under the field, never as a banner", as
   patches.push(problem(403, { detail: "Confirm your current password (currentPassword) to change your email.", code: "current_password" }));
   await changeEmail();
   await fireEvent.click(save());
-  const wrong = "That password isn't right, or there have been too many tries. Too many lock you out for 15 minutes, unless this server sets another time.";
+  const wrong = "That password isn't right, or there have been too many tries. After too many, you're locked out for 15 minutes, or however long this server is set to.";
   const field = screen.getByLabelText(/^Current password/);
   await vi.waitFor(() => expect(document.getElementById(field.getAttribute("aria-describedby") ?? "")?.textContent).toBe(wrong));
   expect(screen.queryByText(/Confirm your current password/)).toBeNull();

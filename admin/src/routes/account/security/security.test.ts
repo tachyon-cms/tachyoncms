@@ -251,7 +251,7 @@ test("a coded 403 lands under Current", async () => {
   await screen.findByRole("button", { name: "Change password" });
   await fill("not-it", "a-brand-new-passphrase");
   await fireEvent.click(submit());
-  const message = "That password isn't right, or there have been too many tries. Too many lock you out for 15 minutes, unless this server sets another time.";
+  const message = "That password isn't right, or there have been too many tries. After too many, you're locked out for 15 minutes, or however long this server is set to.";
   await waitFor(() => expect(current().getAttribute("aria-invalid")).toBe("true"));
   expect(document.getElementById(current().getAttribute("aria-describedby")!)?.textContent).toBe(message);
   expect(document.activeElement?.textContent).toContain(message);
