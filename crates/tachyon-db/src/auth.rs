@@ -401,6 +401,29 @@ pub async fn emails_and_roles(
     .collect())
 }
 
+/// The name of each of `ids` that is a user, and whether the account is a deleted
+/// tombstone, for saying who made something. An empty name is `None`.
+pub async fn user_names(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, (Option<String>, bool)>, DbError> {
+    Ok(sqlx::query!(
+        r#"SELECT id, NULLIF(published ->> 'name', '') AS name,
+                  deleted_at IS NOT NULL AS "gone!"
+           FROM documents
+           WHERE tenant_id = $1 AND id = ANY($2)
+             AND collection_id = (SELECT id FROM collections WHERE tenant_id = $1 AND slug = $3)"#,
+        DEFAULT_TENANT,
+        ids,
+        USERS,
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|r| (r.id, (r.name, r.gone)))
+    .collect())
+}
+
 /// What counting a password attempt found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attempt {

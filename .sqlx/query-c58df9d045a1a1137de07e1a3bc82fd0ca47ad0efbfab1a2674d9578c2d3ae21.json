@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, NULLIF(published ->> 'name', '') AS name,\n                  deleted_at IS NOT NULL AS \"gone!\"\n           FROM documents\n           WHERE tenant_id = $1 AND id = ANY($2)\n             AND collection_id = (SELECT id FROM collections WHERE tenant_id = $1 AND slug = $3)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "documents",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "gone!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "c58df9d045a1a1137de07e1a3bc82fd0ca47ad0efbfab1a2674d9578c2d3ae21"
+}
