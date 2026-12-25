@@ -193,7 +193,6 @@
       <p tabindex="-1" bind:this={statusEl}>
         {t("publish.status")} <strong>{stateText()[drafts.state === "scheduled" && drafts.live ? drafts.live : drafts.state]}</strong>
       </p>
-      {@render revisionsLine()}
       {#if drafts.state === "scheduled" && drafts.schedule?.publishAt}
         <p>
           {t("publish.scheduledFor", { time: fmtZoned(drafts.schedule.publishAt) })}
@@ -283,6 +282,9 @@
           <button type="button" class="small" disabled={saving} onclick={drafts.onretry}>{t("autosave.retry")}</button>
         </p>
       {:else if saved}<p class="meta">{t("publish.lastSaved", { time: saved })}</p>{/if}
+      <!-- Last, as the autosave note is: the count arrives after the first save, and a line
+           above the buttons would move Publish from under a pointer pressing it. -->
+      {@render revisionsLine()}
     </div>
     {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
   </div>
@@ -295,12 +297,12 @@
     </button>
     <LiveRegion text={status} />
     {#if saved}<p class="meta">{t("publish.lastSaved", { time: saved })}</p>{/if}
-    {@render revisionsLine()}
     <!-- Under the button, so a message appearing can't move it from under the pointer. -->
     {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
     {#if mayTrash && mode === "edit"}
       <button class="trash solo" type="button" disabled={saving} onclick={ontrash}>{t("publish.trash")}</button>
     {/if}
+    {@render revisionsLine()}
   </div>
 {/if}
 

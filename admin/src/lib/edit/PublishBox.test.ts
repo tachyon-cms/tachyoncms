@@ -312,3 +312,12 @@ test("no revisions prop: no line", () => {
   render(PublishBox, { props: base });
   expect(screen.queryByRole("link", { name: "Browse revisions" })).toBeNull();
 });
+
+test.each([
+  ["without drafts", {}],
+  ["with drafts", { drafts: { state: "draft" as const, mayPublish: true, schedule: null, onpublish: () => {}, onunpublish: () => {}, onschedule: () => {}, oncancelschedule: () => {} } }],
+])("every button comes before the Revisions line, so its count arriving can't move them, %s", (_, extra) => {
+  render(PublishBox, { props: { ...base, ...extra, ...rev(12) } });
+  const line = screen.getByRole("link", { name: "Browse revisions" });
+  for (const b of screen.getAllByRole("button")) expect(b.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
