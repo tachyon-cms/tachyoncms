@@ -9,7 +9,7 @@
   import { encodeQuery, type Where } from "#lib/api/where.ts";
   import { t } from "#lib/i18n/t.ts";
   import BulkBar from "#lib/list/BulkBar.svelte";
-  import { allMatching, undoChange, type Item, type Outcome } from "#lib/list/bulk.ts";
+  import { allMatching, refusalText, trashOne, undoChange, type Item, type Outcome } from "#lib/list/bulk.ts";
   import Cell from "#lib/list/Cell.svelte";
   import Filter from "#lib/list/Filter.svelte";
   import { afterRefusal, describe, filterableFields, fromWhere, toWhere, type Row } from "#lib/list/filters.ts";
@@ -586,11 +586,14 @@
     // One banner at a time: a Trash's report beside a new trash would contradict it.
     back = report = undefined;
     try {
-      await request("DELETE", `/api/${slug}/${encodeURIComponent(doc.id)}`);
+      await trashOne(slug, doc.id);
       trashed = { slug, id: doc.id, title: schema ? titleOf(schema, doc) : doc.id };
       recount();
     } catch (e) {
       fail(e);
+      // A 423 reads as the bulk summary does: "Ana is editing it." (fail() may have set the error.)
+      const shown = error as Problem | undefined;
+      if (shown) error = { ...shown, text: refusalText(e) };
     } finally {
       busy = false;
     }
@@ -989,10 +992,10 @@
                     </div>
                   {:else}
                     <!-- The lock's words are in the link, so its name says them too (D10): "Theirs, Ana is editing". -->
-                    <a class="name" href={hrefOf(doc)}>
-                      {#if by}<Icon name="lock" />{/if}
-                      {#if c === title}{own(doc) ? t("users.you", { name }) : name}{:else}<Cell {schema} column={c} {doc} />{/if}{#if by}<span class="vh">,</span> <span class="held">{by}</span>{/if}
-                    </a>
+                    <!-- One line, so the link's text starts with the title, with no space before it. -->
+                    <a class="name" href={hrefOf(doc)}
+                      >{#if by}<Icon name="lock" />{/if}{#if c === title}{own(doc) ? t("users.you", { name }) : name}{:else}<Cell {schema} column={c} {doc} />{/if}{#if by}<span class="vh">,</span> <span class="held">{by}</span>{/if}</a
+                    >
                     <!-- Beside the link, so it isn't part of the file's name. -->
                     {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
                     <div class="actions">

@@ -566,6 +566,8 @@ test("rows someone else holds show the marker and its words", async () => {
   render(ListPage);
   const link = await screen.findByRole("link", { name: "Theirs, Ana is editing" });
   expect(link.querySelector("svg.icon")).toBeTruthy();
+  // No space before the title, so the link's text reads from it (a row's checkbox is named by it).
+  expect(link.textContent).toMatch(/^Theirs,/);
   // A name withheld from the caller reads as the edit screen's does.
   expect(await screen.findByRole("link", { name: "Mine, Someone is editing" })).toBeTruthy();
   expect(sent().filter((u) => u.includes("/locks"))).toEqual(["/api/posts/locks"]);
@@ -580,6 +582,27 @@ test("your own locks show nothing", async () => {
   const mine = await screen.findByRole("link", { name: "Mine" });
   expect(mine.querySelector("svg.icon")).toBeNull();
   expect(mine.textContent).not.toMatch(/is editing/);
+  expect(mine.textContent).toBe("Mine");
+});
+
+test("a row's Trash asks not to land on a post someone is editing, and says who is", async () => {
+  as(true);
+  withLocks({});
+  const base = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) =>
+    init?.method === "DELETE"
+      ? new Response(JSON.stringify({ title: "Locked", status: 423, code: "locked", detail: "Ana is editing this document.", lockedBy: { id: "u2", name: "Ana" } }), {
+          status: 423,
+          headers: { "content-type": "application/problem+json" },
+        })
+      : base(url, init),
+  );
+  render(ListPage);
+  (await row("Theirs")).getByRole("button", { name: /Trash/ }).click();
+  expect(await screen.findByText("Ana is editing it.")).toBeTruthy();
+  const del = vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === "DELETE")!;
+  expect(String(del[0])).toBe("/api/posts/theirs");
+  expect(new Headers(del[1]?.headers).get("tachyon-if-not-locked")).toBe("true");
 });
 
 test("no /locks request without update, on users or with locking off", async () => {

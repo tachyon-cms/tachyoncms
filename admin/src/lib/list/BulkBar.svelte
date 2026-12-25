@@ -71,7 +71,7 @@
   let tooMany = $state(false);
   // The last action's summary, for a trash the ones Undo brings back, and for a restore the
   // refusals "See why" explains, and for a publish someone's editing stopped, the ones it held.
-  let said = $state<{ text: string; undo?: Item[]; why?: Outcome["failed"]; held?: Item[]; failed?: Outcome["failed"] }>();
+  let said = $state<{ text: string; undo?: Item[]; why?: Outcome["failed"]; held?: Item[]; earlier?: Pick<Outcome, "done" | "failed"> }>();
   // Delete permanently's confirm, open with the documents it asks about.
   let purging = $state<{ items: Item[]; opener?: HTMLElement }>();
   let purgeButton = $state<HTMLButtonElement>();
@@ -106,9 +106,9 @@
     else onselectall();
   }
 
-  /** `earlier`: the refusals of the publish whose held ones "Publish the others" sends, kept
-   * in its summary (P39). */
-  async function act(kind: Kind, folder?: Option, confirmed?: Item[], earlier: Outcome["failed"] = []) {
+  /** `earlier`: what the publish whose held ones "Publish the others" sends did, counted in its
+   * summary too (P39). */
+  async function act(kind: Kind, folder?: Option, confirmed?: Item[], earlier: Pick<Outcome, "done" | "failed"> = { done: [], failed: [] }) {
     if (busy) return;
     [error, said, tooMany] = ["", undefined, false];
     let picked: Item[] | "too-many";
@@ -152,13 +152,13 @@
       running = undefined;
     }
     if (!out) return;
-    out = { ...out, failed: [...earlier, ...out.failed] };
+    out = { ...out, done: [...earlier.done, ...out.done], failed: [...earlier.failed, ...out.failed] };
     said = {
       text: summary(kind, out, label, folder?.label),
       undo: kind === "trash" && out.done.length ? out.done : undefined,
       why: kind === "restore" && onwhy ? out.failed.filter((f) => f.errors) : undefined,
       held: out.held,
-      failed: out.failed,
+      earlier: out.held && { done: out.done, failed: out.failed },
     };
     ondone();
     await land();
@@ -276,7 +276,7 @@
     {/if}
     {#if said?.held}
       <!-- locks.json is loaded: only a 423 holds any. -->
-      <button type="button" disabled={busy} onclick={() => act("publish", undefined, said?.held, said?.failed)}>{t("locks.publishOthers")}</button>
+      <button type="button" disabled={busy} onclick={() => act("publish", undefined, said?.held, said?.earlier)}>{t("locks.publishOthers")}</button>
     {/if}
     {#if said?.why?.length}
       <ul class="why">
