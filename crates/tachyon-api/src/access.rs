@@ -1174,6 +1174,27 @@ impl Access {
             .ok_or(ApiError::NotFound)
     }
 
+    /// How the caller reads `c`'s drafts, whatever this request works on: `None` when they
+    /// may read none (or `c` has none). Asking changes nothing about the request.
+    pub(crate) fn draft_read(&self, c: &Collection) -> Option<Readable> {
+        self.readable_in(c, true)
+            .filter(|r| r.copy == DocCopy::Draft)
+    }
+
+    /// Those of `ids` whose draft the caller may read (see `draft_read`).
+    pub(crate) async fn draft_readable_ids(
+        &self,
+        pool: &PgPool,
+        c: &Collection,
+        ids: &[Uuid],
+    ) -> Result<HashSet<Uuid>, ApiError> {
+        let Some(read) = self.draft_read(c) else {
+            return Ok(HashSet::new());
+        };
+        let one = HashMap::from([(c.id, read)]);
+        Ok(readable_ids(pool, ids, &one).await?.into_iter().collect())
+    }
+
     /// Whether the caller may read the published copy of document `id` of `c`.
     async fn sees_published(
         &self,
