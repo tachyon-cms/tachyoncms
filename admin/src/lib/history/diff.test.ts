@@ -32,7 +32,7 @@ const after = {
 };
 const links = new Map([["users:u1", { title: "Ana" }]]);
 const ctx = { after, links, schemas: [], zone: "UTC" };
-const ch = (c: Partial<Change> & { path: string }): Change => ({ op: "changed", before: null, after: null, ...c });
+const ch = (c: Partial<Change> & { path: string }): Change => ({ op: "changed", before: null, after: null, rowId: null, ...c });
 const one = (c: Change) => rowsOf(fields, [c], ctx)[0];
 
 test("labels follow groups, rows and blocks", () => {
@@ -117,5 +117,19 @@ test("a reorder shows both orders by row title", () => {
   expect(one(ch({ path: "gallery", before: [null, "b", null], after: ["b", null, null] }))).toMatchObject({
     before: "Row 1, Row 2, Row 3",
     after: "Row 2, Row 1, Row 3",
+  });
+});
+
+test("a reorder numbers rows by their old place, around rows removed in the same save", () => {
+  // Old list a, x, b, c: x removed, d added, the kept rows now c, a, b.
+  const changes = [
+    ch({ path: "gallery.0", op: "added", after: { id: "d" }, rowId: "d" }),
+    ch({ path: "gallery.1", op: "removed", before: { id: "x" }, rowId: "x" }),
+    ch({ path: "gallery", before: ["a", "b", "c"], after: ["c", "a", "b"] }),
+  ];
+  expect(rowsOf(fields, changes, ctx)[2]).toMatchObject({
+    kind: "reorder",
+    before: "Row 1, Row 3, Row 4",
+    after: "Row 4, Row 1, Row 3",
   });
 });

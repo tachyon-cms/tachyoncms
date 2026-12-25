@@ -13,7 +13,7 @@ import { wordDiff, type Part } from "./words.ts";
 type Obj = Record<string, unknown>;
 
 /** One change as the server's diff gives it: a dotted data path, with a row's index in it. */
-export type Change = { path: string; op: "added" | "removed" | "changed"; before: unknown; after: unknown; rowId?: string };
+export type Change = { path: string; op: "added" | "removed" | "changed"; before: unknown; after: unknown; rowId: string | null };
 export type DiffRow = {
   label: string;
   known: boolean;
@@ -129,9 +129,18 @@ export function rowsOf(fields: Field[], changes: Change[], ctx: { after: Record<
       const old = c.before as unknown[];
       const list = at(ctx.after, c.path);
       const blocks = field.type === "blocks" ? resolveBlocks(field, schemas, c.path.replace(/\.\d+(?=\.|$)/g, "")) : undefined;
+      // `before` lists kept rows only: number each by its place in the old list, around the
+      // rows this same change removed (each a `removed` change at `path.{old index}`).
+      const gone = new Set(
+        changes
+          .filter((x) => x.op === "removed" && x.path.startsWith(`${c.path}.`) && /^\d+$/.test(x.path.slice(c.path.length + 1)))
+          .map((x) => Number(x.path.slice(c.path.length + 1))),
+      );
+      const spots: number[] = [];
+      for (let j = 0; spots.length < old.length; j++) if (!gone.has(j)) spots.push(j);
       const titles = old.map((id, k) => {
         const r = Array.isArray(list) ? list.find((r) => isObj(r) && id != null && r.id === id) : undefined;
-        return blocks && r ? rowTitle(blocks, r) : t("rows.row", { n: k + 1 });
+        return blocks && r ? rowTitle(blocks, r) : t("rows.row", { n: spots[k] + 1 });
       });
       // Each entry takes the first unused place with its id, so rows without one (null) keep theirs.
       const used = old.map(() => false);
