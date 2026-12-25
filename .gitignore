@@ -7,3 +7,6 @@ crates/*/uploads
 /admin/playwright-report/
 /THIRD-PARTY-NOTICES
 __pycache__/
+
+# Python bytecode from running the scripts.
+__pycache__/
