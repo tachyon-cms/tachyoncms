@@ -622,3 +622,18 @@ test("back from the back/forward cache holding the lock reads the document again
   expect(calls()).not.toContain("GET /api/articles/a1");
   expect((await titleBox()).value).toBe("Spring sale!");
 });
+
+test("a View only tab gave nothing up: a cancelled leave or a failed sign-out takes nothing", async () => {
+  take = locked({ id: "u2", name: "Ana" });
+  open();
+  await fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "View only" }));
+  vi.stubGlobal("location", { ...window.location, replace: vi.fn() });
+  fetchMock.mockClear();
+  const cancelled = Promise.reject(new Error("navigation cancelled"));
+  cancelled.catch(() => {});
+  navigate({ type: "link", to: new URL("https://cms.test/admin/"), complete: cancelled });
+  await expect(signOut()).rejects.toMatchObject({ status: 403 });
+  await new Promise((r) => setTimeout(r, 20));
+  expect(lockPosts()).toHaveLength(0);
+  expect(screen.getByText("Ana is editing. You're viewing only.")).toBeTruthy();
+});

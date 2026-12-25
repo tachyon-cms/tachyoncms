@@ -1204,6 +1204,8 @@
    * opening does. With `read`, a take that holds reads the document again, as opening does
    * [B8], unless there's typing to keep: then the save's stale check speaks for what changed. */
   function retake(l: Lock, read: boolean) {
+    // A tab showing someone else's lock (View only, or taken over) gave nothing up.
+    if (holder) return;
     void l.take().then(
       (ev) => {
         if (lock !== l) return;
@@ -1221,10 +1223,9 @@
     };
   });
 
-  /** Back from the back/forward cache: pagehide gave the lock up, so this tab takes it again,
-   * unless it was showing someone else's. */
+  /** Back from the back/forward cache: pagehide gave the lock up, so this tab takes it again. */
   function onpageshow(e: PageTransitionEvent) {
-    if (e.persisted && lock && !holder) retake(lock, true);
+    if (e.persisted && lock) retake(lock, true);
   }
 
   function onkeydown(e: KeyboardEvent) {
