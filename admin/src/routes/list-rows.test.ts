@@ -50,6 +50,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   session.access = null;
+  page.url = new URL("https://cms.test/admin/collections/posts/");
 });
 
 const row = async (name: string) => within((await screen.findByRole("link", { name })).closest("tr")!);
@@ -679,4 +680,75 @@ test("a re-read whose /locks fails takes the old markers down", async () => {
   expect(await screen.findByRole("link", { name: "Theirs" })).toBeTruthy();
   expect(reads).toBe(2);
   expect(screen.queryByText(/is editing/)).toBeNull();
+});
+
+// D11: when each scheduled post goes live, and comes down.
+const soon = [
+  { id: "mine", title: "Mine", updatedAt: "2026-12-14T10:00:00.000Z", _scheduled: { publishAt: "2030-01-01T15:00:00Z" } },
+  { id: "theirs", title: "Theirs", updatedAt: "2026-12-14T09:00:00.000Z", _scheduled: { publishAt: "2030-01-02T15:00:00Z", unpublishAt: "2030-02-01T15:00:00Z" } },
+];
+const withDrafts = (rows: unknown[], url = "?status=scheduled") => {
+  session.access = { collections: { posts: { read: true, readDrafts: true, fields: title } }, globals: {}, schemas: false, users: false };
+  session.schemas[0]!.schema.versions = { drafts: true };
+  page.url = new URL(`https://cms.test/admin/collections/posts/${url}`);
+  vi.mocked(fetch).mockImplementation(async () => answer({ docs: rows, totalDocs: rows.length }));
+};
+// The sort arrow is hidden from screen readers, so it's left out of the names.
+const heads = () => screen.getAllByRole("columnheader").map((h) => h.textContent!.replace(/[▲▼]/, "").trim());
+const head = (name: string) => screen.getAllByRole("columnheader").find((h) => h.textContent!.replace(/[▲▼]/, "").trim() === name)!;
+// The rows' reads, not the tabs' counts.
+const sorts = () => sent().filter((u) => u.startsWith("/api/posts?") && u.includes("depth=")).map((u) => new URLSearchParams(u.split("?")[1]).get("sort"));
+
+test("the Scheduled tab adds Publishes, and Unpublishes when any row has one", async () => {
+  withDrafts(soon);
+  const { unmount } = render(ListPage);
+  await row("Mine");
+  expect(heads()).toEqual(["Title", "Publishes", "Unpublishes", "Status", "Updated"]);
+  expect((await row("Theirs")).getAllByRole("cell")[2]!.querySelector("time")!.getAttribute("datetime")).toBe("2030-02-01T15:00:00Z");
+  unmount();
+
+  withDrafts(soon.slice(0, 1));
+  render(ListPage);
+  await row("Mine");
+  expect(heads()).toEqual(["Title", "Publishes", "Status", "Updated"]);
+});
+
+test("times show in the browser's zone with ago in the title", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2030-01-01T12:00:00Z"));
+  const resolved = Intl.DateTimeFormat.prototype.resolvedOptions;
+  vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockImplementation(function (this: Intl.DateTimeFormat) {
+    return { ...resolved.call(this), timeZone: "America/Denver" };
+  });
+  try {
+    withDrafts(soon);
+    render(ListPage);
+    const time = (await row("Mine")).getByText("Jan 1, 2030, 8:00 AM MST");
+    expect(time.tagName).toBe("TIME");
+    expect(time.getAttribute("datetime")).toBe("2030-01-01T15:00:00Z");
+    expect(time.getAttribute("title")).toBe("in 3h");
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
+});
+
+test("the Scheduled tab sorts soonest first and the header flips it", async () => {
+  withDrafts(soon);
+  render(ListPage);
+  await row("Mine");
+  expect(sorts()).toEqual(["_publishAt"]);
+  expect(head("Publishes").getAttribute("aria-sort")).toBe("ascending");
+  expect(within(head("Publishes")).getByRole("link").getAttribute("href")).toContain("sort=-_publishAt");
+  // Unpublishes has no sort of its own on the server.
+  expect(within(head("Unpublishes")).queryByRole("link")).toBeNull();
+});
+
+test("other tabs have no Publishes column and keep their sort", async () => {
+  withDrafts(soon, "?status=draft");
+  render(ListPage);
+  await row("Mine");
+  expect(heads()).toEqual(["Title", "Status", "Updated"]);
+  expect(head("Updated").getAttribute("aria-sort")).toBe("descending");
+  expect(sorts()).toEqual(["-updatedAt"]);
 });

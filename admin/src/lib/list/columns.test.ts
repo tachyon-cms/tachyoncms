@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Schema } from "#lib/session.svelte.ts";
-import { columnsFor, optionLabel, plainText, sortable } from "./columns.ts";
+import { columnsFor, optionLabel, plainText, scheduledColumns, sortable } from "./columns.ts";
 
 const fields: Schema["fields"] = [
   { name: "title", type: "text" },
@@ -34,6 +34,20 @@ test("sortable: top-level scalars and the dates", () => {
   expect(sortable(s, "deletedAt")).toBe(false);
   expect(sortable(s, "deletedAt", "draft")).toBe(false);
   expect(sortable(s, "deletedAt", "trash")).toBe(true);
+});
+
+test("the Scheduled tab adds Publishes, and Unpublishes when any row has one", () => {
+  const at = "2030-01-01T00:00:00Z";
+  expect(scheduledColumns([{ _scheduled: { publishAt: at } }, {}])).toEqual(["_scheduled.publishAt"]);
+  expect(scheduledColumns([{ _scheduled: { publishAt: at } }, { _scheduled: { publishAt: at, unpublishAt: at } }])).toEqual([
+    "_scheduled.publishAt",
+    "_scheduled.unpublishAt",
+  ]);
+  expect(scheduledColumns([])).toEqual(["_scheduled.publishAt"]);
+  const s: Schema = { slug: "p", fields };
+  expect(sortable(s, "_publishAt", "scheduled")).toBe(true);
+  expect(sortable(s, "_publishAt", "draft")).toBe(false);
+  expect(sortable(s, "_publishAt")).toBe(false);
 });
 
 test("plainText flattens rich text to its first characters", () => {
