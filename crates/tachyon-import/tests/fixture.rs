@@ -29,7 +29,7 @@ fn the_readme_counts_match_the_fixture() {
         "product",
     ] {
         let n = XML
-            .matches(&format!("<wp:post_type><![CDATA[{t}]]>"))
+            .matches(&format!("<wp:post_type><![CDATA[{t}]]></wp:post_type>"))
             .count();
         assert_eq!(rows.get(t), Some(&n), "post_type {t}");
     }
