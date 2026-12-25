@@ -52,9 +52,9 @@ const minutesAgo = (n: number) => new Date(Date.now() - n * 60_000).toISOString(
 const locked = (lockedBy: { id: string; name: string | null }) => () =>
   problem(409, { code: "locked", detail: "Someone is editing this document.", lockedBy, since: minutesAgo(20), lastActive: minutesAgo(3) });
 // What a plain take answers; a takeover always holds.
-let take: () => Response = () => answer({ lockToken: "tcl_a", until: "2026-12-25T12:05:00Z" });
+let take: () => Response = () => answer({ lockToken: "tck_a", until: "2026-12-25T12:05:00Z" });
 // What a take carrying a token (a renew, or a re-take after a lapse) answers.
-let renew: () => Response = () => answer({ lockToken: "tcl_a", until: "2026-12-25T12:05:00Z" });
+let renew: () => Response = () => answer({ lockToken: "tck_a", until: "2026-12-25T12:05:00Z" });
 // What a PATCH of the document answers.
 let patch: () => Response = () => answer({ id: "a1", title, updatedAt: "2026-12-01T00:05:00.000Z" });
 // The stored title, read by each GET of the document.
@@ -86,7 +86,7 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   if (init?.method === "POST" && doc?.[2] === "/lock") {
     const body = JSON.parse(String(init.body ?? "{}"));
     if (body.lockToken && renewGate) await renewGate;
-    return body.takeOver ? answer({ lockToken: "tcl_b", until: "2026-12-25T12:05:00Z" }) : body.lockToken ? renew() : take();
+    return body.takeOver ? answer({ lockToken: "tck_b", until: "2026-12-25T12:05:00Z" }) : body.lockToken ? renew() : take();
   }
   if (init?.method === "DELETE" && doc?.[2] === "/lock") return new Response(null, { status: 204 });
   if (init?.method === "PATCH" && doc && !doc[2]) return patch();
@@ -121,8 +121,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   fetchMock.mockClear();
-  take = () => answer({ lockToken: "tcl_a", until: "2026-12-25T12:05:00Z" });
-  renew = () => answer({ lockToken: "tcl_a", until: "2026-12-25T12:05:00Z" });
+  take = () => answer({ lockToken: "tck_a", until: "2026-12-25T12:05:00Z" });
+  renew = () => answer({ lockToken: "tck_a", until: "2026-12-25T12:05:00Z" });
   patch = () => answer({ id: "a1", title, updatedAt: "2026-12-01T00:05:00.000Z" });
   title = "Spring sale";
   status = "draft";
@@ -263,7 +263,7 @@ test("a take that fails outright: editable, a status says so, and the next activ
   const said = "Couldn't check whether someone else is editing this.";
   await vi.waitFor(() => expect(screen.getAllByRole("status").some((s) => s.textContent?.includes(said))).toBe(true));
   expect(lockPosts()).toHaveLength(1);
-  take = () => answer({ lockToken: "tcl_a", until: "2026-12-25T12:05:00Z" });
+  take = () => answer({ lockToken: "tck_a", until: "2026-12-25T12:05:00Z" });
   await fireEvent.input(box, { target: { value: "Spring sale!" } });
   await vi.waitFor(() => expect(screen.queryByText(said)).toBeNull());
   expect(lockPosts()).toHaveLength(2);
@@ -351,7 +351,7 @@ test("a save answering 423 does the same and keeps the typing", async () => {
   expect(box.value).toBe("Spring sale!");
   expect(patches()).toHaveLength(1);
   const sent = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")![1]!;
-  expect([new Headers(sent.headers).get("tachyon-if-not-locked"), new Headers(sent.headers).get("tachyon-lock-token")]).toEqual(["true", "tcl_a"]);
+  expect([new Headers(sent.headers).get("tachyon-if-not-locked"), new Headers(sent.headers).get("tachyon-lock-token")]).toEqual(["true", "tck_a"]);
   cleanup();
   // Without a name to give, it's Someone.
   open();
@@ -415,7 +415,7 @@ test("a full duration idle lapses quietly and the next key re-takes", async () =
   expect(lockPosts()).toHaveLength(1);
   await fireEvent.keyDown(box, { key: "a" });
   await vi.waitFor(() => expect(lockPosts()).toHaveLength(2));
-  expect(JSON.parse(String(lockPosts()[1][1]!.body))).toEqual({ lockToken: "tcl_a" });
+  expect(JSON.parse(String(lockPosts()[1][1]!.body))).toEqual({ lockToken: "tck_a" });
   expect(screen.queryByRole("alert")).toBeNull();
   expect(box.readOnly).toBe(false);
 });
@@ -476,7 +476,7 @@ test.each<[string, string, Record<string, unknown> | undefined, () => Promise<un
   expect(screen.queryByText(/Someone is editing this document/)).toBeNull();
   const [method, suffix] = write.split(" ");
   const sent = fetchMock.mock.calls.find(([u, init]) => (init?.method ?? "GET") === method && new URL(u, "https://cms.test").pathname === `/api/articles/a1${suffix}`);
-  expect(both(sent?.[1])).toEqual(["true", "tcl_a"]);
+  expect(both(sent?.[1])).toEqual(["true", "tck_a"]);
 });
 
 test("a 423 from Replace file shows the banner, not a problem, and the send carried the lock", async () => {
@@ -492,7 +492,7 @@ test("a 423 from Replace file shows the banner, not a problem, and the send carr
   await press("Stub replace");
   expect((await screen.findByRole("alert")).textContent).toContain("Ana took over editing.");
   expect(screen.queryByText(/Someone is editing this document/)).toBeNull();
-  expect(headers).toMatchObject({ "tachyon-if-not-locked": "true", "tachyon-lock-token": "tcl_a" });
+  expect(headers).toMatchObject({ "tachyon-if-not-locked": "true", "tachyon-lock-token": "tck_a" });
 });
 
 test("a Take back whose read fails: the banner goes, as this tab holds the lock, and the load error shows", async () => {
@@ -546,7 +546,7 @@ test("leaving for another screen releases the lock at once, with its token", asy
   open();
   await titleBox();
   expect(navigate({ type: "link", to: new URL("https://cms.test/admin/collections/articles/") })).not.toHaveBeenCalled();
-  expect(releases()).toEqual([["tcl_a", false]]);
+  expect(releases()).toEqual([["tck_a", false]]);
   // Given up: a second leave has no token left to release.
   navigate({ type: "link", to: new URL("https://cms.test/admin/") });
   expect(releases()).toHaveLength(1);
@@ -560,7 +560,7 @@ test("a reload, a shallow move or a link to this same document keeps the lock; p
   navigate({ type: "goto", to: here, shallow: true });
   expect(releases()).toEqual([]);
   await fireEvent(window, new Event("pagehide"));
-  expect(releases()).toEqual([["tcl_a", true]]);
+  expect(releases()).toEqual([["tck_a", true]]);
 });
 
 test("a leave the editor cancels at the confirm keeps the lock", async () => {
@@ -571,7 +571,7 @@ test("a leave the editor cancels at the confirm keeps the lock", async () => {
   expect(releases()).toEqual([]);
   vi.stubGlobal("confirm", () => true);
   navigate({ type: "link", to: new URL("https://cms.test/admin/") });
-  expect(releases()).toEqual([["tcl_a", false]]);
+  expect(releases()).toEqual([["tck_a", false]]);
 });
 
 test("back from the back/forward cache takes the lock again, and asks if someone has it", async () => {
@@ -603,7 +603,7 @@ test("a leave another hook cancels after the release takes the lock again; one o
   await vi.waitFor(() => expect(releases()).toHaveLength(1));
   expect(lockPosts()).toHaveLength(0);
   const cancelled = rejected("navigation cancelled");
-  take = () => answer({ lockToken: "tcl_c", until: "2026-12-25T12:05:00Z" });
+  take = () => answer({ lockToken: "tck_c", until: "2026-12-25T12:05:00Z" });
   // The release above emptied the token: this one only waits on its navigation.
   navigate({ type: "link", to: new URL("https://cms.test/admin/"), complete: cancelled });
   await vi.waitFor(() => expect(lockPosts()).toHaveLength(1));
@@ -641,7 +641,7 @@ test("back from the back/forward cache holding the lock reads the document again
   title = "Their save while away";
   await fireEvent(window, Object.assign(new Event("pageshow"), { persisted: true }));
   // The take has answered and holds; a reread would be sent in the turn that follows.
-  await vi.waitFor(async () => expect((await lockHeaders()())["tachyon-lock-token"]).toBe("tcl_a"));
+  await vi.waitFor(async () => expect((await lockHeaders()())["tachyon-lock-token"]).toBe("tck_a"));
   await new Promise((r) => setTimeout(r, 0));
   expect(calls()).not.toContain("GET /api/articles/a1");
   expect((await titleBox()).value).toBe("Spring sale!");
@@ -697,7 +697,7 @@ test("a save held over a re-sign-in waits for the renew held beside it, and goes
   expect(patches()).toEqual([]);
   let answerRenew = () => {};
   renewGate = new Promise((r) => (answerRenew = r));
-  renew = () => answer({ lockToken: "tcl_n", until: "2026-12-25T12:15:00Z" });
+  renew = () => answer({ lockToken: "tck_n", until: "2026-12-25T12:15:00Z" });
   vi.setSystemTime(Date.now() + 400_000);
   fetchMock.mockClear();
   await reSignIn(ann.email, "pw");
@@ -708,7 +708,7 @@ test("a save held over a re-sign-in waits for the renew held beside it, and goes
   answerRenew();
   await vi.waitFor(() => expect(patches()).toHaveLength(1));
   const sent = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")![1]!;
-  expect(new Headers(sent.headers).get("tachyon-lock-token")).toBe("tcl_n");
+  expect(new Headers(sent.headers).get("tachyon-lock-token")).toBe("tck_n");
   await vi.waitFor(() => expect(screen.getByText("Saved.")).toBeTruthy());
   expect(screen.queryByRole("alert")).toBeNull();
   expect(box.readOnly).toBe(false);
@@ -729,7 +729,7 @@ test("a save held first, then a renew held beside it: after the re-sign-in the s
   await vi.waitFor(() => expect(lockPosts().filter(([, init]) => JSON.parse(String(init!.body)).lockToken)).toHaveLength(1));
   let answerRenew = () => {};
   renewGate = new Promise((r) => (answerRenew = r));
-  renew = () => answer({ lockToken: "tcl_n", until: "2026-12-25T12:15:00Z" });
+  renew = () => answer({ lockToken: "tck_n", until: "2026-12-25T12:15:00Z" });
   vi.setSystemTime(Date.now() + 400_000);
   fetchMock.mockClear();
   await reSignIn(ann.email, "pw");
@@ -739,7 +739,7 @@ test("a save held first, then a renew held beside it: after the re-sign-in the s
   answerRenew();
   await vi.waitFor(() => expect(patches()).toHaveLength(1));
   const sent = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")![1]!;
-  expect(new Headers(sent.headers).get("tachyon-lock-token")).toBe("tcl_n");
+  expect(new Headers(sent.headers).get("tachyon-lock-token")).toBe("tck_n");
   await vi.waitFor(() => expect(screen.getByText("Saved.")).toBeTruthy());
   expect(screen.queryByRole("alert")).toBeNull();
   expect(box.readOnly).toBe(false);
