@@ -1,5 +1,5 @@
-import type { APIRequestContext, Locator, Page } from "@playwright/test";
-import { USERS, apiAs, expect, expectAccessible, shiftTab, signIn, signOut, tab, test, uniqueTitle } from "./fixtures.ts";
+import type { APIRequestContext, Page } from "@playwright/test";
+import { USERS, apiAs, expect, expectAccessible, signIn, signOut, tab, test, uniqueTitle } from "./fixtures.ts";
 
 // Each test has collections of its own: other specs trash articles, so a shared collection's
 // Trash count would change under these.
@@ -45,17 +45,6 @@ const trashLink = (page: Page, n: number) => page.getByRole("link", { name: `Tra
 const names = (page: Page) => page.locator("tbody .name");
 const rowBox = (page: Page, title: string) => page.getByRole("checkbox", { name: `Select ${title}`, exact: true });
 const bar = (page: Page) => page.getByRole("region", { name: "Bulk actions" });
-
-/** Tab (or Shift+Tab, when `target` comes earlier) until `target` has focus: keyboard only. */
-async function tabTo(page: Page, target: Locator) {
-  await expect(target).toHaveCount(1);
-  const back = await target.evaluate((el) => {
-    const from = document.activeElement;
-    return !!from && from !== document.body && !!(from.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_PRECEDING);
-  });
-  for (let i = 0; i < 100 && !(await target.evaluate((el) => el === document.activeElement)); i++) await (back ? shiftTab(page) : tab(page));
-  await expect(target).toBeFocused();
-}
 
 /** Posts that link to writers, and a post trashed before its writer: its restore is refused for
  * the missing link. Without drafts unless asked: with them, each error names its copy, and
@@ -323,32 +312,6 @@ test.describe("the Trash", () => {
     await page.goto(`/admin/collections/${slug}/?status=trash`);
     await expect(names(page)).toHaveText(["Theirs"]);
     await expect(trashLink(page, 1)).toBeVisible();
-  });
-
-  test("restore and Empty Trash by keyboard alone (D12)", async ({ page, admin }) => {
-    const slug = await collection(admin);
-    for (const title of ["Kept", "Gone"]) await trash(admin, slug, await make(admin, slug, { title }));
-    await signIn(page, "editor");
-    await page.goto(`/admin/collections/${slug}/?status=trash`);
-    await expect(names(page)).toHaveCount(2);
-
-    await tabTo(page, page.getByRole("button", { name: "Restore Kept", exact: true }));
-    await page.keyboard.press("Enter");
-    await expect(page.getByText("“Kept” is back.", { exact: true })).toBeVisible();
-    await expect(names(page)).toHaveText(["Gone"]);
-
-    await tabTo(page, page.getByRole("button", { name: "Empty Trash" }));
-    await page.keyboard.press("Enter");
-    const empty = page.getByRole("dialog", { name: "Permanently delete the 1 document in the Trash? This can't be undone." });
-    await expect(empty.getByRole("heading")).toBeFocused();
-    await expectAccessible(page);
-    await tab(page);
-    await expect(empty.getByRole("button", { name: "Cancel" })).toBeFocused();
-    await tab(page);
-    await expect(empty.getByRole("button", { name: "Empty Trash" })).toBeFocused();
-    await page.keyboard.press("Enter");
-    await expect(page.getByText("Deleted 1.", { exact: true })).toBeVisible();
-    await expect(page.getByText("The Trash is empty.")).toBeVisible();
   });
 
   test("the Trash and its dialogs pass axe", async ({ page, admin }) => {

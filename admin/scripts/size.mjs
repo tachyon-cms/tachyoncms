@@ -41,7 +41,9 @@ export const CEILINGS = {
  * total to 438.3. The total counts every lazy chunk, rolldown's re-splitting of shared modules
  * added about 3 KB of it, and step 4's remaining screens (the Revisions line, restore, locking)
  * can't fit in 1.7 KB, so ruling R12 raised `total` from 440 to 460, once; sign-in, largest,
- * CSS and the route budgets stay. */
+ * CSS and the route budgets stay. On 2026-12-25, admin step 4's screens (History, Trash,
+ * locking) took the total to 449.7 KB; total raised 420 to 440 by the spec's ruling R1, then
+ * 440 to 460 by ruling R12. More room needs a saving. */
 export const BUDGETS = { signIn: 67, largest: 148, total: 460, css: 24, builder: 50, roles: 10, accountProfile: 10, accountSecurity: 10, accountKeys: 10, trashed: 10, history: 10 };
 const EDIT = "/content-types/edit/[slug]";
 /** The route each per-route budget measures, and any route that mounts the same code. A new
