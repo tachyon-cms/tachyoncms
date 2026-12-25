@@ -1,5 +1,6 @@
 //! Who is editing a document: `POST`, `GET` and `DELETE` on `/api/{collection}/{id}/lock`
-//! and `/api/globals/{slug}/lock`, and `GET /api/{collection}/locks` for a whole list. A lock belongs to one take and its token, which the
+//! and `/api/globals/{slug}/lock`, and `GET /api/{collection}/locks` for a whole
+//! list. A lock belongs to one take and its token, which the
 //! taker keeps and sends back to renew or release it; only the token's hash is stored.
 //!
 //! Every route needs the right to change the document, so a caller who may only read it
@@ -369,6 +370,8 @@ pub async fn release_global(
 }
 
 /// The most locks `list` answers: more than any list page shows.
+// shortcut: the cap applies before the update-rights filter, so a caller with narrow rights
+// on a collection with over 1,000 live locks can miss some; filter in SQL when that happens.
 const LIST_LIMIT: i64 = 1000;
 
 /// `GET /api/{collection}/locks`: who holds each live lock in the collection, for the

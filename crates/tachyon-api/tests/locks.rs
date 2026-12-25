@@ -1083,3 +1083,32 @@ async fn users_has_no_locks_route(pool: PgPool) {
     assert_eq!(locks.json["code"], nope.json["code"]);
     assert!(locks.json.get("locks").is_none(), "{}", locks.json);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rule_on_users_name_withholds_listed_holders(pool: PgPool) {
+    let p = posts(&pool).await;
+    token(&lock(&p.editor, "POST", &p.uri, None, None).await);
+    let mut schema =
+        ok(&p.admin, "GET", "/api/admin/collections/users", None).await["schema"].clone();
+    for f in schema["fields"].as_array_mut().unwrap() {
+        if f["name"] == "name" {
+            f["access"] = json!({"read": {"role": "admin"}});
+        }
+    }
+    ok(
+        &p.admin,
+        "PUT",
+        "/api/admin/collections/users",
+        Some(json!({"schema": schema})),
+    )
+    .await;
+    // Signed in after the change, so its schemas have it.
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let editor2 = signed_in(app, "editor2@example.com").await;
+    let res = call(&editor2, "GET", "/api/posts/locks", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(
+        res.json["locks"][&p.id]["lockedBy"],
+        json!({"id": p.editor_id, "name": null})
+    );
+}
