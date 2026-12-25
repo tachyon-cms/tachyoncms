@@ -1119,7 +1119,7 @@ pub enum SizeLock {
 }
 
 /// Whether `e` is Postgres refusing a `NOWAIT` lock someone else holds.
-fn lock_taken(e: &sqlx::Error) -> bool {
+pub(crate) fn lock_taken(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("55P03"))
 }
 

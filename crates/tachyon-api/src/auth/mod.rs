@@ -20,10 +20,20 @@ use password::{BreachCheck, Hasher};
 
 /// A new session token: 32 random bytes, sent as `tcs_<base64url>`.
 pub(crate) fn new_session_token() -> String {
+    random_token("tcs_")
+}
+
+/// A new document-lock token, one per take: 32 random bytes, sent as `tcl_<base64url>`.
+pub(crate) fn new_lock_token() -> String {
+    random_token("tcl_")
+}
+
+/// `prefix` and 32 bytes from the thread's CSPRNG, base64url without padding.
+fn random_token(prefix: &str) -> String {
     use base64::Engine;
     let bytes: [u8; 32] = rand::random();
     format!(
-        "tcs_{}",
+        "{prefix}{}",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     )
 }

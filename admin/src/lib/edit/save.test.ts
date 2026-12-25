@@ -7,6 +7,9 @@ import { cancelSchedule, createDraft, diffOf, editImage, getSchedule, isCreateRe
 vi.mock("#lib/media/upload.ts", async (actual) => ({ ...(await actual<typeof import("#lib/media/upload.ts")>()), sendFile: vi.fn() }));
 
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
+// The edit screen's lock, when a test holds one: every write merges its headers.
+const lock = vi.hoisted(() => ({ headers: {} as Record<string, string> }));
+vi.mock("#lib/locks/lock.ts", () => ({ lockHeaders: () => async () => lock.headers }));
 const { goto } = await import("$app/navigation");
 
 const fetchMock = vi.fn<typeof fetch>();
@@ -24,6 +27,7 @@ const sent = (i: number) => fetchMock.mock.calls[i] as [string, RequestInit];
 
 beforeEach(() => vi.stubGlobal("fetch", fetchMock));
 afterEach(() => {
+  lock.headers = {};
   fetchMock.mockReset();
   vi.mocked(goto).mockReset();
   vi.unstubAllGlobals();
@@ -362,10 +366,15 @@ test("a replaced file goes as a multipart PATCH with the form's changes, on the 
   const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", () => session.schemas);
   form.values.title = "New";
   const file = new File(["x"], "dog.png", { type: "image/png" });
-  vi.mocked(sendFile).mockResolvedValueOnce({ id: ID, title: "New", filename: "dog.png", updatedAt: "2026-12-05T10:02:00.000Z" });
+  let headers: Record<string, string> | undefined;
+  vi.mocked(sendFile).mockImplementationOnce(async (_s, _f, _d, o) => {
+    headers = await o.headers?.();
+    return { id: ID, title: "New", filename: "dog.png", updatedAt: "2026-12-05T10:02:00.000Z" };
+  });
   const onProgress = vi.fn();
   await replaceFile(form, { slug: "pages", id: ID }, file, { onProgress });
-  expect(sendFile).toHaveBeenCalledWith("pages", file, { title: "New" }, expect.objectContaining({ id: ID, headers: { "tachyon-if-updated-at": "2026-12-05T10:00:00.000Z" }, onProgress }));
+  expect(sendFile).toHaveBeenCalledWith("pages", file, { title: "New" }, expect.objectContaining({ id: ID, onProgress }));
+  expect(headers).toEqual({ "tachyon-if-updated-at": "2026-12-05T10:00:00.000Z" });
   expect(form.updatedAt).toBe("2026-12-05T10:02:00.000Z");
   expect(form.dirty).toBe(false);
   vi.mocked(sendFile).mockReset();
@@ -425,4 +434,38 @@ test("an image edit is a JSON PATCH with uploadEdits and the unsaved changes, wa
   expect(JSON.parse(String(init.body))).toEqual({ title: "New", uploadEdits: edits });
   expect(form.updatedAt).toBe("2026-12-05T10:03:00.000Z");
   expect(form.dirty).toBe(false);
+});
+
+test("every edit-screen write carries the lock headers", async () => {
+  lock.headers = { "tachyon-if-not-locked": "true", "tachyon-lock-token": "tcl_a" };
+  const has = (init: RequestInit | undefined) => {
+    const h = new Headers(init?.headers);
+    return [h.get("tachyon-if-not-locked"), h.get("tachyon-lock-token")];
+  };
+  const both = ["true", "tcl_a"];
+  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit", () => session.schemas);
+  form.values.title = "New";
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "New", updatedAt: T1 }));
+  await save(form, { slug: "pages", id: ID, draft: true });
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "New", status: "published", updatedAt: T0 }));
+  await publish(form, { slug: "pages", id: ID });
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "New", status: "draft", updatedAt: T1 }));
+  await unpublish(form, { slug: "pages", id: ID });
+  fetchMock.mockResolvedValueOnce(json(200, { publishAt: null, unpublishAt: null }));
+  await putSchedule({ slug: "pages", id: ID }, { publishAt: null });
+  fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  await cancelSchedule({ slug: "pages", id: ID });
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "New", updatedAt: T0 }));
+  await editImage(form, { slug: "pages", id: ID }, { crop: { x: 0 } });
+  expect(fetchMock.mock.calls.map(([, init]) => [init?.method, ...has(init)])).toEqual(
+    ["PATCH", "POST", "POST", "PUT", "DELETE", "PATCH"].map((m) => [m, ...both]),
+  );
+  let headers: Record<string, string> | undefined;
+  vi.mocked(sendFile).mockImplementationOnce(async (_s, _f, _d, o) => {
+    headers = await o.headers?.();
+    return { id: ID, title: "New", updatedAt: T1 };
+  });
+  await replaceFile(form, { slug: "pages", id: ID }, new File(["x"], "dog.png", { type: "image/png" }), { onProgress: () => {} });
+  expect(headers).toEqual({ "tachyon-if-updated-at": T0, ...lock.headers });
+  vi.mocked(sendFile).mockReset();
 });

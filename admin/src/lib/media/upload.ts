@@ -142,15 +142,16 @@ export const sendFile = (
   slug: string,
   file: File,
   data: Doc,
-  opts: { onProgress: (loaded: number, total: number) => void; signal?: AbortSignal; onHold?: () => void; id?: string; headers?: Record<string, string> },
+  opts: { onProgress: (loaded: number, total: number) => void; signal?: AbortSignal; onHold?: () => void; id?: string; headers?: () => Promise<Record<string, string>> },
 ) => {
   const path = opts.id ? `/api/${slug}/${encodeURIComponent(opts.id)}` : `/api/${slug}`;
   return held(
-    () => {
+    async () => {
+      const headers = await opts.headers?.();
       const form = new FormData();
       form.append("_data", JSON.stringify(data));
       form.append("file", file);
-      return upload<Doc>(`${path}?wait=true`, form, opts.onProgress, opts.signal, { method: opts.id ? "PATCH" : "POST", headers: opts.headers });
+      return upload<Doc>(`${path}?wait=true`, form, opts.onProgress, opts.signal, { method: opts.id ? "PATCH" : "POST", headers });
     },
     path,
     opts,

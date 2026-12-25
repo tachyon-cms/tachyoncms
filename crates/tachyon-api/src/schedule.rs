@@ -12,7 +12,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use tachyon_core::FieldError;
@@ -32,7 +32,8 @@ use crate::access::{Access, Reach};
 use crate::auth::principal::Principal;
 use crate::documents::{Pause, json_body, pause_next, paused, unique_error};
 use crate::jobs::JobError;
-use crate::params::no_params;
+use crate::locks::{named, refuse_if_held};
+use crate::params::{lock_check, no_params};
 use crate::populate::{link_targets, prepare, published_links};
 use crate::versions::{Doc, DocPath, GlobalPath, in_collection, of_global};
 use crate::{ApiError, AppState};
@@ -204,18 +205,21 @@ async fn put_schedule(
     d: Doc,
     raw: Option<String>,
     body: Result<Json<Value>, JsonRejection>,
+    headers: &HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let c = &d.c;
     // A collection's handler checked it before reading the ID.
     if d.global() {
         access.scope(Action::Publish, &c.schema.slug)?;
     }
+    // After the scope, so a key without it hears 403 whatever header it sent.
+    let check = lock_check(headers)?;
     no_params(raw.as_deref())?;
     // Rights before the body, so a caller who may not schedule hears that first.
     let guard = access.publish_guard(&state.pool, c, d.id).await?;
     let (publish, unpublish) = sides(&json_body(body)?)?;
     let targets = link_targets(state, c).await?;
-    in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+    let done = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
         // Locked as a publish locks it, so the rights are judged on the draft snapshotted, and
         // a trash waits for this to commit, then cancels what it queued.
         let draft = documents::lock_in(
@@ -228,6 +232,7 @@ async fn put_schedule(
             guard.owner,
         )
         .await?;
+        refuse_if_held(tx, check.as_ref(), &d).await?;
         in_order(tx, d.id, (publish, unpublish)).await?;
         if let Some(at) = publish {
             let job = match at {
@@ -251,7 +256,8 @@ async fn put_schedule(
         }
         Ok(End::Commit(()))
     })
-    .await?;
+    .await;
+    named(state, access, &d, done).await?;
     respond(state, access, &d).await
 }
 
@@ -294,14 +300,17 @@ async fn delete_schedule(
     access: &Access,
     d: Doc,
     raw: Option<String>,
+    headers: &HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let c = &d.c;
     if d.global() {
         access.scope(Action::Publish, &c.schema.slug)?;
     }
+    // After the scope, so a key without it hears 403 whatever header it sent.
+    let check = lock_check(headers)?;
     no_params(raw.as_deref())?;
     let guard = access.publish_guard(&state.pool, c, d.id).await?;
-    in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+    let done = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
         documents::lock_in(
             tx,
             c.id,
@@ -312,12 +321,14 @@ async fn delete_schedule(
             guard.owner,
         )
         .await?;
+        refuse_if_held(tx, check.as_ref(), &d).await?;
         for kind in [PUBLISH, UNPUBLISH] {
             set(tx, access, &d, kind, None).await?;
         }
         Ok(End::Commit(()))
     })
-    .await?;
+    .await;
+    named(state, access, &d, done).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -518,11 +529,12 @@ pub async fn put(
     access: Access,
     path: DocPath,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
     body: Body,
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
     let d = in_collection(&state, &access, Action::Publish, &slug, &id)?;
-    put_schedule(&state, &access, d, raw, body).await
+    put_schedule(&state, &access, d, raw, body, &headers).await
 }
 
 pub async fn get(
@@ -541,10 +553,11 @@ pub async fn delete(
     access: Access,
     path: DocPath,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
     let d = in_collection(&state, &access, Action::Publish, &slug, &id)?;
-    delete_schedule(&state, &access, d, raw).await
+    delete_schedule(&state, &access, d, raw, &headers).await
 }
 
 pub async fn put_global(
@@ -552,10 +565,12 @@ pub async fn put_global(
     access: Access,
     path: GlobalPath,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
     body: Body,
 ) -> Result<Json<Value>, ApiError> {
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
-    put_schedule(&state, &access, of_global(&state, slug)?, raw, body).await
+    let d = of_global(&state, slug)?;
+    put_schedule(&state, &access, d, raw, body, &headers).await
 }
 
 pub async fn get_global(
@@ -573,9 +588,11 @@ pub async fn delete_global(
     access: Access,
     path: GlobalPath,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
-    delete_schedule(&state, &access, of_global(&state, slug)?, raw).await
+    let d = of_global(&state, slug)?;
+    delete_schedule(&state, &access, d, raw, &headers).await
 }
 
 #[cfg(test)]

@@ -7,8 +7,13 @@ type Options = {
   query?: Query;
   json?: unknown;
   form?: FormData;
-  headers?: Record<string, string>;
+  /** A function is read at each send, so a write held over a re-sign-in goes with the lock
+   * token current then, not the one it started with. */
+  headers?: Record<string, string> | (() => Record<string, string> | Promise<Record<string, string>>);
   signal?: AbortSignal;
+  /** Milliseconds one send may take, then it fails as a lost connection. A caller's `signal`
+   * still cancels it. */
+  timeout?: number;
 };
 
 const withQuery = (path: string, query?: Query) => {
@@ -39,7 +44,7 @@ const blocked = (method: string) =>
 export async function request<T>(method: string, path: string, opts: Options = {}): Promise<T> {
   const refused = blocked(method);
   if (refused) throw refused;
-  const headers = new Headers(opts.headers);
+  const headers = new Headers(typeof opts.headers === "function" ? await opts.headers() : opts.headers);
   // The session is the HttpOnly cookie; a token never travels from here.
   headers.delete("authorization");
   let body: BodyInit | undefined = opts.form;
@@ -48,19 +53,37 @@ export async function request<T>(method: string, path: string, opts: Options = {
     body = JSON.stringify(opts.json);
   }
   let res: Response, text: string;
+  // A send past its timeout is aborted as a lost connection, not as a cancel; the caller's
+  // signal goes on cancelling it. One controller for both, by hand: AbortSignal.any is too new.
+  const timer = opts.timeout ? new AbortController() : undefined;
+  let timedOut = false;
+  const late =
+    timer &&
+    setTimeout(() => {
+      timedOut = true;
+      timer.abort(new DOMException("The request timed out.", "TimeoutError"));
+    }, opts.timeout);
+  const cancel = () => timer?.abort(opts.signal?.reason);
+  if (timer && opts.signal?.aborted) cancel();
+  else if (timer) opts.signal?.addEventListener("abort", cancel, { once: true });
   try {
     res = await fetch(withQuery(path, opts.query), {
       method,
       headers,
       body,
-      signal: opts.signal,
+      signal: timer?.signal ?? opts.signal,
       credentials: "same-origin",
       redirect: "error",
     });
     text = await res.text();
   } catch (e) {
+    // Ours, however the browser words it (some reject a reasoned abort as a plain AbortError).
+    if (timedOut) throw networkError();
     if (e instanceof DOMException && e.name === "AbortError") throw e;
     throw networkError();
+  } finally {
+    clearTimeout(late);
+    opts.signal?.removeEventListener("abort", cancel);
   }
   return answer(method, path, res.status, (n) => res.headers.get(n), text);
 }

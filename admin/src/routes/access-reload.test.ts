@@ -38,7 +38,7 @@ const posts = (fields = ["title", "summary"], autosave = 0): SchemaEntry => ({
   schemaVersion: 1,
   builtin: false,
   dataOnly: [],
-  schema: { slug: "posts", admin: { useAsTitle: "title" }, versions: { drafts: autosave ? { autosave: { interval: autosave } } : true }, fields: fields.map((name) => ({ name, type: "text" })) },
+  schema: { slug: "posts", lockDocuments: false, admin: { useAsTitle: "title" }, versions: { drafts: autosave ? { autosave: { interval: autosave } } : true }, fields: fields.map((name) => ({ name, type: "text" })) },
 });
 const pages: SchemaEntry = { id: "pages", schemaVersion: 1, builtin: false, dataOnly: [], schema: { slug: "pages", fields: [{ name: "title", type: "text" }] } };
 const ann = { id: "u1", email: "ann@example.com", role: "editor" };

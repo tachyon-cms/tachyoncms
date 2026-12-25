@@ -97,6 +97,21 @@ pub enum ApiError {
         extra: Option<(&'static str, serde_json::Value)>,
         inner: Box<ApiError>,
     },
+    /// A write with `Tachyon-If-Not-Locked` refused for this user's lock (S25), before the
+    /// handler names them with `locks::named` once its transaction is over. Answered as it
+    /// is, it names nobody.
+    Held(Uuid),
+    /// A batch publish's `Held`: each held entry's place in the list and its holder, in
+    /// list order, named with `locks::named_entries` once the transaction is over.
+    HeldIn(Vec<(usize, Uuid)>),
+    /// A document-lock answer (409 `locked`, 409 `lock_taken`, 423 `locked`): `extra`'s
+    /// entries sit at the top level of the body, e.g. `lockedBy`.
+    Lock {
+        status: StatusCode,
+        code: &'static str,
+        detail: String,
+        extra: serde_json::Map<String, serde_json::Value>,
+    },
 }
 
 /// `errors` as sent, logged or kept: at most `MAX_ERRORS` and a word that more were left
@@ -159,6 +174,18 @@ impl From<DbError> for ApiError {
     }
 }
 
+/// Keys of a problem body that an `extra` entry must never replace.
+const RESERVED: [&str; 6] = ["type", "title", "status", "detail", "code", "requestId"];
+
+/// `extra`'s entries into `body`, but never over a standard key.
+fn put_extra(body: &mut serde_json::Value, extra: serde_json::Map<String, serde_json::Value>) {
+    for (key, value) in extra {
+        if !RESERVED.contains(&key.as_str()) {
+            body[key] = value;
+        }
+    }
+}
+
 impl ApiError {
     /// This error answered with `code`.
     pub(crate) fn coded(self, code: &'static str) -> Self {
@@ -169,6 +196,21 @@ impl ApiError {
         }
     }
 
+    /// 423 `locked` for a write with `Tachyon-If-Not-Locked` (S25), with `by` as `lockedBy`:
+    /// `{id, name}`, or null when the caller may not know who holds the lock.
+    pub(crate) fn locked(by: serde_json::Value) -> Self {
+        let name = by["name"].as_str().unwrap_or("Someone else");
+        let detail = format!("{name} is editing this document.");
+        let mut extra = serde_json::Map::new();
+        extra.insert("lockedBy".into(), by);
+        Self::Lock {
+            status: StatusCode::LOCKED,
+            code: "locked",
+            detail,
+            extra,
+        }
+    }
+
     /// The status and problem+json body this error answers with.
     pub(crate) fn problem(self) -> (StatusCode, serde_json::Value) {
         match self {
@@ -176,6 +218,9 @@ impl ApiError {
                 let (status, mut body) = error.problem();
                 body["documents"] = json!(documents);
                 return (status, body);
+            }
+            Self::Held(_) | Self::HeldIn(_) => {
+                return Self::locked(serde_json::Value::Null).problem();
             }
             Self::Coded { code, extra, inner } => {
                 let (status, mut body) = inner.problem();
@@ -191,6 +236,7 @@ impl ApiError {
         // A machine word for refusals a client acts on, so it never matches message text.
         let mut code = None;
         let mut hidden_n = None;
+        let mut lock_extra = serde_json::Map::new();
         let (status, title, detail, errors) = match self {
             Self::NeedsConfirmation { detail, preview } => {
                 code = Some("confirm");
@@ -309,7 +355,28 @@ impl ApiError {
                     Some(capped(e)),
                 )
             }
-            Self::InBatch { .. } | Self::Coded { .. } => unreachable!("answered above"),
+            Self::Lock {
+                status,
+                code: c,
+                detail,
+                extra,
+            } => {
+                code = Some(c);
+                debug_assert!(
+                    !extra.keys().any(|k| RESERVED.contains(&k.as_str())),
+                    "a lock's extra keys must not shadow the standard ones"
+                );
+                lock_extra = extra;
+                let title = if status == StatusCode::LOCKED {
+                    "Locked"
+                } else {
+                    "Conflict"
+                };
+                (status, title, Some(detail), None)
+            }
+            Self::InBatch { .. } | Self::Coded { .. } | Self::Held(_) | Self::HeldIn(_) => {
+                unreachable!("answered above")
+            }
             Self::Unchanged => {
                 tracing::error!("an unchanged update reached the client");
                 (
@@ -350,6 +417,7 @@ impl ApiError {
         if let Some((key, value)) = extra {
             body[key] = value;
         }
+        put_extra(&mut body, lock_extra);
         (status, body)
     }
 }
@@ -364,9 +432,14 @@ impl IntoResponse for ApiError {
             Self::SchemaChanged(id) => Some(SchemaChangedIn(id)),
             _ => None,
         };
-        let retry = match self {
+        // A code wraps the error; the header belongs to what's inside.
+        let mut inner = &self;
+        while let Self::Coded { inner: i, .. } = inner {
+            inner = i;
+        }
+        let retry = match inner {
             Self::TooManyRequests { retry_after, .. } | Self::Busy { retry_after, .. } => {
-                Some(retry_after)
+                Some(*retry_after)
             }
             _ => None,
         };
@@ -435,6 +508,70 @@ mod tests {
             message: tachyon_core::validate::HIDDEN_ERRORS.into(),
         });
         assert_eq!(body(capped.clone()).await, json!(capped));
+    }
+
+    #[tokio::test]
+    async fn a_coded_busy_keeps_its_retry_after() {
+        let res = ApiError::Busy {
+            detail: "x".into(),
+            retry_after: 1,
+        }
+        .coded("busy")
+        .into_response();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res.headers()[header::RETRY_AFTER], "1");
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "busy");
+    }
+
+    #[test]
+    fn a_lock_error_carries_its_keys() {
+        let mut extra = serde_json::Map::new();
+        extra.insert("lockedBy".into(), json!({"id": "u1", "name": "Ann"}));
+        let (status, body) = ApiError::Lock {
+            status: StatusCode::LOCKED,
+            code: "locked",
+            detail: "Ann is editing this.".into(),
+            extra: extra.clone(),
+        }
+        .problem();
+        assert_eq!(status, StatusCode::LOCKED);
+        assert_eq!(body["title"], "Locked");
+        assert_eq!(body["code"], "locked");
+        assert_eq!(body["detail"], "Ann is editing this.");
+        assert_eq!(body["lockedBy"]["name"], "Ann");
+        let mut taken = serde_json::Map::new();
+        taken.insert("takenBy".into(), json!({"id": "u2", "name": "Bo"}));
+        let (status, body) = ApiError::Lock {
+            status: StatusCode::CONFLICT,
+            code: "lock_taken",
+            detail: "d".into(),
+            extra: taken,
+        }
+        .problem();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["title"], "Conflict");
+        assert_eq!(body["code"], "lock_taken");
+        assert_eq!(body["takenBy"]["name"], "Bo");
+    }
+
+    #[test]
+    fn a_reserved_extra_key_leaves_the_standard_value() {
+        let mut body = json!({"title": "Locked", "code": "locked", "requestId": "r"});
+        let mut extra = serde_json::Map::new();
+        for k in RESERVED {
+            extra.insert(k.into(), json!("x"));
+        }
+        extra.insert("since".into(), json!("t"));
+        put_extra(&mut body, extra);
+        assert_eq!(body["title"], "Locked");
+        assert_eq!(body["code"], "locked");
+        assert_eq!(body["requestId"], "r");
+        assert_eq!(body["since"], "t");
+        assert!(body.get("status").is_none());
     }
 
     #[test]

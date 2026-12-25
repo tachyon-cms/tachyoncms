@@ -249,13 +249,23 @@ export async function signIn(email: string, password: string): Promise<"ok" | "c
   return "ok";
 }
 
+/** What runs before the sign-out request, while the cookie still holds: the open document's
+ * lock release, set by lib/locks/lock.ts, which this module can't import back; and the edit
+ * screen's re-take, should the sign-out fail. */
+export const beforeSignOut: { release?: () => Promise<void>; retake?: () => void } = {};
+
 /** Signs out and loads the sign-in page afresh, so nothing of the session stays in memory
  * and Back doesn't return to it. Throws any other error, such as the origin 403. */
 export async function signOut(): Promise<void> {
+  await beforeSignOut.release?.();
   try {
     await request("POST", "/api/auth/logout");
   } catch (e) {
-    if (!(e instanceof ApiError && e.status === 401)) throw e;
+    if (!(e instanceof ApiError && e.status === 401)) {
+      // Still signed in, on the same screen: the lock given up above is taken again (edit screen).
+      beforeSignOut.retake?.();
+      throw e;
+    }
   }
   announce();
   location.replace("/admin/sign-in/");
