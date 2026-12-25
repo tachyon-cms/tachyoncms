@@ -927,10 +927,7 @@ pub fn copy_errors(c: &Collection, copy: DocCopy, errors: Vec<FieldError>) -> Ve
     if !c.schema.drafts() {
         return errors;
     }
-    let which = match copy {
-        DocCopy::Draft => "the draft",
-        DocCopy::Published => "the published copy",
-    };
+    let which = copy_name(copy);
     errors
         .into_iter()
         .map(|e| FieldError {
@@ -938,6 +935,28 @@ pub fn copy_errors(c: &Collection, copy: DocCopy, errors: Vec<FieldError>) -> Ve
             ..e
         })
         .collect()
+}
+
+fn copy_name(copy: DocCopy) -> &'static str {
+    match copy {
+        DocCopy::Draft => "the draft",
+        DocCopy::Published => "the published copy",
+    }
+}
+
+/// Whether `message` is [`MISSING_LINK`], bare or said of one copy by [`copy_errors`].
+pub fn is_missing_link(message: &str) -> bool {
+    let of_copy = |copy| {
+        message
+            .strip_prefix(copy_name(copy))
+            .and_then(|m| m.strip_prefix(": "))
+    };
+    [
+        Some(message),
+        of_copy(DocCopy::Draft),
+        of_copy(DocCopy::Published),
+    ]
+    .contains(&Some(MISSING_LINK))
 }
 
 /// Takes trashed document `id` of `c` out of the trash inside `tx`: each of `prepared`,
