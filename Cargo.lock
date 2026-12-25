@@ -3533,6 +3533,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tachyon-import"
+version = "0.6.0"
+
+[[package]]
 name = "tachyon-media"
 version = "0.6.0"
 dependencies = [
