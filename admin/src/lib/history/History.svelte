@@ -73,9 +73,10 @@
   const kind = (v: Version) => (v.kind === "published" ? t("list.status.published") : t("list.status.draft"));
   const who = (v: Version) => author(v, session.me?.id);
   const optionText = (v: Version) => t("history.option", { kind: kind(v), time: zonedTime(v.createdAt, zone), who: who(v) });
-  // The oldest of all, on its own [B4]: kept as the last of `maxVersions` (unset reads as 100), or the first.
+  // The oldest of all, on its own [B4]: kept as the last of `maxVersions` (unset reads as 100), or
+  // the first. Past the limit too: a lowered `maxVersions` prunes only at the next save.
   const max = $derived((entry?.schema.versions?.maxVersions as number | undefined) ?? 100);
-  const aloneText = $derived(total === max ? t("history.oldestKept", { maxVersions: max }) : t("history.first"));
+  const aloneText = $derived(total >= max ? t("history.oldestKept", { maxVersions: max }) : t("history.first"));
   const sideText = (s: Side) => fixed.find(([v]) => v === s)?.[1] ?? optionText(loaded.find((v) => v.id === s)!);
 
   $effect(() => {
@@ -83,6 +84,7 @@
     void reads;
     return untrack(() => {
       doc = access = failed = pageFailed = compare = withSide = undefined;
+      done = false;
       pages = {};
       at = 1;
       total = 0;
@@ -200,8 +202,14 @@
     if (b && a === null && e) {
       said = untrack(() => aloneText);
       dataOf(where, b, ctl.signal).then(
-        (d) => {
-          if (!ctl.signal.aborted) alone = d;
+        async (d) => {
+          if (ctl.signal.aborted) return;
+          alone = d;
+          // Changed from the with select: focus follows, as for a comparison (D12).
+          if (!chosen) return;
+          chosen = false;
+          await tick();
+          heading?.focus();
         },
         (err: unknown) => {
           if (!ctl.signal.aborted) diffFailed = errorText(err);
@@ -237,19 +245,22 @@
   // Fields the per-document access says the caller can't write keep their values.
   const unwritable = $derived(Object.values(access?.fields ?? {}).some((a) => a?.update === false));
   let busy = $state(false);
+  // The restore landed: nothing may send it again, even if the move to the edit screen fails.
+  let done = $state(false);
   // The open confirm: what the last try said, and whether its action is now "Try again" (409).
   let restoring = $state<{ opener: HTMLElement; problem?: Problem; retry?: boolean }>();
   // Why the server refused, with the dialog loaded only then (refusals.ts brings its own code).
   let why = $state<{ Dialog: typeof RestoreProblem; refusals: Refusal[]; missingLink: boolean; opener: HTMLElement }>();
 
   async function restore() {
-    if (busy || !restoring || !entry || !withSide) return;
+    if (busy || done || !restoring || !entry || !withSide) return;
     const { opener } = restoring;
     const time = versionTime;
     busy = true;
     try {
       await restoreVersion(target, withSide);
-      await goto(back, { state: { restored: drafts ? t("history.restoredDraft", { time }) : t("history.restoredLive", { time }) } });
+      done = true;
+      restoring = undefined;
     } catch (e) {
       if (e instanceof ApiError && e.errors.length) {
         // A 422's reasons, at their fields; a live document has no read-only Trash view (P24).
@@ -267,6 +278,13 @@
     } finally {
       busy = false;
     }
+    // A failed move leaves History with Restore off; the back link still opens the edit screen.
+    if (!done) return;
+    try {
+      await goto(back, { state: { restored: drafts ? t("history.restoredDraft", { time }) : t("history.restoredLive", { time }) } });
+    } catch {
+      // Nothing to say: the restore landed.
+    }
   }
 
   // A new document starts its own reads of the sides.
@@ -277,7 +295,7 @@
 </script>
 
 {#snippet restoreButton()}
-  <button type="button" class="primary" disabled={!restorable || busy} onclick={(e) => (restoring = { opener: e.currentTarget })}>{t("history.restore")}</button>
+  <button type="button" class="primary" disabled={!restorable || busy || done} onclick={(e) => (restoring = { opener: e.currentTarget })}>{t("history.restore")}</button>
 {/snippet}
 
 {#snippet options(list: Version[])}

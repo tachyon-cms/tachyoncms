@@ -443,6 +443,56 @@ test("an unset maxVersions counts as 100, and page 1's total survives paging", a
   }
 });
 
+test("a count past a lowered maxVersions still reads as pruned", async () => {
+  pages = { 1: { docs: [v3, v2, v1], limit: 20, page: 1, hasNextPage: false, totalDocs: 12 } };
+  session.schemas = [{ ...entry, schema: { ...entry.schema, versions: { drafts: true, maxVersions: 10 } } }, site];
+  render(History);
+  (await radio(/^Draft · Ana · 2d ago/)).click();
+  expect(await screen.findByRole("heading", { name: "The oldest revision kept. Older ones were removed after 10." })).toBeTruthy();
+});
+
+test("a restore that landed can't be sent again when the move fails", async () => {
+  vi.mocked(goto).mockRejectedValueOnce(new Error("navigation failed"));
+  const dialog = await openRestore();
+  within(dialog).getByRole("button", { name: "Restore to draft" }).click();
+  await vi.waitFor(() => expect(goto).toHaveBeenCalled());
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  for (const b of screen.getAllByRole("button", { name: "Restore this version" })) expect(b.hasAttribute("disabled")).toBe(true);
+  expect(restoreCalls()).toHaveLength(1);
+});
+
+test("changing with while the oldest shows moves focus to the comparison", async () => {
+  render(History);
+  (await radio(/^Draft · Ana · 2d ago/)).click();
+  await screen.findByRole("heading", { name: "The first revision." });
+  const heading = screen.getByRole("heading", { name: "Comparing" });
+  expect(document.activeElement).not.toBe(heading);
+  await fireEvent.change(screen.getByRole("combobox", { name: "with" }), { target: { value: "v2" } });
+  await vi.waitFor(() => expect(calls()).toContain("/api/posts/a1/versions/v2"));
+  await vi.waitFor(() => expect(document.activeElement).toBe(heading));
+  // Said once: a later pick in the list leaves focus there.
+  heading.blur();
+  const row = await radio(/^Draft · Ana · 2h ago/);
+  row.focus();
+  row.click();
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v2&to=v3"));
+  await screen.findByRole("table");
+  expect(document.activeElement).toBe(row);
+});
+
+test("a global without drafts names itself in the confirm", async () => {
+  page.params = { slug: "site" };
+  page.url = new URL("https://cms.test/admin/globals/site/history/");
+  session.schemas = [entry, { ...site, schema: { ...site.schema, versions: {} } }];
+  render(GlobalHistory);
+  await screen.findByRole("table");
+  (await restoreButton()).click();
+  const dialog = await screen.findByRole("dialog");
+  const time = zonedTime(v3.createdAt, browserZone());
+  expect(dialog.textContent).toContain(`This replaces Site settings with the version from ${time}. The change is live at once.`);
+  expect(within(dialog).getByRole("button", { name: "Restore" })).toBeTruthy();
+});
+
 test("Restore is hidden without update, and off for the current draft", async () => {
   render(History);
   await screen.findByRole("table");
