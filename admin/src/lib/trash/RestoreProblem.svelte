@@ -18,6 +18,7 @@
     missingLink,
     onopen,
     onclose,
+    opener,
   }: {
     /** The document's title, the dialog's heading. */
     title: string;
@@ -27,16 +28,20 @@
     /** Set, an "Open read only" button calls it (P24). */
     onopen?: () => void;
     onclose: () => void;
+    /** What gets focus back on close: the "See why" clicked, which Safari doesn't focus on a click. */
+    opener?: HTMLElement;
   } = $props();
   const id = $props.id();
   // Focus goes back to what opened it ("See why"), as Confirm's does (D22).
-  const back = document.activeElement as HTMLElement | null;
+  // svelte-ignore state_referenced_locally (the opener when it opened, on purpose)
+  const back = opener ?? (document.activeElement as HTMLElement | null);
   $effect(() => () => {
     if (back?.isConnected) back.focus();
   });
 </script>
 
-<Dialog {title} focusTitle describedby="{id}-why">
+<!-- Escape is Close, its only safe way out. -->
+<Dialog {title} focusTitle describedby={rows.length || missingLink ? `${id}-why` : undefined} onescape={onclose}>
   <div id="{id}-why">
     {#if rows.length}
       <ul class="refusals">
@@ -55,7 +60,7 @@
   </div>
   <div class="buttons">
     {#if onopen}<button type="button" class="primary" onclick={onopen}>{t("trash.problem.open")}</button>{/if}
-    <button type="button" onclick={onclose}>{t("trash.problem.close")}</button>
+    <button type="button" onclick={onclose}>{t("schedule.close")}</button>
   </div>
 </Dialog>
 

@@ -83,6 +83,7 @@ export const trash = (slug: string, items: Item[], onProgress?: Progress, signal
  * reason is its first error, since its title ("Validation failed") says nothing (D8). */
 export async function restore(slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal): Promise<Outcome> {
   const out = await each(items, (i) => request("POST", `/api/${slug}/trash/${encodeURIComponent(i.id)}/restore`), onProgress, signal);
+  // Raw, prefix and all: R2's tags are RestoreProblem's, and parsing here would pull refusals.ts into the list chunk.
   for (const f of out.failed) if (f.errors) f.reason = f.errors[0].message;
   return out;
 }

@@ -59,3 +59,27 @@ test("without onopen there is no Open read only", async () => {
   await fireEvent.click(screen.getByRole("button", { name: "Open read only" }));
   expect(onopen).toHaveBeenCalled();
 });
+
+test("Escape closes it, and focus goes back to the opener", async () => {
+  const opener = document.body.appendChild(document.createElement("button"));
+  const onclose = vi.fn();
+  const { unmount } = render(RestoreProblem, props({ onclose, opener }));
+  const dialog = screen.getByRole("dialog");
+  // Close is its own way out, so there's no [×] beside it.
+  expect(within(dialog).getAllByRole("button")).toHaveLength(1);
+  const e = new Event("cancel", { cancelable: true });
+  dialog.dispatchEvent(e);
+  expect(onclose).toHaveBeenCalled();
+  unmount();
+  expect(document.activeElement).toBe(opener);
+  opener.remove();
+});
+
+test("it's described by its reasons only when it has some", () => {
+  render(RestoreProblem, props());
+  expect(screen.getByRole("dialog").hasAttribute("aria-describedby")).toBe(false);
+  cleanup();
+  render(RestoreProblem, props({ missingLink: true }));
+  const id = screen.getByRole("dialog").getAttribute("aria-describedby")!;
+  expect(document.getElementById(id)?.textContent).toContain("A document it links to has been deleted.");
+});

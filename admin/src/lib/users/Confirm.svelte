@@ -41,7 +41,8 @@
   });
 </script>
 
-<Dialog {title} focusTitle describedby={children ? `${id}-body` : undefined}>
+<!-- Escape is Cancel, except while the action runs, when Cancel is disabled too. -->
+<Dialog {title} focusTitle describedby={children ? `${id}-body` : undefined} onescape={busy ? undefined : oncancel}>
   {#if children}<div id="{id}-body">{@render children()}</div>{/if}
   {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
   <div class="buttons">

@@ -202,8 +202,9 @@ test("bulk restore lists failures by title with See why", async () => {
   await waitFor(() => expect(status.textContent).toBe("2 posts are back from the Trash. 1 couldn't be brought back: Beta (the published copy: must be unique)."));
   expect(urls.sort()).toEqual(["POST /api/posts/trash/a/restore", "POST /api/posts/trash/b/restore", "POST /api/posts/trash/c/restore"]);
   expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
-  await fireEvent.click(screen.getByRole("button", { name: "See why Beta" }));
-  expect(onwhy).toHaveBeenCalledWith(expect.objectContaining({ item: { id: "b", title: "Beta" }, errors }));
+  const see = screen.getByRole("button", { name: "See why Beta" });
+  await fireEvent.click(see);
+  expect(onwhy).toHaveBeenCalledWith(expect.objectContaining({ item: { id: "b", title: "Beta" }, errors }), see);
 });
 
 test("bulk delete permanently confirms and deletes one by one", async () => {
@@ -230,4 +231,18 @@ test("cancelling the permanent delete sends nothing", async () => {
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(urls).toEqual([]);
   expect(p.ondone).not.toHaveBeenCalled();
+});
+
+test("Escape cancels the permanent delete", async () => {
+  addText(trashText);
+  render(BulkBar, props({ actions: inTrash }));
+  const opener = screen.getByRole("button", { name: "Delete permanently" });
+  await fireEvent.click(opener);
+  const dialog = await screen.findByRole("dialog");
+  const e = new Event("cancel", { cancelable: true });
+  dialog.dispatchEvent(e);
+  expect(e.defaultPrevented).toBe(true);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(urls).toEqual([]);
+  expect(document.activeElement).toBe(opener);
 });

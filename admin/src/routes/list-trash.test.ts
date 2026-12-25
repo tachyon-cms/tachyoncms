@@ -369,3 +369,23 @@ test("a bulk restore's See why opens RestoreProblem with the server's words", as
   within(dialog).getByRole("button", { name: "Close" }).click();
   await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
+
+test("a refusal coded missing-link adds the missing-link line", async () => {
+  const real = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) =>
+    init?.method === "POST" && String(url).includes("/s2/")
+      ? new Response(
+          JSON.stringify({ title: "Validation failed", status: 422, code: "missing-link", errors: [{ path: "title", message: "links to a document that isn't there" }] }),
+          { status: 422, headers: { "content-type": "application/problem+json" } },
+        )
+      : real(url, init),
+  );
+  at("?status=trash");
+  render(ListPage);
+  const bar = await screen.findByRole("region", { name: "Bulk actions" });
+  (await screen.findByRole("checkbox", { name: "Select Old news" })).click();
+  (await within(bar).findByRole("button", { name: "Restore" })).click();
+  (await within(bar).findByRole("button", { name: "See why Old news" })).click();
+  const dialog = await screen.findByRole("dialog", { name: "Old news" });
+  expect(within(dialog).getByText("A document it links to has been deleted. Restore that first, or remove the link after restoring.")).toBeTruthy();
+});

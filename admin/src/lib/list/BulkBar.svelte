@@ -62,7 +62,7 @@
      * `opener` is the button, for focus to go back to. */
     remove?: (items: Item[], opener?: HTMLElement) => Promise<Outcome | undefined>;
     /** A restore refused with field errors gets "See why", which calls this with the refusal. */
-    onwhy?: (failure: Outcome["failed"][number]) => void;
+    onwhy?: (failure: Outcome["failed"][number], opener: HTMLElement) => void;
   } = $props();
 
   const uid = $props.id();
@@ -274,7 +274,7 @@
         {#each said.why as f (f.item.id)}
           <li>
             <span>{f.item.title}</span>
-            <button type="button" class="link" onclick={() => onwhy?.(f)}>{t("trash.seeWhy")} <span class="vh">{f.item.title}</span></button>
+            <button type="button" class="link" onclick={(e) => onwhy?.(f, e.currentTarget)}>{t("trash.seeWhy")} <span class="vh">{f.item.title}</span></button>
           </li>
         {/each}
       </ul>

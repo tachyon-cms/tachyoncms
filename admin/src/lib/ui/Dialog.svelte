@@ -8,6 +8,7 @@
     focusTitle = false,
     describedby,
     ondismiss,
+    onescape,
     children,
   }: {
     title: string;
@@ -18,8 +19,11 @@
     describedby?: string;
     /** Set, a [×] and Escape call it; unset, only a choice inside ends the dialog. */
     ondismiss?: () => void;
+    /** Set, Escape alone calls it, with no [×]: for a dialog whose own button is the safe way out. */
+    onescape?: () => void;
     children: Snippet;
   } = $props();
+  const dismiss = $derived(ondismiss ?? onescape);
   const id = $props.id();
   let el: HTMLDialogElement;
   let heading: HTMLElement;
@@ -44,8 +48,8 @@
   }
   // A browser that closed it anyway (a second Escape can't be refused) counts as a dismissal.
   function closed() {
-    if (!ondismiss) reopen();
-    else if (mounted) ondismiss();
+    if (!dismiss) reopen();
+    else if (mounted) dismiss();
   }
 </script>
 
@@ -55,10 +59,10 @@
   class:wide
   aria-labelledby="{id}-title"
   aria-describedby={describedby}
-  closedby={ondismiss ? "closerequest" : "none"}
+  closedby={dismiss ? "closerequest" : "none"}
   oncancel={(e) => {
     e.preventDefault();
-    ondismiss?.();
+    dismiss?.();
   }}
   onclose={closed}
 >

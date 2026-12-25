@@ -608,11 +608,11 @@
   // A refused bulk restore's "See why" (D8): the dialog, loaded the first time it's asked for
   // with the refusal parser, so neither rides in the list's chunk. No "Open read only" until
   // the trashed view has its route (P24).
-  let why = $state<{ Dialog: typeof RestoreProblem; title: string; refusals: Refusal[]; missingLink: boolean }>();
-  async function seeWhy(f: Outcome["failed"][number]) {
+  let why = $state<{ Dialog: typeof RestoreProblem; title: string; refusals: Refusal[]; missingLink: boolean; opener: HTMLElement }>();
+  async function seeWhy(f: Outcome["failed"][number], opener: HTMLElement) {
     try {
       const m = await import("#lib/trash/RestoreProblem.svelte");
-      why = { Dialog: m.default, title: f.item.title, refusals: m.refusals(schema!.fields, f.errors ?? [], session.schemas), missingLink: f.code === "missing-link" };
+      why = { Dialog: m.default, title: f.item.title, refusals: m.refusals(schema!.fields, f.errors ?? [], session.schemas), missingLink: f.code === "missing-link", opener };
     } catch (e) {
       fail(e);
     }
@@ -994,7 +994,7 @@
     {/if}
   {/if}
   {#if deleting && users}<DeleteUser users={deleting.users} opener={deleting.opener} ondone={answered} oncancel={() => answered()} />{/if}
-  {#if why}<why.Dialog title={why.title} refusals={why.refusals} missingLink={why.missingLink} onclose={() => (why = undefined)} />{/if}
+  {#if why}<why.Dialog title={why.title} refusals={why.refusals} missingLink={why.missingLink} opener={why.opener} onclose={() => (why = undefined)} />{/if}
   {#if purging && schema}
     <Confirm
       title={purging.doc ? t("trash.purge.title", { count: 1 }) : t("trash.empty.title", { count: purging.count })}
