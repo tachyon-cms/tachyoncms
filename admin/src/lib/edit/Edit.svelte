@@ -2,6 +2,7 @@
   import { setContext, tick, untrack } from "svelte";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import { beforeNavigate, goto } from "$app/navigation";
+  import { resolve } from "$app/paths";
   import { page } from "$app/state";
   import { ApiError } from "#lib/api/errors.ts";
   import { type Autosaver, autosaver } from "#lib/edit/autosave.ts";
@@ -18,6 +19,7 @@
     getSchedule,
     isCreateRedirect,
     loadDocument,
+    pathOf,
     publish,
     putSchedule,
     readDoc,
@@ -44,6 +46,8 @@
   import { t } from "#lib/i18n/t.ts";
   import { accountHref, builderHref, docHref, historyHref, listHref } from "#lib/nav.ts";
   import { countVersions } from "#lib/history/versions.ts";
+  import { createLock, type Holder, type Lock, lockSeconds } from "#lib/locks/lock.ts";
+  import { locksText } from "#lib/locks/text.ts";
   import FilePanel from "#lib/media/FilePanel.svelte";
   import { uploadOf } from "#lib/media/upload.ts";
   import { labelOf } from "#lib/schema/labels.ts";
@@ -113,6 +117,16 @@
   let loadError = $state<Problem>();
   // Opened as its published copy: the draft isn't the caller's to read, nor the post to change.
   let liveCopy = $state(false);
+  // Someone else holds the lock (D9): the form stays read only until a take over.
+  let heldBy = $state.raw<Holder | null>(null);
+  // The LockedDialog's question while it's open, and the dialog itself, loaded only then.
+  let lockAsk = $state.raw<{ by: Holder; lastActive: string; self: boolean }>();
+  let LockedDialog = $state<typeof import("#lib/locks/LockedDialog.svelte").default>();
+  let lockError = $state<Problem>();
+  // Held by you, in another tab [B2].
+  const lockSelf = $derived(!!heldBy && heldBy.id === session.me?.id);
+  let lock: Lock | undefined;
+  let taking = false;
   let problem = $state<Problem>();
   let saving = $state(false);
   // Set on the way out after a trash, which the leave guard has no reason to stop.
@@ -225,7 +239,8 @@
     // A password write held for the last document is never sent once another opens.
     keysCtl?.abort();
     keysCtl = undefined;
-    form = access = loadError = problem = staleAsk = undefined;
+    form = access = loadError = problem = staleAsk = lockAsk = lockError = undefined;
+    heldBy = null;
     createdId = "";
     auto = null;
     held = liveCopy = false;
@@ -279,7 +294,7 @@
       return;
     }
     const ctl = new AbortController();
-    loadDocument(s, i, { draft, signal: ctl.signal, global })
+    const read = () => loadDocument(s, i, { draft, signal: ctl.signal, global })
       .then(async ({ doc, access: a, published: p }) => {
         liveCopy = !!p;
         if (draft && !p) {
@@ -302,7 +317,71 @@
       .catch((err: unknown) => {
         if (!(err instanceof DOMException && err.name === "AbortError")) loadError = errorText(err);
       });
-    return () => ctl.abort();
+    // Users never lock [B3], nor does a caller who can't change the document (P14).
+    const seconds = !account && can(s, "update") ? lockSeconds(e.schema) : null;
+    if (seconds === null) {
+      void read();
+      return () => ctl.abort();
+    }
+    const l = (lock = createLock({ path: pathOf({ slug: s, id: i, global }), seconds, me: session.me?.id ?? "", on: () => {} }));
+    // The take first, so the copy read is never older than it [B8]. A take that fails outright
+    // leaves the document unlocked here; the server still checks every write.
+    void l
+      .take()
+      .catch(() => undefined)
+      .then((ev) => {
+        if (ctl.signal.aborted) return;
+        if (ev?.kind === "locked") void locked(ev);
+        return read();
+      });
+    return () => {
+      ctl.abort();
+      l.stop();
+      if (lock === l) lock = undefined;
+    };
+  }
+
+  /** The form goes read only, and the dialog says who holds it once its words and code load. */
+  async function locked(ev: { by: Holder; lastActive: string; self: boolean }) {
+    heldBy = ev.by;
+    lockError = undefined;
+    try {
+      const [m] = await Promise.all([import("#lib/locks/LockedDialog.svelte"), locksText()]);
+      LockedDialog = m.default;
+      if (heldBy === ev.by) lockAsk = ev;
+    } catch (err) {
+      lockError = errorText(err);
+    }
+  }
+
+  /** Take over (or Edit here): take the lock from whoever holds it, read their last save, then
+   * edit (D9). Someone else taking it meanwhile asks again. */
+  async function takeOver() {
+    const l = lock;
+    if (!l || taking) return;
+    taking = true;
+    try {
+      const ev = await l.take(true);
+      if (lock !== l) return;
+      if (ev.kind === "locked") return void (await locked(ev));
+      reload(await readDoc(target, drafts && can(slug, "readDrafts")));
+      lockAsk = undefined;
+      heldBy = null;
+      await tick();
+      title?.focus();
+    } catch (err) {
+      lockAsk = undefined;
+      lockError = errorText(err);
+    } finally {
+      taking = false;
+    }
+  }
+
+  /** View only: the dialog closes, the banner stays, and focus starts at the title. */
+  async function viewOnly() {
+    lockAsk = undefined;
+    await tick();
+    title?.focus();
   }
 
   const action = $derived(mode === "create" ? "create" : "update");
@@ -313,7 +392,7 @@
   // Access answers name a field in a list's rows without the row's index (`items.label`).
   const answer = (path: string) => access?.fields?.[accessPath(path)];
   const readOnly = (f: Field, path: string) =>
-    answer(path)?.[action] !== true || !!adminOf(f).readOnly || !!f.virtual || (mode === "edit" && access?.update !== true);
+    answer(path)?.[action] !== true || !!adminOf(f).readOnly || !!f.virtual || (mode === "edit" && access?.update !== true) || !!heldBy;
   const fieldState = (f: Field, path: string): FieldState => ({
     readOnly: readOnly(f, path),
     errors: fieldErrors.get(path) ?? [],
@@ -942,7 +1021,7 @@
     await goto(listHref(slug), { state: { trashed: { slug, id, title: heading } } });
   }
 
-  const editable = $derived(!!form && (mode === "create" || access?.update === true));
+  const editable = $derived(!!form && (mode === "create" || access?.update === true) && !heldBy);
   // A boolean, so an access reload (D19) that leaves the answer as it was keeps the autosaver.
   // A new user is made with its account keys, which only Create user sends (D6).
   const mayAutosave = $derived(editable && (mode !== "create" || (!upload && !users && session.access?.collections[slug]?.update === true)));
@@ -1035,6 +1114,13 @@
     </div>
     {#if loadError}<Banner text={loadError.text} requestId={loadError.requestId} />{/if}
     {#if liveCopy}<Banner tone="info" text={t("edit.liveCopy")} />{/if}
+    {#if lockError}<Banner text={lockError.text} requestId={lockError.requestId} />{/if}
+    {#if heldBy && LockedDialog && !lockAsk}
+      <!-- Its words are said once, in the dialog; the banner only stays to offer Take over. -->
+      <Banner tone="info" live={false} text={lockSelf ? t("locks.otherTab") : t("locks.viewing", { name: heldBy.name?.trim() || t("locks.someone") })}>
+        <button type="button" onclick={takeOver}>{lockSelf ? t("locks.editHere") : t("locks.takeOver")}</button>
+      </Banner>
+    {/if}
     {#if notice}<Banner tone="info" live={false} text={notice} />{/if}
     <div role="status">{#if said}<Banner tone="info" live={false} text={said} />{/if}</div>
     {#if form}
@@ -1167,6 +1253,15 @@
           publishing={staleAsk.publishing}
           returnTo={staleAsk.returnTo}
           onchoose={choose}
+        />{/if}
+      {#if lockAsk && LockedDialog}<LockedDialog
+          by={lockAsk.by}
+          lastActive={lockAsk.lastActive}
+          self={lockAsk.self}
+          label={inline}
+          onback={() => goto(global ? resolve("/") : listHref(slug))}
+          onview={viewOnly}
+          ontake={takeOver}
         />{/if}
     {/if}
   {/if}

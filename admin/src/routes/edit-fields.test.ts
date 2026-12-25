@@ -40,9 +40,9 @@ const access = (schemas: boolean): Access => ({
 beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async () => answer({ docs: [], totalDocs: 0, id: "site" })));
   session.schemas = [
-    { id: "posts", schemaVersion: 1, builtin: false, dataOnly: [], schema: { slug: "posts", fields: [{ name: "title", type: "text" }] } },
+    { id: "posts", schemaVersion: 1, builtin: false, dataOnly: [], schema: { slug: "posts", lockDocuments: false, fields: [{ name: "title", type: "text" }] } },
     { id: "folders", schemaVersion: 1, builtin: true, dataOnly: [], schema: { slug: "folders", fields: [{ name: "name", type: "text" }] } },
-    { id: "site", schemaVersion: 1, builtin: false, dataOnly: [], schema: { slug: "site", kind: "global", fields: [{ name: "siteName", type: "text" }] } },
+    { id: "site", schemaVersion: 1, builtin: false, dataOnly: [], schema: { slug: "site", kind: "global", lockDocuments: false, fields: [{ name: "siteName", type: "text" }] } },
   ] as typeof session.schemas;
 });
 

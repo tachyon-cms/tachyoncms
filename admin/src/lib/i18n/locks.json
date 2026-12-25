@@ -1,1 +1,11 @@
-{}
+{
+  "locks.someone": "Someone",
+  "locks.editing": "{name} is editing this {label}.",
+  "locks.lastActive": "Last active {ago}.",
+  "locks.otherTab": "You're editing this in another tab.",
+  "locks.back": "Go back",
+  "locks.view": "View only",
+  "locks.takeOver": "Take over",
+  "locks.editHere": "Edit here",
+  "locks.viewing": "{name} is editing. You're viewing only."
+}
