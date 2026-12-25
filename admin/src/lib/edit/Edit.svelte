@@ -125,8 +125,15 @@
   let lockError = $state<Problem>();
   // Held by you, in another tab [B2].
   const lockSelf = $derived(!!heldBy && heldBy.id === session.me?.id);
+  // The publish box's read-only line while someone holds the lock, once locks.json is loaded.
+  const lockLine = $derived(heldBy && LockedDialog ? (lockSelf ? t("locks.otherTab") : t("locks.editingThis", { name: heldBy.name?.trim() || t("locks.someone") })) : "");
   let lock: Lock | undefined;
   let taking = false;
+  // The take failed outright (P32): the form stays editable, a status says so, and the next
+  // activity tries again.
+  let lockFailed = false;
+  let lockUnsure = $state("");
+  let retrying = false;
   let problem = $state<Problem>();
   let saving = $state(false);
   // Set on the way out after a trash, which the leave guard has no reason to stop.
@@ -241,6 +248,8 @@
     keysCtl = undefined;
     form = access = loadError = problem = staleAsk = lockAsk = lockError = undefined;
     heldBy = null;
+    lockFailed = false;
+    lockUnsure = "";
     createdId = "";
     auto = null;
     held = liveCopy = false;
@@ -328,10 +337,11 @@
     // leaves the document unlocked here; the server still checks every write.
     void l
       .take()
-      .catch(() => undefined)
+      .catch(() => null)
       .then((ev) => {
         if (ctl.signal.aborted) return;
-        if (ev?.kind === "locked") void locked(ev);
+        if (!ev) void unsure();
+        else if (ev.kind === "locked") void locked(ev);
         return read();
       });
     return () => {
@@ -351,6 +361,37 @@
       if (heldBy === ev.by) lockAsk = ev;
     } catch (err) {
       lockError = errorText(err);
+    }
+  }
+
+  /** A take that failed outright (P32): said in the status region, filled after it's mounted. */
+  async function unsure() {
+    lockFailed = true;
+    try {
+      await locksText();
+      await tick();
+      if (lockFailed) lockUnsure = t("locks.unsure");
+    } catch (err) {
+      lockError = errorText(err);
+    }
+  }
+
+  /** After a failed take, the next activity on the form takes again; a take that answers ends
+   * the doubt, and one that finds someone else asks as opening would have. */
+  async function activity() {
+    const l = lock;
+    if (!lockFailed || retrying || !l) return;
+    retrying = true;
+    try {
+      const ev = await l.take();
+      if (lock !== l) return;
+      lockFailed = false;
+      lockUnsure = "";
+      if (ev.kind === "locked") await locked(ev);
+    } catch {
+      // Still unsure: the status stays, and the next activity tries again.
+    } finally {
+      retrying = false;
     }
   }
 
@@ -1115,6 +1156,7 @@
     {#if loadError}<Banner text={loadError.text} requestId={loadError.requestId} />{/if}
     {#if liveCopy}<Banner tone="info" text={t("edit.liveCopy")} />{/if}
     {#if lockError}<Banner text={lockError.text} requestId={lockError.requestId} />{/if}
+    <div role="status">{#if lockUnsure}<Banner tone="info" live={false} text={lockUnsure} />{/if}</div>
     {#if heldBy && LockedDialog && !lockAsk}
       <!-- Its words are said once, in the dialog; the banner only stays to offer Take over. -->
       <Banner tone="info" live={false} text={lockSelf ? t("locks.otherTab") : t("locks.viewing", { name: heldBy.name?.trim() || t("locks.someone") })}>
@@ -1125,7 +1167,7 @@
     <div role="status">{#if said}<Banner tone="info" live={false} text={said} />{/if}</div>
     {#if form}
       {#if failures.length}<ErrorSummary items={failures} onreveal={reveal} bind:element={summary} />{/if}
-      <form onsubmit={save} novalidate bind:this={formEl}>
+      <form onsubmit={save} oninput={activity} novalidate bind:this={formEl}>
         <div class="doc-columns">
           <div>
             <!-- A reload makes a new form: its editors start afresh, rather than keep what the
@@ -1211,7 +1253,7 @@
                 {mode}
                 label={global ? label.singular : inline}
                 {global}
-                readOnly={!editable}
+                readOnly={lockLine || !editable}
                 {saving}
                 disabled={blocked}
                 {status}

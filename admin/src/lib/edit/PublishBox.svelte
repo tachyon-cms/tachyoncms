@@ -71,7 +71,8 @@
     /** The singular label as it reads mid-sentence; a global's as written. */
     label: string;
     global?: boolean;
-    readOnly?: boolean;
+    /** True, or the line to show in place of the access wording (D9: who holds the lock). */
+    readOnly?: boolean | string;
     saving: boolean;
     /** Whether saving is blocked: nothing changed, or a save is on its way. */
     disabled: boolean;
@@ -184,7 +185,7 @@
 
 {#if readOnly}
   <div class="box publish">
-    <p class="flat">{global ? t("publish.readOnlyGlobal", { label }) : t("publish.readOnly", { label })}</p>
+    <p class="flat">{typeof readOnly === "string" ? readOnly : global ? t("publish.readOnlyGlobal", { label }) : t("publish.readOnly", { label })}</p>
     {@render revisionsLine()}
   </div>
 {:else if drafts}

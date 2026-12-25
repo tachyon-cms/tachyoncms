@@ -171,3 +171,30 @@ test("no update right: no lock and no dialog", async () => {
   expect(lockPosts()).toEqual([]);
   expect(screen.queryByRole("dialog")).toBeNull();
 });
+
+test("someone else's lock: the publish box says who is editing, not the access wording", async () => {
+  take = locked({ id: "u2", name: "Ana" });
+  open();
+  await screen.findByRole("dialog");
+  expect(await screen.findByText("Ana is editing this.")).toBeTruthy();
+  expect(screen.queryByText("You can view this article but not change it.")).toBeNull();
+  cleanup();
+  take = locked({ id: "u2", name: null });
+  open();
+  expect(await screen.findByText("Someone is editing this.")).toBeTruthy();
+});
+
+test("a take that fails outright: editable, a status says so, and the next activity takes again", async () => {
+  take = () => problem(500, { title: "Server error" });
+  open();
+  const box = await titleBox();
+  expect(box.readOnly).toBe(false);
+  const said = "Couldn't check whether someone else is editing this.";
+  await vi.waitFor(() => expect(screen.getAllByRole("status").some((s) => s.textContent?.includes(said))).toBe(true));
+  expect(lockPosts()).toHaveLength(1);
+  take = () => answer({ lockToken: "tcl_a", until: "2026-12-25T12:05:00Z" });
+  await fireEvent.input(box, { target: { value: "Spring sale!" } });
+  await vi.waitFor(() => expect(screen.queryByText(said)).toBeNull());
+  expect(lockPosts()).toHaveLength(2);
+  expect(box.readOnly).toBe(false);
+});

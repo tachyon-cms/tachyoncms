@@ -7,5 +7,7 @@
   "locks.view": "View only",
   "locks.takeOver": "Take over",
   "locks.editHere": "Edit here",
-  "locks.viewing": "{name} is editing. You're viewing only."
+  "locks.viewing": "{name} is editing. You're viewing only.",
+  "locks.editingThis": "{name} is editing this.",
+  "locks.unsure": "Couldn't check whether someone else is editing this."
 }
