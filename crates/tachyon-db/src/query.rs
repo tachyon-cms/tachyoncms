@@ -240,6 +240,16 @@ fn expr_in(target: &Target, base: &Base) -> String {
         }
         Target::UpdatedAt => format!("{columns}updated_at"),
         Target::Field { path, kind } => field_expr_on(&base.json, path, *kind),
+        // `jobs_pending_publish` finds each row's jobs. A bare `id` would be the job's.
+        Target::PublishAt { .. } => format!(
+            "(SELECT min(j.run_at) FROM jobs j WHERE j.document_id = {}id \
+             AND j.kind = 'publish' AND j.state IN ('queued', 'running'))",
+            if columns.is_empty() {
+                "documents."
+            } else {
+                columns
+            }
+        ),
         Target::Via { .. } | Target::Row { .. } => {
             unreachable!("nested targets compile to EXISTS, never to an expression")
         }
@@ -314,6 +324,7 @@ fn bind_list(qb: &mut QueryBuilder<Postgres>, target: &Target, values: &[Scalar]
         Target::Status | Target::Field { .. } => {
             qb.push_bind(texts().collect::<Vec<_>>());
         }
+        Target::PublishAt { .. } => unreachable!("only a sort reads `_publishAt`"),
         Target::Via { .. } | Target::Row { .. } => {
             unreachable!("values bind against the innermost target")
         }
@@ -672,7 +683,10 @@ fn order_by_in(base: &Base, sort: Option<&Sort>) -> String {
     let e = expr_in(&s.target, base);
     match &s.target {
         Target::Id => format!("id {direction}"),
-        Target::Field { .. } => format!("{e} {direction} NULLS LAST, id DESC"),
+        Target::Field { .. } | Target::PublishAt { draft: None } => {
+            format!("{e} {direction} NULLS LAST, id DESC")
+        }
+        Target::PublishAt { draft: Some(_) } => unreachable!("push_order writes it, with binds"),
         _ => format!("{e} {direction}, id DESC"),
     }
 }
@@ -788,7 +802,9 @@ async fn list_from(
         None
     };
 
-    let next = if has_more && !near {
+    // A pending publish isn't a stored value a cursor can resume from either.
+    let by_number = near || matches!(q.sort.map(|s| &s.target), Some(Target::PublishAt { .. }));
+    let next = if has_more && !by_number {
         docs.last().map(|last| Cursor {
             value: sort_value(q.sort, last, last_key),
             id: last.id,
@@ -833,6 +849,11 @@ fn list_select<'q>(
         .is_none()
         .then(|| q.filter.and_then(Filter::near))
         .flatten();
+    if q.after.is_some() && matches!(q.sort.map(|s| &s.target), Some(Target::PublishAt { .. })) {
+        return Err(DbError::InvalidQuery(
+            "sorting by `_publishAt` pages by number only",
+        ));
+    }
     if near.is_some() && q.after.is_some() {
         return Err(DbError::InvalidQuery(
             "results near a point are ordered by distance; page through them with page, not after",
@@ -1033,9 +1054,34 @@ fn push_order(
                 " ORDER BY deleted_at {direction}, id {direction} LIMIT "
             ));
         }
-        None => {
-            qb.push(format!(" ORDER BY {} LIMIT ", order_by_in(base, sort)));
-        }
+        None => match sort {
+            Some(Sort {
+                target: target @ Target::PublishAt { draft: Some(draft) },
+                descending,
+                ..
+            }) => {
+                // Others' pending publishes sort as none, so the order never shows them (P17).
+                qb.push(" ORDER BY CASE WHEN ");
+                match base.json == "data" {
+                    // Mixed, a row is its draft exactly where `draft` reads it.
+                    true => {
+                        qb.push(format!("{}copy = 'draft'", base.columns));
+                    }
+                    false => {
+                        qb.push("TRUE");
+                        push_readable(qb, &base.columns, base.depth, draft);
+                    }
+                }
+                let direction = if *descending { "DESC" } else { "ASC" };
+                qb.push(format!(
+                    " THEN {} END {direction} NULLS LAST, id DESC LIMIT ",
+                    expr_in(target, base)
+                ));
+            }
+            _ => {
+                qb.push(format!(" ORDER BY {} LIMIT ", order_by_in(base, sort)));
+            }
+        },
     }
 }
 
@@ -1668,7 +1714,7 @@ fn null_tail(sort: Option<&Sort>, e: &str, cursor: &Cursor) -> Option<String> {
 /// sort reads it.
 fn sort_value(sort: Option<&Sort>, doc: &Document, key: Option<String>) -> Option<Scalar> {
     match &sort?.target {
-        Target::Via { .. } | Target::Row { .. } => None,
+        Target::Via { .. } | Target::Row { .. } | Target::PublishAt { .. } => None,
         Target::Id => Some(Scalar::Text(doc.id.to_string())),
         Target::Status => Some(Scalar::Text(doc.status.clone())),
         Target::CreatedAt => doc.created_at.format(&Rfc3339).ok().map(Scalar::Text),

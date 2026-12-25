@@ -221,7 +221,18 @@ pub(crate) async fn list_in(
         .into_iter()
         .map(|(v, c)| (shaped(v, p.select.as_ref()), c))
         .collect();
-    let docs = populate(state, access, docs, p.depth, &p.populate, p.format, &budget).await?;
+    let mut docs = populate(state, access, docs, p.depth, &p.populate, p.format, &budget).await?;
+    // Not on a fallback row: its draft is what the caller can't read.
+    let ids: Vec<Uuid> = (found.docs.iter())
+        .map(|d| d.id)
+        .filter(|id| !found.fallback.contains(id))
+        .collect();
+    let mut times = scheduled(state, access, &c, &ids).await?;
+    for (v, d) in docs.iter_mut().zip(&found.docs) {
+        if let Some(t) = times.remove(&d.id) {
+            v["_scheduled"] = t;
+        }
+    }
     let mut body = json!({ "docs": docs, "limit": p.limit });
     if p.after.is_none() {
         body["page"] = page.into();
@@ -234,6 +245,45 @@ pub(crate) async fn list_in(
         body["totalDocs"] = total.into();
     }
     Ok(Json(body))
+}
+
+/// `_scheduled` for each of `ids` (of `c`) with a pending publish or unpublish whose draft
+/// the caller may read, as the schedule's own GET answers it but for its nulls (S27). Added
+/// after `select` and `populate`, so neither hides it and no linked document gets it. One
+/// query for the times and one for which drafts are readable, per page.
+async fn scheduled(
+    state: &AppState,
+    access: &Access,
+    c: &Collection,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Value>, ApiError> {
+    if ids.is_empty() || access.draft_read(c).is_none() {
+        return Ok(HashMap::new());
+    }
+    let times = jobs::pending_times(&state.pool, ids).await?;
+    if times.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let pending: Vec<Uuid> = times.keys().copied().collect();
+    let readable = access.draft_readable_ids(&state.pool, c, &pending).await?;
+    let time = |t: OffsetDateTime| {
+        t.format(&Rfc3339)
+            .map(Value::from)
+            .map_err(|e| ApiError::Internal(e.to_string()))
+    };
+    (times.into_iter())
+        .filter(|(id, _)| readable.contains(id))
+        .map(|(id, (publish, unpublish))| {
+            let mut out = Map::new();
+            if let Some(t) = publish {
+                out.insert("publishAt".into(), time(t)?);
+            }
+            if let Some(t) = unpublish {
+                out.insert("unpublishAt".into(), time(t)?);
+            }
+            Ok((id, Value::Object(out)))
+        })
+        .collect()
 }
 
 /// `value` cut down to what `select` asks for.
@@ -553,7 +603,8 @@ pub(crate) async fn read_shaped(
     .await?;
     let (value, c) = items.remove(0);
     let value = shaped(value, p.select.as_ref());
-    Ok(populate(
+    let times = scheduled(state, access, &c, &[doc.id]).await?;
+    let mut value = populate(
         state,
         access,
         vec![(value, c)],
@@ -563,7 +614,11 @@ pub(crate) async fn read_shaped(
         &budget,
     )
     .await?
-    .remove(0))
+    .remove(0);
+    if let Some(t) = times.into_values().next() {
+        value["_scheduled"] = t;
+    }
+    Ok(value)
 }
 
 /// The `id` a create sent, taken out of `body`: kept only with `allow_id_on_create` on, and
