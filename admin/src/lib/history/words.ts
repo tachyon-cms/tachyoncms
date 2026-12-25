@@ -6,7 +6,8 @@ export const MAX_CELLS = 4_000_000;
 // changed run of spaces is no change, but a new paragraph is. NBSP is \s, so it compares as a space.
 const tokens = (s: string) => s.match(/\S+|\s+/gu) ?? [];
 const isSpace = (w: string) => /^\s/u.test(w);
-const key = (w: string) => (isSpace(w) ? (w.includes("\n") ? "\n" : " ") : w);
+// A paragraph break (two or more newlines) differs from a space or a single line break.
+const key = (w: string) => (isSpace(w) ? (/\n[^\S\n]*\n/u.test(w) ? "\n\n" : " ") : w);
 const part = (kind: Part["kind"], text: string): Part => ({ kind, text });
 
 function lcs(x: string[], y: string[]): Part[] {
@@ -43,11 +44,27 @@ export function wordDiff(a: string, b: string): Part[] | null {
     ? [...xm.map((t) => part("del", t)), ...ym.map((t) => part("ins", t))]
     : lcs(xm, ym);
   const all = [...y.slice(0, p).map((t) => part("same", t)), ...mid, ...y.slice(y.length - s).map((t) => part("same", t))];
+  // Whitespace "same" between two changes joins them, so mostly-different text reads as one
+  // replacement; whitespace next to a real "same" stays.
+  const changed = (q?: Part) => !!q && q.kind !== "same";
   const merged: Part[] = [];
-  for (const q of all) {
-    const last = merged[merged.length - 1];
-    if (last && last.kind === q.kind) last.text += q.text;
-    else merged.push({ ...q });
-  }
+  let dels = "", inss = "";
+  const flush = () => {
+    if (dels) merged.push(part("del", dels));
+    if (inss) merged.push(part("ins", inss));
+    dels = inss = "";
+  };
+  all.forEach((q, i) => {
+    if (q.kind === "same" && !(isSpace(q.text) && changed(all[i - 1]) && changed(all[i + 1]))) {
+      flush();
+      const last = merged[merged.length - 1];
+      if (last?.kind === "same") last.text += q.text;
+      else merged.push({ ...q });
+      return;
+    }
+    if (q.kind === "ins") inss += q.text;
+    else { dels += q.text; if (q.kind === "same") inss += q.text; }
+  });
+  flush();
   return merged;
 }

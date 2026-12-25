@@ -25,6 +25,8 @@ test("unicode and emoji", () => {
 
 test("whitespace runs are no change, paragraphs are", () => {
   expect(wordDiff("a  b", "a b")).toEqual([same("a b")]);
+  expect(wordDiff("a b", "a\nb")).toEqual([same("a\nb")]);
+  expect(wordDiff("a\nb", "a\n\nb")).toEqual([same("a"), del("\n"), ins("\n\n"), same("b")]);
   expect(wordDiff("a b", "a\n\nb")).toEqual([same("a"), del(" "), ins("\n\n"), same("b")]);
 });
 
@@ -47,4 +49,15 @@ test("two long different texts finish quickly", () => {
   const parts = wordDiff(words(MAX_WORDS, "a"), words(MAX_WORDS, "b"))!;
   expect(performance.now() - t).toBeLessThan(200);
   expect(parts.map((p) => p.kind)).toEqual(["del", "ins"]);
+});
+
+test("mostly different texts read as one replacement, not fragments", () => {
+  const parts = wordDiff(words(1000, "a"), words(1000, "b"))!;
+  expect(parts.map((p) => p.kind)).toEqual(["del", "ins"]);
+  expect(wordDiff("x y z", "p q r")).toEqual([del("x y z"), ins("p q r")]);
+});
+
+test("a mid-size diff goes through the table and puts delete before insert", () => {
+  const mid = words(700, "w");
+  expect(wordDiff(`X ${mid} Y`, `P ${mid} Q`)).toEqual([del("X"), ins("P"), same(` ${mid} `), del("Y"), ins("Q")]);
 });
