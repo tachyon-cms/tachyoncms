@@ -2,10 +2,10 @@
   import "#lib/builder/text.ts";
   import { parseNumber } from "#lib/fields/props.ts";
   import { t } from "#lib/i18n/t.ts";
+  import { FOLDERS } from "#lib/list/folders.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import type { Draft } from "../draft.svelte.ts";
   import Check from "../options/Check.svelte";
-  import { FOLDERS } from "#lib/list/folders.ts";
   import { count } from "../options/write.ts";
   import { inSentence } from "../types.ts";
 
@@ -44,7 +44,9 @@
   // Locking (R3): `false`, or absent at the default 5 minutes, else `{duration}` in seconds.
   const lock = $derived(s.lockDocuments);
   const locking = $derived(lock !== false);
-  const minutes = $derived(isObj(lock) && typeof lock.duration === "number" ? lock.duration / 60 : 5);
+  // A stored length that isn't whole minutes shows rounded and stays as stored until edited.
+  const minutes = $derived(isObj(lock) && typeof lock.duration === "number" ? Math.max(1, Math.round(lock.duration / 60)) : 5);
+  let kept_lock: { duration: number } | undefined;
   const lockable = $derived(s.slug !== FOLDERS);
   let lockTyped = $state<string | null>(null);
   const lockText = $derived.by(() => {
@@ -52,6 +54,7 @@
     return lockTyped !== null && (n === null || n === undefined || n === minutes || n < 1 || n > 1440) ? lockTyped : String(minutes);
   });
   const badLock = $derived.by(() => {
+    if (lockTyped === null) return false;
     const n = count(lockText);
     return n === null || (typeof n === "number" && (n < 1 || n > 1440));
   });
@@ -143,7 +146,10 @@
 </div>
 {#if badKept}<p class="field-error" id="{uid}-kept">{t("check.integer")}</p>{/if}
 {#if lockable}
-  <Check id="setting-lockDocuments" label={t("builder.settings.lockDocuments")} checked={locking} onchange={(on) => writeLock(on ? undefined : false)} />
+  <Check id="setting-lockDocuments" label={t("builder.settings.lockDocuments")} checked={locking} onchange={(on) => {
+      if (!on && isObj(lock)) kept_lock = lock as { duration: number };
+      writeLock(on ? kept_lock : false);
+    }} />
   {#if locking}
     <div class="sentence sub">
       <label for="setting-lockDocuments.duration">{lockSentence[0]}</label>
