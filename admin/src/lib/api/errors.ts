@@ -50,6 +50,8 @@ export function toApiError(status: number, header: (name: string) => string | nu
   const busy = status === 503 && seconds > 0;
   return problemError(status, {
     ...p,
+    // Kept for a caller that retries by itself, as the lock loop does.
+    ...(busy ? { retryAfter: seconds } : {}),
     detail: busy ? t("errors.busy", { seconds }) : p.detail,
     requestId: text(p.requestId) ?? header("x-request-id") ?? undefined,
   });

@@ -1,0 +1,258 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type { Schema } from "#lib/session.svelte.ts";
+import { createLock, lockHeaders, lockSeconds, type LockEvent } from "./lock.ts";
+
+const PATH = "/api/posts/d1";
+type Answer = { status: number; body?: unknown; headers?: Record<string, string> };
+let answers: Answer[];
+let fetchMock: ReturnType<typeof vi.fn>;
+
+const ok = (lockToken: string, until = "2026-12-24T12:05:00Z"): Answer => ({ status: 200, body: { lockToken, until } });
+const problem = (status: number, body: Record<string, unknown>, headers: Record<string, string> = {}): Answer => ({ status, body, headers });
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  answers = [];
+  fetchMock = vi.fn(async () => {
+    const a = answers.shift() ?? { status: 204 };
+    const type = a.status >= 400 ? "application/problem+json" : "application/json";
+    return new Response(a.body === undefined ? null : JSON.stringify(a.body), { status: a.status, headers: { "content-type": type, ...a.headers } });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+const posts = () => fetchMock.mock.calls.filter(([, init]) => init.method === "POST");
+const bodyOf = (call: unknown[]) => JSON.parse((call[1] as RequestInit).body as string);
+
+function make(seconds = 300) {
+  const events: LockEvent[] = [];
+  const lock = createLock({ path: PATH, seconds, me: "u1", on: (e) => events.push(e) });
+  return { lock, events };
+}
+
+test("a take holds and renews every third of the duration while active", async () => {
+  const { lock, events } = make();
+  answers.push(ok("tcl_a"), ok("tcl_a"));
+  expect(await lock.take()).toEqual({ kind: "held", until: "2026-12-24T12:05:00Z" });
+  expect(bodyOf(posts()[0])).toEqual({});
+  expect(fetchMock.mock.calls[0][0]).toBe(`${PATH}/lock`);
+  await vi.advanceTimersByTimeAsync(10_000);
+  lock.activity();
+  await vi.advanceTimersByTimeAsync(89_999);
+  expect(posts()).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(posts()).toHaveLength(2);
+  expect(bodyOf(posts()[1])).toEqual({ lockToken: "tcl_a" });
+  await vi.advanceTimersByTimeAsync(100_000);
+  expect(posts()).toHaveLength(2);
+  expect(events.map((e) => e.kind)).toEqual(["held", "held"]);
+  lock.stop();
+});
+
+test("a full duration without activity lapses, keeps the token, and the next key re-takes", async () => {
+  const { lock, events } = make();
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  await vi.advanceTimersByTimeAsync(300_000);
+  expect(events.at(-1)).toEqual({ kind: "lapsed" });
+  expect(posts()).toHaveLength(1);
+  expect(lock.headers()["tachyon-lock-token"]).toBe("tcl_a");
+  // Lapsed: no more ticks.
+  await vi.advanceTimersByTimeAsync(1_000_000);
+  expect(posts()).toHaveLength(1);
+  answers.push(ok("tcl_a"));
+  lock.activity();
+  lock.activity();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(posts()).toHaveLength(2);
+  expect(bodyOf(posts()[1])).toEqual({ lockToken: "tcl_a" });
+  expect(events.at(-1)).toMatchObject({ kind: "held" });
+  lock.stop();
+});
+
+test("a renew answered with a new token means the lock was lost, never held", async () => {
+  const { lock, events } = make();
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  await vi.advanceTimersByTimeAsync(300_000);
+  answers.push(ok("tcl_b"));
+  lock.activity();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(events.at(-1)).toEqual({ kind: "taken", by: { id: "", name: null } });
+  expect(lock.headers()).toEqual({ "tachyon-if-not-locked": "true" });
+  // The fresh take isn't kept: it is given back with its own token.
+  const del = fetchMock.mock.calls.find(([, init]) => init.method === "DELETE");
+  expect(del?.[1].headers).toEqual({ "tachyon-lock-token": "tcl_b" });
+  // Lost stays lost: showing the tab again doesn't quietly take it back.
+  lock.visible(false);
+  lock.visible(true);
+  lock.activity();
+  await vi.advanceTimersByTimeAsync(1_000_000);
+  expect(posts()).toHaveLength(2);
+  lock.stop();
+});
+
+test("a hidden tab stops renewing; showing it re-takes", async () => {
+  const { lock, events } = make();
+  answers.push(ok("tcl_a"), ok("tcl_a"));
+  await lock.take();
+  lock.visible(false);
+  lock.activity();
+  await vi.advanceTimersByTimeAsync(250_000);
+  expect(posts()).toHaveLength(1);
+  lock.visible(true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(posts()).toHaveLength(2);
+  expect(bodyOf(posts()[1])).toEqual({ lockToken: "tcl_a" });
+  expect(events.at(-1)).toMatchObject({ kind: "held" });
+  lock.stop();
+});
+
+test("409 locked names the holder, says when it's you, and when it's a re-take", async () => {
+  const locked = (id: string) =>
+    problem(409, { code: "locked", lockedBy: { id, name: "Ana" }, since: "s", lastActive: "2026-12-24T12:00:00Z" });
+  const { lock } = make();
+  answers.push(locked("u2"));
+  expect(await lock.take()).toEqual({ kind: "locked", by: { id: "u2", name: "Ana" }, lastActive: "2026-12-24T12:00:00Z", self: false, retake: false });
+  expect(lock.headers()).toEqual({ "tachyon-if-not-locked": "true" });
+  answers.push(locked("u1"));
+  expect(await lock.take()).toMatchObject({ self: true, retake: false });
+  answers.push(ok("tcl_a"), locked("u2"));
+  await lock.take();
+  expect(await lock.take()).toMatchObject({ kind: "locked", retake: true });
+  expect(lock.headers()["tachyon-lock-token"]).toBeUndefined();
+  lock.stop();
+});
+
+test("a renew answering lock_taken emits taken and stops", async () => {
+  const { lock, events } = make();
+  answers.push(ok("tcl_a"), problem(409, { code: "lock_taken", takenBy: { id: "u2", name: "Ana" } }));
+  await lock.take();
+  lock.activity();
+  await vi.advanceTimersByTimeAsync(100_000);
+  expect(events.at(-1)).toEqual({ kind: "taken", by: { id: "u2", name: "Ana" } });
+  expect(lock.headers()).toEqual({ "tachyon-if-not-locked": "true" });
+  lock.activity();
+  await vi.advanceTimersByTimeAsync(1_000_000);
+  expect(posts()).toHaveLength(2);
+  lock.stop();
+});
+
+test("a write's 423 emits taken and stops renewing", async () => {
+  const { lock, events } = make();
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  lock.taken({ id: "u2", name: null });
+  expect(events.at(-1)).toEqual({ kind: "taken", by: { id: "u2", name: null } });
+  lock.activity();
+  await vi.advanceTimersByTimeAsync(1_000_000);
+  expect(posts()).toHaveLength(1);
+  lock.stop();
+});
+
+test("locking off and a refused take are told apart", async () => {
+  const { lock } = make();
+  answers.push(problem(404, { code: "locking_off" }), problem(404, {}), problem(403, {}));
+  expect(await lock.take()).toEqual({ kind: "off" });
+  expect(await lock.take()).toEqual({ kind: "refused" });
+  expect(await lock.take()).toEqual({ kind: "refused" });
+  lock.stop();
+});
+
+test("busy is retried after Retry-After", async () => {
+  const { lock } = make();
+  answers.push(problem(503, { code: "busy" }, { "retry-after": "1" }), ok("tcl_a"));
+  const took = lock.take();
+  await vi.advanceTimersByTimeAsync(999);
+  expect(posts()).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(posts()).toHaveLength(2);
+  expect(await took).toMatchObject({ kind: "held" });
+  lock.stop();
+});
+
+test("busy gives up after five retries", async () => {
+  const { lock } = make();
+  for (let i = 0; i < 6; i++) answers.push(problem(503, { code: "busy" }, { "retry-after": "1" }));
+  const took = lock.take().catch((e: unknown) => e);
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(await took).toMatchObject({ status: 503, code: "busy" });
+  expect(posts()).toHaveLength(6);
+  lock.stop();
+});
+
+test("release sends the token with keepalive and forgets it", async () => {
+  const { lock } = make();
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  lock.release(true);
+  const [url, init] = fetchMock.mock.calls[1];
+  expect(url).toBe(`${PATH}/lock`);
+  expect(init).toMatchObject({ method: "DELETE", keepalive: true, credentials: "same-origin", headers: { "tachyon-lock-token": "tcl_a" } });
+  expect(lock.headers()).toEqual({ "tachyon-if-not-locked": "true" });
+  lock.release(true);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  // Nothing left to renew.
+  lock.activity();
+  await vi.advanceTimersByTimeAsync(1_000_000);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  lock.stop();
+});
+
+test("a failed release is ignored", async () => {
+  const { lock } = make();
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+  lock.release();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(lock.headers()).toEqual({ "tachyon-if-not-locked": "true" });
+  lock.stop();
+});
+
+test("headers carry the token only while held", async () => {
+  const { lock } = make();
+  expect(lock.headers()).toEqual({ "tachyon-if-not-locked": "true" });
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  expect(lock.headers()).toEqual({ "tachyon-if-not-locked": "true", "tachyon-lock-token": "tcl_a" });
+  lock.stop();
+});
+
+test("a stopped lock emits nothing for an answer still on its way", async () => {
+  const { lock, events } = make();
+  answers.push(ok("tcl_a"));
+  const took = lock.take();
+  lock.stop();
+  await took;
+  await vi.advanceTimersByTimeAsync(1_000_000);
+  expect(events).toEqual([]);
+  expect(posts()).toHaveLength(1);
+});
+
+test("lockSeconds reads the schema", () => {
+  const s = (o: Partial<Schema>): Schema => ({ slug: "posts", fields: [], ...o });
+  expect(lockSeconds(s({ lockDocuments: false }))).toBeNull();
+  expect(lockSeconds(s({ slug: "users" }))).toBeNull();
+  expect(lockSeconds(s({ slug: "folders" }))).toBeNull();
+  expect(lockSeconds(s({ lockDocuments: { duration: 600 } }))).toBe(600);
+  expect(lockSeconds(s({ lockDocuments: true }))).toBe(300);
+  expect(lockSeconds(s({}))).toBe(300);
+});
+
+test("stopping an old lock keeps the newer one's headers", async () => {
+  const a = make().lock;
+  const b = make().lock;
+  answers.push(ok("tcl_a"), ok("tcl_b"));
+  await a.take();
+  await b.take();
+  expect(lockHeaders()["tachyon-lock-token"]).toBe("tcl_b");
+  a.stop();
+  expect(lockHeaders()["tachyon-lock-token"]).toBe("tcl_b");
+  b.stop();
+  expect(lockHeaders()).toEqual({});
+});
