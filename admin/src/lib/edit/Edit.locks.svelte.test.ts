@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { beforeNavigate, goto } from "$app/navigation";
 import { listHref } from "#lib/nav.ts";
 import { lockHeaders } from "#lib/locks/lock.ts";
-import { type Access, session, type SchemaEntry, signOut } from "#lib/session.svelte.ts";
+import { type Access, reSignIn, session, type SchemaEntry, signOut } from "#lib/session.svelte.ts";
 import { ApiError } from "#lib/api/errors.ts";
 import { sendFile } from "#lib/media/upload.ts";
 import Edit from "./Edit.svelte";
@@ -65,9 +65,19 @@ let status = "draft";
 let refuse = "";
 // Each GET of the document's access fails while set.
 let accessFails = false;
+// The session has ended: every call answers 401 until a sign-in.
+let signedOut = false;
+// What a renew waits on before it answers, when set.
+let renewGate: Promise<void> | null = null;
 
 const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   const path = new URL(url, "https://cms.test").pathname;
+  if (path === "/api/auth/login") {
+    signedOut = false;
+    return answer({ user: ann });
+  }
+  if (signedOut) return problem(401, { title: "Signed out" });
+  if (path === "/api/auth/me") return answer(ann);
   const doc = /^\/api\/articles\/(a[12])(\/lock|\/access|\/schedule|\/publish|\/unpublish)?$/.exec(path);
   if (doc && refuse === `${init?.method ?? "GET"} ${doc[2] ?? ""}`) return problem(423, { code: "locked", detail: "Someone is editing this document.", lockedBy: { id: "u2", name: "Ana" } });
   if (init?.method === "POST" && doc?.[2] === "/publish") return answer({ id: doc[1], title, status: "published", updatedAt: "2026-12-01T00:06:00.000Z" });
@@ -75,6 +85,7 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   if (init?.method === "PUT" && doc?.[2] === "/schedule") return new Response(init.body as string, { headers: { "content-type": "application/json" } });
   if (init?.method === "POST" && doc?.[2] === "/lock") {
     const body = JSON.parse(String(init.body ?? "{}"));
+    if (body.lockToken && renewGate) await renewGate;
     return body.takeOver ? answer({ lockToken: "tcl_b", until: "2026-12-25T12:05:00Z" }) : body.lockToken ? renew() : take();
   }
   if (init?.method === "DELETE" && doc?.[2] === "/lock") return new Response(null, { status: 204 });
@@ -117,6 +128,8 @@ afterEach(() => {
   status = "draft";
   refuse = "";
   accessFails = false;
+  signedOut = false;
+  renewGate = null;
   vi.mocked(sendFile).mockReset();
   vi.useRealTimers();
   stopped.length = 0;
@@ -471,7 +484,7 @@ test("a 423 from Replace file shows the banner, not a problem, and the send carr
   (session.schemas[0].schema as { upload?: unknown }).upload = { mimeTypes: ["image/*"] };
   let headers: Record<string, string> | undefined;
   vi.mocked(sendFile).mockImplementation(async (_s, _f, _d, o) => {
-    headers = o.headers?.();
+    headers = await o.headers?.();
     throw new ApiError({ status: 423, title: "Locked", code: "locked", detail: "Someone is editing this document.", extra: { lockedBy: { id: "u2", name: "Ana" } } });
   });
   open();
@@ -628,7 +641,7 @@ test("back from the back/forward cache holding the lock reads the document again
   title = "Their save while away";
   await fireEvent(window, Object.assign(new Event("pageshow"), { persisted: true }));
   // The take has answered and holds; a reread would be sent in the turn that follows.
-  await vi.waitFor(() => expect(lockHeaders()["tachyon-lock-token"]).toBe("tcl_a"));
+  await vi.waitFor(async () => expect((await lockHeaders())["tachyon-lock-token"]).toBe("tcl_a"));
   await new Promise((r) => setTimeout(r, 0));
   expect(calls()).not.toContain("GET /api/articles/a1");
   expect((await titleBox()).value).toBe("Spring sale!");
@@ -668,4 +681,35 @@ test("a global locks at /api/globals/{slug}/lock, names itself, and Go back goes
   render(Edit, { mode: "edit", global: true, slug: "site" });
   await titleBox();
   expect(lockPosts()).toEqual([]);
+});
+
+test("a save held over a re-sign-in waits for the renew held beside it, and goes with its new token", async () => {
+  // Signed back in after the lock's duration: the renew finds the row gone and takes afresh.
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  open();
+  const box = await titleBox();
+  await fireEvent.input(box, { target: { value: "Spring sale!" } });
+  signedOut = true;
+  await renewNow();
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await vi.waitFor(() => expect(session.expired).toBe(true));
+  // The save waits behind the held renew rather than send a token that may be about to change.
+  expect(patches()).toEqual([]);
+  let answerRenew = () => {};
+  renewGate = new Promise((r) => (answerRenew = r));
+  renew = () => answer({ lockToken: "tcl_n", until: "2026-12-25T12:15:00Z" });
+  vi.setSystemTime(Date.now() + 400_000);
+  fetchMock.mockClear();
+  await reSignIn(ann.email, "pw");
+  // Both are sent again at once; the renew hasn't answered, so the save waits for it.
+  await vi.waitFor(() => expect(lockPosts()).toHaveLength(1));
+  await vi.waitFor(() => expect(calls().filter((c) => c === "GET /api/auth/me").length).toBeGreaterThanOrEqual(2));
+  expect(patches()).toEqual([]);
+  answerRenew();
+  await vi.waitFor(() => expect(patches()).toHaveLength(1));
+  const sent = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")![1]!;
+  expect(new Headers(sent.headers).get("tachyon-lock-token")).toBe("tcl_n");
+  await vi.waitFor(() => expect(screen.getByText("Saved.")).toBeTruthy());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(box.readOnly).toBe(false);
 });

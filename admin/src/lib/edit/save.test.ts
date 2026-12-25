@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createForm } from "#lib/form/form.svelte.ts";
-import { reSignIn, type SchemaEntry, session } from "#lib/session.svelte.ts";
+import { type SchemaEntry, session } from "#lib/session.svelte.ts";
 import { sendFile } from "#lib/media/upload.ts";
 import { cancelSchedule, createDraft, diffOf, editImage, getSchedule, isCreateRedirect, loadDocument, publish, putSchedule, replaceFile, save, unpublish } from "./save.ts";
 
@@ -9,7 +9,7 @@ vi.mock("#lib/media/upload.ts", async (actual) => ({ ...(await actual<typeof imp
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
 // The edit screen's lock, when a test holds one: every write merges its headers.
 const lock = vi.hoisted(() => ({ headers: {} as Record<string, string> }));
-vi.mock("#lib/locks/lock.ts", () => ({ lockHeaders: () => lock.headers }));
+vi.mock("#lib/locks/lock.ts", () => ({ lockHeaders: async () => lock.headers }));
 const { goto } = await import("$app/navigation");
 
 const fetchMock = vi.fn<typeof fetch>();
@@ -368,7 +368,7 @@ test("a replaced file goes as a multipart PATCH with the form's changes, on the 
   const file = new File(["x"], "dog.png", { type: "image/png" });
   let headers: Record<string, string> | undefined;
   vi.mocked(sendFile).mockImplementationOnce(async (_s, _f, _d, o) => {
-    headers = o.headers?.();
+    headers = await o.headers?.();
     return { id: ID, title: "New", filename: "dog.png", updatedAt: "2026-12-05T10:02:00.000Z" };
   });
   const onProgress = vi.fn();
@@ -462,39 +462,10 @@ test("every edit-screen write carries the lock headers", async () => {
   );
   let headers: Record<string, string> | undefined;
   vi.mocked(sendFile).mockImplementationOnce(async (_s, _f, _d, o) => {
-    headers = o.headers?.();
+    headers = await o.headers?.();
     return { id: ID, title: "New", updatedAt: T1 };
   });
   await replaceFile(form, { slug: "pages", id: ID }, new File(["x"], "dog.png", { type: "image/png" }), { onProgress: () => {} });
   expect(headers).toEqual({ "tachyon-if-updated-at": T0, ...lock.headers });
   vi.mocked(sendFile).mockReset();
-});
-
-test("a save held over a re-sign-in goes with the lock token a renew took meanwhile", async () => {
-  const ann = { id: "u1", email: "ann@example.com", role: "admin", name: "Ann" };
-  Object.assign(session, { me: ann });
-  lock.headers = { "tachyon-if-not-locked": "true", "tachyon-lock-token": "tcl_a" };
-  let signedIn = false;
-  const patches: (string | null)[] = [];
-  fetchMock.mockImplementation(async (url, init) => {
-    const path = String(url).split("?")[0];
-    if (path === "/api/auth/login") return json(200, { user: ann });
-    if (path === "/api/auth/me") return signedIn ? json(200, ann) : json(401, { status: 401, title: "Signed out" });
-    if (path.endsWith("/access") || path.startsWith("/api/admin/")) return json(200, { docs: [], collections: {}, globals: {} });
-    if (init?.method === "PATCH") {
-      patches.push(new Headers(init.headers).get("tachyon-lock-token"));
-      return signedIn ? json(200, { id: ID, title: "New", updatedAt: T1 }) : json(401, { status: 401, title: "Signed out" });
-    }
-    return json(200, {});
-  });
-  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit", () => session.schemas);
-  form.values.title = "New";
-  const saving = save(form, { slug: "pages", id: ID, draft: true });
-  await vi.waitFor(() => expect(session.expired).toBe(true));
-  // The lock's renew, held too, went first after the re-sign-in and took a new token.
-  lock.headers = { "tachyon-if-not-locked": "true", "tachyon-lock-token": "tcl_b" };
-  signedIn = true;
-  await reSignIn(ann.email, "pw");
-  await saving;
-  expect(patches).toEqual(["tcl_a", "tcl_b"]);
 });

@@ -448,9 +448,49 @@ test("stopping an old lock keeps the newer one's headers", async () => {
   answers.push(ok("tcl_a"), ok("tcl_b"));
   await a.take();
   await b.take();
-  expect(lockHeaders()["tachyon-lock-token"]).toBe("tcl_b");
+  expect((await lockHeaders())["tachyon-lock-token"]).toBe("tcl_b");
   a.stop();
-  expect(lockHeaders()["tachyon-lock-token"]).toBe("tcl_b");
+  expect((await lockHeaders())["tachyon-lock-token"]).toBe("tcl_b");
   b.stop();
-  expect(lockHeaders()).toEqual({});
+  expect(await lockHeaders()).toEqual({});
+});
+
+test("write headers come at once with no take on its way, and after the take answers with one", async () => {
+  const { lock } = make();
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  let headers: Record<string, string> | undefined;
+  void lockHeaders().then((h) => (headers = h));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(headers?.["tachyon-lock-token"]).toBe("tcl_a");
+  // A renew whose answer is held back: the headers wait for it, then carry its token.
+  let answer: (v: { lockToken: string; until: string }) => void = () => {};
+  vi.mocked(heldRequest).mockImplementationOnce(() => new Promise((r) => (answer = r as typeof answer)));
+  vi.setSystemTime(Date.now() + 250_000);
+  const renewing = lock.take();
+  headers = undefined;
+  void lockHeaders().then((h) => (headers = h));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(headers).toBeUndefined();
+  answer({ lockToken: "tcl_n", until: "2026-12-24T12:15:00Z" });
+  await renewing;
+  await vi.advanceTimersByTimeAsync(0);
+  expect(headers?.["tachyon-lock-token"]).toBe("tcl_n");
+  lock.stop();
+});
+
+test("a renew answering a new token long after it left (held over a re-sign-in) is a new take, not a takeover", async () => {
+  const { lock, events } = make();
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  let answer: (v: { lockToken: string; until: string }) => void = () => {};
+  vi.mocked(heldRequest).mockImplementationOnce(() => new Promise((r) => (answer = r as typeof answer)));
+  // Sent fresh, answered after the row's duration.
+  const renewing = lock.take();
+  vi.setSystemTime(Date.now() + 400_000);
+  answer({ lockToken: "tcl_n", until: "2026-12-24T12:15:00Z" });
+  expect(await renewing).toEqual({ kind: "held", until: "2026-12-24T12:15:00Z" });
+  expect(events.map((e) => e.kind)).toEqual(["held", "held"]);
+  expect(lock.headers()["tachyon-lock-token"]).toBe("tcl_n");
+  lock.stop();
 });

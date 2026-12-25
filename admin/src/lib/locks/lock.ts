@@ -17,6 +17,8 @@ export type Lock = {
   taken(by: Holder): void;
   release(keepalive?: boolean): Promise<void>;
   headers(): Record<string, string>;
+  /** Resolves once no take or renew is on its way (P36). */
+  idle(): Promise<void>;
   stop(): void;
 };
 
@@ -33,8 +35,13 @@ const RETRIES = 5;
 
 let current: Lock | null = null;
 
-/** The current lock's write headers, or none without one. */
-export const lockHeaders = (): Record<string, string> => current?.headers() ?? {};
+/** The current lock's write headers, or none without one, read once no take or renew is on its
+ * way (P36): a renew replayed after a re-sign-in may bring a new token, and a write sent beside
+ * it with the old one would read as taken over. */
+export const lockHeaders = async (): Promise<Record<string, string>> => {
+  await current?.idle();
+  return current?.headers() ?? {};
+};
 // Signing out releases the current lock first, while the cookie still holds (D9).
 beforeSignOut.release = () => current?.release() ?? Promise.resolve();
 
@@ -112,11 +119,6 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
   async function run(takeOver?: boolean): Promise<LockEvent> {
     const sent = token;
     const g = gen;
-    // This tab lapsed (idle, or hidden), so a new token is just a new take. After a quiet
-    // two thirds the row may expire on the renew's boundary; a real takeover in that window
-    // is caught by the save's stale check [B8]. A clock that went back counts as lapsed.
-    const since = now() - renewedAt;
-    const expired = lapsed || since < 0 || since >= (o.seconds * 2000) / 3;
     try {
       const r = await post(g, takeOver);
       if (g !== gen) {
@@ -124,6 +126,12 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
         give(r.lockToken);
         return GONE;
       }
+      // This tab lapsed (idle, or hidden), so a new token is just a new take. After a quiet
+      // two thirds the row may expire on the renew's boundary; a real takeover in that window
+      // is caught by the save's stale check [B8]. A clock that went back counts as lapsed.
+      // Measured at the answer: a renew held over a re-sign-in may answer long after it left.
+      const since = now() - renewedAt;
+      const expired = lapsed || since < 0 || since >= (o.seconds * 2000) / 3;
       if (sent && !takeOver && !expired && r.lockToken !== sent) {
         // A lock this tab kept renewing was taken over and released: the form may be behind.
         give(r.lockToken);
@@ -193,6 +201,11 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
       return t ? give(t, keepalive) : Promise.resolve();
     },
     headers: () => ({ "tachyon-if-not-locked": "true", ...(token ? { "tachyon-lock-token": token } : {}) }),
+    // Only what's on its way now: a take started after it isn't waited for.
+    idle: () => (inflight ?? Promise.resolve()).then(
+      () => {},
+      () => {},
+    ),
     stop() {
       stopped = true;
       gen++;

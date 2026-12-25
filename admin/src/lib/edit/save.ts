@@ -142,7 +142,7 @@ export async function save(
 const writeHeaders = (form: Form) => {
   // The `updatedAt` the changes were made on, taken now; only the lock is read at the send.
   const at = form.updatedAt;
-  return (): Record<string, string> => ({ ...(at ? { "tachyon-if-updated-at": at } : {}), ...lockHeaders() });
+  return async (): Promise<Record<string, string>> => ({ ...(at ? { "tachyon-if-updated-at": at } : {}), ...(await lockHeaders()) });
 };
 
 async function patch(form: Form, path: string, draft: boolean, autosave = false, extra?: Record<string, string>, signal?: AbortSignal): Promise<Obj> {
