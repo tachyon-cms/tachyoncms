@@ -123,11 +123,17 @@ test("a tab hidden past the duration that gets a new token simply holds it", asy
 });
 
 test("a renew after a quiet two thirds that gets a new token holds it", async () => {
-  const { lock, events } = make();
+  // The timer restarts at each answer, so ticks fall a whole duration after the stamp; any
+  // drift between timer and clock (a tick a little early, a slewed clock) lands just short.
+  let drift = 0;
+  const events: LockEvent[] = [];
+  const lock = createLock({ path: PATH, seconds: 300, me: "u1", on: (e) => events.push(e), now: () => Date.now() - drift });
   answers.push(ok("tcl_a"), ok("tcl_b"));
   await lock.take();
   await vi.advanceTimersByTimeAsync(250_000);
   lock.activity();
+  drift = 2_000;
+  // The 300 s tick reads 298 s since the stamp, and the row has expired: a new token.
   await vi.advanceTimersByTimeAsync(50_000);
   expect(posts()).toHaveLength(2);
   expect(events.at(-1)).toMatchObject({ kind: "held" });
