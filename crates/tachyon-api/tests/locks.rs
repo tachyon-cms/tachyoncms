@@ -1797,3 +1797,187 @@ async fn a_publish_by_who_may_not_update_withholds_the_holder(pool: PgPool) {
     assert_eq!(res.json["lockedBy"], Value::Null, "{}", res.json);
     assert!(!res.json.to_string().contains(&p.editor_id.to_string()));
 }
+
+/// `posts` with a second document, `b`, and its ID.
+async fn second_post(p: &Posts) -> String {
+    id_of(&ok(&p.admin, "POST", "/api/posts", Some(json!({"title": "B"}))).await)
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_list_of_locks_names_holders(pool: PgPool) {
+    let p = posts(&pool).await;
+    let b = second_post(&p).await;
+    let free = second_post(&p).await;
+    let ta = token(&lock(&p.editor, "POST", &p.uri, None, None).await);
+    let tb = token(
+        &lock(
+            &p.editor,
+            "POST",
+            &format!("/api/posts/{b}/lock"),
+            None,
+            None,
+        )
+        .await,
+    );
+    let res = call(&p.editor2, "GET", "/api/posts/locks", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let locks = res.json["locks"].as_object().unwrap();
+    assert_eq!(locks.len(), 2, "{}", res.json);
+    for id in [&p.id, &b] {
+        let l = &locks[id.as_str()];
+        assert_eq!(
+            l["lockedBy"],
+            json!({"id": p.editor_id, "name": "editor"}),
+            "{}",
+            res.json
+        );
+        time_of(&l["until"]);
+    }
+    assert!(locks.get(&free).is_none());
+    let body = res.json.to_string();
+    for secret in ["email", "lockToken", &ta, &tb] {
+        assert!(!body.contains(secret), "{body}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn lapsed_locks_are_left_out(pool: PgPool) {
+    let p = posts(&pool).await;
+    token(&lock(&p.editor, "POST", &p.uri, None, None).await);
+    lapse(&pool).await;
+    let res = call(&p.editor2, "GET", "/api/posts/locks", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["locks"], json!({}));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_author_sees_only_locks_on_what_they_may_update(pool: PgPool) {
+    let p = posts(&pool).await;
+    let author = app_as(&pool, "author@example.com", "author").await;
+    let mine = id_of(&ok(&author, "POST", "/api/posts", Some(json!({"title": "A"}))).await);
+    token(&lock(&p.editor, "POST", &p.uri, None, None).await);
+    token(
+        &lock(
+            &p.editor,
+            "POST",
+            &format!("/api/posts/{mine}/lock"),
+            None,
+            None,
+        )
+        .await,
+    );
+    let res = call(&author, "GET", "/api/posts/locks", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let locks = res.json["locks"].as_object().unwrap();
+    assert_eq!(locks.keys().collect::<Vec<_>>(), [&mine], "{}", res.json);
+    assert_eq!(locks[&mine]["lockedBy"]["id"], json!(p.editor_id));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_filtered_update_rule_limits_the_list(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let stage = json!({"name": "stage", "type": "select", "options": ["open", "closed"]});
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "tasks", "access": {"update": {"stage": "open"}},
+                    "fields": [stage]}),
+        ),
+    )
+    .await;
+    let mut ids = vec![];
+    for s in ["open", "closed"] {
+        let id = id_of(&ok(&admin, "POST", "/api/tasks", Some(json!({"stage": s}))).await);
+        token(&lock(&admin, "POST", &format!("/api/tasks/{id}/lock"), None, None).await);
+        ids.push(id);
+    }
+    let (editor, _) = editor_named(&pool, "editor3").await;
+    let res = call(&editor, "GET", "/api/tasks/locks", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let locks = res.json["locks"].as_object().unwrap();
+    assert_eq!(locks.keys().collect::<Vec<_>>(), [&ids[0]], "{}", res.json);
+    // The Admin may update both.
+    let res = call(&admin, "GET", "/api/tasks/locks", None).await;
+    assert_eq!(res.json["locks"].as_object().unwrap().len(), 2);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn viewers_and_anonymous_get_no_locks(pool: PgPool) {
+    let p = posts(&pool).await;
+    token(&lock(&p.editor, "POST", &p.uri, None, None).await);
+    let viewer = app_as(&pool, "viewer@example.com", "viewer").await;
+    let res = call(&viewer, "GET", "/api/posts/locks", None).await;
+    assert_problem(&res, 403);
+    assert!(res.json.get("locks").is_none(), "{}", res.json);
+    ok(
+        &p.admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "pages", "access": {"read": true},
+                    "fields": [{"name": "title", "type": "text"}]})),
+    )
+    .await;
+    let anyone = tachyon_api::router(pool.clone()).await.unwrap();
+    for uri in ["/api/posts/locks", "/api/pages/locks"] {
+        let res = call(&anyone, "GET", uri, None).await;
+        assert_problem(&res, 401);
+        assert!(res.json.get("locks").is_none(), "{}", res.json);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn locking_off_has_no_list_of_locks(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "notes", "lockDocuments": false,
+                    "fields": [{"name": "title", "type": "text"}]})),
+    )
+    .await;
+    let res = call(&admin, "GET", "/api/notes/locks", None).await;
+    assert_problem(&res, 404);
+    assert_eq!(res.json["code"], "locking_off");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn users_has_no_locks_route(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let locks = call(&admin, "GET", "/api/users/locks", None).await;
+    let nope = call(&admin, "GET", "/api/users/nope", None).await;
+    assert_eq!(locks.status, nope.status, "{}", locks.json);
+    assert_eq!(locks.json["code"], nope.json["code"]);
+    assert!(locks.json.get("locks").is_none(), "{}", locks.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rule_on_users_name_withholds_listed_holders(pool: PgPool) {
+    let p = posts(&pool).await;
+    token(&lock(&p.editor, "POST", &p.uri, None, None).await);
+    let mut schema =
+        ok(&p.admin, "GET", "/api/admin/collections/users", None).await["schema"].clone();
+    for f in schema["fields"].as_array_mut().unwrap() {
+        if f["name"] == "name" {
+            f["access"] = json!({"read": {"role": "admin"}});
+        }
+    }
+    ok(
+        &p.admin,
+        "PUT",
+        "/api/admin/collections/users",
+        Some(json!({"schema": schema})),
+    )
+    .await;
+    // Signed in after the change, so its schemas have it.
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let editor2 = signed_in(app, "editor2@example.com").await;
+    let res = call(&editor2, "GET", "/api/posts/locks", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(
+        res.json["locks"][&p.id]["lockedBy"],
+        json!({"id": p.editor_id, "name": null})
+    );
+}
