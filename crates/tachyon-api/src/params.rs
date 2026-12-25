@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use axum::http::HeaderMap;
 use serde_json::{Map, Value};
 use tachyon_core::query::{
-    Cursor, Filter, Sort, check_status, parse_filter_with, parse_query, parse_sort,
+    Cursor, Filter, Sort, Target, check_status, parse_filter_with, parse_query, parse_sort,
 };
 use tachyon_core::schema::NEAR_IN_JOIN;
 use tachyon_core::select::{Select, parse_select};
@@ -635,6 +635,21 @@ fn list_params_of(
     let (sort, oldest_first) = match single(&params, "sort")? {
         Some("deletedAt") if trash => (None, true),
         Some("-deletedAt") if trash => (None, false),
+        Some(s @ ("_publishAt" | "-_publishAt")) if !trash => {
+            let Some(read) = access.draft_read(c) else {
+                return Err(bad(
+                    "sorting by `_publishAt` needs permission to read drafts",
+                ));
+            };
+            // Every draft theirs to read: no row's pending publish needs hiding (P17).
+            let draft = (read.filter.is_some() || read.owner.is_some()).then(|| Box::new(read));
+            let sort = Sort {
+                target: Target::PublishAt { draft },
+                descending: s.starts_with('-'),
+                indexed: false,
+            };
+            (Some(sort), false)
+        }
         sort => (
             sort.map(|s| parse_sort(&visible, s).map_err(|e| bad(e.to_string())))
                 .transpose()?,
@@ -647,6 +662,14 @@ fn list_params_of(
     if let Some(cursor) = &after {
         if page.is_some() {
             return Err(bad("use either page or after, not both"));
+        }
+        if sort
+            .as_ref()
+            .is_some_and(|s| matches!(s.target, Target::PublishAt { .. }))
+        {
+            return Err(bad(
+                "sorting by `_publishAt` pages by number only; use page, not after",
+            ));
         }
         if !cursor.fits(sort.as_ref()) {
             return Err(bad("after doesn't match this sort; start again without it"));
