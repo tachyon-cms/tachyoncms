@@ -25,8 +25,8 @@ INDEX = re.compile(
     r"(?:\w+\s+)?on\s+(?:only\s+)?([\w.\"]+)",
     re.I,
 )
-HEAL = "build the index at startup under the build lock instead, as ensure_time_indexes in crates/tachyon-db/src/indexes.rs does (its doc comment says how)"
 TABLE = re.compile(r"\bcreate\s+table\s+(?:if\s+not\s+exists\s+)?([\w.\"]+)", re.I)
+HEAL = "build the index at startup under the build lock instead, as ensure_time_indexes in crates/tachyon-db/src/indexes.rs does (its doc comment says how)"
 
 
 def bare(name: str) -> str:

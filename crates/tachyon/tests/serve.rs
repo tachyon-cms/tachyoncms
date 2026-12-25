@@ -244,7 +244,11 @@ async fn a_stored_token_in_a_preview_url_is_warned_of_at_startup(pool: sqlx::PgP
 async fn two_servers_started_together_both_come_up(pool: sqlx::PgPool) {
     let dir = tempfile::tempdir().unwrap();
     let logs = [dir.path().join("a.log"), dir.path().join("b.log")];
-    let (ports, pool_ref) = ([free_port(), free_port()], &pool);
+    // Both bound at once, so the OS can't hand the same port out twice.
+    let held = [(); 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let ports = held.each_ref().map(|l| l.local_addr().unwrap().port());
+    drop(held);
+    let pool_ref = &pool;
     let started: Vec<(Server, bool)> = std::thread::scope(|s| {
         let both: Vec<_> = (0..2)
             .map(|i| {
@@ -282,6 +286,7 @@ async fn two_servers_started_together_both_come_up(pool: sqlx::PgPool) {
     let logs = stderr();
     assert_eq!(seen, 3, "heal never built the time indexes:\n{logs:?}");
     for log in &logs {
+        assert!(!log.contains("couldn't drop indexes"), "{log}");
         assert!(!log.contains("couldn't build the indexes"), "{log}");
         assert!(!log.contains("deadlock"), "{log}");
     }

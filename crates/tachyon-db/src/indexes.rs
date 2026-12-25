@@ -313,8 +313,9 @@ pub const TIME_INDEXES: [(&str, &str); 3] = [
 /// This is where an index on a table that already has rows goes, never a migration (see
 /// `scripts/check_migrations.py`). Another `(tenant_id, collection_id, <column> DESC, id
 /// DESC)` index on live documents is one more `TIME_INDEXES` entry. Any other shape or
-/// table: give `ensure_time_index` the definition to build and check, and keep calling it
-/// from this loop, one index per turn of the lock. Keep its name off the `documents_uq_`,
+/// table: `ensure_time_index` hardcodes `documents` and that shape, so change it to take
+/// the table and the full definition, and call it from this loop the same way, one index
+/// per turn of the lock. Keep its name off the `documents_uq_`,
 /// `documents_ix_` and `documents_eq_` prefixes: reconcile and `drop_orphans` own those.
 pub async fn ensure_time_indexes(pool: &PgPool) -> Result<(), DbError> {
     let mut conn = session(pool).await?;
