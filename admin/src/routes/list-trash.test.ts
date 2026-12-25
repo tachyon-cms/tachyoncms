@@ -27,6 +27,7 @@ const entry = (drafts: boolean): SchemaEntry => ({
   dataOnly: [],
   schema: {
     slug: "posts",
+    labels: { singular: "Post", plural: "Posts" },
     admin: { useAsTitle: "title" },
     versions: drafts ? { drafts: true } : undefined,
     fields: [{ name: "title", type: "text" }],
@@ -236,7 +237,7 @@ test("Restore says the title is back with Edit it", async () => {
   at("?status=trash");
   render(ListPage);
   (await screen.findByRole("button", { name: "Restore Spring sale" })).click();
-  expect(await screen.findByText("“Spring sale” is back.")).toBeTruthy();
+  expect((await screen.findByText("“Spring sale” is back.")).closest("[role=status]")).toBeTruthy();
   expect(
     screen.getByRole("link", { name: "Edit it" }).getAttribute("href"),
   ).toBe("/admin/collections/posts/s1/");
@@ -260,6 +261,8 @@ test("Delete permanently confirms one document, then deletes it", async () => {
   );
   await vi.waitFor(() => expect(screen.queryByText("Old news")).toBeNull());
   expect(screen.queryByRole("dialog")).toBeNull();
+  // Read out, as the row and the dialog are gone (D12).
+  expect((await screen.findByText("Deleted 1 post.")).closest("[role=status]")).toBeTruthy();
 });
 
 test("Empty Trash confirms with the count and reports what went", async () => {
@@ -273,11 +276,7 @@ test("Empty Trash confirms with the count and reports what went", async () => {
   });
   within(dialog).getByRole("button", { name: "Empty Trash" }).click();
   await vi.waitFor(() => expect(calls()).toContain("DELETE /api/posts/trash"));
-  expect(
-    await screen.findByText(
-      "Deleted 2. 1 changed while emptying and was left.",
-    ),
-  ).toBeTruthy();
+  expect((await screen.findByText("Deleted 2. 1 changed while emptying and was left.")).closest("[role=status]")).toBeTruthy();
   expect(await screen.findByText("The Trash is empty.")).toBeTruthy();
 });
 
@@ -289,6 +288,34 @@ test("Empty Trash with one document says the 1 document", async () => {
   await screen.findByRole("link", { name: "Trash (1)" });
   screen.getByRole("button", { name: "Empty Trash" }).click();
   expect(await screen.findByRole("dialog", { name: "Permanently delete the 1 document in the Trash? This can't be undone." })).toBeTruthy();
+});
+
+test("a refused restore offers no Try again, which would only reload the list", async () => {
+  const real = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) =>
+    init?.method === "POST"
+      ? new Response(JSON.stringify({ title: "Invalid", status: 422, detail: "title: must be unique" }), {
+          status: 422,
+          headers: { "content-type": "application/problem+json" },
+        })
+      : real(url, init),
+  );
+  at("?status=trash");
+  render(ListPage);
+  (await screen.findByRole("button", { name: "Restore Spring sale" })).click();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("must be unique");
+  expect(within(alert).queryByRole("button", { name: "Try again" })).toBeNull();
+});
+
+test("on a library the Trash is a table, with no upload or view switch", async () => {
+  session.schemas = [{ ...entry(true), schema: { ...entry(true).schema, upload: true } }];
+  as({ readDrafts: true, delete: true, create: true });
+  at("?status=trash");
+  render(ListPage);
+  await screen.findByRole("table");
+  expect(screen.queryByRole("group", { name: "View" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
 });
 
 test("an empty Trash says so", async () => {

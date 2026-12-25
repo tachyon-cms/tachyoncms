@@ -11,5 +11,7 @@
   "trash.isEmpty": "The Trash is empty.",
   "trash.emptied": "Deleted {deleted}.",
   "trash.emptiedLeft_one": "{count} changed while emptying and was left.",
-  "trash.emptiedLeft_other": "{count} changed while emptying and were left."
+  "trash.emptiedLeft_other": "{count} changed while emptying and were left.",
+  "trash.bulk.purge.done_one": "Deleted {count} {label}.",
+  "trash.bulk.purge.done_other": "Deleted {count} {label}."
 }

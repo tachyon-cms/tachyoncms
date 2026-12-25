@@ -101,12 +101,25 @@
   const inTrash = $derived(list.status === "trash");
   // The Trash's calls, row actions and text, loaded the first time its tab opens.
   let trashKit = $state<{ calls: typeof import("#lib/trash/trash.ts"); Actions: typeof TrashActions }>();
+  // Bumped by Try again, so a failed load of them is tried again too.
+  let kitTries = $state(0);
   $effect(() => {
-    if (!inTrash || trashKit) return;
+    void kitTries;
+    if (!inTrash || untrack(() => trashKit)) return;
     Promise.all([import("#lib/trash/trash.ts"), import("#lib/trash/TrashActions.svelte")])
       .then(([calls, a]) => (trashKit = { calls, Actions: a.default }))
-      .catch(fail);
+      .catch((e: unknown) => {
+        fail(e);
+        loadFailed = true;
+      });
   });
+  // The list (or the Trash's code) failed to load, so Try again can help; a refused action can't.
+  let loadFailed = $state(false);
+  const retry = () => {
+    loadFailed = false;
+    kitTries++;
+    recount();
+  };
   const title = $derived(schema && titleField(schema));
   // U2: email and role come with every row the server lists; they aren't fields, so neither sorts nor filters.
   const account = (c: string) => users && (c === "email" || c === "role");
@@ -314,6 +327,7 @@
     // Without `count`: a re-read that reuses the total is still the same list.
     const key = `${slug}?${encodeQuery({ ...query, count: undefined })}`;
     error = undefined;
+    loadFailed = false;
     loading = key;
     // The server's own filter is all a trashed row's actions need (every trash route takes `delete`).
     const answers = list.status === "trash" ? () => Promise.resolve(new Map<string, DocAccess>()) : rowAccess;
@@ -355,7 +369,10 @@
         // list goes on without it, and says so. Any other refusal shows as it is.
         const left = filters.length && e instanceof ApiError && e.status === 400 ? afterRefusal(e.detail, filters) : null;
         if (left) dropFilters({ where: toWhere(left), page: 1 });
-        else fail(e);
+        else {
+          fail(e);
+          loadFailed = true;
+        }
       });
     return () => ctl.abort();
   });
@@ -534,6 +551,7 @@
     if (busy) return;
     busy = true;
     error = undefined;
+    loadFailed = false;
     try {
       await request("DELETE", `/api/${slug}/${encodeURIComponent(doc.id)}`);
       trashed = { slug, id: doc.id, title: schema ? titleOf(schema, doc) : doc.id };
@@ -559,6 +577,7 @@
 
   async function remove(doc: Doc, opener: HTMLElement) {
     error = undefined;
+    loadFailed = false;
     const gone = (await ask([{ id: doc.id, title: titleOf(schema!, doc) }], opener))?.done[0];
     if (!gone) return;
     trashed = { slug, ...gone, deleted: true };
@@ -569,6 +588,7 @@
     if (!trashed || busy) return;
     busy = true;
     error = undefined;
+    loadFailed = false;
     try {
       await request("POST", `/api/${trashed.slug}/trash/${encodeURIComponent(trashed.id)}/restore`);
       trashed.restored = true;
@@ -586,6 +606,7 @@
     if (busy) return;
     busy = true;
     error = undefined;
+    loadFailed = false;
     report = undefined;
     try {
       await trashKit!.calls.restoreOne(slug, doc.id);
@@ -611,7 +632,11 @@
     report = undefined;
     try {
       const { emptied, emptyTrash, purgeOne } = trashKit!.calls;
-      if (doc) await purgeOne(slug, doc.id);
+      // Read out (D12): the row and the dialog are gone, and focus with them.
+      if (doc) {
+        await purgeOne(slug, doc.id);
+        report = { slug, text: t("trash.bulk.purge.done", { count: 1, label: sentence(label.singular) }) };
+      }
       else report = { slug, text: emptied(count, (await emptyTrash(slug)).deleted).join(" ") };
       purging = undefined;
       recount();
@@ -635,7 +660,8 @@
   {:else}
     <div class="head">
       <h1 tabindex="-1" bind:this={heading}>{label.plural}</h1>
-      {#if mayCreate && upload}
+      <!-- Nothing uploads into the Trash, and it shows as a table only. -->
+      {#if mayCreate && upload && !inTrash}
         <button type="button" onclick={() => uploader?.open()}>{t("media.upload")}</button>
       {:else if mayCreate}
         <a class="button" href={docHref(slug, "new")}>{addNew}</a>
@@ -646,7 +672,7 @@
       {#if session.access?.schemas && slug !== FOLDERS}
         <a class="button" href={builderHref(slug, { tab: "fields" })}>{t("types.editFields")}</a>
       {/if}
-      {#if upload}
+      {#if upload && !inTrash}
         <div class="views" role="group" aria-label={t("media.view")}>
           <button type="button" aria-pressed={view === "grid"} onclick={() => show("grid")}>{t("media.grid")}</button>
           <button type="button" aria-pressed={view === "list"} onclick={() => show("list")}>{t("media.list")}</button>
@@ -655,7 +681,7 @@
     </div>
     {#if schema.admin?.description}<p class="description">{schema.admin.description}</p>{/if}
 
-    {#if upload && mayCreate}
+    {#if upload && mayCreate && !inTrash}
       <Uploads
         bind:this={uploader}
         {schema}
@@ -726,7 +752,7 @@
     {#if missing === page.url.pathname + page.url.search}<Banner tone="info" text={t("list.folders.missing")} />{/if}
     {#if error}
       <Banner text={error.text} requestId={error.requestId}>
-        {#if inTrash}<button type="button" onclick={recount}>{t("errors.retry")}</button>{/if}
+        {#if inTrash && loadFailed}<button type="button" onclick={retry}>{t("errors.retry")}</button>{/if}
       </Banner>
     {/if}
     {#if trashed?.slug === slug}
