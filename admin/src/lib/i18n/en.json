@@ -115,6 +115,8 @@
   "list.column.updatedAt": "Updated",
   "list.column.status": "Status",
   "list.column.filename": "File",
+  "list.column.publishes": "Publishes",
+  "list.column.unpublishes": "Unpublishes",
   "list.search": "Search {label}",
   "list.searchButton": "Search",
   "list.empty": "No {label} yet.",

@@ -206,3 +206,16 @@ test("deletedAt sorts only in Trash", () => {
   expect(listUrl(forSchema(posts, at("?sort=-deletedAt"), true, undefined, true))).toBe("");
   expect(listUrl(forSchema(posts, at("?status=draft&sort=deletedAt"), true, undefined, true))).toBe("?status=draft");
 });
+
+test("_publishAt sorts only on the Scheduled tab", () => {
+  expect(listUrl(forSchema(posts, at("?status=scheduled&sort=_publishAt"), true))).toBe("?sort=_publishAt&status=scheduled");
+  expect(listUrl(forSchema(posts, at("?status=scheduled&sort=-_publishAt"), true, () => false))).toBe("?sort=-_publishAt&status=scheduled");
+  expect(listUrl(forSchema(posts, at("?sort=_publishAt"), true))).toBe("");
+  expect(listUrl(forSchema(posts, at("?status=draft&sort=_publishAt"), true))).toBe("?status=draft");
+  // Without readDrafts there's no Scheduled tab, so nothing to sort by when it publishes.
+  expect(listUrl(forSchema(posts, at("?status=scheduled&sort=_publishAt"), false))).toBe("");
+  // Soonest first by default there, and only there.
+  expect(listQuery(posts, { ...empty, status: "scheduled" }, true).sort).toBe("_publishAt");
+  expect(listQuery(posts, { ...empty, status: "scheduled" }, false).sort).toBe("-updatedAt");
+  expect(listQuery(posts, { ...empty, status: "draft" }, true).sort).toBe("-updatedAt");
+});

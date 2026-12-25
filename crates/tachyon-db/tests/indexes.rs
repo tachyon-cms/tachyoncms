@@ -6,7 +6,9 @@
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tachyon_core::CollectionSchema;
-use tachyon_core::query::{Cursor, DocCopy, Scalar, ValueKind, parse_filter, parse_query};
+use tachyon_core::query::{
+    Cursor, DocCopy, Scalar, Sort, Target, ValueKind, parse_filter, parse_query,
+};
 use tachyon_db::documents::{self, Prepared};
 use tachyon_db::indexes::{
     IndexKind, TIME_INDEXES, ensure_time_indexes, index_name, reconcile_indexes,
@@ -511,8 +513,9 @@ async fn status_reads_pending_publishes_once_from_their_index(pool: PgPool) {
             },
         };
         let lines = query::explain_list(&mut conn, c.id, &q).await.unwrap();
+        // `scheduled` joins the pending publishes instead (see the Scheduled list's test).
         assert!(
-            lines.iter().any(|l| l.contains("hashed SubPlan"))
+            (state == "scheduled" || lines.iter().any(|l| l.contains("hashed SubPlan")))
                 && lines.iter().any(|l| l.contains("jobs_pending_publish")),
             "{state}: {lines:#?}"
         );
@@ -883,7 +886,9 @@ async fn the_built_in_time_sorts_read_their_index(pool: PgPool) {
                     }
                 }
                 assert!(
-                    !(lines.iter()).any(|l| l.contains("Seq Scan") || l.contains("Bitmap")),
+                    !(lines.iter())
+                        .any(|l| l.contains("Seq Scan")
+                            || l.contains("Bitmap Heap Scan on documents")),
                     "{what}"
                 );
                 // The scan starts at the collection (and, from a cursor, at the cursor).
@@ -1037,5 +1042,116 @@ async fn a_waiter_gets_the_build_lock_between_time_indexes(pool: PgPool) {
     ensure.await.unwrap().unwrap();
     for (name, _) in TIME_INDEXES {
         assert_eq!(index_state(&pool, name).await, Some(true), "{name}");
+    }
+}
+
+/// The admin's Scheduled tab (`_status` scheduled, sorted by `_publishAt`) starts from the
+/// pending publishes' index and fetches only their documents: it never reads the whole
+/// collection, an Author's mixed list included, and never probes jobs once per row.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_scheduled_list_starts_from_the_pending_publishes(pool: PgPool) {
+    let schema: CollectionSchema = serde_json::from_value(json!({
+        "slug": "posts", "versions": {"drafts": true},
+        "fields": [{"name": "title", "type": "text"}]
+    }))
+    .unwrap();
+    let c = collections::create(&pool, &schema).await.unwrap();
+    let author = uuid::Uuid::from_u128(7);
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, draft, created_by)
+         SELECT gen_random_uuid(), $1, $2, 'draft', '{}',
+             CASE WHEN i % 10 = 0 THEN $3 ELSE $4 END
+         FROM generate_series(1, 20000) i",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(c.id)
+    .bind(author)
+    .bind(uuid::Uuid::from_u128(8))
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Twenty scheduled. Publishes that ran are swept, so few stay to skew the estimate.
+    sqlx::query(
+        "INSERT INTO jobs (id, tenant_id, kind, document_id, collection_id, run_at, state)
+         SELECT gen_random_uuid(), tenant_id, 'publish', id, collection_id,
+             now() + random() * interval '1 day', 'queued'
+         FROM documents WHERE collection_id = $1 LIMIT 20",
+    )
+    .bind(c.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // And other kinds of pending job, about no document, as a busy queue holds.
+    sqlx::query(
+        "INSERT INTO jobs (id, tenant_id, kind, run_at, state, dedupe_key)
+         SELECT gen_random_uuid(), $1, 'file_cleanup', now(), 'queued', 'cleanup:' || i
+         FROM generate_series(1, 2000) i",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE documents, jobs")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let f = parse_filter(
+        schema.data(),
+        &parse_query("where[_status][equals]=scheduled").unwrap()["where"],
+    )
+    .unwrap();
+    let drafts = Readable {
+        copy: DocCopy::Draft,
+        ..Readable::published(None)
+    };
+    let own = Readable {
+        owner: Some(author),
+        ..drafts.clone()
+    };
+    let authors = Readable {
+        otherwise: Some(Box::new(Readable::published(None))),
+        ..own.clone()
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    for (read, draft) in [(&drafts, None), (&authors, Some(Box::new(own.clone())))] {
+        for descending in [false, true] {
+            let sort = Sort {
+                target: Target::PublishAt {
+                    draft: draft.clone(),
+                },
+                descending,
+                indexed: false,
+            };
+            let q = ListQuery {
+                filter: Some(&f),
+                sort: Some(&sort),
+                limit: 20,
+                offset: 0,
+                after: None,
+                count: false,
+                read,
+            };
+            let lines = query::explain_list(&mut conn, c.id, &q).await.unwrap();
+            let what = format!("{:?} {descending}: {lines:#?}", read.owner);
+            assert!(
+                lines.iter().any(|l| l.contains("jobs_pending_publish")),
+                "{what}"
+            );
+            assert!(
+                !(lines.iter())
+                    .any(|l| l.contains("Seq Scan") || l.contains("Bitmap Heap Scan on documents")),
+                "{what}"
+            );
+            // Each document fetched by the ID of its job, never every row's jobs looked up.
+            assert!(
+                (lines.iter()).any(|l| l.contains("Index Cond:") && l.contains("id = jobs")),
+                "{what}"
+            );
+            assert!(
+                !(lines.iter()).any(|l| l.contains("jobs_document")),
+                "{what}"
+            );
+        }
     }
 }

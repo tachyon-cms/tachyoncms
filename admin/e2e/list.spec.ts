@@ -420,3 +420,48 @@ test.describe("the list", { tag: "@cross" }, () => {
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
 });
+
+test.describe("the Scheduled tab", () => {
+  test("scheduled posts list soonest first with their times", async ({ page, admin }) => {
+    const list = await notes(admin, [{ title: "Later", draft: true }, { title: "Sooner", draft: true }, { title: "Unscheduled", draft: true }], {
+      versions: { drafts: true },
+    });
+    const slug = list.split("/")[3]!;
+    const { docs } = (await (await admin.get(`/api/${slug}?draft=true&limit=10`)).json()) as { docs: { id: string; title: string }[] };
+    const id = (title: string) => docs.find((d) => d.title === title)!.id;
+    // Noon UTC is the same date in every zone the browser might run in.
+    for (const [title, times] of [
+      ["Later", { publishAt: "2030-06-01T12:00:00Z" }],
+      ["Sooner", { publishAt: "2030-03-01T12:00:00Z", unpublishAt: "2031-01-01T12:00:00Z" }],
+    ] as const) {
+      const res = await admin.put(`/api/${slug}/${id(title)}/schedule`, { data: times });
+      expect(res.status(), await res.text()).toBe(200);
+    }
+    // Exact, as "Unpublishes" holds it too.
+    const publishes = () => page.getByRole("columnheader", { name: "Publishes", exact: true });
+    await signIn(page, "editor");
+    await page.goto(list);
+    await tab(page, /^Scheduled \(2\)$/).click();
+
+    await expect(titles(page)).toHaveText(["Sooner", "Later"]);
+    await expect(page.getByRole("columnheader")).toHaveText([/^Select all on this page$/, /^Title/, /^Publishes/, /^Unpublishes/, /^Status/, /^Updated/]);
+    await expect(publishes()).toHaveAttribute("aria-sort", "ascending");
+    const sooner = page.getByRole("row").filter({ hasText: "Sooner" });
+    await expect(sooner.locator("time").first()).toContainText("Mar 1, 2030");
+    await expect(sooner.locator("time").first()).toHaveAttribute("title", /^in /);
+    await expect(sooner.locator("time").nth(1)).toContainText("Jan 1, 2031");
+    await expectAccessible(page);
+
+    // The header flips it, by keyboard like the others.
+    await publishes().getByRole("link").focus();
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(/[?&]sort=-_publishAt\b/);
+    await expect(publishes()).toHaveAttribute("aria-sort", "descending");
+    await expect(titles(page)).toHaveText(["Later", "Sooner"]);
+
+    // Back on All, no Publishes column and newest first.
+    await tab(page, /^All/).click();
+    await expect(publishes()).toHaveCount(0);
+    await expect(header(page, "Updated")).toHaveAttribute("aria-sort", "descending");
+  });
+});

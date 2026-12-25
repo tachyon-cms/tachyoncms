@@ -27,9 +27,19 @@ export function columnsFor(schema: Schema): string[] {
 }
 
 /** Whether the list can sort by `column`: a top-level scalar field or one of the dates, with
- * `deletedAt` only in the Trash (P23). */
+ * `deletedAt` only in the Trash and `_publishAt` only on the Scheduled tab (P23). */
 export const sortable = (schema: Schema, column: string, status?: ListState["status"]): boolean =>
-  column === "createdAt" || column === "updatedAt" || (column === "deletedAt" && status === "trash") || scalar(fieldOf(schema, column));
+  column === "createdAt" ||
+  column === "updatedAt" ||
+  (column === "deletedAt" && status === "trash") ||
+  (column === "_publishAt" && status === "scheduled") ||
+  scalar(fieldOf(schema, column));
+
+/** The Scheduled tab's time columns (D11): Publishes, and Unpublishes when any row has one. */
+export const scheduledColumns = (rows: Record<string, unknown>[]): ("_scheduled.publishAt" | "_scheduled.unpublishAt")[] => [
+  "_scheduled.publishAt",
+  ...(rows.some((r) => (r._scheduled as { unpublishAt?: string } | undefined)?.unpublishAt) ? (["_scheduled.unpublishAt"] as const) : []),
+];
 
 /** Rich text's first `max` characters as plain text, for a cell. */
 export function plainText(value: unknown, max: number): string {
