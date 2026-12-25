@@ -3,8 +3,7 @@
   import { nameAt } from "#lib/form/conditions.ts";
   import { withoutLocked } from "#lib/form/locks.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { blockLabel, copyRow, newRow, resolveBlocks } from "#lib/schema/blocks.ts";
-  import { dataFields } from "#lib/schema/data-fields.ts";
+  import { blockLabel, copyRow, newRow, resolveBlocks, rowTitle } from "#lib/schema/blocks.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
   import { type FieldProps, formContext, listsHere, lockedAt } from "./props.ts";
   import Rows from "./Rows.svelte";
@@ -23,14 +22,7 @@
   // A type with a field the user can't write can't be added: the save would be refused.
   const addable = $derived(blocks.filter((b) => !lockedAt(form, field, path).blocks.includes(b.slug)));
 
-  function titleOf(row: unknown): string {
-    const b = blockOf(row);
-    if (!b) return t("rows.unknownType", { type: String((row as Obj | null)?.blockType ?? "") });
-    // A textarea is text too: a block of only long text is named by it.
-    const text = dataFields(b.fields).find((f) => (f.type === "text" || f.type === "textarea") && f.name);
-    const v = text ? (row as Obj)[text.name!] : undefined;
-    return typeof v === "string" && v.trim() ? t("rows.blockTitle", { label: blockLabel(b), text: v.trim() }) : blockLabel(b);
-  }
+  const titleOf = (row: unknown) => rowTitle(blocks, row);
   const nameOf = (row: unknown, i: number) => t("rows.blockName", { title: titleOf(row), n: i + 1 });
 
   let menu = $state(false);
