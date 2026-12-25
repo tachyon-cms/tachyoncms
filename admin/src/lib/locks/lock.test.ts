@@ -122,6 +122,47 @@ test("a tab hidden past the duration that gets a new token simply holds it", asy
   lock.stop();
 });
 
+test("a renew after a quiet two thirds that gets a new token holds it", async () => {
+  const { lock, events } = make();
+  answers.push(ok("tcl_a"), ok("tcl_b"));
+  await lock.take();
+  await vi.advanceTimersByTimeAsync(250_000);
+  lock.activity();
+  await vi.advanceTimersByTimeAsync(50_000);
+  expect(posts()).toHaveLength(2);
+  expect(events.at(-1)).toMatchObject({ kind: "held" });
+  expect(lock.headers()["tachyon-lock-token"]).toBe("tcl_b");
+  lock.stop();
+});
+
+test("a clock that went back counts as a lapse, never a takeover", async () => {
+  let clock = 1_000_000;
+  const events: LockEvent[] = [];
+  const lock = createLock({ path: PATH, seconds: 300, me: "u1", on: (e) => events.push(e), now: () => clock });
+  answers.push(ok("tcl_a"), ok("tcl_b"));
+  await lock.take();
+  clock = 0;
+  lock.visible(false);
+  lock.visible(true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(events.at(-1)).toMatchObject({ kind: "held" });
+  expect(lock.headers()["tachyon-lock-token"]).toBe("tcl_b");
+  lock.stop();
+});
+
+test("a take after a release starts afresh", async () => {
+  const { lock } = make();
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  answers.push(ok("tcl_a"));
+  lock.visible(true);
+  lock.release(true);
+  answers.push(ok("tcl_c"));
+  expect(await lock.take()).toMatchObject({ kind: "held" });
+  expect(lock.headers()["tachyon-lock-token"]).toBe("tcl_c");
+  lock.stop();
+});
+
 test("a hidden tab stops renewing; showing it re-takes", async () => {
   const { lock, events } = make();
   answers.push(ok("tcl_a"), ok("tcl_a"));

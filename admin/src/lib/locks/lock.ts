@@ -107,8 +107,11 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
   async function run(takeOver?: boolean): Promise<LockEvent> {
     const sent = token;
     const g = gen;
-    // This tab lapsed (idle, or hidden, a full duration): a new token is just a new take.
-    const expired = lapsed || now() - renewedAt >= o.seconds * 1000;
+    // This tab lapsed (idle, or hidden), so a new token is just a new take. After a quiet
+    // two thirds the row may expire on the renew's boundary; a real takeover in that window
+    // is caught by the save's stale check [B8]. A clock that went back counts as lapsed.
+    const since = now() - renewedAt;
+    const expired = lapsed || since < 0 || since >= (o.seconds * 2000) / 3;
     try {
       const r = await post(g, takeOver);
       if (g !== gen) {
@@ -177,6 +180,8 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
     taken: (by) => void lost(by),
     release(keepalive = false) {
       gen++;
+      // A take after this one starts afresh, not on the one now given up.
+      inflight = null;
       halt();
       if (token) give(token, keepalive);
       token = null;
@@ -185,6 +190,8 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
     stop() {
       stopped = true;
       gen++;
+      // A take after this one starts afresh, not on the one now given up.
+      inflight = null;
       halt();
       if (current === lock) current = null;
     },
