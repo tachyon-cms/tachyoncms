@@ -94,37 +94,37 @@ pub(crate) async fn holder(
     Ok(held_by(row.as_ref(), check))
 }
 
-/// 423 `locked`: `user` is editing the document a write with the header changes (S25).
-pub(crate) async fn locked(state: &AppState, access: &Access, user: Uuid) -> ApiError {
-    let by = match who(state, access, user).await {
-        Ok(by) => by,
-        Err(e) => return e,
-    };
-    let name = by["name"].as_str().unwrap_or("Someone else");
-    let detail = format!("{name} is editing this document.");
-    let mut extra = Map::new();
-    extra.insert("lockedBy".into(), by);
-    ApiError::Lock {
-        status: StatusCode::LOCKED,
-        code: "locked",
-        detail,
-        extra,
-    }
-}
-
-/// Refuses a write with `check` while someone else holds `d`'s lock. Called in the write's
-/// transaction after its documents row lock, so a refusal rolls the write back.
+/// Refuses a write with `check` while someone else holds `d`'s lock, with `Held`. Called in
+/// the write's transaction after its documents row lock, so the refusal rolls it back; the
+/// handler names the holder with `named` once the transaction is over.
 pub(crate) async fn refuse_if_held(
     tx: &mut PgConnection,
-    state: &AppState,
-    access: &Access,
     check: Option<&LockCheck>,
     d: &Doc,
 ) -> Result<(), ApiError> {
     match holder(tx, check, d).await? {
-        Some(user) => Err(locked(state, access, user).await),
+        Some(user) => Err(ApiError::Held(user)),
         None => Ok(()),
     }
+}
+
+/// `r`, with a `Held` refusal turned into its 423. The holder is named only to a caller who
+/// may change `d` as the lock routes judge it [B1]; anyone else hears "Someone else". Run
+/// after the write's transaction, so no row lock waits on these reads.
+pub(crate) async fn named<T>(
+    state: &AppState,
+    access: &Access,
+    d: &Doc,
+    r: Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    let Err(ApiError::Held(user)) = r else {
+        return r;
+    };
+    let by = match locking(state, access, d).await {
+        Ok(_) => who(state, access, user).await?,
+        Err(_) => Value::Null,
+    };
+    Err(ApiError::locked(by))
 }
 
 /// The caller's ID and how long `d`'s lock lasts, once they may change `d`: an update right

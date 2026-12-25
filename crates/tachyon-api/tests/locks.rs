@@ -1284,11 +1284,117 @@ async fn the_check_waits_for_the_row_lock(pool: PgPool) {
         )
         .await
     });
-    common::until_lock_wait(&pool, "%FROM documents%").await;
+    // `update_in`'s row lock, the first read of the PATCH that waits on it.
+    common::until_lock_wait(&pool, "%FOR NO KEY UPDATE%").await;
     // Lock routes never wait on a document's row [B9].
     token(&lock(&p.editor, "POST", &p.uri, None, None).await);
     held.rollback().await.unwrap();
     let res = patch.await.unwrap();
     locked_by_editor(&res, p.editor_id);
     assert_eq!(draft_title(&p.admin, &p.id).await, "Hi");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_trash_checks_after_the_row_lock_too(pool: PgPool) {
+    let p = posts(&pool).await;
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM documents WHERE id = $1::uuid FOR UPDATE")
+        .bind(&p.id)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let editor2 = p.editor2.clone();
+    let doc = format!("/api/posts/{}", p.id);
+    let trash =
+        tokio::spawn(async move { write(&editor2, "DELETE", &doc, None, &[IF_NOT_LOCKED]).await });
+    // The trash's own row lock, taken before it reads the lock.
+    common::until_lock_wait(&pool, "%SELECT 1 AS%FROM documents%").await;
+    token(&lock(&p.editor, "POST", &p.uri, None, None).await);
+    held.rollback().await.unwrap();
+    let res = trash.await.unwrap();
+    locked_by_editor(&res, p.editor_id);
+    assert_eq!(draft_title(&p.admin, &p.id).await, "Hi");
+    assert_eq!(rows(&pool).await, 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_trash_by_who_may_not_update_withholds_the_holder(pool: PgPool) {
+    let p = posts(&pool).await;
+    ok(
+        &p.admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "pages", "access": {"update": {"frozen": {"equals": false}}},
+                    "fields": [{"name": "title", "type": "text"},
+                               {"name": "frozen", "type": "checkbox"}]}),
+        ),
+    )
+    .await;
+    let page = id_of(
+        &ok(
+            &p.admin,
+            "POST",
+            "/api/pages",
+            Some(json!({"title": "P", "frozen": false})),
+        )
+        .await,
+    );
+    let uri = format!("/api/pages/{page}");
+    token(&lock(&p.editor, "POST", &format!("{uri}/lock"), None, None).await);
+    // Frozen, it may still be trashed by an Editor, but no longer changed.
+    ok(&p.admin, "PATCH", &uri, Some(json!({"frozen": true}))).await;
+    let res = write(&p.editor2, "DELETE", &uri, None, &[IF_NOT_LOCKED]).await;
+    assert_problem(&res, 423);
+    assert_eq!(res.json["code"], "locked");
+    assert_eq!(res.json["detail"], "Someone else is editing this document.");
+    assert_eq!(res.json["lockedBy"], Value::Null, "{}", res.json);
+    let body = res.json.to_string();
+    assert!(!body.contains(&p.editor_id.to_string()), "{body}");
+    assert_eq!(call(&p.admin, "GET", &uri, None).await.status, 200);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_write_that_changes_nothing_is_refused_too(pool: PgPool) {
+    let p = posts(&pool).await;
+    token(&lock(&p.editor, "POST", &p.uri, None, None).await);
+    let doc = format!("/api/posts/{}?skipUnchanged=true", p.id);
+    let res = write(
+        &p.editor2,
+        "PATCH",
+        &doc,
+        Some(json!({"title": "Hi"})),
+        &[IF_NOT_LOCKED],
+    )
+    .await;
+    locked_by_editor(&res, p.editor_id);
+    // Without the header it answers the stored copy, as before.
+    let res = write(&p.editor2, "PATCH", &doc, Some(json!({"title": "Hi"})), &[]).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+
+    ok(
+        &p.admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "site", "kind": "global",
+                    "fields": [{"name": "title", "type": "text"}]})),
+    )
+    .await;
+    ok(
+        &p.admin,
+        "PATCH",
+        "/api/globals/site",
+        Some(json!({"title": "A"})),
+    )
+    .await;
+    token(&lock(&p.editor, "POST", "/api/globals/site/lock", None, None).await);
+    let res = write(
+        &p.editor2,
+        "PATCH",
+        "/api/globals/site?skipUnchanged=true",
+        Some(json!({"title": "A"})),
+        &[IF_NOT_LOCKED],
+    )
+    .await;
+    locked_by_editor(&res, p.editor_id);
 }

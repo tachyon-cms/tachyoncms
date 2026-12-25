@@ -21,7 +21,7 @@ use tachyon_db::{DbError, End, in_tx};
 
 use crate::access::Access;
 use crate::documents::{json_body, mode_for, read_back, record, shaped, stale_in, unique_error};
-use crate::locks::refuse_if_held;
+use crate::locks::{named, refuse_if_held};
 use crate::params::{Format, global_update_params, if_updated_at, lock_check, read_params};
 use crate::populate::{
     Budget, Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown,
@@ -247,7 +247,7 @@ pub async fn update(
             match updated {
                 Ok(doc) => {
                     // After the row lock `update_in` took, and only once its checks pass [B9].
-                    refuse_if_held(tx, &state, &access, check.as_ref(), &d).await?;
+                    refuse_if_held(tx, check.as_ref(), &d).await?;
                     let sent = Sent::Keys(&patch);
                     filtered_links(tx, &state, &access, &c, &doc.data.0, sent, access.linked())
                         .await?;
@@ -257,6 +257,8 @@ pub async fn update(
                 // Nothing was written: answer with a fresh read of the stored copy, once the
                 // links a write would check pass, so the body is valid or not either way.
                 Err(ApiError::Unchanged) => {
+                    // A write that would change nothing is refused too.
+                    refuse_if_held(tx, check.as_ref(), &d).await?;
                     if let Some(current) = &unchanged {
                         let sent = Sent::Keys(&patch);
                         filtered_links(tx, &state, &access, &c, current, sent, access.linked())
@@ -269,7 +271,8 @@ pub async fn update(
                 Err(e) => Err(access.hide(&c, unique_error(&c, e), None)),
             }
         })
-        .await?;
+        .await;
+        let round = named(&state, &access, &d, round).await?;
         match round {
             Round::Saved(doc) => return respond(&state, &access, c.clone(), &doc, copy, 1).await,
             Round::Unchanged => {
@@ -287,7 +290,7 @@ pub async fn update(
             {
                 Ok(doc) => {
                     // A first save holds its new row until commit: a racing one waits on it.
-                    refuse_if_held(tx, &state, &access, check.as_ref(), &d).await?;
+                    refuse_if_held(tx, check.as_ref(), &d).await?;
                     let sent = Sent::Keys(&patch);
                     filtered_links(tx, &state, &access, &c, &doc.data.0, sent, access.linked())
                         .await?;
@@ -300,7 +303,8 @@ pub async fn update(
                 Err(e) => Err(access.hide(&c, unique_error(&c, e.into()), None)),
             }
         })
-        .await?;
+        .await;
+        let inserted = named(&state, &access, &d, inserted).await?;
         if let Some(doc) = inserted {
             return respond(&state, &access, c.clone(), &doc, copy, 1).await;
         }

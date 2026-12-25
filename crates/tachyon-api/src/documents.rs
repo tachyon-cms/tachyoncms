@@ -737,6 +737,7 @@ pub async fn update(
     } = update_params(raw.as_deref(), &c)?;
     let seen = if_updated_at(req.headers())?;
     let check = lock_check(req.headers())?;
+    let d = Doc { c: c.clone(), id };
     let deadline = deadline(&req);
     let (copy, guard, actor) = may_change(&state, &access, Action::Update, &c, id).await?;
     // Read only now, so a caller who may not change this document never gets a byte spooled.
@@ -915,6 +916,11 @@ pub async fn update(
                     },
                 )
                 .await;
+                // After the row lock `update_in` took, and only once its checks pass [B9]: a
+                // write that would change nothing is refused too.
+                if doc.is_ok() || unchanged.is_some() {
+                    locks::refuse_if_held(tx, check.as_ref(), &d).await?;
+                }
                 // A body is valid or not whatever the parameter says: the links the write would
                 // check after it are checked before it's given up.
                 if let Some(current) = &unchanged {
@@ -922,9 +928,6 @@ pub async fn update(
                     filtered_links(tx, &state, &access, &c, current, sent, access.linked()).await?;
                 }
                 let doc = doc.map_err(|e| access.hide(&c, unique_error(&c, e), None))?;
-                // After the row lock `update_in` took, and only once its checks pass [B9].
-                let d = Doc { c: c.clone(), id };
-                locks::refuse_if_held(tx, &state, &access, check.as_ref(), &d).await?;
                 if moves {
                     folders::check_place(tx, id).await?;
                 }
@@ -952,7 +955,8 @@ pub async fn update(
         .await
     }
     .await;
-    let (doc, sizes) = match or_give_up(&state, claimed, written).await {
+    let written = or_give_up(&state, claimed, written).await;
+    let (doc, sizes) = match locks::named(&state, &access, &d, written).await {
         // Nothing was written: the answer is the stored copy, as an update's would be. A
         // fresh read, so it shows any write that landed since the rollback.
         Err(ApiError::Unchanged) => (documents::get(&state.pool, c.id, id, copy).await?, None),
@@ -1069,15 +1073,14 @@ pub async fn delete(
         .await?;
     let actor = access.actor(Action::Delete, &c);
     // Folders never lock, so only the trash checks the header.
-    let held = match moving {
+    match moving {
         Some(to) => {
             folders::delete_moving(&state, &access, &c, id, to, actor, guard.as_ref(), copy)
                 .await?;
-            None
         }
         None => {
             let d = Doc { c: c.clone(), id };
-            in_tx::<_, ApiError>(&state.pool, async |tx| {
+            let trashed = in_tx::<_, ApiError>(&state.pool, async |tx| {
                 // The documents row, then its lock [B9]: read before `delete_in` drops it.
                 if check.is_some() {
                     documents::lock_for_delete_in(tx, c.id, id).await?;
@@ -1088,16 +1091,14 @@ pub async fn delete(
                 documents::delete_in(tx, c.id, id, actor, guard.as_ref(), copy)
                     .await
                     .map_err(|e| delete_error(&access, e))?;
-                Ok(match held {
-                    Some(user) => End::Rollback(Some(user)),
-                    None => End::Commit(None),
-                })
+                match held {
+                    Some(user) => Err(ApiError::Held(user)),
+                    None => Ok(End::Commit(())),
+                }
             })
-            .await?
+            .await;
+            locks::named(&state, &access, &d, trashed).await?;
         }
-    };
-    if let Some(user) = held {
-        return Err(locks::locked(&state, &access, user).await);
     }
     Ok(StatusCode::NO_CONTENT)
 }
