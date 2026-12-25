@@ -183,7 +183,10 @@
 {/snippet}
 
 {#if readOnly}
-  <p class="box publish">{global ? t("publish.readOnlyGlobal", { label }) : t("publish.readOnly", { label })}</p>
+  <div class="box publish">
+    <p class="flat">{global ? t("publish.readOnlyGlobal", { label }) : t("publish.readOnly", { label })}</p>
+    {@render revisionsLine()}
+  </div>
 {:else if drafts}
   <div class="box publish drafts" role="group" aria-labelledby="publish-heading">
     <h2 id="publish-heading" tabindex="-1" bind:this={headingEl}>{t("publish.heading")}</h2>
@@ -317,6 +320,9 @@
   h2 {
     margin: 0 0 0.75rem;
     font-size: 1rem;
+  }
+  .flat {
+    margin: 0;
   }
   .meta {
     margin: 0.5rem 0 0;

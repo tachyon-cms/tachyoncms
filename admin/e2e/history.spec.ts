@@ -211,10 +211,17 @@ test.describe("History", () => {
 
     await signOut(page);
     await expect(page).toHaveURL(/\/admin\/sign-in\//);
+    // The line follows readVersions, not update (D2): the Viewer's read-only box would show it.
+    const viewer = await apiAs(USERS.viewer.email);
+    const asked = await viewer.get(`/api/${slug}/${other}/access`);
+    expect(asked.status()).toBe(200);
+    expect(((await asked.json()) as { readVersions?: boolean }).readVersions).not.toBe(true);
+    await viewer.dispose();
     await signIn(page, "viewer");
     await page.goto(`/admin/collections/${slug}/${other}/`);
     await expect(page.getByLabel("Title")).toHaveValue(theirs);
-    await expect(box(page).getByText(/^Revisions/)).toHaveCount(0);
+    await expect(page.getByText(/^You can view this .+ but not change it\.$/)).toBeVisible();
+    await expect(page.getByText(/^Revisions/)).toHaveCount(0);
     await expect(browse(page)).toHaveCount(0);
   });
 

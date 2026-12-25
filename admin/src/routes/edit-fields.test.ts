@@ -21,6 +21,12 @@ vi.mock("$app/state", () => ({
   },
 }));
 vi.mock("$app/navigation", () => ({ goto: vi.fn(), beforeNavigate: vi.fn(), afterNavigate: vi.fn() }));
+// The file panel's two writes as buttons, and their requests answered as a save's.
+vi.mock("#lib/media/FilePanel.svelte", async () => ({ default: (await import("#lib/edit/fixtures/FilePanelStub.svelte")).default }));
+vi.mock("#lib/edit/save.ts", async (real) => {
+  const doc = { id: "a1", title: "T", filename: "dog.png", status: "draft", updatedAt: "2026-12-03T00:00:00.000Z" };
+  return { ...(await real<typeof import("#lib/edit/save.ts")>()), replaceFile: vi.fn(async () => doc), editImage: vi.fn(async () => doc) };
+});
 
 const answer = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
 const all = { read: true, create: true, update: true, delete: true };
@@ -187,4 +193,28 @@ test("a count that fails leaves the line without a number", async () => {
   expect(await screen.findByRole("link", { name: "Browse revisions" })).toBeTruthy();
   expect(screen.queryByText(/Revisions:/)).toBeNull();
   expect(screen.getByText("Revisions")).toBeTruthy();
+});
+
+test("a schedule counts again, as its draft version is recorded (B13)", async () => {
+  const counts = withVersions(true);
+  render(Edit, { props: { mode: "edit", slug: "posts", id: "a1" } });
+  await screen.findByText("Revisions: 7");
+  await fireEvent.click(screen.getByRole("button", { name: "Edit publish time" }));
+  await fireEvent.input(screen.getAllByLabelText("Date")[0], { target: { value: "2030-12-06" } });
+  await fireEvent.input(screen.getAllByLabelText("Time")[0], { target: { value: "09:00" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Schedule" }));
+  await vi.waitFor(() => expect(counts).toHaveLength(2));
+});
+
+test.each([["Replace file", "Stub replace"], ["Edit image", "Stub edit"]])("%s counts again: it records a version", async (_, button) => {
+  const counts = withVersions(true);
+  (session.schemas[0].schema as { upload?: unknown }).upload = { mimeTypes: ["image/*"] };
+  try {
+    render(Edit, { props: { mode: "edit", slug: "posts", id: "a1" } });
+    await screen.findByText("Revisions: 7");
+    await fireEvent.click(await screen.findByRole("button", { name: button }));
+    await vi.waitFor(() => expect(counts).toHaveLength(2));
+  } finally {
+    delete (session.schemas[0].schema as { upload?: unknown }).upload;
+  }
 });

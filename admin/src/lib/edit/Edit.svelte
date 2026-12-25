@@ -569,8 +569,9 @@
   const target = $derived<Target>({ slug, id, global });
 
   // The Revisions line (D2): on a stored document whose versions the caller may read. null
-  // while counted; 0 hides it. Counted again after a save by hand, Publish or Unpublish
-  // (`recount`), not an autosave, which would ask every interval. A failed count keeps the last.
+  // while counted; 0 hides it. Counted again after each write that records a version (`recount`):
+  // a save by hand, Replace file, Edit image, Publish, Unpublish and Schedule (B13); not an
+  // autosave, which would ask every interval. A failed count keeps the last.
   const countable = $derived(mode === "edit" && !!schema?.versions && access?.readVersions === true && !account && !users);
   const revKey = $derived(`${global ? "g" : "c"}/${slug}/${id}`);
   let recount = $state(0);
@@ -646,7 +647,7 @@
           // editing", or taken this screen away: then there's nothing for it to do.
           if (!form?.dirty || held || gone || leaving) return false;
           if (mode === "create") return await created();
-          await saved(await saveForm(form, { slug, id, draft: drafts, global, autosave: true }));
+          await saved(await saveForm(form, { slug, id, draft: drafts, global, autosave: true }), true);
           return true;
         }),
       );
@@ -747,7 +748,8 @@
   }
   /** Takes a draft save's answer: a published document's draft may now differ, and a scheduled
    * publish won't ship it. */
-  async function saved(answer: Obj) {
+  async function saved(answer: Obj, autosave = false) {
+    if (!autosave) recount++;
     // A save by hand landed (Save, or the save before Publish, Unpublish or Schedule):
     // autosave held after "Keep editing" can go on.
     held = false;
@@ -800,7 +802,6 @@
       // D7: said where it's seen, and read out.
       if (sent.password) status = notice = t("account.user.passwordSet", { name: heading });
       await saved(answer);
-      recount++;
     });
   }
 
@@ -874,6 +875,7 @@
         await knowSchedule();
         await saveFirst();
         sched = await putSchedule(target, { publishAt, unpublishAt });
+        recount++;
         [waiting, done] = [false, true];
         status = t("publish.scheduled");
       } catch (err) {

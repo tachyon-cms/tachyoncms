@@ -321,3 +321,10 @@ test.each([
   const line = screen.getByRole("link", { name: "Browse revisions" });
   for (const b of screen.getAllByRole("button")) expect(b.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
+
+test("a reader who can't change it still gets the Revisions line (D2: readVersions, not update)", () => {
+  render(PublishBox, { props: { ...base, readOnly: true, ...rev(3) } });
+  expect(screen.getByText("You can view this page but not change it.")).toBeTruthy();
+  expect(screen.getByText("Revisions: 3")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Browse revisions" }).getAttribute("href")).toBe("/admin/collections/posts/a1/history/");
+});
