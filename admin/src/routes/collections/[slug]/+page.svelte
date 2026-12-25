@@ -289,7 +289,7 @@
         if (!ctl.signal.aborted) loading = undefined;
       })
       .then((a) => {
-        if (query.count) total = { slug: from, key: countKey(query), n: a.totalDocs };
+        if (query.count) total = { slug: from, key: countKey({ ...query, status: list.status }), n: a.totalDocs };
         else if (known) {
           // A total the page doesn't fit (rows added or gone meanwhile, an empty page past
           // the end) is out of date: count again.

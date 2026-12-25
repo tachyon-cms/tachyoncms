@@ -130,8 +130,10 @@ export function searchFields(schema: Schema): string[] {
 }
 
 /** What a list's total depends on: what it matches, whether drafts are read and whether it's
- * the Trash, never the page, the page size or the order. */
-export const countKey = (q: Query, trash = false): string => `${trash ? "trash:" : ""}${encodeQuery({ where: q.where, draft: q.draft })}`;
+ * the Trash, never the page, the page size or the order. `status` is required, so no caller
+ * forgets the Trash. */
+export const countKey = (q: Query & Pick<ListState, "status">): string =>
+  `${q.status === "trash" ? "trash:" : ""}${encodeQuery({ where: q.where, draft: q.draft })}`;
 
 /** Where the list reads from: the Trash has its own route. */
 export const listPath = (slug: string, s: ListState) => (s.status === "trash" ? `/api/${slug}/trash` : `/api/${slug}`);
@@ -168,7 +170,7 @@ export function listQuery(
     depth: trash ? undefined : 1,
     page: state.page,
     limit: state.limit ?? pageSizes(schema).defaultLimit,
-    count: countKey({ where, draft }, trash) !== counted || undefined,
+    count: countKey({ where, draft, status: state.status }) !== counted || undefined,
     sort: state.sort ?? (trash ? "-deletedAt" : "-updatedAt"),
     draft,
     where,

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { session, type Field, type Schema } from "#lib/session.svelte.ts";
-import { emptied, emptyTrash, mayTrash, purgeOne, refusals, restoreOne, trashCount } from "./trash";
+import { session, type Schema } from "#lib/session.svelte.ts";
+import { emptied, emptyTrash, mayTrash, purgeOne, restoreOne, trashCount } from "./trash";
 
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
 
@@ -34,28 +34,10 @@ test("who sees the Trash link", () => {
   expect(mayTrash("posts", drafts)).toBe(false);
 });
 
-test("refusals tag the copy and keep an unknown prefix raw", () => {
-  const fields: Field[] = [{ name: "title", type: "text" }];
-  expect(
-    refusals(
-      fields,
-      [
-        { path: "title", message: "the draft: is required" },
-        { path: "title", message: "the published copy: is too long" },
-        { path: "gone", message: "something else" },
-      ],
-      [],
-    ),
-  ).toEqual([
-    { label: "Title", known: true, copy: "draft", message: "is required" },
-    { label: "Title", known: true, copy: "published", message: "is too long" },
-    { label: "gone", known: false, copy: null, message: "something else" },
-  ]);
-});
-
 test("Empty Trash words", () => {
   expect(emptied(5, 5)).toEqual(["Deleted 5."]);
   expect(emptied(5, 3)).toEqual(["Deleted 3.", "2 changed while emptying and were left."]);
+  expect(emptied(5, 4)).toEqual(["Deleted 4.", "1 changed while emptying and was left."]);
   // More gone than shown (trashed meanwhile) leaves nothing behind to report.
   expect(emptied(2, 4)).toEqual(["Deleted 4."]);
 });

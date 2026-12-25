@@ -90,8 +90,8 @@ test("the GET: depth 1, a count, the columns selected, drafts where allowed, new
 test("the total is counted once per set of matches, not per page or order", () => {
   const first = listQuery(posts, { ...empty, search: "x" }, true);
   expect(first.count).toBe(true);
-  const key = countKey(first);
-  expect(countKey(listQuery(posts, { ...empty, search: "x", page: 3, sort: "title", limit: 50 }, true))).toBe(key);
+  const key = countKey({ ...first, status: undefined });
+  expect(countKey({ ...listQuery(posts, { ...empty, search: "x", page: 3, sort: "title", limit: 50 }, true), status: undefined })).toBe(key);
   // Another page, order or size reuses the total it has.
   expect(listQuery(posts, { ...empty, search: "x", page: 2 }, true, undefined, key).count).toBeUndefined();
   expect(listQuery(posts, { ...empty, search: "x", sort: "-title" }, true, undefined, key).count).toBeUndefined();
@@ -184,7 +184,10 @@ test("trash is a list state of its own", () => {
   expect(listPath("posts", empty)).toBe("/api/posts");
   // The Trash's total isn't All's, though they match the same.
   const all = listQuery({ ...posts, versions: undefined }, empty, true);
-  expect(listQuery({ ...posts, versions: undefined }, trash, true, undefined, countKey(all)).count).toBe(true);
+  expect(listQuery({ ...posts, versions: undefined }, trash, true, undefined, countKey({ ...all, status: undefined })).count).toBe(true);
+  const inTrash = listQuery({ ...posts, versions: undefined }, trash, true);
+  expect(listQuery({ ...posts, versions: undefined }, trash, true, undefined, countKey({ ...inTrash, status: "trash" })).count).toBeUndefined();
+  expect(listQuery({ ...posts, versions: undefined }, empty, true, undefined, countKey({ ...inTrash, status: "trash" })).count).toBe(true);
 });
 
 test("trash survives a collection without drafts when the caller may trash", () => {
