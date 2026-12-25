@@ -57,6 +57,15 @@ async function openHeld(page: Page, slug: string, id: string) {
   await expect(page.getByRole("dialog")).toHaveCount(0);
 }
 
+/** axe and reflow again at 320 px (D12), then back to the width the test had. */
+async function atNarrow(page: Page) {
+  const before = page.viewportSize()!;
+  await page.setViewportSize({ width: 320, height: 800 });
+  await expectAccessible(page);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+  await page.setViewportSize(before);
+}
+
 /** The tab coming back into view renews its lock, as switching back to it would. */
 const backToTab = (page: Page) => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
 
@@ -91,10 +100,12 @@ test.describe("Locks", () => {
     const dialog = other.getByRole("dialog", { name: "Ada Admin is editing this article." });
     await expect(dialog).toContainText(/Last active .+\./);
     await expectAccessible(other);
+    await atNarrow(other);
     await dialog.getByRole("button", { name: "View only" }).click();
     await expect(other.getByText("Ada Admin is editing. You're viewing only.")).toBeVisible();
     await expect(title(other)).not.toBeEditable();
     await expectAccessible(other);
+    await atNarrow(other);
     await other.getByRole("button", { name: "Take over" }).click();
     await expect(title(other)).toBeEditable();
     await expect(other.getByText(/You're viewing only/)).toHaveCount(0);
@@ -104,6 +115,7 @@ test.describe("Locks", () => {
     await expect(title(page)).toHaveValue("Spring sale, typed");
     await expect(title(page)).not.toBeEditable();
     await expectAccessible(page);
+    await atNarrow(page);
     // Nothing of the first editor's is sent once it was taken: a save by key sends no PATCH
     // before a request the page makes after it has answered.
     await expect(page.getByText("Eddie Editor is editing this.", { exact: true })).toBeVisible();
@@ -148,6 +160,7 @@ test.describe("Locks", () => {
     const confirm = page.getByRole("dialog", { name: "Taking back replaces your unsaved changes with Eddie Editor's last save." });
     await expect(confirm).toBeVisible();
     await expectAccessible(page);
+    await atNarrow(page);
     await confirm.getByRole("button", { name: "Take back" }).click();
     await expect(title(page)).toHaveValue(theirs);
     await expect(title(page)).toBeEditable();
@@ -249,6 +262,30 @@ test.describe("Locks", () => {
     await backToTab(page);
     await expect(page.getByRole("alert")).toContainText("You took over in another tab.");
     await expect(title(page)).not.toBeEditable();
+  });
+
+  test("a global locks too: named with its label, and Go back goes to the dashboard", async ({ page, admin }) => {
+    const slug = `lockg_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 5)}`;
+    made.push(slug);
+    const res = await admin.post("/api/admin/collections", {
+      data: { slug, kind: "global", labels: { singular: "Shop Settings", plural: "Shop Settings" }, fields: [{ name: "tagline", type: "text", label: "Tagline" }] },
+    });
+    expect(res.status(), await res.text()).toBe(201);
+    expect((await admin.patch(`/api/globals/${slug}`, { data: { tagline: "Fresh bread daily" } })).status()).toBe(200);
+    const editor = await apiAs(USERS.editor.email);
+    expect((await editor.post(`/api/globals/${slug}/lock`, { data: {} })).status()).toBe(200);
+    await editor.dispose();
+
+    await signIn(page, "admin");
+    const took = page.waitForResponse((r) => isLockPost(r.url(), r.request().method()));
+    await page.goto(`/admin/globals/${slug}/`);
+    expect((await took).status()).toBe(409);
+    const dialog = page.getByRole("dialog", { name: "Eddie Editor is editing Shop Settings." });
+    await expect(dialog).toBeVisible();
+    await expectAccessible(page);
+    await expect(page.getByLabel("Tagline")).not.toBeEditable();
+    await dialog.getByRole("button", { name: "Go back" }).click();
+    await expect(page).toHaveURL(/\/admin\/$/);
   });
 
   test("a held lock lapses after its duration", async ({ page, admin }) => {

@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/sve
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { beforeNavigate, goto } from "$app/navigation";
 import { listHref } from "#lib/nav.ts";
+import { lockHeaders } from "#lib/locks/lock.ts";
 import { type Access, session, type SchemaEntry, signOut } from "#lib/session.svelte.ts";
 import { ApiError } from "#lib/api/errors.ts";
 import { sendFile } from "#lib/media/upload.ts";
@@ -87,6 +88,9 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   if (path === "/api/users/u1/access") return answer({ update: true, delete: true, fields: fieldAnswers });
   if (path === "/api/users/u1") return answer({ id: "u1", name: "Ann", email: "ann@example.com", role: "admin", updatedAt: "2026-12-01T00:00:00.000Z" });
   if (path === "/api/admin/roles") return answer({ docs: [] });
+  if (path === "/api/globals/site/lock" && init?.method === "POST") return take();
+  if (path === "/api/globals/site/access") return answer({ update: true, fields: fieldAnswers });
+  if (path === "/api/globals/site") return answer({ title: "My site", updatedAt: "2026-12-01T00:00:00.000Z" });
   if (path === "/api/auth/logout") return problem(403, { code: "origin", detail: "cross-site" });
   throw new Error(`unexpected ${init?.method ?? "GET"} ${url}`);
 });
@@ -296,6 +300,8 @@ const since = (iso: string) => new RegExp(`Your changes since ${new Intl.DateTim
 test("a renew answering lock_taken: read only, autosave stops, the banner names who", async () => {
   session.schemas = [articles(undefined, { drafts: { autosave: { interval: 30 } } }), users];
   renew = lockTaken({ id: "u2", name: "Ana" });
+  // Timers the test can move past the autosave's interval; real time still runs for the waits.
+  vi.useFakeTimers({ shouldAdvanceTime: true });
   open();
   const box = await titleBox();
   await fireEvent.input(box, { target: { value: "Spring sale!" } });
@@ -305,7 +311,7 @@ test("a renew answering lock_taken: read only, autosave stops, the banner names 
   expect(alert.textContent).toContain("weren't saved.");
   expect(box.readOnly).toBe(true);
   expect(box.value).toBe("Spring sale!");
-  await new Promise((r) => setTimeout(r, 100));
+  await vi.advanceTimersByTimeAsync(10 * 30);
   expect(patches()).toEqual([]);
 });
 
@@ -580,8 +586,8 @@ test("a leave another hook cancels after the release takes the lock again; one o
   };
   const aborted = rejected("navigation aborted");
   navigate({ type: "link", to: new URL("https://cms.test/admin/"), complete: aborted });
+  // Its rejection was handled when the navigation was, long before the release was seen.
   await vi.waitFor(() => expect(releases()).toHaveLength(1));
-  await new Promise((r) => setTimeout(r));
   expect(lockPosts()).toHaveLength(0);
   const cancelled = rejected("navigation cancelled");
   take = () => answer({ lockToken: "tcl_c", until: "2026-12-25T12:05:00Z" });
@@ -621,8 +627,9 @@ test("back from the back/forward cache holding the lock reads the document again
   fetchMock.mockClear();
   title = "Their save while away";
   await fireEvent(window, Object.assign(new Event("pageshow"), { persisted: true }));
-  await vi.waitFor(() => expect(lockPosts()).toHaveLength(1));
-  await new Promise((r) => setTimeout(r, 20));
+  // The take has answered and holds; a reread would be sent in the turn that follows.
+  await vi.waitFor(() => expect(lockHeaders()["tachyon-lock-token"]).toBe("tcl_a"));
+  await new Promise((r) => setTimeout(r, 0));
   expect(calls()).not.toContain("GET /api/articles/a1");
   expect((await titleBox()).value).toBe("Spring sale!");
 });
@@ -636,8 +643,29 @@ test("a View only tab gave nothing up: a cancelled leave or a failed sign-out ta
   const cancelled = Promise.reject(new Error("navigation cancelled"));
   cancelled.catch(() => {});
   navigate({ type: "link", to: new URL("https://cms.test/admin/"), complete: cancelled });
+  // The cancelled leave's handler and the sign-out's re-take have both run once it rejects.
   await expect(signOut()).rejects.toMatchObject({ status: 403 });
-  await new Promise((r) => setTimeout(r, 20));
   expect(lockPosts()).toHaveLength(0);
   expect(screen.getByText("Ana is editing. You're viewing only.")).toBeTruthy();
+});
+
+test("a global locks at /api/globals/{slug}/lock, names itself, and Go back goes to the dashboard", async () => {
+  const site: SchemaEntry = { id: "site", schemaVersion: 1, builtin: false, dataOnly: [], schema: { slug: "site", kind: "global", labels: { singular: "Site Settings", plural: "Site Settings" }, fields: [{ name: "title", type: "text" }] } };
+  session.schemas = [articles(), users, site];
+  session.access = { ...access, globals: { site: full } };
+  take = locked({ id: "u2", name: "Ana" });
+  render(Edit, { mode: "edit", global: true, slug: "site" });
+  const dialog = await screen.findByRole("dialog", { name: "Ana is editing Site Settings." });
+  const c = calls();
+  expect(c.indexOf("POST /api/globals/site/lock")).toBeGreaterThanOrEqual(0);
+  expect(c.indexOf("POST /api/globals/site/lock")).toBeLessThan(c.indexOf("GET /api/globals/site"));
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Go back" }));
+  expect(goto).toHaveBeenCalledWith("/admin/");
+  // No update right on the global: no lock at all.
+  cleanup();
+  fetchMock.mockClear();
+  session.access = { ...access, globals: { site: { ...full, update: false } as unknown as Access["collections"][string] } };
+  render(Edit, { mode: "edit", global: true, slug: "site" });
+  await titleBox();
+  expect(lockPosts()).toEqual([]);
 });
