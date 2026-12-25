@@ -1,5 +1,5 @@
 import { ApiError } from "#lib/api/errors.ts";
-import { heldRequest, type Schema } from "#lib/session.svelte.ts";
+import { beforeSignOut, heldRequest, type Schema } from "#lib/session.svelte.ts";
 
 export type Holder = { id: string; name: string | null };
 export type LockEvent =
@@ -15,7 +15,7 @@ export type Lock = {
   activity(): void;
   visible(shown: boolean): void;
   taken(by: Holder): void;
-  release(keepalive?: boolean): void;
+  release(keepalive?: boolean): Promise<void>;
   headers(): Record<string, string>;
   stop(): void;
 };
@@ -35,6 +35,8 @@ let current: Lock | null = null;
 
 /** The current lock's write headers, or none without one. */
 export const lockHeaders = (): Record<string, string> => current?.headers() ?? {};
+// Signing out releases the current lock first, while the cookie still holds (D9).
+beforeSignOut.release = () => current?.release() ?? Promise.resolve();
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -64,10 +66,12 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
     if (!stopped) o.on(e);
     return e;
   };
-  const give = (t: string, keepalive = false) => {
+  const give = (t: string, keepalive = false): Promise<void> =>
     // A same-origin fetch, so a pagehide's release still carries the cookie; failures don't matter.
-    fetch(url, { method: "DELETE", keepalive, credentials: "same-origin", redirect: "error", headers: { "tachyon-lock-token": t } }).catch(() => {});
-  };
+    fetch(url, { method: "DELETE", keepalive, credentials: "same-origin", redirect: "error", headers: { "tachyon-lock-token": t } }).then(
+      () => {},
+      () => {},
+    );
   const lost = (by: Holder) => {
     token = null;
     halt();
@@ -184,8 +188,9 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
       // A take after this one starts afresh, not on the one now given up.
       inflight = null;
       halt();
-      if (token) give(token, keepalive);
+      const t = token;
       token = null;
+      return t ? give(t, keepalive) : Promise.resolve();
     },
     headers: () => ({ "tachyon-if-not-locked": "true", ...(token ? { "tachyon-lock-token": token } : {}) }),
     stop() {

@@ -1161,14 +1161,21 @@
   beforeNavigate((nav) => {
     // The address taking a new document's id isn't leaving it.
     if (nav.shallow) return;
+    // Leaving for another screen gives the lock up at once (D9); closing or reloading the tab
+    // is pagehide's, and a link back to this same document isn't leaving it.
+    if (!stays(nav) && !nav.willUnload && nav.to?.url.pathname !== nav.from?.url.pathname) lock?.release();
+  });
+
+  /** Whether leaving waits on what's unsaved: for the autosave, a confirm or the browser's own question. */
+  function stays(nav: Parameters<Parameters<typeof beforeNavigate>[0]>[0]): boolean {
     // A tab another account took over can't save anything, so there's nothing to keep.
     // Text an editor can't read counts as a change too, as it does for Save.
     // So does a file picked on create, which only the first save sends.
-    if (leaving || !(dirty || context.invalid.size || (mode === "create" && file)) || session.switched) return;
+    if (leaving || !(dirty || context.invalid.size || (mode === "create" && file)) || session.switched) return false;
     // Create moving to the document it made, which gets what was typed on the way.
-    if (isCreateRedirect(nav.to?.url)) return;
+    if (isCreateRedirect(nav.to?.url)) return false;
     // Closing or reloading the tab: the browser asks, in its own words.
-    if (nav.type === "leave") return nav.cancel();
+    if (nav.type === "leave") return (nav.cancel(), true);
     const to = nav.to?.url;
     if (saver && to && !context.invalid.size) {
       // What's waiting to autosave goes first (D13 Leaving); the question only if it can't.
@@ -1181,10 +1188,23 @@
         // eslint-disable-next-line svelte/no-navigation-without-resolve -- where the editor was going, as given
         else void goto(to).finally(() => (leaving = false));
       });
-      return;
+      return true;
     }
-    if (!confirm(t("edit.leave"))) nav.cancel();
-  });
+    if (confirm(t("edit.leave"))) return false;
+    nav.cancel();
+    return true;
+  }
+
+  /** Back from the back/forward cache: pagehide gave the lock up, so this tab takes it again as
+   * opening would, unless it was showing someone else's. */
+  function onpageshow(e: PageTransitionEvent) {
+    const l = lock;
+    if (!e.persisted || !l || holder) return;
+    void l.take().then(
+      (ev) => void (lock === l && ev.kind === "locked" && locked(ev)),
+      () => void (lock === l && unsure()),
+    );
+  }
 
   function onkeydown(e: KeyboardEvent) {
     if (e.key.toLowerCase() !== "s" || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
@@ -1198,7 +1218,7 @@
 </script>
 
 <svelte:document onvisibilitychange={() => lock?.visible(document.visibilityState === "visible")} />
-<svelte:window {onkeydown} onclickcapture={(e) => (clicked = e.target instanceof Element ? e.target.closest("button") : null)} />
+<svelte:window {onkeydown} onpagehide={() => lock?.release(true)} {onpageshow} onclickcapture={(e) => (clicked = e.target instanceof Element ? e.target.closest("button") : null)} />
 
 <svelte:head>
   <!-- Your account's layout titles the page instead. -->

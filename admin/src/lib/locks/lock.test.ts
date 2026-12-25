@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { heldRequest, type Schema } from "#lib/session.svelte.ts";
+import { heldRequest, type Schema, signOut } from "#lib/session.svelte.ts";
 import { createLock, lockHeaders, lockSeconds, type LockEvent } from "./lock.ts";
 
 vi.mock("#lib/session.svelte.ts", async (load) => {
@@ -379,6 +379,22 @@ test("release sends the token with keepalive and forgets it", async () => {
   await vi.advanceTimersByTimeAsync(1_000_000);
   expect(fetchMock).toHaveBeenCalledTimes(2);
   lock.stop();
+});
+
+test("signing out releases the lock first, while the cookie still holds", async () => {
+  const { lock } = make();
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  vi.stubGlobal("location", { replace: vi.fn() });
+  await signOut();
+  const sent = fetchMock.mock.calls.slice(1).map(([u, init]) => `${init.method} ${u}`);
+  expect(sent).toEqual([`DELETE ${PATH}/lock`, "POST /api/auth/logout"]);
+  expect(lock.headers()).toEqual({ "tachyon-if-not-locked": "true" });
+  lock.stop();
+  // Without a lock, signing out sends only the sign-out.
+  fetchMock.mockClear();
+  await signOut();
+  expect(fetchMock.mock.calls.map(([u, init]) => `${init.method} ${u}`)).toEqual(["POST /api/auth/logout"]);
 });
 
 test("a failed release is ignored", async () => {

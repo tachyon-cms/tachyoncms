@@ -2,7 +2,7 @@
 // D9: the edit screen takes the lock before it reads the document [B8], and says who holds it.
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { goto } from "$app/navigation";
+import { beforeNavigate, goto } from "$app/navigation";
 import { listHref } from "#lib/nav.ts";
 import { type Access, session, type SchemaEntry } from "#lib/session.svelte.ts";
 import { ApiError } from "#lib/api/errors.ts";
@@ -507,4 +507,58 @@ test("a re-take after a lapse that finds your own other tab says you're editing 
   renew = locked({ id: "u1", name: "Ann" });
   await fireEvent.keyDown(box, { key: "a" });
   expect((await screen.findByRole("alert")).textContent).toContain("You're editing this in another tab.");
+});
+
+const here = new URL("https://cms.test/admin/collections/articles/a1/");
+// The leave guard, as SvelteKit would call it on a navigation from this document.
+const navigate = (nav: { type: string; to: URL | null; willUnload?: boolean; shallow?: boolean }) => {
+  const cancel = vi.fn();
+  vi.mocked(beforeNavigate).mock.calls.at(-1)![0]({ shallow: false, willUnload: false, ...nav, from: { url: here }, to: nav.to && { url: nav.to }, cancel } as never);
+  return cancel;
+};
+const releases = () => fetchMock.mock.calls.filter(([u, init]) => init?.method === "DELETE" && String(u).endsWith("/lock")).map(([, init]) => [new Headers(init!.headers).get("tachyon-lock-token"), init!.keepalive]);
+
+test("leaving for another screen releases the lock at once, with its token", async () => {
+  open();
+  await titleBox();
+  expect(navigate({ type: "link", to: new URL("https://cms.test/admin/collections/articles/") })).not.toHaveBeenCalled();
+  expect(releases()).toEqual([["tcl_a", false]]);
+  // Given up: a later write carries no token.
+  navigate({ type: "link", to: new URL("https://cms.test/admin/") });
+  expect(releases()).toHaveLength(1);
+});
+
+test("a reload, a shallow move or a link to this same document keeps the lock; pagehide releases with keepalive", async () => {
+  open();
+  await titleBox();
+  navigate({ type: "leave", to: null, willUnload: true });
+  navigate({ type: "link", to: here });
+  navigate({ type: "goto", to: here, shallow: true });
+  expect(releases()).toEqual([]);
+  await fireEvent(window, new Event("pagehide"));
+  expect(releases()).toEqual([["tcl_a", true]]);
+});
+
+test("a leave the editor cancels at the confirm keeps the lock", async () => {
+  open();
+  await fireEvent.input(await titleBox(), { target: { value: "Spring sale!" } });
+  vi.stubGlobal("confirm", () => false);
+  expect(navigate({ type: "link", to: new URL("https://cms.test/admin/") })).toHaveBeenCalled();
+  expect(releases()).toEqual([]);
+  vi.stubGlobal("confirm", () => true);
+  navigate({ type: "link", to: new URL("https://cms.test/admin/") });
+  expect(releases()).toEqual([["tcl_a", false]]);
+});
+
+test("back from the back/forward cache takes the lock again, and asks if someone has it", async () => {
+  open();
+  await titleBox();
+  await fireEvent(window, new Event("pagehide"));
+  fetchMock.mockClear();
+  take = locked({ id: "u2", name: "Ana" });
+  await fireEvent(window, Object.assign(new Event("pageshow"), { persisted: true }));
+  expect(lockPosts()).toHaveLength(1);
+  expect(JSON.parse(String(lockPosts()[0][1]!.body))).toEqual({});
+  await screen.findByRole("dialog", { name: "Ana is editing this article." });
+  expect((await titleBox()).readOnly).toBe(true);
 });
