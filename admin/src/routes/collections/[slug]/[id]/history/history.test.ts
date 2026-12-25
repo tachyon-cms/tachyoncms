@@ -1,0 +1,277 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { zonedTime } from "#lib/edit/state.ts";
+import { browserZone } from "#lib/fields/dates.ts";
+import Compare from "#lib/history/Compare.svelte";
+import type { DiffRow } from "#lib/history/diff.ts";
+import { session, type SchemaEntry } from "#lib/session.svelte.ts";
+import { page } from "../../../../test-page.svelte.ts";
+import History from "./+page.svelte";
+import GlobalHistory from "../../../../globals/[slug]/history/+page.svelte";
+
+vi.mock("$app/state", async () => ({ page: (await import("../../../../test-page.svelte.ts")).page }));
+vi.mock("$app/navigation", () => ({ goto: vi.fn(), beforeNavigate: vi.fn(), afterNavigate: vi.fn() }));
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": status >= 400 ? "application/problem+json" : "application/json" } });
+const hoursAgo = (h: number) => new Date(Date.now() - h * 3600_000).toISOString();
+const entry: SchemaEntry = {
+  id: "posts",
+  schemaVersion: 1,
+  builtin: false,
+  dataOnly: [],
+  schema: {
+    slug: "posts",
+    labels: { singular: "Post", plural: "Posts" },
+    admin: { useAsTitle: "title" },
+    versions: { drafts: true },
+    fields: [
+      { name: "title", type: "text" },
+      { name: "body", type: "richText" },
+    ],
+  },
+};
+const site: SchemaEntry = {
+  id: "site",
+  schemaVersion: 1,
+  builtin: false,
+  dataOnly: [],
+  schema: { slug: "site", kind: "global", labels: { singular: "Site settings", plural: "Site settings" }, versions: { drafts: true }, fields: [{ name: "title", type: "text" }] },
+};
+const version = (id: string, kind: "draft" | "published", h: number, name: string | null, by = "u-ana") => ({
+  id,
+  kind,
+  createdAt: hoursAgo(h),
+  createdBy: by,
+  createdByName: name,
+  createdByGone: false,
+});
+const v3 = version("v3", "draft", 2, "Ana");
+const v2 = version("v2", "published", 26, "Me", "u-me");
+const v1 = version("v1", "draft", 50, "Ana");
+const doc = { id: "a1", title: "Spring sale", status: "published", updatedAt: hoursAgo(1) };
+let access: Record<string, unknown>;
+// Answers by method and path; the versions list by page, the diff by its sides.
+let pages: Record<number, unknown>;
+let changes: unknown[];
+let answers: Record<string, () => Response>;
+const calls = () => vi.mocked(fetch).mock.calls.map((c) => String(c[0]).replace(/^https?:\/\/[^/]+/, ""));
+const diffs = () => calls().filter((c) => c.includes("/diff?"));
+
+beforeEach(() => {
+  page.params = { slug: "posts", id: "a1" };
+  page.url = new URL("https://cms.test/admin/collections/posts/a1/history/");
+  session.schemas = [entry, site];
+  session.me = { id: "u-me", email: "me@x.test", role: "admin" };
+  session.access = { collections: { posts: { read: true, readVersions: true, readDrafts: true } as never }, globals: { site: { read: true, readVersions: true, readDrafts: true } as never }, schemas: false, users: false };
+  access = { update: true, readVersions: true, readDrafts: true, fields: { title: { read: true }, body: { read: true } } };
+  pages = { 1: { docs: [v3, v2, v1], limit: 20, page: 1, hasNextPage: false, totalDocs: 3 } };
+  changes = [{ path: "title", op: "changed", before: "Spring sale", after: "Spring sale 2027", rowId: null }];
+  answers = {};
+  vi.stubGlobal("matchMedia", (q: string) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} }));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string) => {
+      const url = new URL(input, "https://cms.test");
+      const path = url.pathname;
+      if (answers[path]) return answers[path]();
+      if (path.endsWith("/access")) return json(access);
+      if (path.endsWith("/versions")) return json(pages[Number(url.searchParams.get("page") ?? 1)]);
+      if (path.endsWith("/diff")) return json({ from: url.searchParams.get("from"), to: url.searchParams.get("to"), changes });
+      if (/\/versions\/[^/]+$/.test(path)) return json({ ...v3, id: path.split("/").at(-1), data: doc });
+      return json(path.startsWith("/api/globals/") ? { title: "My site", updatedAt: hoursAgo(1) } : doc);
+    }),
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  session.access = null;
+  session.me = null;
+});
+
+const radio = (name: RegExp | string) => screen.findByRole("radio", { name });
+
+test("versions newest first with who and when", async () => {
+  render(History);
+  expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("History of “Spring sale”");
+  expect(screen.getByRole("link", { name: "Back to “Spring sale”" }).getAttribute("href")).toBe("/admin/collections/posts/a1/");
+  const group = await screen.findByRole("radiogroup", { name: "Versions" });
+  const rows = await within(group).findAllByRole("radio");
+  expect(rows.map((r) => r.closest("label")?.querySelector("[title]")?.textContent)).toEqual([
+    undefined,
+    undefined,
+    "Draft · Ana · 2h ago",
+    "Published · You · yesterday",
+    "Draft · Ana · 2d ago",
+  ]);
+  expect(rows.map((r) => r.closest("label")?.textContent?.trim()).slice(0, 2)).toEqual(["Current draft", "Published (live)"]);
+  // The full time, as a title and for a screen reader.
+  const full = zonedTime(v3.createdAt, browserZone());
+  const label = rows[2].closest("label")!;
+  expect(label.querySelector("[title]")?.getAttribute("title")).toBe(full);
+  expect(label.querySelector(".vh")?.textContent?.trim()).toBe(full);
+  expect(screen.getByText("3 revisions")).toBeTruthy();
+});
+
+test("selecting a version compares it with the one before", async () => {
+  render(History);
+  (await radio(/^Draft · Ana · 2h ago/)).click();
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v2&to=v3"));
+  // The newer side's data labels the rows: read once.
+  expect(calls()).toContain("/api/posts/a1/versions/v3");
+  const heading = await screen.findByRole("heading", { name: "Comparing" });
+  await vi.waitFor(() => expect(document.activeElement).toBe(heading));
+  await vi.waitFor(() => expect(screen.getByRole("status").textContent).toBe("1 change"));
+});
+
+test("the oldest on a page compares with the next page's first", async () => {
+  pages = {
+    1: { docs: [v3, v2], limit: 2, page: 1, hasNextPage: true, totalDocs: 3 },
+    2: { docs: [v1], limit: 2, page: 2, hasNextPage: false },
+  };
+  render(History);
+  (await radio(/^Published · You/)).click();
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v1&to=v2"));
+  const order = calls();
+  expect(order.findIndex((c) => c.includes("/versions?") && c.includes("page=2"))).toBeLessThan(order.lastIndexOf("/api/posts/a1/diff?from=v1&to=v2"));
+  // Page 1's total stays while paging (P27).
+  (screen.getByRole("button", { name: "Older" })).click();
+  expect(await radio(/^Draft · Ana · 2d ago/)).toBeTruthy();
+  expect(screen.getByText("3 revisions")).toBeTruthy();
+  screen.getByRole("button", { name: "Newer" }).click();
+  expect(await radio(/^Draft · Ana · 2h ago/)).toBeTruthy();
+});
+
+test("Current draft and Published (live) compare as D3 says", async () => {
+  render(History);
+  // Current draft is where History opens: the draft against the newest version.
+  await vi.waitFor(() => expect(diffs()).toEqual(["/api/posts/a1/diff?from=v3&to=draft"]));
+  expect(((await radio("Current draft")) as HTMLInputElement).checked).toBe(true);
+  (await radio("Published (live)")).click();
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=draft&to=published"));
+  expect(((await radio("Published (live)")) as HTMLInputElement).checked).toBe(true);
+});
+
+test("without drafts or a published copy the fixed rows go", async () => {
+  access = { ...access, readDrafts: false };
+  render(History);
+  await radio(/^Draft · Ana · 2h ago/);
+  expect(screen.queryByRole("radio", { name: "Current draft" })).toBeNull();
+  expect(screen.queryByRole("radio", { name: "Published (live)" })).toBeNull();
+  // The newest version opens, against the one before it.
+  await vi.waitFor(() => expect(diffs()).toEqual(["/api/posts/a1/diff?from=v2&to=v3"]));
+});
+
+test("the selects refetch and the list follows with", async () => {
+  render(History);
+  const compare = (await screen.findByRole("combobox", { name: "Compare" })) as HTMLSelectElement;
+  const withSide = screen.getByRole("combobox", { name: "with" }) as HTMLSelectElement;
+  await vi.waitFor(() => expect(withSide.value).toBe("draft"));
+  expect([...withSide.options].map((o) => o.text)).toEqual([
+    "Current draft",
+    "Published (live)",
+    `Draft, ${zonedTime(v3.createdAt, browserZone())} by Ana`,
+    `Published, ${zonedTime(v2.createdAt, browserZone())} by You`,
+    `Draft, ${zonedTime(v1.createdAt, browserZone())} by Ana`,
+  ]);
+  await fireEvent.change(withSide, { target: { value: "v2" } });
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v3&to=v2"));
+  expect(((await radio(/^Published · You/)) as HTMLInputElement).checked).toBe(true);
+  await fireEvent.change(compare, { target: { value: "v1" } });
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v1&to=v2"));
+  const heading = screen.getByRole("heading", { name: "Comparing" });
+  await vi.waitFor(() => expect(document.activeElement).toBe(heading));
+});
+
+test("a diff table has a caption and hidden removed/added words", async () => {
+  const para = (text: string) => ({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text }] }] });
+  changes = [
+    { path: "title", op: "changed", before: "Spring sale", after: "Spring sale 2027", rowId: null },
+    { path: "body", op: "changed", before: para("save 40% on shoes"), after: para("save 35% on shoes"), rowId: null },
+  ];
+  render(History);
+  const table = await screen.findByRole("table");
+  expect(table.querySelector("caption")?.textContent).toBe(`Changes from Draft, ${zonedTime(v3.createdAt, browserZone())} by Ana to Current draft`);
+  const [title, body] = within(table).getAllByRole("row");
+  expect(within(title).getByRole("rowheader").textContent).toBe("Title");
+  expect(title.querySelector("del")?.textContent).toBe("removed: Spring sale");
+  expect(title.querySelector("ins")?.textContent).toBe("added: Spring sale 2027");
+  expect(title.querySelector("del .vh")?.textContent).toBe("removed: ");
+  expect(body.querySelector("td")?.textContent).toBe("save removed: 40%added: 35% on shoes");
+});
+
+test("No differences", async () => {
+  changes = [];
+  render(History);
+  // Said in the comparison, and read out.
+  expect(await screen.findByText("No differences", { selector: "p:not([role])" })).toBeTruthy();
+  expect(screen.getByRole("status").textContent).toBe("No differences");
+  expect(screen.queryByRole("table")).toBeNull();
+});
+
+test("a long side and long JSON get their own views", () => {
+  const rows: DiffRow[] = [
+    { label: "Body", known: true, op: "changed", kind: "rich", before: "old words", after: "new words", parts: null },
+    { label: "Data", known: true, op: "changed", kind: "json", before: "{…", after: "{…", full: { before: '{"a":1}', after: '{"a":2}' } },
+    { label: "gone.field", known: false, op: "removed", kind: "value", before: "x", after: "—" },
+  ];
+  render(Compare, { rows, caption: "Changes from A to B" });
+  expect(screen.getByText("Too long to compare word by word.")).toBeTruthy();
+  expect(screen.getByText(/old words/, { selector: "del" }).closest("pre")).toBeTruthy();
+  expect(screen.getByText(/new words/, { selector: "ins" }).closest("pre")).toBeTruthy();
+  screen.getByRole("button", { name: "Show all" }).click();
+  return vi.waitFor(() => {
+    expect(screen.getByText('{"a":2}', { selector: "code" })).toBeTruthy();
+    // A field the schema no longer has shows its path in code type.
+    expect(screen.getByRole("rowheader", { name: "gone.field" }).querySelector("code")).toBeTruthy();
+  });
+});
+
+test("without readVersions the screen refuses and fetches nothing", async () => {
+  access = { ...access, readVersions: false };
+  render(History);
+  expect(await screen.findByText("You can't see this document's history.")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Back to “Spring sale”" }).getAttribute("href")).toBe("/admin/collections/posts/a1/");
+  expect(calls().filter((c) => c.includes("/versions") || c.includes("/diff"))).toEqual([]);
+});
+
+test("No revisions yet.", async () => {
+  pages = { 1: { docs: [], limit: 20, page: 1, hasNextPage: false, totalDocs: 0 } };
+  render(History);
+  expect(await screen.findByText("No revisions yet.")).toBeTruthy();
+  expect(diffs()).toEqual([]);
+});
+
+test("a failed versions read shows the error with Retry", async () => {
+  let fail = true;
+  answers["/api/posts/a1/versions"] = () => (fail ? json({ title: "Server error", status: 500, detail: "The database is down." }, 500) : json(pages[1]));
+  render(History);
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("The database is down.");
+  fail = false;
+  within(alert).getByRole("button", { name: "Try again" }).click();
+  expect(await radio(/^Draft · Ana · 2h ago/)).toBeTruthy();
+});
+
+test("a global's history uses the global paths", async () => {
+  page.params = { slug: "site" };
+  page.url = new URL("https://cms.test/admin/globals/site/history/");
+  render(GlobalHistory);
+  expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("History of “Site settings”");
+  expect(screen.getByRole("link", { name: "Back to Site settings" }).getAttribute("href")).toBe("/admin/globals/site/");
+  await vi.waitFor(() => expect(calls().some((c) => c.startsWith("/api/globals/site/versions?"))).toBe(true));
+  await vi.waitFor(() => expect(diffs()[0]).toMatch(/^\/api\/globals\/site\/diff\?/));
+});
+
+test("narrow screens get a select", async () => {
+  vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("959px"), media: q, addEventListener() {}, removeEventListener() {} }));
+  render(History);
+  const list = (await screen.findByRole("combobox", { name: "Versions" })) as HTMLSelectElement;
+  expect(screen.queryByRole("radiogroup")).toBeNull();
+  await vi.waitFor(() => expect(list.value).toBe("draft"));
+  await fireEvent.change(list, { target: { value: "v3" } });
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v2&to=v3"));
+});
