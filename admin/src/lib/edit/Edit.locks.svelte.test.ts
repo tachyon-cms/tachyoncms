@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/sve
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { beforeNavigate, goto } from "$app/navigation";
 import { listHref } from "#lib/nav.ts";
-import { type Access, session, type SchemaEntry } from "#lib/session.svelte.ts";
+import { type Access, session, type SchemaEntry, signOut } from "#lib/session.svelte.ts";
 import { ApiError } from "#lib/api/errors.ts";
 import { sendFile } from "#lib/media/upload.ts";
 import Edit from "./Edit.svelte";
@@ -87,6 +87,7 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   if (path === "/api/users/u1/access") return answer({ update: true, delete: true, fields: fieldAnswers });
   if (path === "/api/users/u1") return answer({ id: "u1", name: "Ann", email: "ann@example.com", role: "admin", updatedAt: "2026-12-01T00:00:00.000Z" });
   if (path === "/api/admin/roles") return answer({ docs: [] });
+  if (path === "/api/auth/logout") return problem(403, { code: "origin", detail: "cross-site" });
   throw new Error(`unexpected ${init?.method ?? "GET"} ${url}`);
 });
 
@@ -511,9 +512,9 @@ test("a re-take after a lapse that finds your own other tab says you're editing 
 
 const here = new URL("https://cms.test/admin/collections/articles/a1/");
 // The leave guard, as SvelteKit would call it on a navigation from this document.
-const navigate = (nav: { type: string; to: URL | null; willUnload?: boolean; shallow?: boolean }) => {
+const navigate = (nav: { type: string; to: URL | null; willUnload?: boolean; shallow?: boolean; complete?: Promise<void> }) => {
   const cancel = vi.fn();
-  vi.mocked(beforeNavigate).mock.calls.at(-1)![0]({ shallow: false, willUnload: false, ...nav, from: { url: here }, to: nav.to && { url: nav.to }, cancel } as never);
+  vi.mocked(beforeNavigate).mock.calls.at(-1)![0]({ shallow: false, willUnload: false, complete: Promise.resolve(), ...nav, from: { url: here }, to: nav.to && { url: nav.to }, cancel } as never);
   return cancel;
 };
 const releases = () => fetchMock.mock.calls.filter(([u, init]) => init?.method === "DELETE" && String(u).endsWith("/lock")).map(([, init]) => [new Headers(init!.headers).get("tachyon-lock-token"), init!.keepalive]);
@@ -523,7 +524,7 @@ test("leaving for another screen releases the lock at once, with its token", asy
   await titleBox();
   expect(navigate({ type: "link", to: new URL("https://cms.test/admin/collections/articles/") })).not.toHaveBeenCalled();
   expect(releases()).toEqual([["tcl_a", false]]);
-  // Given up: a later write carries no token.
+  // Given up: a second leave has no token left to release.
   navigate({ type: "link", to: new URL("https://cms.test/admin/") });
   expect(releases()).toHaveLength(1);
 });
@@ -561,4 +562,63 @@ test("back from the back/forward cache takes the lock again, and asks if someone
   expect(JSON.parse(String(lockPosts()[0][1]!.body))).toEqual({});
   await screen.findByRole("dialog", { name: "Ana is editing this article." });
   expect((await titleBox()).readOnly).toBe(true);
+});
+
+test("a leave another hook cancels after the release takes the lock again; one overtaken by the next doesn't", async () => {
+  open();
+  await titleBox();
+  fetchMock.mockClear();
+  // As SvelteKit rejects the navigation's `complete` (and leaves its rejection handled).
+  const rejected = (m: string) => {
+    const p = Promise.reject(new Error(m));
+    p.catch(() => {});
+    return p;
+  };
+  const aborted = rejected("navigation aborted");
+  navigate({ type: "link", to: new URL("https://cms.test/admin/"), complete: aborted });
+  await vi.waitFor(() => expect(releases()).toHaveLength(1));
+  await new Promise((r) => setTimeout(r));
+  expect(lockPosts()).toHaveLength(0);
+  const cancelled = rejected("navigation cancelled");
+  take = () => answer({ lockToken: "tcl_c", until: "2026-12-25T12:05:00Z" });
+  // The release above emptied the token: this one only waits on its navigation.
+  navigate({ type: "link", to: new URL("https://cms.test/admin/"), complete: cancelled });
+  await vi.waitFor(() => expect(lockPosts()).toHaveLength(1));
+  expect(JSON.parse(String(lockPosts()[0][1]!.body))).toEqual({});
+  expect((await titleBox()).readOnly).toBe(false);
+});
+
+test("a sign-out that fails after the release takes the lock again", async () => {
+  open();
+  await titleBox();
+  vi.stubGlobal("location", { ...window.location, replace: vi.fn() });
+  fetchMock.mockClear();
+  await expect(signOut()).rejects.toMatchObject({ status: 403 });
+  await vi.waitFor(() => expect(lockPosts()).toHaveLength(1));
+  expect(calls().slice(0, 2)).toEqual(["DELETE /api/articles/a1/lock", "POST /api/auth/logout"]);
+  expect((await titleBox()).readOnly).toBe(false);
+});
+
+test("back from the back/forward cache holding the lock reads the document again, unless there's typing", async () => {
+  open();
+  await titleBox();
+  await fireEvent(window, new Event("pagehide"));
+  fetchMock.mockClear();
+  title = "Their save while away";
+  await fireEvent(window, Object.assign(new Event("pageshow"), { persisted: true }));
+  await vi.waitFor(async () => expect((await titleBox()).value).toBe("Their save while away"));
+  const c = calls();
+  expect(c.indexOf("POST /api/articles/a1/lock")).toBeLessThan(c.indexOf("GET /api/articles/a1"));
+  cleanup();
+  title = "Spring sale";
+  open();
+  await fireEvent.input(await titleBox(), { target: { value: "Spring sale!" } });
+  await fireEvent(window, new Event("pagehide"));
+  fetchMock.mockClear();
+  title = "Their save while away";
+  await fireEvent(window, Object.assign(new Event("pageshow"), { persisted: true }));
+  await vi.waitFor(() => expect(lockPosts()).toHaveLength(1));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(calls()).not.toContain("GET /api/articles/a1");
+  expect((await titleBox()).value).toBe("Spring sale!");
 });

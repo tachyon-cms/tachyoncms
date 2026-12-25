@@ -104,13 +104,16 @@ test.describe("Locks", () => {
     await expect(title(page)).toHaveValue("Spring sale, typed");
     await expect(title(page)).not.toBeEditable();
     await expectAccessible(page);
-    // Nothing of the first editor's is sent once it was taken.
-    const writes: string[] = [];
-    page.on("request", (r) => void (r.method() === "PATCH" && writes.push(r.url())));
-    await page.keyboard.press("ControlOrMeta+s");
+    // Nothing of the first editor's is sent once it was taken: a save by key sends no PATCH
+    // before a request the page makes after it has answered.
     await expect(page.getByText("Eddie Editor is editing this.", { exact: true })).toBeVisible();
     await expect(saveDraft(page)).toHaveCount(0);
-    expect(writes).toEqual([]);
+    const sent: string[] = [];
+    page.on("request", (r) => void sent.push(`${r.method()} ${new URL(r.url()).pathname}`));
+    await page.keyboard.press("ControlOrMeta+s");
+    await page.evaluate(() => fetch("/api/auth/me").then((r) => r.status));
+    expect(sent.at(-1)).toBe("GET /api/auth/me");
+    expect(sent.filter((r) => r.startsWith("PATCH"))).toEqual([]);
     expect(((await (await admin.get(`/api/${slug}/${id}?draft=true`)).json()) as { title: string }).title).not.toBe("Spring sale, typed");
   });
 
@@ -199,15 +202,29 @@ test.describe("Locks", () => {
     // The new page's take waits until the old page's pagehide release has landed at the server.
     // A release landing after a new take is the server's case (2.4): an old token frees nothing.
     let held = 0;
+    let unreleased: unknown;
     await page.route(`**/api/${slug}/${id}/lock`, async (route) => {
       if (route.request().method() === "POST" && held++ === 0) {
-        await expect
-          .poll(async () => ((await (await admin.get(`/api/${slug}/${id}/lock`)).json()) as { lockedBy: unknown }).lockedBy, { timeout: 10_000 })
-          .toBeNull();
+        try {
+          await expect
+            .poll(async () => ((await (await admin.get(`/api/${slug}/${id}/lock`)).json()) as { lockedBy: unknown }).lockedBy, { timeout: 10_000 })
+            .toBeNull();
+        } catch (e) {
+          // Failed here, the take is refused rather than left hanging, and the test says why below.
+          unreleased = e;
+          return route.abort();
+        }
       }
       await route.fallback();
     });
+    // The new page's take answers, or is refused above.
+    const settled = Promise.race([
+      page.waitForResponse((r) => isLockPost(r.url(), r.request().method())).catch(() => {}),
+      page.waitForEvent("requestfailed", (r) => isLockPost(r.url(), r.method())).catch(() => {}),
+    ]);
     await page.reload();
+    await settled;
+    expect(unreleased, "the old page's pagehide release never landed").toBeUndefined();
     await expect(title(page)).toBeEditable();
     await expect(title(page)).toHaveValue(/Spring sale/);
     expect(held).toBe(1);

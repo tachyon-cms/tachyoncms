@@ -53,7 +53,7 @@
   import { labelOf } from "#lib/schema/labels.ts";
   import { dataFields } from "#lib/schema/data-fields.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
-  import { can, errorText, heldRequest, refreshAccess, session, type Field, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
+  import { beforeSignOut, can, errorText, heldRequest, refreshAccess, session, type Field, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
   import type { Role } from "#lib/users/roles.ts";
@@ -1163,7 +1163,11 @@
     if (nav.shallow) return;
     // Leaving for another screen gives the lock up at once (D9); closing or reloading the tab
     // is pagehide's, and a link back to this same document isn't leaving it.
-    if (!stays(nav) && !nav.willUnload && nav.to?.url.pathname !== nav.from?.url.pathname) lock?.release();
+    const l = lock;
+    if (stays(nav) || !l || nav.willUnload || nav.to?.url.pathname === nav.from?.url.pathname) return;
+    void l.release();
+    // A beforeNavigate after this one may still cancel; the editor stays, so takes it again.
+    nav.complete?.catch((e: unknown) => void (e instanceof Error && e.message === "navigation cancelled" && lock === l && retake(l, false)));
   });
 
   /** Whether leaving waits on what's unsaved: for the autosave, a confirm or the browser's own question. */
@@ -1195,15 +1199,32 @@
     return true;
   }
 
-  /** Back from the back/forward cache: pagehide gave the lock up, so this tab takes it again as
-   * opening would, unless it was showing someone else's. */
-  function onpageshow(e: PageTransitionEvent) {
-    const l = lock;
-    if (!e.persisted || !l || holder) return;
+  /** Takes the lock again for a tab that gave it up but stays: a cancelled leave, a failed
+   * sign-out or a page back from the back/forward cache. Someone else holding it now asks as
+   * opening does. With `read`, a take that holds reads the document again, as opening does
+   * [B8], unless there's typing to keep: then the save's stale check speaks for what changed. */
+  function retake(l: Lock, read: boolean) {
     void l.take().then(
-      (ev) => void (lock === l && ev.kind === "locked" && locked(ev)),
+      (ev) => {
+        if (lock !== l) return;
+        if (ev.kind === "locked") void locked(ev);
+        else if (ev.kind === "held" && read && !dirty) void reread?.();
+      },
       () => void (lock === l && unsure()),
     );
+  }
+  // A sign-out that failed after giving the lock up takes it again.
+  $effect(() => {
+    beforeSignOut.retake = () => void (lock && retake(lock, false));
+    return () => {
+      beforeSignOut.retake = undefined;
+    };
+  });
+
+  /** Back from the back/forward cache: pagehide gave the lock up, so this tab takes it again,
+   * unless it was showing someone else's. */
+  function onpageshow(e: PageTransitionEvent) {
+    if (e.persisted && lock && !holder) retake(lock, true);
   }
 
   function onkeydown(e: KeyboardEvent) {
