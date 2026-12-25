@@ -23,6 +23,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
 use subtle::ConstantTimeEq;
 use tachyon_core::auth::Action;
 use tachyon_db::locks::{self, LockKey, LockRow};
@@ -35,11 +36,12 @@ use uuid::Uuid;
 use crate::access::Access;
 use crate::auth::{new_lock_token, token_hash};
 use crate::documents::may_change;
-use crate::names::names;
+use crate::names::{Named, names};
+use crate::params::LockCheck;
 use crate::versions::{Doc, DocPath, GlobalPath, in_collection, of_global};
 use crate::{ApiError, AppState};
 
-/// The header a take's token comes back in, on `GET` and `DELETE` (and, later, writes).
+/// The header a take's token comes back in, on `GET`, `DELETE` and writes.
 const TOKEN_HEADER: &str = "tachyon-lock-token";
 
 /// What `d`'s lock row is keyed by.
@@ -65,6 +67,104 @@ fn same(sent: Option<&[u8; 32]>, stored: Option<&[u8]>) -> bool {
         (Some(sent), Some(stored)) => bool::from(sent.as_slice().ct_eq(stored)),
         _ => false,
     }
+}
+
+/// Who holds `row` against `check`: its user when it is live and not the sent token's take
+/// (P27). One rule for every write that checks, a batch's too.
+pub(crate) fn held_by(row: Option<&LockRow>, check: &LockCheck) -> Option<Uuid> {
+    row.filter(|r| r.live && !same(check.token.as_ref(), Some(&r.token_hash)))
+        .map(|r| r.user_id)
+}
+
+/// Who holds `d`'s lock against `check`, read `FOR SHARE` in the write's transaction, which
+/// has locked the document's row first [B9]. None without a check or with locking off, so
+/// a row left from before locking went off counts for nothing.
+pub(crate) async fn holder(
+    tx: &mut PgConnection,
+    check: Option<&LockCheck>,
+    d: &Doc,
+) -> Result<Option<Uuid>, ApiError> {
+    let Some(check) = check else {
+        return Ok(None);
+    };
+    if d.c.schema.lock_seconds().is_none() {
+        return Ok(None);
+    }
+    let row = locks::row_for_share(tx, &lock_key(d)).await?;
+    Ok(held_by(row.as_ref(), check))
+}
+
+/// Refuses a write with `check` while someone else holds `d`'s lock, with `Held`. Called in
+/// the write's transaction after its documents row lock, so the refusal rolls it back; the
+/// handler names the holder with `named` once the transaction is over.
+pub(crate) async fn refuse_if_held(
+    tx: &mut PgConnection,
+    check: Option<&LockCheck>,
+    d: &Doc,
+) -> Result<(), ApiError> {
+    match holder(tx, check, d).await? {
+        Some(user) => Err(ApiError::Held(user)),
+        None => Ok(()),
+    }
+}
+
+/// `r`, with a `Held` refusal turned into its 423. The holder is named only to a caller who
+/// may change `d` as the lock routes judge it [B1]; anyone else hears "Someone else". Run
+/// after the write's transaction, so no row lock waits on these reads.
+pub(crate) async fn named<T>(
+    state: &AppState,
+    access: &Access,
+    d: &Doc,
+    r: Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    let Err(ApiError::Held(user)) = r else {
+        return r;
+    };
+    let by = match locking(state, access, d).await {
+        Ok(_) => who(state, access, user).await?,
+        Err(_) => Value::Null,
+    };
+    Err(ApiError::locked(by))
+}
+
+/// A batch's `HeldIn` as its 423: one entry per held document, in list order, each naming
+/// its holder only to a caller who may change that document [B1], with one names read for
+/// them all; the top-level `lockedBy` is the first entry's. Run after the transaction.
+pub(crate) async fn named_entries(
+    state: &AppState,
+    access: &Access,
+    held: &[(usize, &Doc, Uuid)],
+) -> Result<ApiError, ApiError> {
+    let mut may = Vec::with_capacity(held.len());
+    for (_, d, _) in held {
+        may.push(locking(state, access, d).await.is_ok());
+    }
+    let users: Vec<Uuid> = held
+        .iter()
+        .zip(&may)
+        .filter(|(_, may)| **may)
+        .map(|((_, _, user), _)| *user)
+        .collect();
+    let found = names(state, access, &users).await?;
+    let entries: Vec<Value> = held
+        .iter()
+        .zip(&may)
+        .map(|((i, d, user), may)| {
+            let by = match may {
+                true => by(*user, &found),
+                false => Value::Null,
+            };
+            json!({"index": i, "collection": d.c.schema.slug, "id": d.id, "lockedBy": by})
+        })
+        .collect();
+    let first = entries
+        .first()
+        .map_or(Value::Null, |e| e["lockedBy"].clone());
+    let mut e = ApiError::locked(first);
+    if let ApiError::Lock { extra, .. } = &mut e {
+        extra.insert("entries".into(), entries.into());
+    }
+    Ok(e)
 }
 
 /// The caller's ID and how long `d`'s lock lasts, once they may change `d`: an update right
@@ -130,11 +230,12 @@ fn rfc3339(at: OffsetDateTime) -> Value {
 
 /// `{id, name}` for `user`, by name only [B1]: a deleted user's name still shows.
 async fn who(state: &AppState, access: &Access, user: Uuid) -> Result<Value, ApiError> {
-    let name = names(state, access, &[user])
-        .await?
-        .remove(&user)
-        .and_then(|n| n.name);
-    Ok(json!({"id": user, "name": name}))
+    Ok(by(user, &names(state, access, &[user]).await?))
+}
+
+/// `{id, name}` for `user`, named from `found`, a `names` read.
+fn by(user: Uuid, found: &HashMap<Uuid, Named>) -> Value {
+    json!({"id": user, "name": found.get(&user).and_then(|n| n.name.clone())})
 }
 
 /// What a take may send. No body at all is `{}`.

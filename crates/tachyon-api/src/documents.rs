@@ -3,7 +3,7 @@
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, RawQuery, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,9 +29,10 @@ use uuid::Uuid;
 use crate::access::Access;
 use crate::folders;
 use crate::joins::fill_joins;
+use crate::locks;
 use crate::media_jobs::queue_sizes;
 use crate::params::{
-    Format, Joins, ReadParams, UpdateParams, create_params, if_updated_at, list_params,
+    Format, Joins, ReadParams, UpdateParams, create_params, if_updated_at, list_params, lock_check,
     move_params, no_params, page_params, read_params, update_params,
 };
 use crate::populate::{
@@ -43,6 +44,7 @@ use crate::uploads::{
     persist, require_file, scope_of, server_fields, settle_server_set, take_edits,
     taken_or_abandoned, with_fields,
 };
+use crate::versions::Doc;
 use crate::{ApiError, AppState};
 
 /// A collection (not a global) by slug, from the in-memory cache.
@@ -734,6 +736,8 @@ pub async fn update(
         skip_unchanged,
     } = update_params(raw.as_deref(), &c)?;
     let seen = if_updated_at(req.headers())?;
+    let check = lock_check(req.headers())?;
+    let d = Doc { c: c.clone(), id };
     let deadline = deadline(&req);
     let (copy, guard, actor) = may_change(&state, &access, Action::Update, &c, id).await?;
     // Read only now, so a caller who may not change this document never gets a byte spooled.
@@ -912,6 +916,11 @@ pub async fn update(
                     },
                 )
                 .await;
+                // After the row lock `update_in` took, and only once its checks pass [B9]: a
+                // write that would change nothing is refused too.
+                if doc.is_ok() || unchanged.is_some() {
+                    locks::refuse_if_held(tx, check.as_ref(), &d).await?;
+                }
                 // A body is valid or not whatever the parameter says: the links the write would
                 // check after it are checked before it's given up.
                 if let Some(current) = &unchanged {
@@ -946,7 +955,8 @@ pub async fn update(
         .await
     }
     .await;
-    let (doc, sizes) = match or_give_up(&state, claimed, written).await {
+    let written = or_give_up(&state, claimed, written).await;
+    let (doc, sizes) = match locks::named(&state, &access, &d, written).await {
         // Nothing was written: the answer is the stored copy, as an update's would be. A
         // fresh read, so it shows any write that landed since the rollback.
         Err(ApiError::Unchanged) => (documents::get(&state.pool, c.id, id, copy).await?, None),
@@ -1044,6 +1054,7 @@ pub async fn delete(
     access: Access,
     path: Result<Path<(String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
     // Checked again later; here so a key's 403 comes before a malformed ID's 404.
@@ -1055,20 +1066,40 @@ pub async fn delete(
         true => move_params(raw.as_deref())?,
         false => no_params(raw.as_deref()).map(|()| None)?,
     };
+    let check = lock_check(&headers)?;
     let copy = access.write_copy(&c)?;
     let guard = access
         .write_guard(&state.pool, Action::Delete, &c, id)
         .await?;
     let actor = access.actor(Action::Delete, &c);
+    // Folders never lock, so only the trash checks the header.
     match moving {
         Some(to) => {
-            folders::delete_moving(&state, &access, &c, id, to, actor, guard.as_ref(), copy).await
+            folders::delete_moving(&state, &access, &c, id, to, actor, guard.as_ref(), copy)
+                .await?;
         }
-        // The trash drops the document's lock too (`delete_in`).
-        None => documents::delete_as(&state.pool, c.id, id, actor, guard.as_ref(), copy)
-            .await
-            .map_err(|e| delete_error(&access, e)),
-    }?;
+        None => {
+            let d = Doc { c: c.clone(), id };
+            let trashed = in_tx::<_, ApiError>(&state.pool, async |tx| {
+                // The documents row, then its lock [B9]: read before `delete_in` drops it.
+                if check.is_some() {
+                    documents::lock_for_delete_in(tx, c.id, id).await?;
+                }
+                let held = locks::holder(tx, check.as_ref(), &d).await?;
+                // The trash drops the document's lock too. Its own refusals come first, so a
+                // caller it refuses never learns who holds the lock.
+                documents::delete_in(tx, c.id, id, actor, guard.as_ref(), copy)
+                    .await
+                    .map_err(|e| delete_error(&access, e))?;
+                match held {
+                    Some(user) => Err(ApiError::Held(user)),
+                    None => Ok(End::Commit(())),
+                }
+            })
+            .await;
+            locks::named(&state, &access, &d, trashed).await?;
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

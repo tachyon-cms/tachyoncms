@@ -2147,3 +2147,30 @@ async fn upload_limits_name_a_remote_storage_without_leaking_it(pool: PgPool) {
         assert!(!text.contains(secret), "{secret} leaked: {text}");
     }
 }
+
+/// A PATCH refused for someone's lock keeps no trace of the file it sent: no file row and
+/// no stored object, as after any other refusal.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_patch_refused_for_a_lock_keeps_no_file(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({})).await;
+    let made = upload(&app, "POST", "/api/images", Some(&png(1, 1)), "a.png", None).await;
+    assert_eq!(made.status, 201, "{}", made.json);
+    let id = made.json["id"].as_str().unwrap().to_owned();
+    let uri = format!("/api/images/{id}");
+    ok(&app, "POST", &format!("{uri}/lock"), None).await;
+    let (rows, objects) = (file_rows(&pool).await, files_in(&d.root).len());
+    // Without the take's token, the caller's own lock is someone else's.
+    let (kind, body) = multipart(Some(&png(4, 4)), "b.png", Some(&json!({"alt": "new"})));
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(&uri)
+        .header("content-type", kind)
+        .header("tachyon-if-not-locked", "true");
+    let res = send_body(&app, req, Body::from(body)).await;
+    assert_problem(&res, 423);
+    assert_eq!(file_rows(&pool).await, rows);
+    assert_eq!(files_in(&d.root).len(), objects);
+    assert_eq!(ok(&app, "GET", &uri, None).await["filename"], "a.png");
+}
