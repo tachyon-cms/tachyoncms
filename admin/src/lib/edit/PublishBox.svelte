@@ -178,7 +178,7 @@
 
 {#snippet revisionsLine()}
   {#if revisions}
-    <p class="meta">{revisions.count === null ? t("publish.revisionsLoading") : t("publish.revisions", { count: revisions.count })} <a href={revisions.href}>{t("publish.browse")}</a></p>
+    <p class="meta">{revisions.count === null ? t("publish.revisionsLoading") : t("publish.revisions", { count: revisions.count })} <a href={revisions.href} aria-label={t("publish.browseLabel")}>{t("publish.browse")}</a></p>
   {/if}
 {/snippet}
 

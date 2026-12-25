@@ -298,17 +298,17 @@ test.each([
 ])("Revisions: 12 Browse links to the history, %s", (_, extra) => {
   render(PublishBox, { props: { ...base, ...extra, ...rev(12) } });
   expect(screen.getByText("Revisions: 12")).toBeTruthy();
-  expect(screen.getByRole("link", { name: "Browse" }).getAttribute("href")).toBe("/admin/collections/posts/a1/history/");
+  expect(screen.getByRole("link", { name: "Browse revisions" }).getAttribute("href")).toBe("/admin/collections/posts/a1/history/");
 });
 
 test("Revisions without a count while it loads", () => {
   render(PublishBox, { props: { ...base, ...rev(null) } });
   expect(screen.getByText("Revisions")).toBeTruthy();
   expect(screen.queryByText(/Revisions:/)).toBeNull();
-  expect(screen.getByRole("link", { name: "Browse" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Browse revisions" })).toBeTruthy();
 });
 
 test("no revisions prop: no line", () => {
   render(PublishBox, { props: base });
-  expect(screen.queryByRole("link", { name: "Browse" })).toBeNull();
+  expect(screen.queryByRole("link", { name: "Browse revisions" })).toBeNull();
 });

@@ -569,13 +569,15 @@
   const target = $derived<Target>({ slug, id, global });
 
   // The Revisions line (D2): on a stored document whose versions the caller may read. null
-  // while counted; 0 hides it. A save adds a version, so the count follows `updatedAt`.
+  // while counted; 0 hides it. Counted again after a save by hand, Publish or Unpublish
+  // (`recount`), not an autosave, which would ask every interval. A failed count keeps the last.
   const countable = $derived(mode === "edit" && !!schema?.versions && access?.readVersions === true && !account && !users);
   const revKey = $derived(`${global ? "g" : "c"}/${slug}/${id}`);
+  let recount = $state(0);
   let counted = $state<{ key: string; n: number } | null>(null);
   $effect(() => {
     if (!countable) return;
-    void form?.updatedAt;
+    void recount;
     const key = untrack(() => revKey);
     const ctl = new AbortController();
     countVersions(untrack(() => target), ctl.signal).then(
@@ -798,6 +800,7 @@
       // D7: said where it's seen, and read out.
       if (sent.password) status = notice = t("account.user.passwordSet", { name: heading });
       await saved(answer);
+      recount++;
     });
   }
 
@@ -823,6 +826,7 @@
       diff = { changes: [] };
       [waiting, diffUnknown, done] = [false, false, true];
       status = t("publish.published");
+      recount++;
       // The server cancels a pending publish on a manual one (#460); an unpublish time stays.
       if (sched) sched = { ...sched, publishAt: null };
       if (!unpublishAt) return;
@@ -848,6 +852,7 @@
       diff = null;
       done = true;
       status = t("publish.unpublished");
+      recount++;
       // An unpublish may cancel what's scheduled (#460), so what the box shows is read again.
       try {
         sched = await getSchedule(target);
