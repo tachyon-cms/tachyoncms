@@ -130,7 +130,6 @@ test("selecting a version compares it with the one before", async () => {
   // Focus stays in the list, so arrow keys keep moving; the live region says what changed.
   await vi.waitFor(() => expect(screen.getByRole("status").textContent).toBe("1 change"));
   expect(document.activeElement).toBe(row);
-
 });
 
 test("the oldest on a page compares with the next page's first", async () => {
@@ -289,4 +288,71 @@ test("narrow screens get a select", async () => {
   await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v1&to=v2"));
   // A pick in the list, like the radios, leaves focus where it is.
   expect(document.activeElement).not.toBe(screen.getByRole("heading", { name: "Comparing" }));
+});
+
+test("the oldest of all is shown on its own, and said", async () => {
+  render(History);
+  (await radio(/^Draft · Ana · 2d ago/)).click();
+  await vi.waitFor(() => expect(screen.getByRole("status").textContent).toBe("Nothing came before this revision, so there's nothing to compare it with."));
+  // The Compare select claims no side; nothing is fetched to compare.
+  expect((screen.getByRole("combobox", { name: "Compare" }) as HTMLSelectElement).value).toBe("");
+  expect(diffs()).toEqual(["/api/posts/a1/diff?from=v2&to=v3"]);
+  expect(screen.queryByRole("table")).toBeNull();
+});
+
+const paged = () => {
+  pages = {
+    1: { docs: [v3, v2], limit: 2, page: 1, hasNextPage: true, totalDocs: 3 },
+    2: { docs: [v1], limit: 2, page: 2, hasNextPage: false },
+  };
+};
+
+test("the list follows with onto another loaded page", async () => {
+  paged();
+  render(History);
+  (await radio(/^Published · You/)).click();
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v1&to=v2"));
+  await fireEvent.change(screen.getByRole("combobox", { name: "with" }), { target: { value: "v1" } });
+  expect(((await radio(/^Draft · Ana · 2d ago/)) as HTMLInputElement).checked).toBe(true);
+  expect(screen.getByRole("button", { name: "Newer" })).toBeTruthy();
+});
+
+test("a failed page read says so beside the list, and Retry reads that page", async () => {
+  paged();
+  let fail = true;
+  const versions = "/api/posts/a1/versions";
+  answers[versions] = () => (fail && calls().at(-1)?.includes("page=2") ? json({ title: "Server error", status: 500, detail: "The database is down." }, 500) : json(pages[1]));
+  render(History);
+  await screen.findByRole("table");
+  screen.getByRole("button", { name: "Older" }).click();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("The database is down.");
+  // The comparison stays.
+  expect(screen.getByRole("table")).toBeTruthy();
+  fail = false;
+  delete answers[versions];
+  within(alert).getByRole("button", { name: "Try again" }).click();
+  expect(await radio(/^Draft · Ana · 2d ago/)).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("a page read from an earlier load never lands in the next one", async () => {
+  paged();
+  let release = () => {};
+  render(History);
+  await screen.findByRole("table");
+  // Page 2 of a1 hangs until the screen has moved to b1.
+  const held = new Promise<Response>((done) => (release = () => done(json({ docs: [version("old", "draft", 99, "Ghost")], limit: 2, page: 2, hasNextPage: false }))));
+  answers["/api/posts/a1/versions"] = () => held as unknown as Response;
+  screen.getByRole("button", { name: "Older" }).click();
+  await vi.waitFor(() => expect(calls().some((c) => c.startsWith("/api/posts/a1/versions?") && c.includes("page=2"))).toBe(true));
+  page.params = { slug: "posts", id: "b1" };
+  // b1 is open, its comparison in place, before a1's page 2 answers.
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/b1/diff?from=v2&to=v3"));
+  await screen.findByRole("table");
+  release();
+  await new Promise((r) => setTimeout(r, 20));
+  expect(screen.queryByRole("radio", { name: /Ghost/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Newer" })).toBeNull();
+  expect(((await radio(/^Draft · Ana · 2h ago/)) as HTMLInputElement).checked).toBe(true);
 });

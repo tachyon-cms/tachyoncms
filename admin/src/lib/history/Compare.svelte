@@ -91,11 +91,11 @@
     color: var(--c-text);
   }
   del {
-    background: #fde8e6;
+    background: var(--c-danger-soft);
     text-decoration-color: var(--c-danger);
   }
   ins {
-    background: #e3f3e7;
+    background: var(--c-ok-soft);
     text-decoration-color: var(--c-ok);
   }
 </style>

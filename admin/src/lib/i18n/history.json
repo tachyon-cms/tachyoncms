@@ -32,5 +32,6 @@
   "history.showAll": "Show all",
   "history.refused": "You can't see this document's history.",
   "history.empty": "No revisions yet.",
-  "history.arrow": "→"
+  "history.arrow": "→",
+  "history.alone": "Nothing came before this revision, so there's nothing to compare it with."
 }

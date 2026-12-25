@@ -50,6 +50,10 @@
   let compare = $state<Side | null>();
   let withSide = $state<Side>();
   let paging = false;
+  // The current load's abort: a page read or pick from an older load never writes into this one.
+  let live = new AbortController();
+  // A page of versions that failed to load, said beside the list with its own Retry.
+  let pageFailed = $state<{ problem: Problem; retry: () => void }>();
 
   const drafts = $derived(!!entry?.schema.versions?.drafts);
   const showDraft = $derived(drafts && access?.readDrafts === true);
@@ -69,12 +73,13 @@
     const [s, i, e, g] = [slug, id, entry, global];
     void reads;
     return untrack(() => {
-      doc = access = failed = compare = withSide = undefined;
+      doc = access = failed = pageFailed = compare = withSide = undefined;
       pages = {};
       at = 1;
       total = 0;
       if (!e) return;
       const ctl = new AbortController();
+      live = ctl;
       const where: Target = { slug: s, id: i, global: g };
       (async () => {
         const read = await loadDocument(s, i ?? "", { draft: !!e.schema.versions?.drafts && can(s, "readDrafts"), signal: ctl.signal, global: g });
@@ -97,21 +102,35 @@
     });
   });
 
-  async function loadPage(n: number) {
-    if (!pages[n]) pages = { ...pages, [n]: await listVersions(target, n) };
+  /** Loads page `n` unless it's loaded; false when the load it belongs to has gone, or it failed
+   * (said beside the list, with `retry`). */
+  async function loadPage(n: number, signal: AbortSignal, retry: () => void): Promise<boolean> {
+    pageFailed = undefined;
+    if (pages[n]) return true;
+    try {
+      const got = await listVersions(target, n, signal);
+      if (signal.aborted) return false;
+      pages = { ...pages, [n]: got };
+      return true;
+    } catch (err) {
+      if (!signal.aborted) pageFailed = { problem: errorText(err), retry };
+      return false;
+    }
   }
 
   async function turn(n: number) {
     if (paging) return;
     paging = true;
-    try {
-      await loadPage(n);
-      at = n;
-    } catch (err) {
-      failed = errorText(err);
-    } finally {
-      paging = false;
-    }
+    if (await loadPage(n, live.signal, () => turn(n))) at = n;
+    paging = false;
+  }
+
+  /** The loaded page that holds version `side`, if any. */
+  const pageOf = (side: Side) => Number(Object.keys(pages).find((k) => pages[Number(k)].docs.some((v) => v.id === side))) || undefined;
+  /** `side` as the "with" side; the list shows its page, so its row is the one checked. */
+  function follow(side: Side) {
+    withSide = side;
+    at = pageOf(side) ?? at;
   }
 
   // Whether the next comparison came from the Compare or with select, so focus follows it (D12).
@@ -120,27 +139,25 @@
   let chosen = false;
   /** `side` as the "with" side, against the side D3 pairs it with. */
   async function pick(side: Side) {
+    const { signal } = live;
     let other: Side | null;
     if (side === "draft") other = pages[1]?.docs[0]?.id ?? null;
     else if (side === "published") other = "draft";
     else {
-      const n = Number(Object.keys(pages).find((k) => pages[Number(k)].docs.some((v) => v.id === side)));
+      const n = pageOf(side)!;
       const i = pages[n].docs.findIndex((v) => v.id === side);
       let prev = before(pages[n], i, pages[n + 1]?.docs);
       if (prev === "load") {
-        try {
-          await loadPage(n + 1);
-        } catch (err) {
-          failed = errorText(err);
-          return;
-        }
+        if (!(await loadPage(n + 1, signal, () => pick(side)))) return;
         prev = before(pages[n], i, pages[n + 1].docs);
       }
       // The oldest of all has nothing before it (8.3 shows it on its own).
       other = prev === "load" ? null : (prev?.id ?? null);
     }
+    if (signal.aborted) return;
     chosen = false;
-    [withSide, compare] = [side, other];
+    follow(side);
+    compare = other;
   }
 
   let rows = $state.raw<DiffRow[]>();
@@ -156,7 +173,8 @@
     if (s === "draft") return Promise.resolve(draftData);
     let p = sides.get(s);
     if (!p) {
-      p = s === "published" ? heldRequest<Obj>("GET", pathOf(where), { signal }) : getVersion(where, s, signal).then((v) => v.data);
+      // Depth 0, so links are ids, as in the draft's (`toWritable`) and a version's data.
+      p = s === "published" ? heldRequest<Obj>("GET", pathOf(where), { query: { depth: 0 }, signal }) : getVersion(where, s, signal).then((v) => v.data);
       sides.set(s, p);
       p.catch(() => sides.delete(s));
     }
@@ -167,10 +185,14 @@
     void diffReads;
     rows = diffFailed = undefined;
     said = "";
+    // The oldest of all, with nothing before it, is shown on its own (8.3).
+    if (b && a === null) said = t("history.alone");
     if (!a || !b || !e) return;
     const ctl = new AbortController();
     Promise.all([diffBetween(where, a, b, ctl.signal), dataOf(where, b, ctl.signal)]).then(
       async ([d, after]) => {
+        // An answer for a pair since changed (one already in hand when the abort came) is dropped.
+        if (ctl.signal.aborted) return;
         rows = rowsOf(e.schema.fields, d.changes, { after, links, schemas: session.schemas, zone });
         said = rows.length ? t("history.changes", { count: rows.length }) : t("history.noDifferences");
         if (!chosen) return;
@@ -239,6 +261,9 @@
             </div>
           {/if}
           <p class="doc-meta">{t("history.count", { count: total })}</p>
+          {#if pageFailed}
+            <Banner text={pageFailed.problem.text} requestId={pageFailed.problem.requestId}><button type="button" onclick={pageFailed.retry}>{t("errors.retry")}</button></Banner>
+          {/if}
           {#if at > 1 || current.hasNextPage}
             <p class="pages">
               {#if at > 1}<button type="button" onclick={() => turn(at - 1)}>{t("history.newer")}</button>{/if}
@@ -250,9 +275,11 @@
           <h2 id="history-comparing" tabindex="-1" bind:this={heading}>{t("history.comparing")}</h2>
           <p class="sides">
             <label for="history-compare">{t("history.compare")}</label>
-            <select id="history-compare" value={compare} onchange={(e) => ((chosen = true), (compare = e.currentTarget.value))}>{@render options(loaded)}</select>
+            <select id="history-compare" value={compare ?? ""} onchange={(e) => ((chosen = true), (compare = e.currentTarget.value))}
+              >{#if compare === null}<option value="" disabled></option>{/if}{@render options(loaded)}</select
+            >
             <label for="history-with">{t("history.with")}</label>
-            <select id="history-with" value={withSide} onchange={(e) => ((chosen = true), (withSide = e.currentTarget.value))}>{@render options(loaded)}</select>
+            <select id="history-with" value={withSide} onchange={(e) => ((chosen = true), follow(e.currentTarget.value))}>{@render options(loaded)}</select>
           </p>
           {#if diffFailed}
             <Banner text={diffFailed.text} requestId={diffFailed.requestId}><button type="button" onclick={() => diffReads++}>{t("errors.retry")}</button></Banner>
