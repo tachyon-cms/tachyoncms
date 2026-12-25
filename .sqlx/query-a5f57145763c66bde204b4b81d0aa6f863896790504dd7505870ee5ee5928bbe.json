@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM doc_locks\n                 WHERE tenant_id = $1 AND collection = $2 AND doc_id = $3 AND token_hash = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a5f57145763c66bde204b4b81d0aa6f863896790504dd7505870ee5ee5928bbe"
+}

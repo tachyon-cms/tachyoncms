@@ -444,6 +444,16 @@ pub async fn delete_collection_in(
     )
     .execute(&mut *tx)
     .await?;
+    // `doc_locks` has no key to cascade by: a global's row keeps its slug in `collection`
+    // too, so this takes both kinds, and a global made again under `slug` starts unlocked.
+    sqlx::query!(
+        "DELETE FROM doc_locks WHERE tenant_id = $1
+           AND ((collection = $2 AND doc_id IS NOT NULL) OR global = $2)",
+        DEFAULT_TENANT,
+        slug,
+    )
+    .execute(&mut *tx)
+    .await?;
     crate::files::drop_rows_in(&mut *tx, id).await?;
     // Its size jobs and walks. A file cleanup naming it is kept: that's a client's
     // staging object, which still has to go.

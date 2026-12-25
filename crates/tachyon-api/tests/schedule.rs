@@ -1480,3 +1480,24 @@ async fn a_scheduled_publish_taken_over_leaves_the_job_to_the_taker(pool: PgPool
     );
     assert_problem(&call(&anon, "GET", &one, None).await, 404);
 }
+
+/// A scheduled publish runs on a document someone is editing: jobs never check locks.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_scheduled_publish_lands_on_a_held_document(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let _worker = worker(&pool).await;
+    let id = post(&admin, "Held").await;
+    let one = format!("/api/posts/{id}");
+    ok(&admin, "POST", &format!("{one}/lock"), None).await;
+    ok(
+        &admin,
+        "PUT",
+        &format!("{one}/schedule"),
+        Some(json!({"publishAt": at(1)})),
+    )
+    .await;
+    run_due(&pool).await;
+    assert_eq!(jobs(&pool, &id).await, [job("publish", "done")]);
+    assert_eq!(ok(&anon, "GET", &one, None).await["title"], "Held");
+}

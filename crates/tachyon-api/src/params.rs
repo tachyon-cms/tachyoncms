@@ -281,6 +281,25 @@ pub(crate) fn if_updated_at(headers: &HeaderMap) -> Result<Option<OffsetDateTime
         .transpose()
 }
 
+/// What a write's `Tachyon-If-Not-Locked: true` asks: refuse while someone else's take holds
+/// the lock. `token` is the hash of the request's `Tachyon-Lock-Token`, whose take may write.
+pub(crate) struct LockCheck {
+    pub token: Option<[u8; 32]>,
+}
+
+/// A write's `Tachyon-If-Not-Locked`: none without it, a check with `true` in any case.
+pub(crate) fn lock_check(headers: &HeaderMap) -> Result<Option<LockCheck>, ApiError> {
+    let Some(v) = headers.get("tachyon-if-not-locked") else {
+        return Ok(None);
+    };
+    if !v.as_bytes().eq_ignore_ascii_case(b"true") {
+        return Err(bad("`Tachyon-If-Not-Locked` must be true"));
+    }
+    Ok(Some(LockCheck {
+        token: crate::locks::lock_token(headers),
+    }))
+}
+
 /// A global PATCH's `?autosave` and `?skipUnchanged`, as `update_params` reads them.
 pub(crate) fn global_update_params(
     raw: Option<&str>,

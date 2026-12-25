@@ -842,8 +842,29 @@ pub async fn delete_as(
     .await
 }
 
+/// Locks document `id`'s row as `delete_in` does, so the caller can read what's ordered after
+/// it (its `doc_locks` row) before `delete_in` changes it. A row not there is left for
+/// `delete_in` to answer.
+pub async fn lock_for_delete_in(
+    tx: &mut PgConnection,
+    collection_id: Uuid,
+    id: Uuid,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"SELECT 1 AS "one!" FROM documents
+           WHERE tenant_id = $1 AND collection_id = $2 AND id = $3 AND deleted_at IS NULL
+           FOR UPDATE"#,
+        DEFAULT_TENANT,
+        collection_id,
+        id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 /// `delete_as`, inside the caller's transaction, so other changes can commit with it. Every
-/// preview token of the document goes with it, share links included.
+/// preview token of the document goes with it, share links included, and its lock.
 pub async fn delete_in(
     tx: &mut PgConnection,
     collection_id: Uuid,
@@ -896,6 +917,18 @@ pub async fn delete_in(
     for kind in ["publish", "unpublish"] {
         crate::jobs::cancel(&mut *tx, &format!("{kind}:{id}")).await?;
     }
+    // Nobody edits a document in the trash. `doc_locks` has no key to `documents`, so its
+    // lock goes here, after the document's row lock, the order every write takes them in.
+    sqlx::query!(
+        "DELETE FROM doc_locks l USING collections c
+         WHERE l.tenant_id = $1 AND c.tenant_id = $1 AND c.id = $2
+           AND l.collection = c.slug AND l.doc_id = $3",
+        DEFAULT_TENANT,
+        collection_id,
+        id,
+    )
+    .execute(&mut *tx)
+    .await?;
     Ok(())
 }
 
@@ -1075,6 +1108,17 @@ pub async fn purge_in(
         ids,
     )
     .fetch_all(&mut *tx)
+    .await?;
+    // `doc_locks` has no key to `documents`; only purged ids, so a live one named keeps its lock.
+    sqlx::query!(
+        "DELETE FROM doc_locks l USING collections c
+         WHERE l.tenant_id = $1 AND c.tenant_id = $1 AND c.id = $2
+           AND l.collection = c.slug AND l.doc_id = ANY($3)",
+        DEFAULT_TENANT,
+        collection_id,
+        &purged,
+    )
+    .execute(&mut *tx)
     .await?;
     delete_preview_tokens(&mut *tx, collection_id, &purged).await?;
     crate::files::release_in(tx, &held).await?;

@@ -10,7 +10,10 @@ mod common;
 use std::time::Duration;
 
 use axum::Router;
-use common::{Res, admin_app, app_as, assert_problem, send, with_key};
+use axum::http::Request;
+use common::{
+    Res, add_user, admin_app, app_as, assert_problem, send, send_with, signed_in, with_key,
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tachyon_db::documents::MISSING_LINK;
@@ -698,4 +701,269 @@ async fn an_entry_past_the_cap_answers_as_a_single_publish(pool: PgPool) {
         };
         assert_eq!((&path, &s.1), (&b.0, &b.1));
     }
+}
+
+/// The API signed in as a new Editor named `name`, and their ID.
+async fn editor_named(pool: &PgPool, name: &str) -> (Router, Uuid) {
+    let email = format!("{name}@example.com");
+    let id = add_user(pool, &email, "editor").await;
+    sqlx::query(
+        "UPDATE documents SET published = jsonb_set(published, '{name}', to_jsonb($2::text))
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(name)
+    .execute(pool)
+    .await
+    .unwrap();
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    (signed_in(app, &email).await, id)
+}
+
+/// Takes the lock on `collection`'s document `id` as `app`, and its token.
+async fn hold(app: &Router, collection: &str, id: &str) -> String {
+    let res = call(app, "POST", &format!("/api/{collection}/{id}/lock"), None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    res.json["lockToken"].as_str().unwrap().to_owned()
+}
+
+/// A batch sending `headers`.
+async fn batch_with(app: &Router, entries: Vec<Value>, headers: &[(&str, &str)]) -> Res {
+    let mut req = Request::builder().method("POST").uri("/api/publish-batch");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let body = json!({ "documents": entries }).to_string();
+    send_with(app, req, Some(&body)).await
+}
+
+const IF_NOT_LOCKED: (&str, &str) = ("tachyon-if-not-locked", "true");
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_locked_entry_refuses_the_whole_batch(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let ids = [
+        draft(&admin, json!({})).await,
+        draft(&admin, json!({})).await,
+        draft(&admin, json!({})).await,
+    ];
+    let (editor, editor_id) = editor_named(&pool, "editor").await;
+    let (editor2, _) = editor_named(&pool, "editor2").await;
+    hold(&editor, "posts", &ids[1]).await;
+    hold(&editor, "posts", &ids[2]).await;
+    let before = (versions(&pool).await, jobs(&pool).await);
+    let entries = ids.iter().map(|id| entry(id)).collect();
+    let res = batch_with(&editor2, entries, &[IF_NOT_LOCKED]).await;
+    assert_problem(&res, 423);
+    assert_eq!(res.json["code"], "locked");
+    assert_eq!(res.json["detail"], "editor is editing this document.");
+    let by = json!({"id": editor_id, "name": "editor"});
+    assert_eq!(
+        res.json["entries"],
+        json!([
+            {"index": 1, "collection": "posts", "id": ids[1], "lockedBy": by},
+            {"index": 2, "collection": "posts", "id": ids[2], "lockedBy": by},
+        ])
+    );
+    assert_eq!(res.json["lockedBy"], res.json["entries"][0]["lockedBy"]);
+    for id in &ids {
+        assert!(live(&admin, id).await.is_none());
+    }
+    assert_eq!((versions(&pool).await, jobs(&pool).await), before);
+}
+
+async fn jobs(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM jobs")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A held entry refuses before another entry's body is judged, as a single publish does.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_held_entry_refuses_before_a_bad_body(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let (a, b) = (
+        draft(&admin, json!({})).await,
+        draft(&admin, json!({})).await,
+    );
+    let (editor, editor_id) = editor_named(&pool, "editor").await;
+    let (editor2, _) = editor_named(&pool, "editor2").await;
+    hold(&editor, "posts", &a).await;
+    let mut bad = entry(&b);
+    bad["bogus"] = json!(1);
+    let res = batch_with(&editor2, vec![entry(&a), bad.clone()], &[IF_NOT_LOCKED]).await;
+    assert_problem(&res, 423);
+    assert_eq!(res.json["lockedBy"]["id"], editor_id.to_string());
+    // Without a held entry the body is refused as before.
+    let res = batch_with(&editor2, vec![bad], &[IF_NOT_LOCKED]).await;
+    assert_problem(&res, 400);
+    assert_eq!(res.json["documents"], json!([0]));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn without_the_header_the_batch_publishes(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let ids = [
+        draft(&admin, json!({})).await,
+        draft(&admin, json!({})).await,
+        draft(&admin, json!({})).await,
+    ];
+    let (editor, _) = editor_named(&pool, "editor").await;
+    let (editor2, _) = editor_named(&pool, "editor2").await;
+    hold(&editor, "posts", &ids[1]).await;
+    hold(&editor, "posts", &ids[2]).await;
+    let entries = ids.iter().map(|id| entry(id)).collect();
+    let res = batch_with(&editor2, entries, &[]).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    for id in &ids {
+        assert!(live(&admin, id).await.is_some());
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_holders_own_lock_doesnt_refuse_the_batch(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let ids = [
+        draft(&admin, json!({})).await,
+        draft(&admin, json!({})).await,
+        draft(&admin, json!({})).await,
+    ];
+    let (editor, _) = editor_named(&pool, "editor").await;
+    let t = hold(&editor, "posts", &ids[0]).await;
+    let entries = ids.iter().map(|id| entry(id)).collect();
+    let res = batch_with(
+        &editor,
+        entries,
+        &[IF_NOT_LOCKED, ("tachyon-lock-token", &t)],
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    for id in &ids {
+        assert!(live(&admin, id).await.is_some());
+    }
+}
+
+/// Each entry names its holder only to a caller who may change that document.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_batch_withholds_a_holder_the_caller_may_not_update(pool: PgPool) {
+    let admin = blog(&pool).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "pages", "versions": {"drafts": true},
+                    "access": {"update": {"frozen": {"equals": false}}},
+                    "fields": [{"name": "title", "type": "text"},
+                               {"name": "frozen", "type": "checkbox"}]})),
+    )
+    .await;
+    let made = ok(&admin, "POST", "/api/pages", Some(json!({"frozen": false}))).await;
+    let page = made["id"].as_str().unwrap().to_owned();
+    let post = draft(&admin, json!({})).await;
+    let (editor, editor_id) = editor_named(&pool, "editor").await;
+    let (editor2, _) = editor_named(&pool, "editor2").await;
+    hold(&editor, "pages", &page).await;
+    hold(&editor, "posts", &post).await;
+    // Frozen, it may still be published by an Editor, but no longer changed.
+    ok(
+        &admin,
+        "PATCH",
+        &format!("/api/pages/{page}"),
+        Some(json!({"frozen": true})),
+    )
+    .await;
+    let entries = vec![json!({"collection": "pages", "id": page}), entry(&post)];
+    let res = batch_with(&editor2, entries, &[IF_NOT_LOCKED]).await;
+    assert_problem(&res, 423);
+    assert_eq!(res.json["detail"], "Someone else is editing this document.");
+    assert_eq!(res.json["lockedBy"], Value::Null, "{}", res.json);
+    assert_eq!(
+        res.json["entries"],
+        json!([
+            {"index": 0, "collection": "pages", "id": page, "lockedBy": null},
+            {"index": 1, "collection": "posts", "id": post,
+             "lockedBy": {"id": editor_id, "name": "editor"}},
+        ])
+    );
+    assert!(live(&admin, &post).await.is_none());
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_member_with_locking_off_is_never_held(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let notes = json!({"slug": "notes", "versions": {"drafts": true},
+                       "fields": [{"name": "title", "type": "text"}]});
+    ok(&admin, "POST", "/api/admin/collections", Some(notes)).await;
+    let made = ok(&admin, "POST", "/api/notes", Some(json!({"title": "N"}))).await;
+    let note = made["id"].as_str().unwrap().to_owned();
+    let post = draft(&admin, json!({})).await;
+    let (editor, _) = editor_named(&pool, "editor").await;
+    let (editor2, _) = editor_named(&pool, "editor2").await;
+    hold(&editor, "notes", &note).await;
+    let off = json!({"schema": {"slug": "notes", "versions": {"drafts": true},
+                                "lockDocuments": false,
+                                "fields": [{"name": "title", "type": "text"}]}});
+    ok(&admin, "PUT", "/api/admin/collections/notes", Some(off)).await;
+    // The row from before locking went off is still live, and counts for nothing.
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM doc_locks WHERE expires_at > now()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    let entries = vec![json!({"collection": "notes", "id": note}), entry(&post)];
+    let res = batch_with(&editor2, entries, &[IF_NOT_LOCKED]).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert!(live(&admin, &post).await.is_some());
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_bad_lock_header_is_a_400(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let a = draft(&admin, json!({})).await;
+    let res = batch_with(&admin, vec![entry(&a)], &[("tachyon-if-not-locked", "yes")]).await;
+    assert_problem(&res, 400);
+    assert!(live(&admin, &a).await.is_none());
+}
+
+/// Without the header, a bad body refuses as soon as its entry is locked, before a later
+/// entry's row lock fails.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn without_the_header_a_bad_body_beats_a_later_row_lock(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let a = draft(&admin, json!({})).await;
+    let b = draft(&admin, json!({})).await;
+    // Nothing links `c`, so it can go to the trash.
+    let c = draft(&admin, json!({})).await;
+    let mut bad = entry(&b);
+    bad["bogus"] = json!(1);
+    let pause = tachyon_api::pause_next_batch_lock(a.parse().unwrap());
+    let publishing = tokio::spawn({
+        let (admin, a, c) = (admin.clone(), a.clone(), c.clone());
+        async move { batch(&admin, vec![entry(&a), bad, entry(&c)]).await }
+    });
+    pause.reached().await;
+    let res = call(&admin, "DELETE", &format!("/api/posts/{c}"), None).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    pause.resume();
+    let res = publishing.await.unwrap();
+    assert_problem(&res, 400);
+    assert_eq!(res.json["documents"], json!([1]), "{}", res.json);
+}
+
+/// Without the header, every body is judged before any entry's `updatedAt`.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn without_the_header_a_bad_body_beats_an_earlier_stale_entry(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let (a, b) = (
+        draft(&admin, json!({})).await,
+        draft(&admin, json!({})).await,
+    );
+    let mut stale = entry(&a);
+    stale["updatedAt"] = json!("2000-01-01T00:00:00Z");
+    let mut bad = entry(&b);
+    bad["bogus"] = json!(1);
+    let res = batch(&admin, vec![stale, bad]).await;
+    assert_problem(&res, 400);
+    assert_eq!(res.json["documents"], json!([1]), "{}", res.json);
 }
