@@ -316,7 +316,8 @@ test.describe("Locks", () => {
     expect(took.status(), await took.text()).toBe(200);
     await signIn(page, "admin");
     await page.goto(`/admin/collections/${slug}/`);
-    const link = page.getByRole("link", { name: /Spring sale.* Eddie Editor is editing$/ });
+    // Chrome sets the hidden comma apart, being out of flow ("Spring sale , Eddie"); a reader still pauses there.
+    const link = page.getByRole("link", { name: /Spring sale.* ?, Eddie Editor is editing$/ });
     await link.focus();
     await expect(link.getByText("Eddie Editor is editing", { exact: true })).toBeVisible();
     await expect(link.locator("svg.icon")).toBeVisible();
@@ -333,7 +334,7 @@ test.describe("Locks", () => {
     const held = await editor.post(`/api/${files}/${file}/lock`, { data: {} });
     expect(held.status(), await held.text()).toBe(200);
     await page.goto(`/admin/collections/${files}/`);
-    const tile = page.getByRole("list", { name: "Locked articles" }).getByRole("link", { name: /menu\.pdf Eddie Editor is editing$/ });
+    const tile = page.getByRole("list", { name: "Locked articles" }).getByRole("link", { name: /menu\.pdf ?, Eddie Editor is editing$/ });
     await tile.focus();
     await expect(tile.getByText("Eddie Editor is editing", { exact: true })).toBeVisible();
     await expect(tile.locator("svg.icon")).toBeVisible();

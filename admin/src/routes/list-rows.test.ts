@@ -564,22 +564,22 @@ test("rows someone else holds show the marker and its words", async () => {
   as(true);
   withLocks({ theirs: { lockedBy: { id: "u2", name: "Ana" }, until }, mine: { lockedBy: { id: "u3", name: null }, until } });
   render(ListPage);
-  const link = await screen.findByRole("link", { name: "Theirs Ana is editing" });
+  const link = await screen.findByRole("link", { name: "Theirs, Ana is editing" });
   expect(link.querySelector("svg.icon")).toBeTruthy();
   // A name withheld from the caller reads as the edit screen's does.
-  expect(await screen.findByRole("link", { name: "Mine Someone is editing" })).toBeTruthy();
+  expect(await screen.findByRole("link", { name: "Mine, Someone is editing" })).toBeTruthy();
   expect(sent().filter((u) => u.includes("/locks"))).toEqual(["/api/posts/locks"]);
 });
 
 test("your own locks show nothing", async () => {
   as(true);
-  withLocks({ mine: { lockedBy: { id: "u1", name: "Me" }, until } });
+  withLocks({ mine: { lockedBy: { id: "u1", name: "Me" }, until }, theirs: { lockedBy: { id: "u2", name: "Ana" }, until } });
   render(ListPage);
-  await vi.waitFor(() => expect(sent()).toContain("/api/posts/locks"));
-  await tick();
+  // Once another row's marker shows, the locks are in.
+  await screen.findByRole("link", { name: "Theirs, Ana is editing" });
   const mine = await screen.findByRole("link", { name: "Mine" });
   expect(mine.querySelector("svg.icon")).toBeNull();
-  expect(screen.queryByText(/is editing/)).toBeNull();
+  expect(mine.textContent).not.toMatch(/is editing/);
 });
 
 test("no /locks request without update, on users or with locking off", async () => {
@@ -595,6 +595,17 @@ test("no /locks request without update, on users or with locking off", async () 
   const off = render(ListPage);
   await row("Theirs");
   off.unmount();
+
+  // A trashed document has no lock.
+  as(true);
+  withLocks({});
+  page.url = new URL("https://cms.test/admin/collections/posts/?status=trash");
+  vi.mocked(fetch).mockImplementation(async (url) => (String(url).startsWith("/api/posts/trash?") ? answer({ docs: [], totalDocs: 0 }) : answer({ docs, totalDocs: 2 })));
+  const trash = render(ListPage);
+  await vi.waitFor(() => expect(sent().some((u) => u.startsWith("/api/posts/trash"))).toBe(true));
+  await tick();
+  trash.unmount();
+  page.url = new URL("https://cms.test/admin/collections/posts/");
 
   asAdmin();
   render(ListPage);
@@ -618,11 +629,31 @@ test("a file someone else holds shows the marker on its tile, from the same read
   withLocks({ theirs: { lockedBy: { id: "u2", name: "Ana" }, until }, mine: { lockedBy: { id: "u1", name: "Me" }, until } });
   session.schemas[0]!.schema.upload = true;
   render(ListPage);
-  const link = await screen.findByRole("link", { name: /theirs Ana is editing/ });
+  const link = await screen.findByRole("link", { name: /theirs, Ana is editing/ });
   expect(link.closest("ul")!.classList.contains("grid")).toBe(true);
   expect(link.querySelector("svg.icon")).toBeTruthy();
   const mine = screen.getByRole("link", { name: /mine/ });
   expect(mine.textContent).not.toMatch(/is editing/);
   expect(mine.querySelector("svg.icon")).toBeNull();
   expect(sent().filter((u) => u.includes("/locks"))).toEqual(["/api/posts/locks"]);
+});
+
+test("a re-read whose /locks fails takes the old markers down", async () => {
+  as(true);
+  withLocks({});
+  let reads = 0;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    const u = String(url);
+    if (init?.method === "DELETE") return answer({});
+    if (u === "/api/posts/locks")
+      return reads++ ? new Response("{}", { status: 500, headers: { "content-type": "application/json" } }) : answer({ locks: { theirs: { lockedBy: { id: "u2", name: "Ana" }, until } } });
+    return answer({ docs, totalDocs: 2 });
+  });
+  render(ListPage);
+  await screen.findByRole("link", { name: "Theirs, Ana is editing" });
+  // Trashing a row reads the list again.
+  (await row("Mine")).getByRole("button", { name: /Trash/ }).click();
+  expect(await screen.findByRole("link", { name: "Theirs" })).toBeTruthy();
+  expect(reads).toBe(2);
+  expect(screen.queryByText(/is editing/)).toBeNull();
 });

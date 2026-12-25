@@ -107,8 +107,8 @@
             <span class="type">{kind(d)}</span>
           {/if}
         </span>
-        <span class="name">{#if by}<Icon name="lock" />{/if}{name}</span>
-        <!-- In the link, so its name says it too. -->
+        <!-- The lock's words are in the link, so its name says them too: "menu.pdf, Ana is editing". -->
+        <span class="name">{#if by}<Icon name="lock" />{/if}{name}{#if by}<span class="vh">,</span>{/if}</span>
         {#if by}<span class="meta held">{by}</span>{/if}
         {#if processing(d, upload)}<span class="meta">{t("media.processing")}</span>{/if}
         {#if !mine}<span class="meta">{t("list.viewOnly")}</span>{/if}

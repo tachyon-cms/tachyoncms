@@ -369,13 +369,15 @@
         // The rows show at once. Until their own answers come, a re-read keeps the last ones
         // for the rows they cover (so their picks stay), and any other row is read-only.
         answer = { ...a, own: again ? answer?.own : undefined, held: again && locks ? answer?.held : undefined, slug: from, key };
-        // A failed read leaves the rows as they are, unmarked.
+        // A failed read leaves the rows unmarked, taking down what an earlier read marked.
         if (locks)
           heldBy(from, ctl.signal)
             .then((held) => {
               if (!ctl.signal.aborted && answer) answer = { ...answer, held };
             })
-            .catch(() => {});
+            .catch(() => {
+              if (!ctl.signal.aborted && answer?.held) answer = { ...answer, held: undefined };
+            });
         answers(from, a.docs, ctl.signal)
           .then((own) => {
             if (!ctl.signal.aborted && answer) answer = { ...answer, own };
@@ -986,11 +988,10 @@
                       <trashKit.Actions title={name} {busy} onrestore={(opener) => restore(doc, opener)} onpurge={() => (purging = { doc, count: 1 })} />
                     </div>
                   {:else}
+                    <!-- The lock's words are in the link, so its name says them too (D10): "Theirs, Ana is editing". -->
                     <a class="name" href={hrefOf(doc)}>
                       {#if by}<Icon name="lock" />{/if}
-                      {#if c === title}{own(doc) ? t("users.you", { name }) : name}{:else}<Cell {schema} column={c} {doc} />{/if}
-                      <!-- In the link, so its name says it too (D10). -->
-                      {#if by}<span class="held">{by}</span>{/if}
+                      {#if c === title}{own(doc) ? t("users.you", { name }) : name}{:else}<Cell {schema} column={c} {doc} />{/if}{#if by}<span class="vh">,</span> <span class="held">{by}</span>{/if}
                     </a>
                     <!-- Beside the link, so it isn't part of the file's name. -->
                     {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
