@@ -718,3 +718,53 @@ async fn it_takes_delete_and_read_drafts(pool: PgPool) {
     assert_problem(&call(&anon, "GET", &uri, None).await, 401);
     assert_eq!(call(&editor, "GET", &uri, None).await.status, 200);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_single_read_follows_the_list_in_every_kind_of_collection(pool: PgPool) {
+    let admin = blog(&pool).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]})),
+    )
+    .await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "settings", "kind": "global",
+                    "fields": [{"name": "title", "type": "text"}]})),
+    )
+    .await;
+    let up = common::upload(
+        &admin,
+        "POST",
+        "/api/media",
+        Some(&common::png(2, 2)),
+        "a.png",
+        None,
+    )
+    .await;
+    assert_eq!(up.status, 201, "{}", up.json);
+    let file = up.json["doc"]["id"]
+        .as_str()
+        .or_else(|| up.json["id"].as_str())
+        .unwrap()
+        .to_owned();
+    trash(&admin, "media", &file).await;
+    let list = ok(&admin, "GET", "/api/media/trash", None).await;
+    let one = ok(&admin, "GET", &format!("/api/media/trash/{file}"), None).await;
+    assert_eq!(one, list["docs"][0]);
+    assert!(one["filename"].is_string(), "{one}");
+    // No trash for users or globals, whatever the id.
+    for slug in ["users", "settings"] {
+        let uri = format!("/api/{slug}/trash/{}", Uuid::nil());
+        assert_problem(&call(&admin, "GET", &uri, None).await, 404);
+    }
+    // A malformed id is a 404 before a bad parameter is a 400.
+    assert_problem(
+        &call(&admin, "GET", "/api/posts/trash/nope?depth=1", None).await,
+        404,
+    );
+}

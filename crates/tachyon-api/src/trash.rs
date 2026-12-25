@@ -1,5 +1,6 @@
-//! The trash: `GET /api/{collection}/trash`, `GET /api/{collection}/trash/{id}`, `POST /api/{collection}/trash/{id}/restore`,
-//! `DELETE /api/{collection}/trash/{id}` and `DELETE /api/{collection}/trash`.
+//! The trash: `GET /api/{collection}/trash`, `GET /api/{collection}/trash/{id}`,
+//! `POST /api/{collection}/trash/{id}/restore`, `DELETE /api/{collection}/trash/{id}`
+//! and `DELETE /api/{collection}/trash`.
 //!
 //! Everything here takes the `delete` right, judged as a delete judges it, and an own-only
 //! right reaches only what the caller created (`Access::trash_readable`). A trashed
@@ -7,6 +8,7 @@
 //! restoring an account must bring back what deleting it ended (M3b-2).
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::rejection::PathRejection;
@@ -16,8 +18,9 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use tachyon_core::auth::Action;
 use tachyon_core::query::{Cond, Filter, Op, Operand, Readable, Scalar, Target};
+use tachyon_core::select::Select;
 use tachyon_db::collections::Collection;
-use tachyon_db::documents::{self, Prepared, copy_errors};
+use tachyon_db::documents::{self, Document, Prepared, copy_errors};
 use tachyon_db::query::{self, ListQuery};
 use tachyon_db::versions::record_version;
 use tachyon_db::{DbError, DocCopy, End, in_tx};
@@ -62,21 +65,7 @@ pub async fn list(
         read: &read,
     };
     let found = query::list_trash(&state.pool, c.id, &q, p.oldest_first).await?;
-    let mut docs = found
-        .docs
-        .iter()
-        .map(|d| {
-            let mut v = to_value(d)?;
-            access.strip(&c, &mut v);
-            Ok((v, c.clone()))
-        })
-        .collect::<Result<Vec<_>, ApiError>>()?;
-    // So the trash can show what each file was; the route serves a trashed one to nobody.
-    crate::files::fill_urls(&state, &access, &mut docs).await?;
-    let docs: Vec<Value> = docs
-        .into_iter()
-        .map(|(v, _)| shaped(v, p.select.as_ref()))
-        .collect();
+    let docs = rows(&state, &access, &c, &found.docs, p.select.as_ref()).await?;
     let mut body = json!({
         "docs": docs,
         "limit": p.limit,
@@ -102,8 +91,8 @@ pub async fn get_one(
     let c = collection(&state, &slug)?;
     access.permit(Action::Read, &c)?;
     let read = access.trash_readable(&c)?;
-    let p = trash_one_params(raw.as_deref(), &c, &access)?;
     let id = parse_id(&id)?;
+    let p = trash_one_params(raw.as_deref(), &c, &access)?;
     let only = Filter::Cond(Cond {
         target: Target::Id,
         op: Op::Equals,
@@ -119,13 +108,33 @@ pub async fn get_one(
         read: &read,
     };
     let found = query::list_trash(&state.pool, c.id, &q, false).await?;
-    let d = found.docs.first().ok_or(ApiError::NotFound)?;
-    let mut v = to_value(d)?;
-    access.strip(&c, &mut v);
-    let mut docs = vec![(v, c.clone())];
-    crate::files::fill_urls(&state, &access, &mut docs).await?;
-    let (v, _) = docs.remove(0);
-    Ok(Json(shaped(v, p.select.as_ref())))
+    if found.docs.is_empty() {
+        return Err(ApiError::NotFound);
+    }
+    let mut docs = rows(&state, &access, &c, &found.docs, p.select.as_ref()).await?;
+    Ok(Json(docs.remove(0)))
+}
+
+/// Trashed documents as the trash shows them: stripped to what the caller may read, with
+/// file URLs filled (so the trash can show what each file was; the route serves a trashed
+/// one to nobody), then cut to `select`.
+async fn rows(
+    state: &AppState,
+    access: &Access,
+    c: &Arc<Collection>,
+    docs: &[Document],
+    select: Option<&Select>,
+) -> Result<Vec<Value>, ApiError> {
+    let mut docs = docs
+        .iter()
+        .map(|d| {
+            let mut v = to_value(d)?;
+            access.strip(c, &mut v);
+            Ok((v, c.clone()))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    crate::files::fill_urls(state, access, &mut docs).await?;
+    Ok(docs.into_iter().map(|(v, _)| shaped(v, select)).collect())
 }
 
 /// Takes a document out of the trash once each copy still validates against the current
