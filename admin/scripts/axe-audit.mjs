@@ -51,6 +51,9 @@ export function screenOf(expr, file) {
   if (/\.href$/.test(text)) return "edit screen";
   if (/sign-in/.test(text)) return "sign-in";
   if (/\/setup\//.test(text)) return "setup";
+  // Before the global and edit screen patterns: a document's History and a global's are one
+  // screen (D1).
+  if (/\/history\//.test(text)) return "history";
   if (/\/globals\//.test(text)) return "global";
   if (/\/account\/security\//.test(text)) return "account security";
   if (/\/account\/keys\//.test(text)) return "account keys";
