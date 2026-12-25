@@ -1,8 +1,8 @@
-import "./text.ts";
 import { pathOf, type Target } from "#lib/edit/save.ts";
-import { t } from "#lib/i18n/t.ts";
 import { heldRequest } from "#lib/session.svelte.ts";
 import type { Change } from "./diff.ts";
+
+// No text here, so the edit screen can count versions without carrying history.json (P12).
 
 /** A version row as the server lists it (S22): who made it by name, never by email. */
 export type Version = {
@@ -39,14 +39,6 @@ export const diffBetween = (t: Target, from: Side, to: Side, signal?: AbortSigna
  * edits rather than writing under them [B11]. */
 export const restoreVersion = (t: Target, vid: string): Promise<Record<string, unknown>> =>
   heldRequest("POST", `${versionsOf(t)}/${encodeURIComponent(vid)}/restore`, { headers: { "tachyon-if-not-locked": "true" } });
-
-/** Who made `v`, as History names them (D4, P18). `me` is the signed-in user's id. */
-export function author(v: Version, me: string | undefined): string {
-  const name = v.createdByName?.trim();
-  if (me !== undefined && v.createdBy === me) return t("history.you");
-  if (v.createdByGone) return name ? t("history.deletedName", { name }) : t("history.deletedUser");
-  return name || t("history.someone");
-}
 
 /** The version just before row `i` of `page`: the next row, else the first of the next page
  * (`"load"` until `next` is loaded), else `null` for the oldest of all [B4]. */

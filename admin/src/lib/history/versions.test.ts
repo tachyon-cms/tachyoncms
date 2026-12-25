@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { author, before, countVersions, listVersions, restoreVersion, type Version } from "./versions";
+import { author } from "./author";
+import { before, countVersions, listVersions, restoreVersion, type Version } from "./versions";
 
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
 
