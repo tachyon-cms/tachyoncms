@@ -1,5 +1,5 @@
 import type { APIRequestContext } from "@playwright/test";
-import { createAccount, everyKind, expect, expectAccessible, newUser, ownInstall, signIn, tab, test, uniqueTitle } from "./fixtures.ts";
+import { USERS, apiAs, createAccount, draftsCollection, everyKind, expect, expectAccessible, newUser, ownInstall, signIn, tab, test, uniqueTitle } from "./fixtures.ts";
 import { png } from "./media.ts";
 
 // Reflow (WCAG 1.4.10): at 320 CSS px wide no screen scrolls sideways. A list's table may
@@ -136,6 +136,66 @@ test.describe("320 px reflow", { tag: "@cross" }, () => {
     expect(box.x + box.width).toBeLessThanOrEqual(320);
     await everyControlReachable(page, "dialog[open]");
     await noSidewaysScroll(page);
+  });
+
+  test("History, Trash and the lock dialog reflow at 320 px", async ({ page, admin }) => {
+    test.setTimeout(120_000);
+    const { slug, make, drop } = await draftsCollection(admin, "reflow");
+    const editor = await apiAs(USERS.editor.email);
+    try {
+      const title = uniqueTitle("Reflow");
+      const id = await make(title);
+      const saved = await admin.patch(`/api/${slug}/${id}`, { data: { title: `${title} again` } });
+      expect(saved.status(), await saved.text()).toBe(200);
+      const trashed = await make(uniqueTitle("Trashed"));
+      expect((await admin.delete(`/api/${slug}/${trashed}`)).status()).toBe(204);
+      await signIn(page, "admin");
+
+      await page.goto(`/admin/collections/${slug}/${id}/history/`);
+      await expect(page.getByRole("table", { name: /^Changes from / })).toBeVisible();
+      await noSidewaysScroll(page);
+      await everyControlReachable(page, "main");
+      // Narrow, the button shows again under the comparison: the top one opens the same confirm.
+      await page.getByRole("button", { name: "Restore this version" }).first().press("Enter");
+      const restore = page.getByRole("dialog", { name: "Restore this version?" });
+      await expect(restore).toBeVisible();
+      await noSidewaysScroll(page);
+      await everyControlReachable(page, "dialog[open]");
+      await restore.getByRole("button", { name: "Cancel" }).press("Enter");
+
+      await page.goto(`/admin/collections/${slug}/?status=trash`);
+      await expect(page.locator("tbody tr").first()).toBeVisible();
+      // No everyControlReachable here: the table scrolls sideways in its own region (tables are
+      // exempt), so its column headers sit outside the window until scrolled to.
+      await noSidewaysScroll(page);
+      await page.getByRole("button", { name: "Empty Trash" }).press("Enter");
+      const empty = page.getByRole("dialog", { name: "Permanently delete the 1 document in the Trash? This can't be undone." });
+      await expect(empty).toBeVisible();
+      await noSidewaysScroll(page);
+      await everyControlReachable(page, "dialog[open]");
+      await empty.getByRole("button", { name: "Cancel" }).press("Enter");
+
+      await page.goto(`/admin/collections/${slug}/trash/${trashed}/`);
+      await expect(page.getByText(/^Deleted /)).toBeVisible();
+      await noSidewaysScroll(page);
+      await everyControlReachable(page, "main");
+
+      // Someone else holds the post: the lock dialog.
+      const held = await editor.post(`/api/${slug}/${id}/lock`, { data: {} });
+      expect(held.status(), await held.text()).toBe(200);
+      await page.goto(`/admin/collections/${slug}/${id}/`);
+      const locked = page.getByRole("dialog", { name: "Eddie Editor is editing this article." });
+      await expect(locked).toBeVisible();
+      await expectAccessible(page);
+      const box = (await locked.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(320);
+      await noSidewaysScroll(page);
+      await everyControlReachable(page, "dialog[open]");
+    } finally {
+      await editor.dispose();
+      await drop();
+    }
   });
 
   test("a list with rows picked, its bulk bar showing", async ({ page, admin }) => {

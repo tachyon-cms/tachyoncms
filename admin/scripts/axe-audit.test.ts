@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -159,4 +159,35 @@ test("axe-audit knows the trashed document", () => {
   expect(screenOf("`/admin/collections/${slug}/trash/${id}/`", "")).toBe("trashed document");
   // A document whose id happens to start with "trash" is still an edit screen.
   expect(screenOf('"/admin/collections/x/trashy/"', "")).toBe("edit screen");
+});
+
+test("admin step 4's screens and dialogs are counted, and each is checked (D12)", () => {
+  const dir = fileURLToPath(new URL("../e2e", import.meta.url));
+  const opened = new Set<string>();
+  const checked = new Set<string>();
+  for (const name of readdirSync(dir).filter((f) => f.endsWith(".spec.ts"))) {
+    const r = auditSource(readFileSync(join(dir, name), "utf8"));
+    r.opened.forEach((o) => opened.add(o));
+    r.checked.forEach((c) => checked.add(c));
+  }
+  // RestoreProblem's dialog is named by the document's title, a variable the audit can't read;
+  // trash.spec's "the Trash and its dialogs pass axe" checks it.
+  const step4 = [
+    "history",
+    "trash list",
+    "trashed document",
+    'dialog "Restore this version?"',
+    `dialog "Permanently delete 1 document? This can't be undone."`,
+    `dialog "Permanently delete 2 documents? This can't be undone."`,
+    `dialog "Permanently delete all 2 documents in the Trash? This can't be undone."`,
+    `dialog "Permanently delete the 1 document in the Trash? This can't be undone."`,
+    'dialog "Ada Admin is editing this article."',
+    'dialog "Eddie Editor is editing Shop Settings."',
+    `dialog "You're editing this in another tab."`,
+    `dialog "Taking back replaces your unsaved changes with Eddie Editor's last save."`,
+  ];
+  for (const s of step4) {
+    expect(opened, s).toContain(s);
+    expect(checked, s).toContain(s);
+  }
 });

@@ -33,15 +33,18 @@ export const CEILINGS = {
  * had grown to 399.9, and dropping TipTap's unused extensions (vite.config.ts) took it to 397.8.
  * On 2026-12-24 admin step 3's screens (spec D23, M1) raised the total from 400 to 420 when
  * Your account's Password and sessions tab took it to 403.1; the other budgets stay. On
- * 2026-12-24 admin step 4's Trash tab took the total to 421.4, and its one allowed raise [R1]
- * set it to 440; over that, step 4 cuts in R1's order rather than raising again. On 2026-12-24
+ * 2026-12-24 admin step 4's Trash tab took the total to 421.4, and the one raise its plan
+ * allowed set it to 440 (#657); the plan was to cut, not raise again, past that. On 2026-12-24
  * the trashed view took CSS to 22.0 after sharing the edit screen's frame (forms.css doc-*), with
- * History and the lock screens still to come, so ruling R11 raised `css` from 22 to 24. History
+ * History and the lock screens still to come, so `css` went from 22 to 24 (#660). History
  * (spec D1) adds its own route budget at its ceiling, 10 KB, as the trashed view did, and took the
  * total to 438.3. The total counts every lazy chunk, rolldown's re-splitting of shared modules
  * added about 3 KB of it, and step 4's remaining screens (the Revisions line, restore, locking)
- * can't fit in 1.7 KB, so ruling R12 raised `total` from 440 to 460, once; sign-in, largest,
- * CSS and the route budgets stay. */
+ * can't fit in 1.7 KB. Cutting them would have dropped planned screens, so the project owner
+ * approved a second raise against that plan: `total` from 440 to 460 (#661), once; sign-in, largest,
+ * CSS and the route budgets stay. On 2026-12-25, admin step 4's screens (History, Trash,
+ * locking) took the total to 449.7 KB; total raised 420 to 440 in #657, then 440 to 460 in #661.
+ * More room needs a saving. */
 export const BUDGETS = { signIn: 67, largest: 148, total: 460, css: 24, builder: 50, roles: 10, accountProfile: 10, accountSecurity: 10, accountKeys: 10, trashed: 10, history: 10 };
 const EDIT = "/content-types/edit/[slug]";
 /** The route each per-route budget measures, and any route that mounts the same code. A new

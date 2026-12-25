@@ -231,3 +231,31 @@ export const everyKind = (slug: string) => [
   { name: "children", type: "join", label: "Children", collection: slug, on: "parent" },
   { name: "parentTitle", type: "text", label: "Parent title", virtual: "parent.title" },
 ];
+
+/** A hidden collection of its own keeping drafts, called Articles, with a required title, so a
+ * test's revisions, Trash and locks are its alone. `make` adds a post, sent again while the
+ * server answers that the fields just changed (other workers adding collections), and returns
+ * its ID; `drop` removes the collection. */
+export async function draftsCollection(admin: APIRequestContext, prefix: string) {
+  const slug = `${prefix}_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 5)}`;
+  const res = await admin.post("/api/admin/collections", {
+    data: { slug, labels: { singular: "Article", plural: "Articles" }, admin: { hidden: true }, versions: { drafts: true }, fields: [{ name: "title", type: "text", required: true }] },
+  });
+  expect(res.status(), await res.text()).toBe(201);
+  const make = async (title: string) => {
+    let made = await admin.post(`/api/${slug}`, { data: { title } });
+    for (let i = 0; made.status() === 409 && i < 100 && (await made.text()).includes("fields just changed"); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      made = await admin.post(`/api/${slug}`, { data: { title } });
+    }
+    expect(made.status(), await made.text()).toBe(201);
+    return ((await made.json()) as { id: string }).id;
+  };
+  const drop = async () => {
+    const left = await admin.get(`/api/admin/collections/${slug}`);
+    if (!left.ok()) return;
+    const { schemaVersion } = (await left.json()) as { schemaVersion: number };
+    await admin.delete(`/api/admin/collections/${slug}?schemaVersion=${schemaVersion}&confirm=true`);
+  };
+  return { slug, make, drop };
+}

@@ -218,6 +218,21 @@ test("an over-budget route fails, and a missing route node is reported", () => {
   ]);
 });
 
+test("history and trashed routes are measured", () => {
+  const build = (trashed: number, history: number) =>
+    measure(fixture({ ...app(routes), ...nodes, "_app/immutable/nodes/9.t.js": 'import"../chunks/trashed.js";import"../chunks/shared.js";', "_app/immutable/chunks/trashed.js": random(trashed * 1024), "_app/immutable/chunks/roles.js": "", "_app/immutable/chunks/keys.js": "", "_app/immutable/chunks/history.js": random(history * 1024) }));
+  const m = build(3, 5);
+  expect(m.trashed).toBeGreaterThan(3 * 1024);
+  expect(m.trashed).toBeLessThan(4 * 1024);
+  expect(m.history).toBeGreaterThan(5 * 1024);
+  expect(m.history).toBeLessThan(6 * 1024);
+  expect(overBudget(m)).toEqual([]);
+  expect(overBudget(build(11, 11))).toEqual([
+    expect.stringMatching(/^The trashed document route is .* over its 10 KB budget\. That is its ceiling too/),
+    expect.stringMatching(/^The history route is .* over its 10 KB budget\. That is its ceiling too/),
+  ]);
+});
+
 test("entry/start importing anything but payload and the preload helper fails", () => {
   const e = "_app/immutable/entry/";
   const build = (start: string) =>
