@@ -568,3 +568,38 @@ test("a write started on one document never carries the next one's token", async
   expect(sent).toEqual({});
   b.stop();
 });
+
+test("a first take that timed out but landed: the next take finds the lock in your name and takes it back without the other-tab dialog", async () => {
+  const { lock, events } = make();
+  const dead = () => fetchMock.mockImplementationOnce((_u: string, init: RequestInit) => new Promise((_r, fail) => init.signal?.addEventListener("abort", () => fail(init.signal?.reason))));
+  const mine = problem(409, { code: "locked", lockedBy: { id: "u1", name: "Ann" }, lastActive: "2026-12-24T12:00:00Z" });
+  dead();
+  const first = lock.take();
+  first.catch(() => {});
+  await vi.advanceTimersByTimeAsync(15_000);
+  await expect(first).rejects.toMatchObject({ status: 0 });
+  answers.push(mine, ok("tcl_b"));
+  expect(await lock.take()).toEqual({ kind: "held", until: "2026-12-24T12:05:00Z" });
+  expect(posts().slice(-2).map(bodyOf)).toEqual([{}, { takeOver: true }]);
+  expect(events.map((e) => e.kind)).toEqual(["held"]);
+  expect(lock.headers()["tachyon-lock-token"]).toBe("tcl_b");
+  lock.stop();
+});
+
+test("without an unanswered take, or held by someone else, a 409 still asks", async () => {
+  const mine = problem(409, { code: "locked", lockedBy: { id: "u1", name: "Ann" }, lastActive: "2026-12-24T12:00:00Z" });
+  const theirs = problem(409, { code: "locked", lockedBy: { id: "u2", name: "Ana" }, lastActive: "2026-12-24T12:00:00Z" });
+  // Your other tab, on a plain first take: the dialog.
+  const a = make();
+  answers.push(mine);
+  expect(await a.lock.take()).toMatchObject({ kind: "locked", self: true });
+  a.lock.stop();
+  // After an unanswered take, someone else's lock: the dialog, never a silent takeover.
+  const b = make();
+  fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+  await expect(b.lock.take()).rejects.toMatchObject({ status: 0 });
+  answers.push(theirs);
+  expect(await b.lock.take()).toMatchObject({ kind: "locked", self: false });
+  expect(posts().map(bodyOf).some((x) => x.takeOver)).toBe(false);
+  b.lock.stop();
+});

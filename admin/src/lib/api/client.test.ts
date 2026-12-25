@@ -174,3 +174,51 @@ test("upload can PATCH with headers, as replacing a file does", async () => {
   xhr.answer(200, '{"id":"m1"}', { "content-type": "application/json" });
   expect(await done).toEqual({ id: "m1" });
 });
+
+/** A fetch that never answers until its signal aborts, then rejects as `reject(signal)` says. */
+const hang = (reject: (s: AbortSignal) => unknown = (s) => s.reason) =>
+  fetchMock.mockImplementationOnce(
+    (_u, init) =>
+      new Promise((_r, fail) => {
+        // As fetch does, a signal already aborted rejects at once.
+        if (init?.signal?.aborted) return fail(reject(init.signal));
+        init?.signal?.addEventListener("abort", () => fail(reject(init.signal!)));
+      }),
+  );
+
+test("a send past its timeout fails as a lost connection, however the browser words the abort", async () => {
+  vi.useFakeTimers();
+  try {
+    hang();
+    const timed = api.request("POST", "/api/posts/d1/lock", { timeout: 1000 });
+    timed.catch(() => {});
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(timed).rejects.toMatchObject({ name: "ApiError", status: 0 });
+    // Some browsers reject a reasoned abort as a plain AbortError: still ours, still a lost connection.
+    hang(() => new DOMException("The operation was aborted.", "AbortError"));
+    const plain = api.request("POST", "/api/posts/d1/lock", { timeout: 1000 });
+    plain.catch(() => {});
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(plain).rejects.toMatchObject({ name: "ApiError", status: 0 });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a caller's signal still cancels a send with a timeout, as a cancel; and one aborted first never waits", async () => {
+  vi.useFakeTimers();
+  try {
+    hang();
+    const ctl = new AbortController();
+    const sent = api.request("POST", "/api/posts/d1/lock", { timeout: 1000, signal: ctl.signal });
+    sent.catch(() => {});
+    ctl.abort();
+    await expect(sent).rejects.toMatchObject({ name: "AbortError" });
+    hang();
+    const again = api.request("POST", "/api/posts/d1/lock", { timeout: 1000, signal: ctl.signal });
+    again.catch(() => {});
+    await expect(again).rejects.toMatchObject({ name: "AbortError" });
+  } finally {
+    vi.useRealTimers();
+  }
+});

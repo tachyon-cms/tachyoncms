@@ -83,6 +83,9 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
   /** Bumped by release and stop, so a take still on its way can tell it is no longer wanted. */
   let gen = 0;
   let inflight: Promise<LockEvent> | null = null;
+  /** A take sent without a token got no answer (a lost connection or its timeout): it may
+   * have landed, leaving a lock in your name under a token this tab never got. */
+  let unanswered = false;
 
   const halt = () => {
     clearInterval(timer);
@@ -159,6 +162,7 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
         return lost(SOMEONE);
       }
       token = r.lockToken;
+      unanswered = false;
       lapsed = false;
       renewedAt = now();
       halt();
@@ -167,14 +171,24 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
       if (g !== gen) return GONE;
+      const by = e.extra.lockedBy as Holder | undefined;
+      // The unanswered take landed after all: the lock in your name is this tab's own, so it's
+      // taken back without asking. Had your other tab opened it meanwhile, it's told as after
+      // Edit here [B2], typing kept; telling the two apart would need the token never received.
+      if (unanswered && !sent && !takeOver && e.status === 409 && e.code === "locked" && by?.id === o.me) {
+        unanswered = false;
+        return run(true);
+      }
+      if (e.status !== 0) unanswered = false;
+      else if (!sent) unanswered = true;
       if (e.status === 409 && e.code === "locked") {
         token = null;
         halt();
         return emit({
           kind: "locked",
-          by: e.extra.lockedBy as Holder,
+          by: by as Holder,
           lastActive: String(e.extra.lastActive),
-          self: (e.extra.lockedBy as Holder | undefined)?.id === o.me,
+          self: by?.id === o.me,
           retake: sent !== null,
         });
       }
