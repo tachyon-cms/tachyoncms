@@ -1,5 +1,5 @@
 import { ApiError } from "#lib/api/errors.ts";
-import { beforeSignOut, heldRequest, type Schema } from "#lib/session.svelte.ts";
+import { beforeSignOut, heldRequest, type Schema, session } from "#lib/session.svelte.ts";
 
 export type Holder = { id: string; name: string | null };
 export type LockEvent =
@@ -32,16 +32,35 @@ export function lockSeconds(schema: Schema): number | null {
 /** Whoever took the lock when a renew comes back with a new token: the server can't say. */
 const SOMEONE: Holder = { id: "", name: null };
 const RETRIES = 5;
+/** How long one take or renew request may go unanswered: the server gives up on a busy row
+ * after 2 s and says so (P21), so this only catches a connection that has died. */
+const TAKE_TIMEOUT = 15_000;
 
 let current: Lock | null = null;
 
-/** The current lock's write headers, or none without one, read once no take or renew is on its
- * way (P36): a renew replayed after a re-sign-in may bring a new token, and a write sent beside
- * it with the old one would read as taken over. */
-export const lockHeaders = async (): Promise<Record<string, string>> => {
-  await current?.idle();
-  return current?.headers() ?? {};
-};
+/** For a write issued now: its lock headers, read at each send once no take or renew is on its
+ * way (P36). A renew replayed after a re-sign-in may bring a new token, and a write sent beside
+ * it with the old one would read as taken over. They belong to the lock open when the write
+ * started: if the screen has moved to another document since, the write goes with none, and
+ * the server answers on its own terms. Waiting behind a renew held for a re-sign-in says so
+ * (`onHold`), and an abort ends the wait at once with nothing sent. */
+export function lockHeaders(o: { signal?: AbortSignal; onHold?: () => void } = {}): () => Promise<Record<string, string>> {
+  const l = current;
+  return async () => {
+    if (!l) return {};
+    if (session.expired) o.onHold?.();
+    await new Promise<void>((resolve, reject) => {
+      const stop = () => reject(new DOMException("The request was cancelled.", "AbortError"));
+      if (o.signal?.aborted) return stop();
+      o.signal?.addEventListener("abort", stop, { once: true });
+      void l.idle().then(() => {
+        o.signal?.removeEventListener("abort", stop);
+        resolve();
+      });
+    });
+    return current === l ? l.headers() : {};
+  };
+}
 // Signing out releases the current lock first, while the cookie still holds (D9).
 beforeSignOut.release = () => current?.release() ?? Promise.resolve();
 
@@ -105,7 +124,9 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
       try {
         // Held over a re-sign-in as every other call is: a session that ended mid-edit renews
         // once the same person signs back in (D7).
-        return await heldRequest("POST", url, { json });
+        // Bounded, so a take that never answers fails as one that can't connect, and the
+        // writes waiting on it (P36) go on.
+        return await heldRequest("POST", url, { json, timeout: TAKE_TIMEOUT });
       } catch (e) {
         const busy = e instanceof ApiError && e.status === 503 && e.code === "busy";
         if (!busy || tries >= RETRIES || g !== gen) throw e;

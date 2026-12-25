@@ -11,6 +11,9 @@ type Options = {
    * token current then, not the one it started with. */
   headers?: Record<string, string> | (() => Record<string, string> | Promise<Record<string, string>>);
   signal?: AbortSignal;
+  /** Milliseconds one send may take, then it fails as a lost connection; for a call without
+   * a signal of its own. */
+  timeout?: number;
 };
 
 const withQuery = (path: string, query?: Query) => {
@@ -50,12 +53,15 @@ export async function request<T>(method: string, path: string, opts: Options = {
     body = JSON.stringify(opts.json);
   }
   let res: Response, text: string;
+  // A send past its timeout is aborted as a lost connection, not as a cancel.
+  const timer = opts.timeout ? new AbortController() : undefined;
+  const late = timer && setTimeout(() => timer.abort(new DOMException("The request timed out.", "TimeoutError")), opts.timeout);
   try {
     res = await fetch(withQuery(path, opts.query), {
       method,
       headers,
       body,
-      signal: opts.signal,
+      signal: timer?.signal ?? opts.signal,
       credentials: "same-origin",
       redirect: "error",
     });
@@ -63,6 +69,8 @@ export async function request<T>(method: string, path: string, opts: Options = {
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") throw e;
     throw networkError();
+  } finally {
+    clearTimeout(late);
   }
   return answer(method, path, res.status, (n) => res.headers.get(n), text);
 }

@@ -641,7 +641,7 @@ test("back from the back/forward cache holding the lock reads the document again
   title = "Their save while away";
   await fireEvent(window, Object.assign(new Event("pageshow"), { persisted: true }));
   // The take has answered and holds; a reread would be sent in the turn that follows.
-  await vi.waitFor(async () => expect((await lockHeaders())["tachyon-lock-token"]).toBe("tcl_a"));
+  await vi.waitFor(async () => expect((await lockHeaders()())["tachyon-lock-token"]).toBe("tcl_a"));
   await new Promise((r) => setTimeout(r, 0));
   expect(calls()).not.toContain("GET /api/articles/a1");
   expect((await titleBox()).value).toBe("Spring sale!");
@@ -702,6 +702,37 @@ test("a save held over a re-sign-in waits for the renew held beside it, and goes
   fetchMock.mockClear();
   await reSignIn(ann.email, "pw");
   // Both are sent again at once; the renew hasn't answered, so the save waits for it.
+  await vi.waitFor(() => expect(lockPosts()).toHaveLength(1));
+  await vi.waitFor(() => expect(calls().filter((c) => c === "GET /api/auth/me").length).toBeGreaterThanOrEqual(2));
+  expect(patches()).toEqual([]);
+  answerRenew();
+  await vi.waitFor(() => expect(patches()).toHaveLength(1));
+  const sent = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")![1]!;
+  expect(new Headers(sent.headers).get("tachyon-lock-token")).toBe("tcl_n");
+  await vi.waitFor(() => expect(screen.getByText("Saved.")).toBeTruthy());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(box.readOnly).toBe(false);
+});
+
+test("a save held first, then a renew held beside it: after the re-sign-in the save waits for the renew's new token", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  open();
+  const box = await titleBox();
+  await fireEvent.input(box, { target: { value: "Spring sale!" } });
+  signedOut = true;
+  // The save goes first, with nothing on its way to wait for, and is held.
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await vi.waitFor(() => expect(session.expired).toBe(true));
+  expect(patches()).toHaveLength(1);
+  // Then the renew is held too.
+  await renewNow();
+  await vi.waitFor(() => expect(lockPosts().filter(([, init]) => JSON.parse(String(init!.body)).lockToken)).toHaveLength(1));
+  let answerRenew = () => {};
+  renewGate = new Promise((r) => (answerRenew = r));
+  renew = () => answer({ lockToken: "tcl_n", until: "2026-12-25T12:15:00Z" });
+  vi.setSystemTime(Date.now() + 400_000);
+  fetchMock.mockClear();
+  await reSignIn(ann.email, "pw");
   await vi.waitFor(() => expect(lockPosts()).toHaveLength(1));
   await vi.waitFor(() => expect(calls().filter((c) => c === "GET /api/auth/me").length).toBeGreaterThanOrEqual(2));
   expect(patches()).toEqual([]);

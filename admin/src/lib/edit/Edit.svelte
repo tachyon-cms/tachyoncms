@@ -1126,7 +1126,7 @@
     try {
       // Set before the chain moves on, so an autosave queued behind it finds the screen leaving.
       await serial(async () => {
-        await heldRequest("DELETE", `/api/${slug}/${encodeURIComponent(id)}`, { headers: lockHeaders });
+        await heldRequest("DELETE", `/api/${slug}/${encodeURIComponent(id)}`, { headers: lockHeaders() });
         leaving = true;
       });
       await goto(listHref(slug), { state: { trashed: { slug, id, title: heading } } });

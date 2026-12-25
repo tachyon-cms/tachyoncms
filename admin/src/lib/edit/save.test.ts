@@ -9,7 +9,7 @@ vi.mock("#lib/media/upload.ts", async (actual) => ({ ...(await actual<typeof imp
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
 // The edit screen's lock, when a test holds one: every write merges its headers.
 const lock = vi.hoisted(() => ({ headers: {} as Record<string, string> }));
-vi.mock("#lib/locks/lock.ts", () => ({ lockHeaders: async () => lock.headers }));
+vi.mock("#lib/locks/lock.ts", () => ({ lockHeaders: () => async () => lock.headers }));
 const { goto } = await import("$app/navigation");
 
 const fetchMock = vi.fn<typeof fetch>();
