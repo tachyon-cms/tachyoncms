@@ -1,4 +1,4 @@
-//! The trash: `GET /api/{collection}/trash`, `POST /api/{collection}/trash/{id}/restore`,
+//! The trash: `GET /api/{collection}/trash`, `GET /api/{collection}/trash/{id}`, `POST /api/{collection}/trash/{id}/restore`,
 //! `DELETE /api/{collection}/trash/{id}` and `DELETE /api/{collection}/trash`.
 //!
 //! Everything here takes the `delete` right, judged as a delete judges it, and an own-only
@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use tachyon_core::auth::Action;
-use tachyon_core::query::Readable;
+use tachyon_core::query::{Cond, Filter, Op, Operand, Readable, Scalar, Target};
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Prepared, copy_errors};
 use tachyon_db::query::{self, ListQuery};
@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::access::Access;
 use crate::documents::{collection, mode_for, parse_id, respond, shaped, unique_error};
-use crate::params::{no_params, trash_params};
+use crate::params::{no_params, trash_one_params, trash_params};
 use crate::populate::{
     Held, Sent, Vouched, check_links, filtered_links, link_targets, prepare, to_value,
     vouched_links,
@@ -87,6 +87,45 @@ pub async fn list(
         body["totalDocs"] = total.into();
     }
     Ok(Json(body))
+}
+
+/// One trashed document, as `list` shows its row, by the same checks and the same read: a
+/// document they can't reach, or one that isn't in the trash, is a 404.
+pub async fn get_one(
+    State(state): State<AppState>,
+    access: Access,
+    path: Result<Path<(String, String)>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
+    access.scope(Action::Delete, &slug)?;
+    let c = collection(&state, &slug)?;
+    access.permit(Action::Read, &c)?;
+    let read = access.trash_readable(&c)?;
+    let p = trash_one_params(raw.as_deref(), &c, &access)?;
+    let id = parse_id(&id)?;
+    let only = Filter::Cond(Cond {
+        target: Target::Id,
+        op: Op::Equals,
+        value: Operand::One(Scalar::Text(id.to_string())),
+    });
+    let q = ListQuery {
+        filter: Some(&only),
+        sort: None,
+        limit: 1,
+        offset: 0,
+        after: None,
+        count: false,
+        read: &read,
+    };
+    let found = query::list_trash(&state.pool, c.id, &q, false).await?;
+    let d = found.docs.first().ok_or(ApiError::NotFound)?;
+    let mut v = to_value(d)?;
+    access.strip(&c, &mut v);
+    let mut docs = vec![(v, c.clone())];
+    crate::files::fill_urls(&state, &access, &mut docs).await?;
+    let (v, _) = docs.remove(0);
+    Ok(Json(shaped(v, p.select.as_ref())))
 }
 
 /// Takes a document out of the trash once each copy still validates against the current
