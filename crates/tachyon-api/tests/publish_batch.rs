@@ -899,12 +899,13 @@ async fn a_member_with_locking_off_is_never_held(pool: PgPool) {
     let note = made["id"].as_str().unwrap().to_owned();
     let post = draft(&admin, json!({})).await;
     let (editor, _) = editor_named(&pool, "editor").await;
-    let (editor2, _) = editor_named(&pool, "editor2").await;
     hold(&editor, "notes", &note).await;
     let off = json!({"schema": {"slug": "notes", "versions": {"drafts": true},
                                 "lockDocuments": false,
                                 "fields": [{"name": "title", "type": "text"}]}});
     ok(&admin, "PUT", "/api/admin/collections/notes", Some(off)).await;
+    // Built after the change, so its schemas have it.
+    let (editor2, _) = editor_named(&pool, "editor2").await;
     // The row from before locking went off is still live, and counts for nothing.
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM doc_locks WHERE expires_at > now()")
         .fetch_one(&pool)
