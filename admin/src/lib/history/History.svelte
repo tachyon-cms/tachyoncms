@@ -88,8 +88,8 @@
         const first = await listVersions(where, 1, ctl.signal);
         total = first.totalDocs ?? first.docs.length;
         pages = { 1: first };
-        if (showDraft) await pick("draft", false);
-        else if (first.docs.length) await pick(first.docs[0].id, false);
+        // The newest version against the one before it: the first view shows a real change.
+        if (first.docs.length) await pick(first.docs[0].id);
       })().catch((err: unknown) => {
         if (!ctl.signal.aborted) failed = errorText(err);
       });
@@ -114,10 +114,12 @@
     }
   }
 
-  // Whether the next comparison came from a person's choice, so focus follows it (D12).
+  // Whether the next comparison came from the Compare or with select, so focus follows it (D12).
+  // A pick in the list leaves focus there, so arrow keys keep moving through it; the live
+  // region says what changed.
   let chosen = false;
   /** `side` as the "with" side, against the side D3 pairs it with. */
-  async function pick(side: Side, user = true) {
+  async function pick(side: Side) {
     let other: Side | null;
     if (side === "draft") other = pages[1]?.docs[0]?.id ?? null;
     else if (side === "published") other = "draft";
@@ -137,7 +139,7 @@
       // The oldest of all has nothing before it (8.3 shows it on its own).
       other = prev === "load" ? null : (prev?.id ?? null);
     }
-    chosen = user;
+    chosen = false;
     [withSide, compare] = [side, other];
   }
 

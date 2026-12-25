@@ -118,13 +118,19 @@ test("versions newest first with who and when", async () => {
 
 test("selecting a version compares it with the one before", async () => {
   render(History);
-  (await radio(/^Draft · Ana · 2h ago/)).click();
-  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v2&to=v3"));
+  // History opens on the newest version against the one before it.
+  await vi.waitFor(() => expect(diffs()).toEqual(["/api/posts/a1/diff?from=v2&to=v3"]));
+  expect(((await radio(/^Draft · Ana · 2h ago/)) as HTMLInputElement).checked).toBe(true);
   // The newer side's data labels the rows: read once.
   expect(calls()).toContain("/api/posts/a1/versions/v3");
-  const heading = await screen.findByRole("heading", { name: "Comparing" });
-  await vi.waitFor(() => expect(document.activeElement).toBe(heading));
+  const row = await radio(/^Published · You/);
+  row.focus();
+  row.click();
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v1&to=v2"));
+  // Focus stays in the list, so arrow keys keep moving; the live region says what changed.
   await vi.waitFor(() => expect(screen.getByRole("status").textContent).toBe("1 change"));
+  expect(document.activeElement).toBe(row);
+
 });
 
 test("the oldest on a page compares with the next page's first", async () => {
@@ -147,8 +153,10 @@ test("the oldest on a page compares with the next page's first", async () => {
 
 test("Current draft and Published (live) compare as D3 says", async () => {
   render(History);
-  // Current draft is where History opens: the draft against the newest version.
-  await vi.waitFor(() => expect(diffs()).toEqual(["/api/posts/a1/diff?from=v3&to=draft"]));
+  await vi.waitFor(() => expect(diffs()).toEqual(["/api/posts/a1/diff?from=v2&to=v3"]));
+  // The draft against the newest version.
+  (await radio("Current draft")).click();
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v3&to=draft"));
   expect(((await radio("Current draft")) as HTMLInputElement).checked).toBe(true);
   (await radio("Published (live)")).click();
   await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=draft&to=published"));
@@ -169,7 +177,7 @@ test("the selects refetch and the list follows with", async () => {
   render(History);
   const compare = (await screen.findByRole("combobox", { name: "Compare" })) as HTMLSelectElement;
   const withSide = screen.getByRole("combobox", { name: "with" }) as HTMLSelectElement;
-  await vi.waitFor(() => expect(withSide.value).toBe("draft"));
+  await vi.waitFor(() => expect(withSide.value).toBe("v3"));
   expect([...withSide.options].map((o) => o.text)).toEqual([
     "Current draft",
     "Published (live)",
@@ -177,12 +185,17 @@ test("the selects refetch and the list follows with", async () => {
     `Published, ${zonedTime(v2.createdAt, browserZone())} by You`,
     `Draft, ${zonedTime(v1.createdAt, browserZone())} by Ana`,
   ]);
-  await fireEvent.change(withSide, { target: { value: "v2" } });
-  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v3&to=v2"));
-  expect(((await radio(/^Published · You/)) as HTMLInputElement).checked).toBe(true);
-  await fireEvent.change(compare, { target: { value: "v1" } });
-  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v1&to=v2"));
+  expect(compare.value).toBe("v2");
   const heading = screen.getByRole("heading", { name: "Comparing" });
+  // Opening moves no focus.
+  expect(document.activeElement).not.toBe(heading);
+  await fireEvent.change(withSide, { target: { value: "v1" } });
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v2&to=v1"));
+  expect(((await radio(/^Draft · Ana · 2d ago/)) as HTMLInputElement).checked).toBe(true);
+  await vi.waitFor(() => expect(document.activeElement).toBe(heading));
+  heading.blur();
+  await fireEvent.change(compare, { target: { value: "draft" } });
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=draft&to=v1"));
   await vi.waitFor(() => expect(document.activeElement).toBe(heading));
 });
 
@@ -194,7 +207,7 @@ test("a diff table has a caption and hidden removed/added words", async () => {
   ];
   render(History);
   const table = await screen.findByRole("table");
-  expect(table.querySelector("caption")?.textContent).toBe(`Changes from Draft, ${zonedTime(v3.createdAt, browserZone())} by Ana to Current draft`);
+  expect(table.querySelector("caption")?.textContent).toBe(`Changes from Published, ${zonedTime(v2.createdAt, browserZone())} by You to Draft, ${zonedTime(v3.createdAt, browserZone())} by Ana`);
   const [title, body] = within(table).getAllByRole("row");
   expect(within(title).getByRole("rowheader").textContent).toBe("Title");
   expect(title.querySelector("del")?.textContent).toBe("removed: Spring sale");
@@ -271,7 +284,9 @@ test("narrow screens get a select", async () => {
   render(History);
   const list = (await screen.findByRole("combobox", { name: "Versions" })) as HTMLSelectElement;
   expect(screen.queryByRole("radiogroup")).toBeNull();
-  await vi.waitFor(() => expect(list.value).toBe("draft"));
-  await fireEvent.change(list, { target: { value: "v3" } });
-  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v2&to=v3"));
+  await vi.waitFor(() => expect(list.value).toBe("v3"));
+  await fireEvent.change(list, { target: { value: "v2" } });
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v1&to=v2"));
+  // A pick in the list, like the radios, leaves focus where it is.
+  expect(document.activeElement).not.toBe(screen.getByRole("heading", { name: "Comparing" }));
 });
