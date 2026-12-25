@@ -127,6 +127,46 @@ pub(crate) async fn named<T>(
     Err(ApiError::locked(by))
 }
 
+/// A batch's `HeldIn` as its 423: one entry per held document, in list order, each naming
+/// its holder only to a caller who may change that document [B1], with one names read for
+/// them all; the top-level `lockedBy` is the first entry's. Run after the transaction.
+pub(crate) async fn named_entries(
+    state: &AppState,
+    access: &Access,
+    held: &[(usize, &Doc, Uuid)],
+) -> Result<ApiError, ApiError> {
+    let mut may = Vec::with_capacity(held.len());
+    for (_, d, _) in held {
+        may.push(locking(state, access, d).await.is_ok());
+    }
+    let users: Vec<Uuid> = held
+        .iter()
+        .zip(&may)
+        .filter(|(_, may)| **may)
+        .map(|((_, _, user), _)| *user)
+        .collect();
+    let found = names(state, access, &users).await?;
+    let entries: Vec<Value> = held
+        .iter()
+        .zip(&may)
+        .map(|((i, d, user), may)| {
+            let by = match may {
+                true => json!({"id": user, "name": found.get(user).and_then(|n| n.name.clone())}),
+                false => Value::Null,
+            };
+            json!({"index": i, "collection": d.c.schema.slug, "id": d.id, "lockedBy": by})
+        })
+        .collect();
+    let first = entries
+        .first()
+        .map_or(Value::Null, |e| e["lockedBy"].clone());
+    let mut e = ApiError::locked(first);
+    if let ApiError::Lock { extra, .. } = &mut e {
+        extra.insert("entries".into(), entries.into());
+    }
+    Ok(e)
+}
+
 /// The caller's ID and how long `d`'s lock lasts, once they may change `d`: an update right
 /// on it (and, with a filter or own-only right, on this document as it stands), a user
 /// behind them, and locking on. A document that isn't there, or is in the trash, is a 404.

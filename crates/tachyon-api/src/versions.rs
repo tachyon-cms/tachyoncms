@@ -35,7 +35,7 @@ use crate::documents::{
 };
 use crate::files::{direct_urls, fill_upload_urls};
 use crate::globals::global;
-use crate::locks::{named, refuse_if_held};
+use crate::locks::{holder, named, named_entries, refuse_if_held};
 use crate::names::names;
 use crate::params::{LockCheck, diff_params, lock_check, no_params, version_page_params};
 use crate::populate::{
@@ -542,10 +542,12 @@ pub async fn publish_batch(
     State(state): State<AppState>,
     access: Access,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     // Checked before any rights: none of it says anything about the server.
     no_params(raw.as_deref())?;
+    let check = lock_check(&headers)?;
     let Batch { documents: entries } =
         serde_json::from_slice(&body).map_err(|e| ApiError::BadRequest(format!("body: {e}")))?;
     if entries.is_empty() {
@@ -585,16 +587,25 @@ pub async fn publish_batch(
     let mut order: Vec<usize> = (0..members.len()).collect();
     order.sort_by_key(|&i| (members[i].d.c.id, members[i].d.id));
     let written = in_tx(&state.pool, async |tx| {
-        let mut locked = Vec::with_capacity(members.len());
+        let (mut locked, mut held) = (Vec::with_capacity(members.len()), vec![]);
         for i in order {
             let m = &mut members[i];
             paused("publish-batch", m.d.id).await;
             let draft = lock(tx, &m.d, &m.guard)
                 .await
                 .map_err(|e| entry_error(i, e))?;
+            // Every held member is named, so it goes on to the rest; no names are read
+            // while the batch holds rows.
+            if let Some(user) = holder(tx, check.as_ref(), &m.d).await? {
+                held.push((i, user));
+            }
             // The body is refused only once the lock says they may publish the document.
             let body = entry_body(std::mem::take(&mut m.rest)).map_err(|e| entry_error(i, e))?;
             locked.push((i, draft, body));
+        }
+        if !held.is_empty() {
+            held.sort_unstable();
+            return Err(ApiError::HeldIn(held));
         }
         locked.sort_by_key(|l| l.0);
         let mut written = Vec::with_capacity(locked.len());
@@ -635,7 +646,14 @@ pub async fn publish_batch(
         }
         Ok(End::Commit(written))
     })
-    .await?;
+    .await;
+    let written = match written {
+        Err(ApiError::HeldIn(held)) => {
+            let held: Vec<_> = held.iter().map(|&(i, u)| (i, &members[i].d, u)).collect();
+            return Err(named_entries(&state, &access, &held).await?);
+        }
+        w => w?,
+    };
     let docs: Vec<Value> = written
         .iter()
         .map(|(_, _, doc)| {

@@ -1619,3 +1619,17 @@ async fn a_refused_publish_changes_nothing(pool: PgPool) {
     assert_eq!(after["title"], "Hi");
     assert_eq!(versions_of(&pool, &p.id).await, versions);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_unknown_global_is_a_404_before_a_bad_header(pool: PgPool) {
+    let p = posts(&pool).await;
+    let res = write(
+        &p.admin,
+        "POST",
+        "/api/globals/nope/publish",
+        None,
+        &[("tachyon-if-not-locked", "yes")],
+    )
+    .await;
+    assert_problem(&res, 404);
+}

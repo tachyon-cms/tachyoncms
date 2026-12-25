@@ -101,6 +101,9 @@ pub enum ApiError {
     /// handler names them with `locks::named` once its transaction is over. Answered as it
     /// is, it names nobody.
     Held(Uuid),
+    /// A batch publish's `Held`: each held entry's place in the list and its holder, in
+    /// list order, named with `locks::named_entries` once the transaction is over.
+    HeldIn(Vec<(usize, Uuid)>),
     /// A document-lock answer (409 `locked`, 409 `lock_taken`, 423 `locked`): `extra`'s
     /// entries sit at the top level of the body, e.g. `lockedBy`.
     Lock {
@@ -216,7 +219,9 @@ impl ApiError {
                 body["documents"] = json!(documents);
                 return (status, body);
             }
-            Self::Held(_) => return Self::locked(serde_json::Value::Null).problem(),
+            Self::Held(_) | Self::HeldIn(_) => {
+                return Self::locked(serde_json::Value::Null).problem();
+            }
             Self::Coded { code, extra, inner } => {
                 let (status, mut body) = inner.problem();
                 body["code"] = code.into();
@@ -369,7 +374,7 @@ impl ApiError {
                 };
                 (status, title, Some(detail), None)
             }
-            Self::InBatch { .. } | Self::Coded { .. } | Self::Held(_) => {
+            Self::InBatch { .. } | Self::Coded { .. } | Self::Held(_) | Self::HeldIn(_) => {
                 unreachable!("answered above")
             }
             Self::Unchanged => {
