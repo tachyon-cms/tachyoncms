@@ -9,6 +9,23 @@ import Edit from "./Edit.svelte";
 
 vi.mock("$app/state", () => ({ page: { state: {}, params: {}, url: new URL("https://cms.test/admin/collections/articles/a1/") } }));
 vi.mock("$app/navigation", () => ({ goto: vi.fn(), beforeNavigate: vi.fn(), afterNavigate: vi.fn() }));
+// Each lock's path when it's stopped, so a move to another document can be seen to end the last.
+const stopped = vi.hoisted(() => [] as string[]);
+vi.mock("#lib/locks/lock.ts", async (load) => {
+  const real = await load<typeof import("#lib/locks/lock.ts")>();
+  return {
+    ...real,
+    createLock: (o: Parameters<typeof real.createLock>[0]) => {
+      const l = real.createLock(o);
+      const stop = l.stop;
+      l.stop = () => {
+        stopped.push(o.path);
+        stop();
+      };
+      return l;
+    },
+  };
+});
 
 const answer = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
 const problem = (status: number, body: object) => new Response(JSON.stringify({ status, title: "Locked", ...body }), { status, headers: { "content-type": "application/problem+json" } });
@@ -35,10 +52,11 @@ let title = "Spring sale";
 
 const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   const path = new URL(url, "https://cms.test").pathname;
-  if (init?.method === "POST" && path === "/api/articles/a1/lock")
+  const doc = /^\/api\/articles\/(a[12])(\/lock|\/access)?$/.exec(path);
+  if (init?.method === "POST" && doc?.[2] === "/lock")
     return JSON.parse(String(init.body ?? "{}")).takeOver ? answer({ lockToken: "tcl_b", until: "2026-12-25T12:05:00Z" }) : take();
-  if (path === "/api/articles/a1/access") return answer({ update: true, delete: true, fields: fieldAnswers });
-  if (path === "/api/articles/a1") return answer({ id: "a1", title, updatedAt: "2026-12-01T00:00:00.000Z" });
+  if (doc?.[2] === "/access") return answer({ update: true, delete: true, fields: fieldAnswers });
+  if (doc && !doc[2]) return answer({ id: doc[1], title: doc[1] === "a2" ? "Winter sale" : title, updatedAt: "2026-12-01T00:00:00.000Z" });
   if (path === "/api/users/u2/access") return answer({ update: true, delete: true, fields: fieldAnswers });
   if (path === "/api/users/u2") return answer({ id: "u2", name: "Bob", email: "bob@example.com", role: "author", updatedAt: "2026-12-01T00:00:00.000Z" });
   if (path === "/api/users/u1/access") return answer({ update: true, delete: true, fields: fieldAnswers });
@@ -64,6 +82,7 @@ afterEach(() => {
   fetchMock.mockClear();
   take = () => answer({ lockToken: "tcl_a", until: "2026-12-25T12:05:00Z" });
   title = "Spring sale";
+  stopped.length = 0;
   vi.mocked(goto).mockClear();
   vi.unstubAllGlobals();
 });
@@ -124,6 +143,8 @@ test("Take over takes, reloads, then edits", async () => {
   expect(JSON.parse(String(lockPosts()[0][1]!.body))).toEqual({ takeOver: true });
   const c = calls();
   expect(c.indexOf("POST /api/articles/a1/lock")).toBeLessThan(c.indexOf("GET /api/articles/a1"));
+  // A full read again: what the caller may do is asked afresh with the document.
+  expect(c).toContain("GET /api/articles/a1/access");
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.queryByText(/You're viewing only/)).toBeNull();
 });
@@ -197,4 +218,37 @@ test("a take that fails outright: editable, a status says so, and the next activ
   await vi.waitFor(() => expect(screen.queryByText(said)).toBeNull());
   expect(lockPosts()).toHaveLength(2);
   expect(box.readOnly).toBe(false);
+});
+
+test("moving to another document stops the last lock and takes the next before reading it", async () => {
+  const { rerender } = open();
+  await titleBox();
+  fetchMock.mockClear();
+  await rerender({ mode: "edit", slug: "articles", id: "a2" });
+  await vi.waitFor(async () => expect((await titleBox()).value).toBe("Winter sale"));
+  expect(stopped).toEqual(["/api/articles/a1"]);
+  const c = calls();
+  expect(c.indexOf("POST /api/articles/a2/lock")).toBeGreaterThanOrEqual(0);
+  expect(c.indexOf("POST /api/articles/a2/lock")).toBeLessThan(c.indexOf("GET /api/articles/a2"));
+  expect(c.filter((x) => x.includes("/a1"))).toEqual([]);
+});
+
+test("Take over and View only leave focus on the title", async () => {
+  take = locked({ id: "u2", name: "Ana" });
+  open();
+  await fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "View only" }));
+  await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1 })));
+  (document.activeElement as HTMLElement).blur();
+  await fireEvent.click(screen.getByRole("button", { name: "Take over" }));
+  await vi.waitFor(async () => expect((await titleBox()).readOnly).toBe(false));
+  await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1 })));
+});
+
+test("the publish box never shows the access wording while the dialog's code loads", async () => {
+  take = locked({ id: "u2", name: "Ana" });
+  open();
+  await titleBox();
+  expect(screen.queryByText("You can view this article but not change it.")).toBeNull();
+  await screen.findByRole("dialog");
+  expect(screen.queryByText("You can view this article but not change it.")).toBeNull();
 });

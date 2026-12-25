@@ -122,12 +122,16 @@
   // The LockedDialog's question while it's open, and the dialog itself, loaded only then.
   let lockAsk = $state.raw<{ by: Holder; lastActive: string; self: boolean }>();
   let LockedDialog = $state<typeof import("#lib/locks/LockedDialog.svelte").default>();
+  // locks.json is loaded: the banner and the publish box's line can say who holds it.
+  let lockWords = $state(false);
   let lockError = $state<Problem>();
   // Held by you, in another tab [B2].
   const lockSelf = $derived(!!heldBy && heldBy.id === session.me?.id);
   // The publish box's read-only line while someone holds the lock, once locks.json is loaded.
-  const lockLine = $derived(heldBy && LockedDialog ? (lockSelf ? t("locks.otherTab") : t("locks.editingThis", { name: heldBy.name?.trim() || t("locks.someone") })) : "");
+  const lockLine = $derived(heldBy && lockWords ? (lockSelf ? t("locks.otherTab") : t("locks.editingThis", { name: heldBy.name?.trim() || t("locks.someone") })) : "");
   let lock: Lock | undefined;
+  // The open document's full read (document, access, schedule, diff), for a Take over.
+  let reread: (() => Promise<boolean>) | undefined;
   let taking = false;
   // The take failed outright (P32): the form stays editable, a status says so, and the next
   // activity tries again.
@@ -267,15 +271,19 @@
     if (!e) return;
     // What the create screen handed over, taken off the history entry at once, so leaving
     // before the load ends can't have Back replay it.
-    const created = m === "edit" && !!page.state.created;
+    const made = m === "edit" && !!page.state.created;
     const published = !!page.state.published;
-    const left = created ? page.state.unsaved : undefined;
-    const invited = created ? page.state.invited : undefined;
+    const handed = made ? page.state.unsaved : undefined;
+    const invited = made ? page.state.invited : undefined;
     // The trashed view's Restore landed here (D8): said once, as Create's handover is.
-    const restored = m === "edit" ? page.state.restored : undefined;
+    const back = m === "edit" ? page.state.restored : undefined;
     // eslint-disable-next-line svelte/no-navigation-without-resolve
-    if (created || restored) void goto(page.url.href, { shallow: true, replace: true, state: {} });
+    if (made || back) void goto(page.url.href, { shallow: true, replace: true, state: {} });
+    // The handovers belong to the first read only: a Take over's read again replays none.
+    let first = true;
     const start = (doc: Obj | null, a: DocAccess) => {
+      const [left, created, restored] = first ? [handed, made, back] : [undefined, false, undefined];
+      first = false;
       access = a;
       stored = doc;
       loaded = doc && accountOf(doc);
@@ -322,10 +330,13 @@
           [diff, diffUnknown] = [d ?? null, d === undefined];
         }
         start(doc, a);
+        return true;
       })
       .catch((err: unknown) => {
         if (!(err instanceof DOMException && err.name === "AbortError")) loadError = errorText(err);
+        return false;
       });
+    reread = read;
     // Users never lock [B3], nor does a caller who can't change the document (P14).
     const seconds = !account && can(s, "update") ? lockSeconds(e.schema) : null;
     if (seconds === null) {
@@ -356,7 +367,7 @@
     heldBy = ev.by;
     lockError = undefined;
     try {
-      const [m] = await Promise.all([import("#lib/locks/LockedDialog.svelte"), locksText()]);
+      const [m] = await Promise.all([import("#lib/locks/LockedDialog.svelte"), locksText().then(() => (lockWords = true))]);
       LockedDialog = m.default;
       if (heldBy === ev.by) lockAsk = ev;
     } catch (err) {
@@ -405,7 +416,12 @@
       const ev = await l.take(true);
       if (lock !== l) return;
       if (ev.kind === "locked") return void (await locked(ev));
-      reload(await readDoc(target, drafts && can(slug, "readDrafts")));
+      // Their last save, with access, schedule and diff read afresh; a failed read says so and
+      // the form stays read only.
+      const ok = await reread?.();
+      if (lock !== l) return;
+      // The banner keeps Take over to try again, and the load error shows above it.
+      if (!ok) return void (lockAsk = undefined);
       lockAsk = undefined;
       heldBy = null;
       await tick();
@@ -1157,7 +1173,7 @@
     {#if liveCopy}<Banner tone="info" text={t("edit.liveCopy")} />{/if}
     {#if lockError}<Banner text={lockError.text} requestId={lockError.requestId} />{/if}
     <div role="status">{#if lockUnsure}<Banner tone="info" live={false} text={lockUnsure} />{/if}</div>
-    {#if heldBy && LockedDialog && !lockAsk}
+    {#if heldBy && lockWords && !lockAsk}
       <!-- Its words are said once, in the dialog; the banner only stays to offer Take over. -->
       <Banner tone="info" live={false} text={lockSelf ? t("locks.otherTab") : t("locks.viewing", { name: heldBy.name?.trim() || t("locks.someone") })}>
         <button type="button" onclick={takeOver}>{lockSelf ? t("locks.editHere") : t("locks.takeOver")}</button>
