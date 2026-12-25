@@ -3,10 +3,10 @@
   import "./text.ts";
   import { t } from "#lib/i18n/t.ts";
 
-  let { title, busy, onrestore, onpurge }: { title: string; busy: boolean; onrestore: () => void; onpurge: () => void } = $props();
+  let { title, busy, onrestore, onpurge }: { title: string; busy: boolean; onrestore: (opener: HTMLElement) => void; onpurge: () => void } = $props();
 </script>
 
-<button type="button" class="restore" disabled={busy} onclick={onrestore}>{t("trash.restore")} <span class="vh">{title}</span></button>
+<button type="button" class="restore" disabled={busy} onclick={(e) => onrestore(e.currentTarget)}>{t("trash.restore")} <span class="vh">{title}</span></button>
 <span aria-hidden="true">|</span>
 <!-- Focused first: Safari doesn't focus a clicked button, and the confirm hands focus back to it. -->
 <button

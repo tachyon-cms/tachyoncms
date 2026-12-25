@@ -290,12 +290,34 @@ test("Empty Trash with one document says the 1 document", async () => {
   expect(await screen.findByRole("dialog", { name: "Permanently delete the 1 document in the Trash? This can't be undone." })).toBeTruthy();
 });
 
-test("a refused restore offers no Try again, which would only reload the list", async () => {
+test("a refused restore opens RestoreProblem with the server's reasons", async () => {
+  const real = vi.mocked(fetch).getMockImplementation()!;
+  // The server's real shape for a refused restore: no detail, the reasons in errors[].
+  vi.mocked(fetch).mockImplementation(async (url, init) =>
+    init?.method === "POST"
+      ? new Response(JSON.stringify({ title: "Validation failed", status: 422, errors: [{ path: "title", message: "the draft: must be unique" }] }), {
+          status: 422,
+          headers: { "content-type": "application/problem+json" },
+        })
+      : real(url, init),
+  );
+  at("?status=trash");
+  render(ListPage);
+  const restore = await screen.findByRole("button", { name: "Restore Spring sale" });
+  restore.click();
+  const dialog = await screen.findByRole("dialog", { name: "Spring sale" });
+  expect(within(dialog).getByRole("listitem").textContent?.replace(/\s+/g, " ").trim()).toBe("Title Draft must be unique");
+  expect(screen.queryByRole("alert")).toBeNull();
+  within(dialog).getByRole("button", { name: "Close" }).click();
+  await vi.waitFor(() => expect(document.activeElement).toBe(restore));
+});
+
+test("a refused restore without reasons offers no Try again, which would only reload the list", async () => {
   const real = vi.mocked(fetch).getMockImplementation()!;
   vi.mocked(fetch).mockImplementation(async (url, init) =>
     init?.method === "POST"
-      ? new Response(JSON.stringify({ title: "Invalid", status: 422, detail: "title: must be unique" }), {
-          status: 422,
+      ? new Response(JSON.stringify({ title: "Forbidden", status: 403, detail: "You can only restore your own posts." }), {
+          status: 403,
           headers: { "content-type": "application/problem+json" },
         })
       : real(url, init),
@@ -304,8 +326,21 @@ test("a refused restore offers no Try again, which would only reload the list", 
   render(ListPage);
   (await screen.findByRole("button", { name: "Restore Spring sale" })).click();
   const alert = await screen.findByRole("alert");
-  expect(alert.textContent).toContain("must be unique");
+  expect(alert.textContent).toContain("You can only restore your own posts.");
   expect(within(alert).queryByRole("button", { name: "Try again" })).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("a list's Undo doesn't linger once the Trash deletes or restores", async () => {
+  render(ListPage);
+  (await screen.findByRole("button", { name: /^Trash Live one/ })).click();
+  await screen.findByRole("button", { name: "Undo" });
+  at("?status=trash");
+  (await screen.findByRole("button", { name: "Delete permanently Old news" })).click();
+  within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete permanently" }).click();
+  await screen.findByText("Deleted 1 post.");
+  expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+  expect(screen.queryByText("Moved “Live one” to the Trash.")).toBeNull();
 });
 
 test("on a library the Trash is a table, with no upload or view switch", async () => {
@@ -316,6 +351,9 @@ test("on a library the Trash is a table, with no upload or view switch", async (
   await screen.findByRole("table");
   expect(screen.queryByRole("group", { name: "View" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
+  // The table's own page box only: the grid's, in the bulk bar, isn't there too.
+  await screen.findByRole("checkbox", { name: "Select Spring sale" });
+  expect(screen.getAllByRole("checkbox", { name: "Select all on this page" })).toHaveLength(1);
 });
 
 test("an empty Trash says so", async () => {

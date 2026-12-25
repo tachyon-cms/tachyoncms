@@ -557,6 +557,8 @@
     busy = true;
     error = undefined;
     loadFailed = false;
+    // One banner at a time: a Trash's report beside a new trash would contradict it.
+    back = report = undefined;
     try {
       await request("DELETE", `/api/${slug}/${encodeURIComponent(doc.id)}`);
       trashed = { slug, id: doc.id, title: schema ? titleOf(schema, doc) : doc.id };
@@ -594,6 +596,7 @@
     busy = true;
     error = undefined;
     loadFailed = false;
+    back = report = undefined;
     try {
       await request("POST", `/api/${trashed.slug}/trash/${encodeURIComponent(trashed.id)}/restore`);
       trashed.restored = true;
@@ -620,18 +623,21 @@
 
   // The last one taken out of the Trash here, for its banner and Edit it (D8).
   let back = $state<{ slug: string; id: string; title: string }>();
-  async function restore(doc: Doc) {
+  async function restore(doc: Doc, opener: HTMLElement) {
     if (busy) return;
     busy = true;
     error = undefined;
     loadFailed = false;
-    report = undefined;
+    // A list's Undo for something in the Trash now could only 404 (or undo this).
+    report = trashed = undefined;
     try {
       await trashKit!.calls.restoreOne(slug, doc.id);
       back = { slug, id: doc.id, title: titleOf(schema!, doc) };
       recount();
     } catch (e) {
-      fail(e);
+      // A 422's reasons are only in `errors[]` ("Validation failed" says nothing): the dialog explains them (D8).
+      if (e instanceof ApiError && e.errors.length) void seeWhy({ item: { id: doc.id, title: titleOf(schema!, doc) }, reason: "", errors: e.errors, code: e.code }, opener);
+      else fail(e);
     } finally {
       busy = false;
     }
@@ -646,8 +652,7 @@
     if (!purging || busy) return;
     const { doc, count } = purging;
     busy = true;
-    back = undefined;
-    report = undefined;
+    back = report = trashed = undefined;
     try {
       const { emptied, emptyTrash, purgeOne } = trashKit!.calls;
       // Read out (D12): the row and the dialog are gone, and focus with them.
@@ -824,7 +829,7 @@
             acted = true;
             recount();
           }}
-          lead={upload && view === "grid" ? gridBox : undefined}
+          lead={upload && view === "grid" && !inTrash ? gridBox : undefined}
           remove={users ? ask : undefined}
           onwhy={inTrash ? seeWhy : undefined}
         />
@@ -953,7 +958,7 @@
                     <!-- Plain text until the trashed view has its route (P22). -->
                     <span class="name">{#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}</span>
                     <div class="actions">
-                      <trashKit.Actions title={name} {busy} onrestore={() => restore(doc)} onpurge={() => (purging = { doc, count: 1 })} />
+                      <trashKit.Actions title={name} {busy} onrestore={(opener) => restore(doc, opener)} onpurge={() => (purging = { doc, count: 1 })} />
                     </div>
                   {:else}
                     <a class="name" href={hrefOf(doc)}>
