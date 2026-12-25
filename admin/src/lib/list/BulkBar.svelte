@@ -70,8 +70,8 @@
   let gathering = $state(false);
   let tooMany = $state(false);
   // The last action's summary, for a trash the ones Undo brings back, and for a restore the
-  // refusals "See why" explains.
-  let said = $state<{ text: string; undo?: Item[]; why?: Outcome["failed"] }>();
+  // refusals "See why" explains, and for a publish someone's editing stopped, the ones it held.
+  let said = $state<{ text: string; undo?: Item[]; why?: Outcome["failed"]; held?: Item[] }>();
   // Delete permanently's confirm, open with the documents it asks about.
   let purging = $state<{ items: Item[]; opener?: HTMLElement }>();
   let purgeButton = $state<HTMLButtonElement>();
@@ -154,6 +154,7 @@
       text: summary(kind, out, label, folder?.label),
       undo: kind === "trash" && out.done.length ? out.done : undefined,
       why: kind === "restore" && onwhy ? out.failed.filter((f) => f.errors) : undefined,
+      held: out.held,
     };
     ondone();
     await land();
@@ -268,6 +269,10 @@
     <p role="status" tabindex="-1" bind:this={saidBox}>{said?.text ?? ""}</p>
     {#if said?.undo}
       <button type="button" bind:this={undoButton} disabled={busy} onclick={undo}>{t("bulk.undo")}</button>
+    {/if}
+    {#if said?.held}
+      <!-- locks.json is loaded: only a 423 holds any. -->
+      <button type="button" disabled={busy} onclick={() => act("publish", undefined, said?.held)}>{t("locks.publishOthers")}</button>
     {/if}
     {#if said?.why?.length}
       <ul class="why">

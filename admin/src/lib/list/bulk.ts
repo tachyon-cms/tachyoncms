@@ -2,17 +2,20 @@ import { request } from "#lib/api/client.ts";
 import { ApiError } from "#lib/api/errors.ts";
 import type { Query } from "#lib/api/where.ts";
 import { t } from "#lib/i18n/t.ts";
-import { errorText } from "#lib/session.svelte.ts";
+import { locksText } from "#lib/locks/text.ts";
+import { errorText, session } from "#lib/session.svelte.ts";
 import { limited } from "./folders.ts";
 
 /** A document a bulk action works on, and the title a summary names it by. */
 export type Item = { id: string; title: string };
 export type Result<T> = { ok: true; value: T } | { ok: false; error: unknown };
 /** What a bulk action did: the ones it changed, and each one it couldn't with the reason (and
- * the server's `code`, request ID and field errors, when it answered). */
+ * the server's `code`, request ID and field errors, when it answered). A publish stopped by a
+ * document someone is editing leaves the rest `held`, neither done nor failed (P16, P25). */
 export type Outcome = {
   done: Item[];
   failed: { item: Item; reason: string; code?: string; requestId?: string; errors?: { path: string; message: string }[] }[];
+  held?: Item[];
 };
 export type Kind = "trash" | "restore" | "publish" | "unpublish" | "move" | "delete" | "purge";
 
@@ -56,7 +59,17 @@ function sort(items: Item[], results: Result<unknown>[]): Outcome {
   return out;
 }
 
-const reason = (e: unknown) => (e instanceof DOMException && e.name === "AbortError" ? t("bulk.stopped") : errorText(e).text);
+/** "Ana is editing it" for a 423's `lockedBy`, "Someone" when the name is withheld [B1], made
+ * to sit in a sentence already, since a name keeps its capital. With no token of its own, the
+ * bar is refused for the signed-in user's other tab too. */
+const editing = (by: unknown): string => {
+  const b = typeof by === "object" && by ? (by as { id?: unknown; name?: unknown }) : {};
+  if (b.id !== undefined && b.id === session.me?.id) return inSentence(t("locks.otherTab"));
+  return t("locks.editingIt", { name: (typeof b.name === "string" && b.name.trim()) || t("locks.someone") });
+};
+const isLocked = (e: unknown): e is ApiError => e instanceof ApiError && e.status === 423;
+const reason = (e: unknown) =>
+  e instanceof DOMException && e.name === "AbortError" ? t("bulk.stopped") : isLocked(e) ? editing(e.extra.lockedBy) : errorText(e).text;
 const why = (e: unknown) => ({
   reason: reason(e),
   code: e instanceof ApiError ? e.code : undefined,
@@ -66,13 +79,22 @@ const why = (e: unknown) => ({
 
 const doc = (slug: string, id: string) => `/api/${slug}/${encodeURIComponent(id)}`;
 
+/** A write that asks not to land on a document someone else is editing (R10). The bar holds
+ * no lock token, so any live lock refuses it; a refusal loads the words that say who. */
+const write = (method: string, path: string, json?: unknown) =>
+  request(method, path, { json, headers: { "tachyon-if-not-locked": "true" } }).catch(async (e: unknown) => {
+    if (isLocked(e)) await locksText();
+    throw e;
+  });
+
 /** Moves each to the Trash, or deletes it where there's none (users). With `gone`, one
  * already deleted (404) counts as done; a trash leaves it failed, so Undo won't touch it. */
 export const trash = (slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal, gone = false) =>
   each(
     items,
     (i) =>
-      request("DELETE", doc(slug, i.id)).catch((e: unknown) => {
+      // Users have no locks [B3], so their delete is sent as it always was.
+      (gone ? request("DELETE", doc(slug, i.id)) : write("DELETE", doc(slug, i.id))).catch((e: unknown) => {
         if (!gone || !(e instanceof ApiError) || e.status !== 404) throw e;
       }),
     onProgress,
@@ -97,18 +119,21 @@ export async function purge(slug: string, items: Item[], onProgress?: Progress, 
 
 /** Takes each one's published copy down. */
 export const unpublish = (slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal) =>
-  each(items, (i) => request("POST", `${doc(slug, i.id)}/unpublish`), onProgress, signal);
+  each(items, (i) => write("POST", `${doc(slug, i.id)}/unpublish`), onProgress, signal);
 
 /** Files each in `folder`, or at the top level for null. Only `folder` is sent, so nothing
  * else anyone changed meanwhile is touched. */
 export const move = (slug: string, items: Item[], folder: string | null, onProgress?: Progress, signal?: AbortSignal) =>
-  each(items, (i) => request("PATCH", doc(slug, i.id), { json: { folder } }), onProgress, signal);
+  each(items, (i) => write("PATCH", doc(slug, i.id), { folder }), onProgress, signal);
 
 /** Publishes in batches of 100, which also publishes drafts that link each other. A batch is
  * all or nothing, so one refused for what's in it (a 403 naming its entries, or any 4xx but
  * 401, 403, 408 and 429) is published one by one instead, and each refusal there names its
  * own reason. One refused for who's asking, or that failed on the server's side or on the
- * way, would fail each single publish too, so the whole chunk fails with that one reason. */
+ * way, would fail each single publish too, so the whole chunk fails with that one reason.
+ * One refused because someone is editing an entry (423) is never sent one by one, which would
+ * publish the rest unasked (P16): those entries fail, and the batch stops there, the rest of
+ * it and every later chunk `held` for "Publish the others" (P25). */
 export async function publish(slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal): Promise<Outcome> {
   const out: Outcome = { done: [], failed: [] };
   for (let at = 0; at < items.length; at += BATCH) {
@@ -118,10 +143,24 @@ export async function publish(slug: string, items: Item[], onProgress?: Progress
       continue;
     }
     try {
-      await request("POST", "/api/publish-batch", { json: { documents: chunk.map((i) => ({ collection: slug, id: i.id })) } });
+      await write("POST", "/api/publish-batch", { documents: chunk.map((i) => ({ collection: slug, id: i.id })) });
       out.done.push(...chunk);
       onProgress?.(at + chunk.length);
     } catch (e) {
+      if (isLocked(e)) {
+        const entries = Array.isArray(e.extra.entries) ? (e.extra.entries as { index?: unknown; lockedBy?: unknown }[]) : [];
+        const locked = new Map(entries.map((x) => [x?.index, x?.lockedBy]));
+        // Without entries naming the chunk's own, the whole chunk is refused, so Publish the others can't loop.
+        const named = chunk.some((_, k) => locked.has(k));
+        const rest: Item[] = [];
+        chunk.forEach((item, k) => {
+          if (!named || locked.has(k)) out.failed.push({ item, ...why(e), ...(named ? { reason: editing(locked.get(k)) } : {}) });
+          else rest.push(item);
+        });
+        const held = [...rest, ...items.slice(at + BATCH)];
+        if (held.length) out.held = held;
+        return out;
+      }
       // A 403 naming the entries is about those documents (an owner or a rule), so the rest
       // may still publish; a bare one, a 401, a timeout or a rate limit is about the caller.
       const forContent =
@@ -135,7 +174,7 @@ export async function publish(slug: string, items: Item[], onProgress?: Progress
         onProgress?.(at + chunk.length);
         continue;
       }
-      const one = await each(chunk, (i) => request("POST", `${doc(slug, i.id)}/publish`, { json: {} }), (n) => onProgress?.(at + n), signal);
+      const one = await each(chunk, (i) => write("POST", `${doc(slug, i.id)}/publish`, {}), (n) => onProgress?.(at + n), signal);
       out.done.push(...one.done);
       out.failed.push(...one.failed);
     }
@@ -169,7 +208,8 @@ export async function allMatching(path: string, query: Query, max = MAX_MATCHING
 }
 
 /** "Spring sale (you can only trash your own posts)": the reason made to sit in a sentence. */
-export const failure = ({ item, reason }: Outcome["failed"][number]): string => t("bulk.failure", { title: item.title, reason: inSentence(reason) });
+export const failure = ({ item, reason, code }: Outcome["failed"][number]): string =>
+  t("bulk.failure", { title: item.title, reason: code === "locked" ? reason : inSentence(reason) });
 
 /** A server sentence made to sit inside another: no full stop, and lowercased only where the
  * next letter is too, so "API keys" stays as it is. */
