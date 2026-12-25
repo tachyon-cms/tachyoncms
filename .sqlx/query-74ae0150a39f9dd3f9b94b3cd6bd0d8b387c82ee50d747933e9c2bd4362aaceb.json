@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM versions v\n           JOIN documents d ON d.id = v.document_id AND d.collection_id = v.collection_id\n           WHERE v.tenant_id = $1 AND v.document_id = $2 AND d.deleted_at IS NULL\n             AND ($3 OR v.kind = 'published')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "74ae0150a39f9dd3f9b94b3cd6bd0d8b387c82ee50d747933e9c2bd4362aaceb"
+}

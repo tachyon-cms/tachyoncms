@@ -117,7 +117,7 @@ test("no budget is above its ceiling", () => {
 test("the CLI prints each measure against its budget", () => {
   const out = execFileSync("node", [cli, fixture({ "index.html": modulepreload("_app/x.js"), "_app/x.js": "let a = 1;" })], { encoding: "utf8" });
   expect(out).toMatch(/^sign-in JS: 0\.0 KB gzip, budget 67 KB, ceiling 100 KB$/m);
-  expect(out.trim().split("\n")).toHaveLength(10);
+  expect(out.trim().split("\n")).toHaveLength(11);
 });
 
 const app = (dictionary: string) => ({
@@ -171,7 +171,7 @@ test("an over-budget builder route fails, and an app.js with no builder route fa
 });
 
 // Every route measured on its own, each node with a file of its own.
-const routes = '"/sign-in":[4],"/content-types/edit/[slug]":[7],"/settings/roles":[15],"/account":[5,[2]],"/account/security":[6,[2]],"/account/keys":[8,[2]],"/collections/[slug]/trash/[id]":[9]';
+const routes = '"/sign-in":[4],"/content-types/edit/[slug]":[7],"/settings/roles":[15],"/account":[5,[2]],"/account/security":[6,[2]],"/account/keys":[8,[2]],"/collections/[slug]/trash/[id]":[9],"/collections/[slug]/[id]/history":[10],"/globals/[slug]/history":[11]';
 const nodes = {
   "_app/immutable/nodes/2.l.js": 'import"../chunks/shell.js";',
   "_app/immutable/nodes/4.b.js": "",
@@ -181,13 +181,16 @@ const nodes = {
   "_app/immutable/nodes/6.s.js": 'import"../chunks/shell.js";',
   "_app/immutable/nodes/8.k.js": 'import"../chunks/keys.js";import"../chunks/shared.js";',
   "_app/immutable/nodes/9.t.js": 'import"../chunks/shared.js";',
+  // Both History routes mount one component: its chunk is still the route's own.
+  "_app/immutable/nodes/10.h.js": 'import"../chunks/history.js";import"../chunks/shared.js";',
+  "_app/immutable/nodes/11.g.js": 'import"../chunks/history.js";',
   "_app/immutable/chunks/shell.js": random(30 * 1024),
   "_app/immutable/chunks/shared.js": random(30 * 1024),
   "_app/immutable/chunks/lazy.js": random(30 * 1024),
 };
 
 test("each new route's own code is measured", () => {
-  const m = measure(fixture({ ...app(routes), ...nodes, "_app/immutable/chunks/roles.js": random(4 * 1024), "_app/immutable/chunks/keys.js": random(6 * 1024) }));
+  const m = measure(fixture({ ...app(routes), ...nodes, "_app/immutable/chunks/roles.js": random(4 * 1024), "_app/immutable/chunks/keys.js": random(6 * 1024), "_app/immutable/chunks/history.js": random(8 * 1024) }));
   // A chunk another node reaches (shared.js, the account layout's shell.js) isn't the route's own.
   expect(m.roles).toBeGreaterThan(4 * 1024);
   expect(m.roles).toBeLessThan(5 * 1024);
@@ -196,11 +199,13 @@ test("each new route's own code is measured", () => {
   expect(m.accountProfile).toBeLessThan(1024);
   expect(m.accountSecurity).toBeLessThan(1024);
   expect(m.trashed).toBeLessThan(1024);
+  expect(m.history).toBeGreaterThan(8 * 1024);
+  expect(m.history).toBeLessThan(9 * 1024);
   expect(overBudget(m)).toEqual([]);
 });
 
 test("an over-budget route fails, and a missing route node is reported", () => {
-  const big = measure(fixture({ ...app(routes), ...nodes, "_app/immutable/chunks/roles.js": random(11 * 1024), "_app/immutable/chunks/keys.js": "" }));
+  const big = measure(fixture({ ...app(routes), ...nodes, "_app/immutable/chunks/roles.js": random(11 * 1024), "_app/immutable/chunks/keys.js": "", "_app/immutable/chunks/history.js": "" }));
   expect(overBudget(big)).toEqual([expect.stringMatching(/^The roles route is .* over its 10 KB budget\. That is its ceiling too, so cut it back under 10 KB\.$/)]);
   const none = measure(fixture({ ...app('"/sign-in":[4],"/content-types/edit/[slug]":[7]'), "_app/immutable/nodes/4.b.js": "", "_app/immutable/nodes/7.c.js": "" }));
   expect(overBudget(none)).toEqual([
@@ -209,6 +214,7 @@ test("an over-budget route fails, and a missing route node is reported", () => {
     "app.js names no /account/security route, so the password and sessions route could not be measured.",
     "app.js names no /account/keys route, so the API keys route could not be measured.",
     "app.js names no /collections/[slug]/trash/[id] route, so the trashed document route could not be measured.",
+    "app.js names no /collections/[slug]/[id]/history route, so the history route could not be measured.",
   ]);
 });
 
