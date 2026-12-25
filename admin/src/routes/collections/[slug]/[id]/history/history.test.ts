@@ -461,14 +461,18 @@ test("a restore that landed can't be sent again when the move fails", async () =
   expect(restoreCalls()).toHaveLength(1);
 });
 
-test("changing with while the oldest shows moves focus to the comparison", async () => {
+test("changing with while the oldest shows pairs it with the one before, and focus follows", async () => {
   render(History);
   (await radio(/^Draft · Ana · 2d ago/)).click();
   await screen.findByRole("heading", { name: "The first revision." });
   const heading = screen.getByRole("heading", { name: "Comparing" });
   expect(document.activeElement).not.toBe(heading);
   await fireEvent.change(screen.getByRole("combobox", { name: "with" }), { target: { value: "v2" } });
-  await vi.waitFor(() => expect(calls()).toContain("/api/posts/a1/versions/v2"));
+  // v2 isn't the oldest: it's compared with v1, not shown alone (B4).
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v1&to=v2"));
+  expect((screen.getByRole("combobox", { name: "Compare" }) as HTMLSelectElement).value).toBe("v1");
+  await screen.findByRole("table");
+  expect(screen.queryByRole("heading", { name: "The first revision." })).toBeNull();
   await vi.waitFor(() => expect(document.activeElement).toBe(heading));
   // Said once: a later pick in the list leaves focus there.
   heading.blur();

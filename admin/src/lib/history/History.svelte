@@ -148,8 +148,9 @@
   // A pick in the list leaves focus there, so arrow keys keep moving through it; the live
   // region says what changed.
   let chosen = false;
-  /** `side` as the "with" side, against the side D3 pairs it with. */
-  async function pick(side: Side) {
+  /** `side` as the "with" side, against the side D3 pairs it with; `chosen` when a select made
+   * the change, so focus follows it. */
+  async function pick(side: Side, viaSelect = false) {
     const { signal } = live;
     let other: Side | null;
     if (side === "draft") other = pages[1]?.docs[0]?.id ?? null;
@@ -166,7 +167,7 @@
       other = prev === "load" ? null : (prev?.id ?? null);
     }
     if (signal.aborted) return;
-    chosen = false;
+    chosen = viaSelect;
     follow(side);
     compare = other;
   }
@@ -367,7 +368,19 @@
               >{#if compare === null}<option value="" disabled></option>{/if}{@render options(loaded)}</select
             >
             <label for="history-with">{t("history.with")}</label>
-            <select id="history-with" value={withSide} onchange={(e) => ((chosen = true), follow(e.currentTarget.value))}>{@render options(loaded)}</select>
+            <select
+              id="history-with"
+              value={withSide}
+              onchange={(e) => {
+                const side = e.currentTarget.value;
+                // With no Compare side (the oldest shown alone), the new side is paired as a pick
+                // pairs it: with the one before, or alone only if it's the oldest [B4].
+                if (compare === null) void pick(side, true);
+                else {
+                  chosen = true;
+                  follow(side);
+                }
+              }}>{@render options(loaded)}</select>
           </p>
           {#if diffFailed}
             <Banner text={diffFailed.text} requestId={diffFailed.requestId}><button type="button" onclick={() => diffReads++}>{t("errors.retry")}</button></Banner>
