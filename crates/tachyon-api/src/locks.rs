@@ -36,7 +36,7 @@ use uuid::Uuid;
 use crate::access::Access;
 use crate::auth::{new_lock_token, token_hash};
 use crate::documents::may_change;
-use crate::names::names;
+use crate::names::{Named, names};
 use crate::params::LockCheck;
 use crate::versions::{Doc, DocPath, GlobalPath, in_collection, of_global};
 use crate::{ApiError, AppState};
@@ -151,7 +151,7 @@ pub(crate) async fn named_entries(
         .zip(&may)
         .map(|((i, d, user), may)| {
             let by = match may {
-                true => json!({"id": user, "name": found.get(user).and_then(|n| n.name.clone())}),
+                true => by(*user, &found),
                 false => Value::Null,
             };
             json!({"index": i, "collection": d.c.schema.slug, "id": d.id, "lockedBy": by})
@@ -230,11 +230,12 @@ fn rfc3339(at: OffsetDateTime) -> Value {
 
 /// `{id, name}` for `user`, by name only [B1]: a deleted user's name still shows.
 async fn who(state: &AppState, access: &Access, user: Uuid) -> Result<Value, ApiError> {
-    let name = names(state, access, &[user])
-        .await?
-        .remove(&user)
-        .and_then(|n| n.name);
-    Ok(json!({"id": user, "name": name}))
+    Ok(by(user, &names(state, access, &[user]).await?))
+}
+
+/// `{id, name}` for `user`, named from `found`, a `names` read.
+fn by(user: Uuid, found: &HashMap<Uuid, Named>) -> Value {
+    json!({"id": user, "name": found.get(&user).and_then(|n| n.name.clone())})
 }
 
 /// What a take may send. No body at all is `{}`.

@@ -599,9 +599,9 @@ pub async fn publish_batch(
             if let Some(user) = holder(tx, check.as_ref(), &m.d).await? {
                 held.push((i, user));
             }
-            // The body is refused only once the lock says they may publish the document.
-            let body = entry_body(std::mem::take(&mut m.rest)).map_err(|e| entry_error(i, e))?;
-            locked.push((i, draft, body));
+            // The body is refused only once the lock says they may publish the document,
+            // and after any held member, as a single publish refuses for the lock first.
+            locked.push((i, draft, entry_body(std::mem::take(&mut m.rest))));
         }
         if !held.is_empty() {
             held.sort_unstable();
@@ -612,6 +612,7 @@ pub async fn publish_batch(
         for (i, draft, body) in locked {
             let m = &members[i];
             let entry = |e| entry_error(i, e);
+            let body = body.map_err(entry)?;
             // It took no `skipUnchanged`, so it never answers with the published copy.
             judged(tx, &access, &m.d, &body, &draft)
                 .await

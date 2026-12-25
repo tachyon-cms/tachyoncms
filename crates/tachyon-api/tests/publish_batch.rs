@@ -751,6 +751,7 @@ async fn a_locked_entry_refuses_the_whole_batch(pool: PgPool) {
     let (editor2, _) = editor_named(&pool, "editor2").await;
     hold(&editor, "posts", &ids[1]).await;
     hold(&editor, "posts", &ids[2]).await;
+    let before = (versions(&pool).await, jobs(&pool).await);
     let entries = ids.iter().map(|id| entry(id)).collect();
     let res = batch_with(&editor2, entries, &[IF_NOT_LOCKED]).await;
     assert_problem(&res, 423);
@@ -768,6 +769,36 @@ async fn a_locked_entry_refuses_the_whole_batch(pool: PgPool) {
     for id in &ids {
         assert!(live(&admin, id).await.is_none());
     }
+    assert_eq!((versions(&pool).await, jobs(&pool).await), before);
+}
+
+async fn jobs(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM jobs")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A held entry refuses before another entry's body is judged, as a single publish does.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_held_entry_refuses_before_a_bad_body(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let (a, b) = (
+        draft(&admin, json!({})).await,
+        draft(&admin, json!({})).await,
+    );
+    let (editor, editor_id) = editor_named(&pool, "editor").await;
+    let (editor2, _) = editor_named(&pool, "editor2").await;
+    hold(&editor, "posts", &a).await;
+    let mut bad = entry(&b);
+    bad["bogus"] = json!(1);
+    let res = batch_with(&editor2, vec![entry(&a), bad.clone()], &[IF_NOT_LOCKED]).await;
+    assert_problem(&res, 423);
+    assert_eq!(res.json["lockedBy"]["id"], editor_id.to_string());
+    // Without a held entry the body is refused as before.
+    let res = batch_with(&editor2, vec![bad], &[IF_NOT_LOCKED]).await;
+    assert_problem(&res, 400);
+    assert_eq!(res.json["documents"], json!([0]));
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
