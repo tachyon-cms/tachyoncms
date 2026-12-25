@@ -1566,6 +1566,12 @@ async fn scheduled_times_show_only_where_the_draft_is_readable(pool: PgPool) {
     assert!(row(&list, &mine).get("_scheduled").is_some());
     assert_eq!(row(&list, &theirs)["_draftHidden"], true);
     assert!(row(&list, &theirs).get("_scheduled").is_none());
+    // A select keeps both: neither is a field it can name.
+    let uri = "/api/posts?draft=true&select[title]=true";
+    let list = rows(&ok(&author, "GET", uri, None).await);
+    assert!(row(&list, &mine).get("_scheduled").is_some());
+    assert_eq!(row(&list, &theirs)["_draftHidden"], true);
+    assert!(row(&list, &theirs).get("_scheduled").is_none());
     let list = rows(&ok(&author, "GET", "/api/posts", None).await);
     assert!(row(&list, &mine).get("_scheduled").is_some());
     assert!(row(&list, &theirs).get("_scheduled").is_none());
@@ -1735,6 +1741,55 @@ async fn publish_at_needs_read_drafts(pool: PgPool) {
     // The trash never sorts by it.
     let res = call(&admin, "GET", "/api/posts/trash?sort=_publishAt", None).await;
     assert_problem(&res, 400);
+    assert_eq!(res.json["detail"], "sort: unknown field `_publishAt`");
+}
+
+/// `_status` filters naming `scheduled` are written apart from the others, to start from
+/// the pending publishes: every form still picks the rows whose `status` says so.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn status_filters_agree_with_each_rows_status(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let [draft, scheduled, live, live_update] = [
+        post(&admin, "Draft").await,
+        post(&admin, "Scheduled").await,
+        post(&admin, "Live").await,
+        post(&admin, "Live, update scheduled").await,
+    ];
+    for id in [&live, &live_update] {
+        ok(&admin, "POST", &format!("/api/posts/{id}/publish"), None).await;
+    }
+    for id in [&scheduled, &live_update] {
+        schedule(&admin, id, json!({"publishAt": at(5)})).await;
+    }
+    let all = rows(&ok(&admin, "GET", "/api/posts?draft=true", None).await);
+    let status = |id: &str| row(&all, id)["status"].as_str().unwrap().to_owned();
+    assert_eq!(
+        [&draft, &scheduled, &live, &live_update].map(|id| status(id)),
+        ["draft", "scheduled", "published", "published"]
+    );
+    let lists: [(&str, &[&str]); 7] = [
+        ("[equals]=scheduled", &["scheduled"]),
+        ("[equals]=draft", &["draft"]),
+        ("[not_equals]=scheduled", &["draft", "published"]),
+        ("[in]=scheduled", &["scheduled"]),
+        ("[in]=draft,scheduled", &["draft", "scheduled"]),
+        ("[in]=published,scheduled", &["published", "scheduled"]),
+        ("[in]=draft,published", &["draft", "published"]),
+    ];
+    for (cond, keep) in lists {
+        for read in ["draft=true&", ""] {
+            let uri = format!("/api/posts?{read}where[_status]{cond}");
+            let mut got = ids(&ok(&admin, "GET", &uri, None).await);
+            got.sort();
+            let listed = rows(&ok(&admin, "GET", &format!("/api/posts?{read}"), None).await);
+            let mut want: Vec<String> = (listed.iter())
+                .filter(|(_, d)| keep.contains(&d["status"].as_str().unwrap()))
+                .map(|(id, _)| id.clone())
+                .collect();
+            want.sort();
+            assert_eq!(got, want, "{uri}");
+        }
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

@@ -196,10 +196,6 @@ pub(crate) async fn list_in(
         .map(|d| {
             let mut v = to_value(d)?;
             access.strip(&c, &mut v);
-            // A get of its draft is a 404 to this caller already: this says nothing more.
-            if found.fallback.contains(&d.id) {
-                v["_draftHidden"] = true.into();
-            }
             Ok((v, c.clone()))
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
@@ -217,9 +213,16 @@ pub(crate) async fn list_in(
         &budget,
     )
     .await?;
-    let docs = docs
-        .into_iter()
-        .map(|(v, c)| (shaped(v, p.select.as_ref()), c))
+    let docs = (docs.into_iter().zip(&found.docs))
+        .map(|((v, c), d)| {
+            let mut v = shaped(v, p.select.as_ref());
+            // After `select`, which never names it. A get of its draft is a 404 to this
+            // caller already: this says nothing more.
+            if found.fallback.contains(&d.id) {
+                v["_draftHidden"] = true.into();
+            }
+            (v, c)
+        })
         .collect();
     let mut docs = populate(state, access, docs, p.depth, &p.populate, p.format, &budget).await?;
     // Not on a fallback row: its draft is what the caller can't read.
