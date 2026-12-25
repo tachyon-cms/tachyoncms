@@ -70,6 +70,8 @@ export function screenOf(expr, file) {
   if (/\/collections\/users\/[^/?`"']+\//.test(text)) return "user edit";
   if (/\/collections\/[^/`"']+\/new\//.test(text)) return upload ? "file create screen" : "create screen";
   if (/\/collections\/[^/`"']+\/(?!new\/)[^/?`"']+\//.test(text)) return upload ? "file edit screen" : "edit screen";
+  // The Trash is the list with `status=trash`, a screen of its own (D8).
+  if (/\/collections\/[^/`"']+\/\?(?:[^`"']*&)?status=trash\b/.test(text)) return "trash list";
   if (/\/collections\/[^/`"']+\/(?:\?|`|"|'|$)/.test(text)) return upload ? "media library" : "list";
   if (/\/admin\/(?:\$|`|"|'|$)/.test(text)) return "dashboard";
   return undefined;
