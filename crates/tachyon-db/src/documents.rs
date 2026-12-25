@@ -842,6 +842,27 @@ pub async fn delete_as(
     .await
 }
 
+/// Locks document `id`'s row as `delete_in` does, so the caller can read what's ordered after
+/// it (its `doc_locks` row) before `delete_in` changes it. A row not there is left for
+/// `delete_in` to answer.
+pub async fn lock_for_delete_in(
+    tx: &mut PgConnection,
+    collection_id: Uuid,
+    id: Uuid,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"SELECT 1 AS "one!" FROM documents
+           WHERE tenant_id = $1 AND collection_id = $2 AND id = $3 AND deleted_at IS NULL
+           FOR UPDATE"#,
+        DEFAULT_TENANT,
+        collection_id,
+        id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 /// `delete_as`, inside the caller's transaction, so other changes can commit with it. Every
 /// preview token of the document goes with it, share links included, and its lock.
 pub async fn delete_in(

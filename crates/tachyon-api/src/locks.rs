@@ -23,6 +23,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
 use subtle::ConstantTimeEq;
 use tachyon_core::auth::Action;
 use tachyon_db::locks::{self, LockKey, LockRow};
@@ -36,10 +37,11 @@ use crate::access::Access;
 use crate::auth::{new_lock_token, token_hash};
 use crate::documents::may_change;
 use crate::names::names;
+use crate::params::LockCheck;
 use crate::versions::{Doc, DocPath, GlobalPath, in_collection, of_global};
 use crate::{ApiError, AppState};
 
-/// The header a take's token comes back in, on `GET` and `DELETE` (and, later, writes).
+/// The header a take's token comes back in, on `GET`, `DELETE` and writes.
 const TOKEN_HEADER: &str = "tachyon-lock-token";
 
 /// What `d`'s lock row is keyed by.
@@ -64,6 +66,64 @@ fn same(sent: Option<&[u8; 32]>, stored: Option<&[u8]>) -> bool {
     match (sent, stored) {
         (Some(sent), Some(stored)) => bool::from(sent.as_slice().ct_eq(stored)),
         _ => false,
+    }
+}
+
+/// Who holds `row` against `check`: its user when it is live and not the sent token's take
+/// (P27). One rule for every write that checks, a batch's too.
+pub(crate) fn held_by(row: Option<&LockRow>, check: &LockCheck) -> Option<Uuid> {
+    row.filter(|r| r.live && !same(check.token.as_ref(), Some(&r.token_hash)))
+        .map(|r| r.user_id)
+}
+
+/// Who holds `d`'s lock against `check`, read `FOR SHARE` in the write's transaction, which
+/// has locked the document's row first [B9]. None without a check or with locking off, so
+/// a row left from before locking went off counts for nothing.
+pub(crate) async fn holder(
+    tx: &mut PgConnection,
+    check: Option<&LockCheck>,
+    d: &Doc,
+) -> Result<Option<Uuid>, ApiError> {
+    let Some(check) = check else {
+        return Ok(None);
+    };
+    if d.c.schema.lock_seconds().is_none() {
+        return Ok(None);
+    }
+    let row = locks::row_for_share(tx, &lock_key(d)).await?;
+    Ok(held_by(row.as_ref(), check))
+}
+
+/// 423 `locked`: `user` is editing the document a write with the header changes (S25).
+pub(crate) async fn locked(state: &AppState, access: &Access, user: Uuid) -> ApiError {
+    let by = match who(state, access, user).await {
+        Ok(by) => by,
+        Err(e) => return e,
+    };
+    let name = by["name"].as_str().unwrap_or("Someone else");
+    let detail = format!("{name} is editing this document.");
+    let mut extra = Map::new();
+    extra.insert("lockedBy".into(), by);
+    ApiError::Lock {
+        status: StatusCode::LOCKED,
+        code: "locked",
+        detail,
+        extra,
+    }
+}
+
+/// Refuses a write with `check` while someone else holds `d`'s lock. Called in the write's
+/// transaction after its documents row lock, so a refusal rolls the write back.
+pub(crate) async fn refuse_if_held(
+    tx: &mut PgConnection,
+    state: &AppState,
+    access: &Access,
+    check: Option<&LockCheck>,
+    d: &Doc,
+) -> Result<(), ApiError> {
+    match holder(tx, check, d).await? {
+        Some(user) => Err(locked(state, access, user).await),
+        None => Ok(()),
     }
 }
 
