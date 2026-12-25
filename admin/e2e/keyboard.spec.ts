@@ -1,5 +1,5 @@
 import type { Locator, Page, Response } from "@playwright/test";
-import { ADMIN, PASSWORD, USERS, apiAs, expect, expectAccessible, newUser, ownInstall, shiftTab, signIn, tab, test, uniqueTitle } from "./fixtures.ts";
+import { ADMIN, PASSWORD, USERS, apiAs, draftsCollection, expect, expectAccessible, newUser, ownInstall, shiftTab, signIn, tab, test, uniqueTitle } from "./fixtures.ts";
 import { png } from "./media.ts";
 
 // The WordPress test (D23) again, by keyboard alone: no click, hover or other mouse event.
@@ -852,104 +852,95 @@ test("Your account runs by keyboard alone", { tag: "@cross" }, async ({ page, ad
 // first after it (P15).
 test("the step 4 test runs by keyboard alone", { tag: "@cross" }, async ({ page, admin }) => {
   test.setTimeout(180_000);
-  // A hidden collection of its own, so its revisions and Trash count are this test's alone.
-  const slug = `keys_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 5)}`;
-  const made = await admin.post("/api/admin/collections", {
-    data: { slug, labels: { singular: "Article", plural: "Articles" }, admin: { hidden: true }, versions: { drafts: true }, fields: [{ name: "title", type: "text", required: true }] },
-  });
-  expect(made.status(), await made.text()).toBe(201);
-  /** A document, sent again while the server answers that the fields just changed. */
-  const make = async (title: string) => {
-    let res = await admin.post(`/api/${slug}`, { data: { title } });
-    for (let i = 0; res.status() === 409 && i < 100 && (await res.text()).includes("fields just changed"); i++) {
-      await new Promise((r) => setTimeout(r, 50));
-      res = await admin.post(`/api/${slug}`, { data: { title } });
-    }
-    expect(res.status(), await res.text()).toBe(201);
-    return ((await res.json()) as { id: string }).id;
-  };
+  const { slug, make, drop } = await draftsCollection(admin, "keys");
   const radios = page.getByRole("radiogroup", { name: "Versions" }).getByRole("radio");
   const titleRow = page.getByRole("table", { name: /^Changes from / }).getByRole("row").filter({ has: page.getByRole("rowheader", { name: "Title", exact: true }) });
   try {
     const title = uniqueTitle("Keys");
+    const goneTitle = uniqueTitle("Gone");
     const id = await make(title);
     for (const t of ["two", "three"]) {
       const saved = await admin.patch(`/api/${slug}/${id}`, { data: { title: `${title} ${t}` } });
       expect(saved.status(), await saved.text()).toBe(200);
     }
-    const gone = await admin.delete(`/api/${slug}/${await make(uniqueTitle("Gone"))}`);
+    const gone = await admin.delete(`/api/${slug}/${await make(goneTitle)}`);
     expect(gone.status(), await gone.text()).toBe(204);
     // The Admin holds the post's lock, as an open edit screen would.
     const held = await admin.post(`/api/${slug}/${id}/lock`, { data: {} });
     expect(held.status(), await held.text()).toBe(200);
 
-    await keyedSignIn(page, USERS.editor.email);
-    await page.goto(`/admin/collections/${slug}/${id}/`);
-    const locked = page.getByRole("dialog", { name: "Ada Admin is editing this article." });
-    await expect(locked.getByRole("heading")).toBeFocused();
-    await expectAccessible(page);
-    await tab(page);
-    await expect(locked.getByRole("button", { name: "Go back" })).toBeFocused();
-    await tabTo(page, locked.getByRole("button", { name: "Take over" }));
-    await press(page);
-    await expect(locked).toBeHidden();
-    await expect(page.getByLabel("Title")).toBeEditable();
+    await test.step("take over the lock", async () => {
+      await keyedSignIn(page, USERS.editor.email);
+      await page.goto(`/admin/collections/${slug}/${id}/`);
+      const locked = page.getByRole("dialog", { name: "Ada Admin is editing this article." });
+      await expect(locked.getByRole("heading")).toBeFocused();
+      await expectAccessible(page);
+      await tab(page);
+      await expect(locked.getByRole("button", { name: "Go back" })).toBeFocused();
+      await tabTo(page, locked.getByRole("button", { name: "Take over" }));
+      await press(page);
+      await expect(locked).toBeHidden();
+      await expect(page.getByLabel("Title")).toBeEditable();
+    });
 
-    // Revisions: Browse, then the arrows move down the versions, each against the one before.
-    await tabTo(page, page.getByRole("link", { name: "Browse revisions" }));
-    await press(page);
-    await expect(page).toHaveURL(`/admin/collections/${slug}/${id}/history/`);
-    await expect(titleRow.locator("ins")).toHaveText(`added: ${title} three`);
-    await expect(radios.nth(1)).toBeChecked();
-    await tabTo(page, radios.nth(1));
-    await press(page, "ArrowDown");
-    await expect(radios.nth(2)).toBeChecked();
-    await expect(radios.nth(2)).toBeFocused();
-    await expect(titleRow.locator("ins")).toHaveText(`added: ${title} two`);
-    await tabTo(page, page.getByRole("button", { name: "Restore this version" }));
-    await press(page);
-    const restore = page.getByRole("dialog", { name: "Restore this version?" });
-    await expect(restore.getByRole("heading")).toBeFocused();
-    await tab(page);
-    await expect(restore.getByRole("button", { name: "Cancel" })).toBeFocused();
-    await tab(page);
-    await expect(restore.getByRole("button", { name: "Restore to draft" })).toBeFocused();
-    await press(page);
-    await expect(page).toHaveURL(`/admin/collections/${slug}/${id}/`);
-    await expect(page.getByLabel("Title")).toHaveValue(`${title} two`);
-    // Focus lands on the heading, where the restored banner is read from.
-    await expect(page.getByRole("heading", { level: 1 })).toBeFocused();
+    await test.step("compare versions and restore one", async () => {
+      // Browse, then the arrows move down the versions, each against the one before.
+      await tabTo(page, page.getByRole("link", { name: "Browse revisions" }));
+      await press(page);
+      await expect(page).toHaveURL(`/admin/collections/${slug}/${id}/history/`);
+      await expect(titleRow.locator("ins")).toHaveText(`added: ${title} three`);
+      await expect(radios.nth(1)).toBeChecked();
+      await tabTo(page, radios.nth(1));
+      await press(page, "ArrowDown");
+      await expect(radios.nth(2)).toBeChecked();
+      await expect(radios.nth(2)).toBeFocused();
+      await expect(titleRow.locator("ins")).toHaveText(`added: ${title} two`);
+      await tabTo(page, page.getByRole("button", { name: "Restore this version" }));
+      await press(page);
+      const restore = page.getByRole("dialog", { name: "Restore this version?" });
+      await expect(restore.getByRole("heading")).toBeFocused();
+      await tab(page);
+      await expect(restore.getByRole("button", { name: "Cancel" })).toBeFocused();
+      await tab(page);
+      await expect(restore.getByRole("button", { name: "Restore to draft" })).toBeFocused();
+      await press(page);
+      await expect(page).toHaveURL(`/admin/collections/${slug}/${id}/`);
+      await expect(page.getByLabel("Title")).toHaveValue(`${title} two`);
+      // Focus lands on the heading, where the restored banner is read from.
+      await expect(page.getByRole("heading", { level: 1 })).toBeFocused();
+    });
 
-    // The Trash: the post moved there, found by its link, and restored.
-    await tabTo(page, page.getByRole("button", { name: "Move to Trash" }));
-    await press(page);
-    await expect(page).toHaveURL(`/admin/collections/${slug}/`);
-    await expect(page.getByText(`Moved “${title} two” to the Trash.`)).toBeVisible();
-    await tabTo(page, page.getByRole("link", { name: "Trash (2)", exact: true }));
-    await press(page);
-    await expect(page).toHaveURL(`/admin/collections/${slug}/?status=trash`);
-    await tabTo(page, page.getByRole("button", { name: `Restore ${title} two`, exact: true }));
-    await press(page);
-    await expect(page.getByText(`“${title} two” is back.`, { exact: true })).toBeVisible();
+    await test.step("trash the post and restore it from the Trash", async () => {
+      await tabTo(page, page.getByRole("button", { name: "Move to Trash" }));
+      await press(page);
+      await expect(page).toHaveURL(`/admin/collections/${slug}/`);
+      await expect(page.getByText(`Moved “${title} two” to the Trash.`)).toBeVisible();
+      await tabTo(page, page.getByRole("link", { name: "Trash (2)", exact: true }));
+      await press(page);
+      await expect(page).toHaveURL(`/admin/collections/${slug}/?status=trash`);
+      await tabTo(page, page.getByRole("button", { name: `Restore ${title} two`, exact: true }));
+      await press(page);
+      await expect(page.getByText(`“${title} two” is back.`, { exact: true })).toBeVisible();
+      // Only the restored one leaves the Trash.
+      await expect(page.locator("tbody .name")).toHaveText([goneTitle]);
+    });
 
-    await tabTo(page, page.getByRole("button", { name: "Empty Trash" }));
-    await press(page);
-    const empty = page.getByRole("dialog", { name: "Permanently delete the 1 document in the Trash? This can't be undone." });
-    await expect(empty.getByRole("heading")).toBeFocused();
-    await expectAccessible(page);
-    await tab(page);
-    await expect(empty.getByRole("button", { name: "Cancel" })).toBeFocused();
-    await tab(page);
-    await expect(empty.getByRole("button", { name: "Empty Trash" })).toBeFocused();
-    await press(page);
-    await expect(page.getByText("Deleted 1.", { exact: true })).toBeVisible();
-    await expect(page.getByText("The Trash is empty.")).toBeVisible();
-    await expectAccessible(page);
+    await test.step("Empty Trash", async () => {
+      await tabTo(page, page.getByRole("button", { name: "Empty Trash" }));
+      await press(page);
+      const empty = page.getByRole("dialog", { name: "Permanently delete the 1 document in the Trash? This can't be undone." });
+      await expect(empty.getByRole("heading")).toBeFocused();
+      await expectAccessible(page);
+      await tab(page);
+      await expect(empty.getByRole("button", { name: "Cancel" })).toBeFocused();
+      await tab(page);
+      await expect(empty.getByRole("button", { name: "Empty Trash" })).toBeFocused();
+      await press(page);
+      await expect(page.getByText("Deleted 1.", { exact: true })).toBeVisible();
+      await expect(page.getByText("The Trash is empty.")).toBeVisible();
+      await expectAccessible(page);
+    });
   } finally {
-    const res = await admin.get(`/api/admin/collections/${slug}`);
-    if (res.ok()) {
-      const { schemaVersion } = (await res.json()) as { schemaVersion: number };
-      await admin.delete(`/api/admin/collections/${slug}?schemaVersion=${schemaVersion}&confirm=true`);
-    }
+    await drop();
   }
 });

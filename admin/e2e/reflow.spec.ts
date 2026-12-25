@@ -1,5 +1,5 @@
 import type { APIRequestContext } from "@playwright/test";
-import { USERS, apiAs, createAccount, everyKind, expect, expectAccessible, newUser, ownInstall, signIn, tab, test, uniqueTitle } from "./fixtures.ts";
+import { USERS, apiAs, createAccount, draftsCollection, everyKind, expect, expectAccessible, newUser, ownInstall, signIn, tab, test, uniqueTitle } from "./fixtures.ts";
 import { png } from "./media.ts";
 
 // Reflow (WCAG 1.4.10): at 320 CSS px wide no screen scrolls sideways. A list's table may
@@ -140,18 +140,14 @@ test.describe("320 px reflow", { tag: "@cross" }, () => {
 
   test("History, Trash and the lock dialog reflow at 320 px", async ({ page, admin }) => {
     test.setTimeout(120_000);
-    const slug = `reflow_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 5)}`;
-    const res = await admin.post("/api/admin/collections", {
-      data: { slug, labels: { singular: "Article", plural: "Articles" }, admin: { hidden: true }, versions: { drafts: true }, fields: [{ name: "title", type: "text", required: true }] },
-    });
-    expect(res.status(), await res.text()).toBe(201);
+    const { slug, make, drop } = await draftsCollection(admin, "reflow");
     const editor = await apiAs(USERS.editor.email);
     try {
       const title = uniqueTitle("Reflow");
-      const id = await made(admin, slug, { title });
+      const id = await make(title);
       const saved = await admin.patch(`/api/${slug}/${id}`, { data: { title: `${title} again` } });
       expect(saved.status(), await saved.text()).toBe(200);
-      const trashed = await made(admin, slug, { title: uniqueTitle("Trashed") });
+      const trashed = await make(uniqueTitle("Trashed"));
       expect((await admin.delete(`/api/${slug}/${trashed}`)).status()).toBe(204);
       await signIn(page, "admin");
 
@@ -169,6 +165,8 @@ test.describe("320 px reflow", { tag: "@cross" }, () => {
 
       await page.goto(`/admin/collections/${slug}/?status=trash`);
       await expect(page.locator("tbody tr").first()).toBeVisible();
+      // No everyControlReachable here: the table scrolls sideways in its own region (tables are
+      // exempt), so its column headers sit outside the window until scrolled to.
       await noSidewaysScroll(page);
       await page.getByRole("button", { name: "Empty Trash" }).press("Enter");
       const empty = page.getByRole("dialog", { name: "Permanently delete the 1 document in the Trash? This can't be undone." });
@@ -196,11 +194,7 @@ test.describe("320 px reflow", { tag: "@cross" }, () => {
       await everyControlReachable(page, "dialog[open]");
     } finally {
       await editor.dispose();
-      const left = await admin.get(`/api/admin/collections/${slug}`);
-      if (left.ok()) {
-        const { schemaVersion } = (await left.json()) as { schemaVersion: number };
-        await admin.delete(`/api/admin/collections/${slug}?schemaVersion=${schemaVersion}&confirm=true`);
-      }
+      await drop();
     }
   });
 
