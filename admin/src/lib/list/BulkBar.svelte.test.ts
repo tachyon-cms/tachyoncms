@@ -246,3 +246,60 @@ test("Escape cancels the permanent delete", async () => {
   expect(urls).toEqual([]);
   expect(document.activeElement).toBe(opener);
 });
+
+test("a publish someone's editing stopped offers Publish the others, which sends only those", async () => {
+  const bodies: string[] = [];
+  let first = true;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      urls.push(`${init?.method} ${decodeURIComponent(url)}`);
+      bodies.push(String(init?.body));
+      if (first) {
+        first = false;
+        const by = { id: "u2", name: "Ana" };
+        return new Response(JSON.stringify({ title: "Locked", status: 423, code: "locked", lockedBy: by, entries: [{ index: 1, collection: "posts", id: "b", lockedBy: by }] }), {
+          status: 423,
+          headers: { "content-type": "application/problem+json" },
+        });
+      }
+      return new Response(JSON.stringify({ docs: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    }),
+  );
+  const three = [...picked, { id: "c", title: "Gamma" }];
+  render(BulkBar, props({ count: 3, actions: { trash: false, publish: true, unpublish: false, move: false, restore: false, purge: false }, items: async () => three }));
+  await fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+  const others = await screen.findByRole("button", { name: "Publish the others" });
+  expect(screen.getByRole("status").textContent).toBe("Published 0 posts. 1 couldn't be published: Beta (Ana is editing it). 2 not published yet.");
+  expect(urls).toEqual(["POST /api/publish-batch"]);
+  await fireEvent.click(others);
+  await waitFor(() => expect(urls).toHaveLength(2));
+  expect(urls[1]).toBe("POST /api/publish-batch");
+  expect((JSON.parse(bodies[1]) as { documents: { id: string }[] }).documents.map((d) => d.id)).toEqual(["a", "c"]);
+  // The first run's refusal stays (P39).
+  await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published 2 posts. 1 couldn't be published: Beta (Ana is editing it)."));
+  expect(screen.queryByRole("button", { name: "Publish the others" })).toBeNull();
+});
+
+test("after Publish the others, Published counts both runs", async () => {
+  let call = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      // The first chunk of 100 publishes; the second is refused for its first entry.
+      if (++call === 2) {
+        const by = { id: "u2", name: "Ana" };
+        return new Response(JSON.stringify({ title: "Locked", status: 423, code: "locked", lockedBy: by, entries: [{ index: 0, collection: "posts", id: "d100", lockedBy: by }] }), {
+          status: 423,
+          headers: { "content-type": "application/problem+json" },
+        });
+      }
+      return new Response(JSON.stringify({ docs: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    }),
+  );
+  const many = Array.from({ length: 102 }, (_, i) => ({ id: `d${i}`, title: `Doc ${i}` }));
+  render(BulkBar, props({ count: 102, actions: { trash: false, publish: true, unpublish: false, move: false, restore: false, purge: false }, items: async () => many }));
+  await fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+  await fireEvent.click(await screen.findByRole("button", { name: "Publish the others" }));
+  await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published 101 posts. 1 couldn't be published: Doc 100 (Ana is editing it)."));
+});

@@ -344,6 +344,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         // `GET` answers `HEAD` too.
         .route("/api/{collection}/file/{filename}", get(files::serve))
         .route("/api/{collection}/trash/{id}/restore", post(trash::restore))
+        .route("/api/{collection}/locks", get(locks::list))
         .route(
             "/api/{collection}/{id}",
             get(documents::get)
