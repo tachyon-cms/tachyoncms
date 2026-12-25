@@ -23,9 +23,9 @@ pub(crate) fn new_session_token() -> String {
     random_token("tcs_")
 }
 
-/// A new document-lock token, one per take: 32 random bytes, sent as `tcl_<base64url>`.
+/// A new document-lock token, one per take: 32 random bytes, sent as `tck_<base64url>`, not the share-link `tcl_`.
 pub(crate) fn new_lock_token() -> String {
-    random_token("tcl_")
+    random_token("tck_")
 }
 
 /// `prefix` and 32 bytes from the thread's CSPRNG, base64url without padding.

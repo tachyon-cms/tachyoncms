@@ -148,12 +148,25 @@ async fn hashed(pool: &PgPool, token: &str) -> bool {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_lock_token_is_not_a_bearer_credential(pool: PgPool) {
+    let p = posts(&pool).await;
+    let t = token(&lock(&p.editor, "POST", &p.uri, Some(json!({})), None).await);
+    assert!(t.starts_with("tck_") && !t.starts_with("tcl_"), "{t}");
+    let anyone = tachyon_api::router(pool.clone()).await.unwrap();
+    let req = Request::builder()
+        .method("GET")
+        .uri(&p.uri)
+        .header("authorization", format!("Bearer {t}"));
+    assert_problem(&send_with(&anyone, req, None).await, 401);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_take_answers_a_token_and_until(pool: PgPool) {
     let p = posts(&pool).await;
     let res = lock(&p.editor, "POST", &p.uri, Some(json!({})), None).await;
     let t = token(&res);
     assert_eq!(res.headers["cache-control"], "no-store");
-    assert!(t.starts_with("tcl_"), "{t}");
+    assert!(t.starts_with("tck_"), "{t}");
     assert_eq!(t.len(), 4 + 43);
     let ahead = time_of(&res.json["until"]) - db_now(&pool).await;
     assert!(
@@ -340,7 +353,7 @@ async fn get_says_yours_only_with_the_token(pool: PgPool) {
         json!({"lockedBy": {"id": p.editor_id, "name": "editor"},
                "until": res.json["until"], "yours": false})
     );
-    let got = lock(&p.editor, "GET", &p.uri, None, Some("tcl_nope")).await;
+    let got = lock(&p.editor, "GET", &p.uri, None, Some("tck_nope")).await;
     assert_eq!(got.json["yours"], false);
     let got = lock(&p.editor, "GET", &p.uri, None, Some(&t)).await;
     assert_eq!(got.json["yours"], true);
@@ -599,7 +612,7 @@ async fn trash_and_purge_drop_the_lock(pool: PgPool) {
     assert_eq!(rows(&pool).await, 0);
     // Trashed, a document has no lock to take, see or free.
     for method in ["POST", "GET", "DELETE"] {
-        let res = lock(&p.editor, method, &p.uri, None, Some("tcl_x")).await;
+        let res = lock(&p.editor, method, &p.uri, None, Some("tck_x")).await;
         assert_problem(&res, 404);
     }
 
@@ -1035,7 +1048,7 @@ async fn with_the_header_a_held_document_refuses(pool: PgPool) {
         "PATCH",
         &doc,
         Some(json!({"title": "B"})),
-        &[IF_NOT_LOCKED, ("tachyon-lock-token", "tcl_not_it")],
+        &[IF_NOT_LOCKED, ("tachyon-lock-token", "tck_not_it")],
     )
     .await;
     locked_by_editor(&res, p.editor_id);
