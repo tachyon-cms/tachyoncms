@@ -280,3 +280,26 @@ test("a publish someone's editing stopped offers Publish the others, which sends
   await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published 2 posts. 1 couldn't be published: Beta (Ana is editing it)."));
   expect(screen.queryByRole("button", { name: "Publish the others" })).toBeNull();
 });
+
+test("after Publish the others, Published counts both runs", async () => {
+  let call = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      // The first chunk of 100 publishes; the second is refused for its first entry.
+      if (++call === 2) {
+        const by = { id: "u2", name: "Ana" };
+        return new Response(JSON.stringify({ title: "Locked", status: 423, code: "locked", lockedBy: by, entries: [{ index: 0, collection: "posts", id: "d100", lockedBy: by }] }), {
+          status: 423,
+          headers: { "content-type": "application/problem+json" },
+        });
+      }
+      return new Response(JSON.stringify({ docs: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    }),
+  );
+  const many = Array.from({ length: 102 }, (_, i) => ({ id: `d${i}`, title: `Doc ${i}` }));
+  render(BulkBar, props({ count: 102, actions: { trash: false, publish: true, unpublish: false, move: false, restore: false, purge: false }, items: async () => many }));
+  await fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+  await fireEvent.click(await screen.findByRole("button", { name: "Publish the others" }));
+  await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published 101 posts. 1 couldn't be published: Doc 100 (Ana is editing it)."));
+});

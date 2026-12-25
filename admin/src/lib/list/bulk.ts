@@ -88,6 +88,12 @@ const write = (method: string, path: string, json?: unknown) =>
     throw e;
   });
 
+/** Moves one to the Trash unless someone is editing it: a list row's or tile's own Trash (D10). */
+export const trashOne = (slug: string, id: string) => write("DELETE", doc(slug, id));
+
+/** A refusal's banner text: "Ana is editing it." for a 423, as the bulk summary says it. */
+export const refusalText = (e: unknown): string => (isLocked(e) ? editing(e.extra.lockedBy).reason.replace(/\.?$/, ".") : errorText(e).text);
+
 /** Moves each to the Trash, or deletes it where there's none (users). With `gone`, one
  * already deleted (404) counts as done; a trash leaves it failed, so Undo won't touch it. */
 export const trash = (slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal, gone = false) =>
