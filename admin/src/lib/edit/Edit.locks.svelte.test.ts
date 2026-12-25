@@ -32,12 +32,12 @@ const problem = (status: number, body: object) => new Response(JSON.stringify({ 
 const fieldAnswers = { title: { read: true, create: true, update: true }, name: { read: true, create: true, update: true } };
 const full = { read: true, create: true, update: true, delete: true, fields: fieldAnswers } as unknown as Access["collections"][string];
 const access: Access = { collections: { articles: full, users: full }, globals: {}, schemas: false, users: true };
-const articles = (lockDocuments?: false): SchemaEntry => ({
+const articles = (lockDocuments?: false | { duration: number }, versions?: Record<string, unknown>): SchemaEntry => ({
   id: "articles",
   schemaVersion: 1,
   builtin: false,
   dataOnly: [],
-  schema: { slug: "articles", labels: { singular: "Article", plural: "Articles" }, admin: { useAsTitle: "title" }, lockDocuments, fields: [{ name: "title", type: "text" }] },
+  schema: { slug: "articles", labels: { singular: "Article", plural: "Articles" }, admin: { useAsTitle: "title" }, lockDocuments, versions, fields: [{ name: "title", type: "text" }] },
 });
 const users: SchemaEntry = { id: "users", schemaVersion: 1, builtin: true, dataOnly: [], schema: { slug: "users", admin: { useAsTitle: "name" }, fields: [{ name: "name", type: "text" }] } };
 const ann = { id: "u1", email: "ann@example.com", role: "admin", name: "Ann" };
@@ -47,14 +47,23 @@ const locked = (lockedBy: { id: string; name: string | null }) => () =>
   problem(409, { code: "locked", detail: "Someone is editing this document.", lockedBy, since: minutesAgo(20), lastActive: minutesAgo(3) });
 // What a plain take answers; a takeover always holds.
 let take: () => Response = () => answer({ lockToken: "tcl_a", until: "2026-12-25T12:05:00Z" });
+// What a take carrying a token (a renew, or a re-take after a lapse) answers.
+let renew: () => Response = () => answer({ lockToken: "tcl_a", until: "2026-12-25T12:05:00Z" });
+// What a PATCH of the document answers.
+let patch: () => Response = () => answer({ id: "a1", title, updatedAt: "2026-12-01T00:05:00.000Z" });
 // The stored title, read by each GET of the document.
 let title = "Spring sale";
 
 const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   const path = new URL(url, "https://cms.test").pathname;
-  const doc = /^\/api\/articles\/(a[12])(\/lock|\/access)?$/.exec(path);
-  if (init?.method === "POST" && doc?.[2] === "/lock")
-    return JSON.parse(String(init.body ?? "{}")).takeOver ? answer({ lockToken: "tcl_b", until: "2026-12-25T12:05:00Z" }) : take();
+  const doc = /^\/api\/articles\/(a[12])(\/lock|\/access|\/schedule)?$/.exec(path);
+  if (init?.method === "POST" && doc?.[2] === "/lock") {
+    const body = JSON.parse(String(init.body ?? "{}"));
+    return body.takeOver ? answer({ lockToken: "tcl_b", until: "2026-12-25T12:05:00Z" }) : body.lockToken ? renew() : take();
+  }
+  if (init?.method === "DELETE" && doc?.[2] === "/lock") return new Response(null, { status: 204 });
+  if (init?.method === "PATCH" && doc && !doc[2]) return patch();
+  if (doc?.[2] === "/schedule") return answer({ publishAt: null, unpublishAt: null });
   if (doc?.[2] === "/access") return answer({ update: true, delete: true, fields: fieldAnswers });
   if (doc && !doc[2]) return answer({ id: doc[1], title: doc[1] === "a2" ? "Winter sale" : title, updatedAt: "2026-12-01T00:00:00.000Z" });
   if (path === "/api/users/u2/access") return answer({ update: true, delete: true, fields: fieldAnswers });
@@ -81,7 +90,10 @@ afterEach(() => {
   cleanup();
   fetchMock.mockClear();
   take = () => answer({ lockToken: "tcl_a", until: "2026-12-25T12:05:00Z" });
+  renew = () => answer({ lockToken: "tcl_a", until: "2026-12-25T12:05:00Z" });
+  patch = () => answer({ id: "a1", title, updatedAt: "2026-12-01T00:05:00.000Z" });
   title = "Spring sale";
+  vi.useRealTimers();
   stopped.length = 0;
   vi.mocked(goto).mockClear();
   vi.unstubAllGlobals();
@@ -251,4 +263,133 @@ test("the publish box never shows the access wording while the dialog's code loa
   expect(screen.queryByText("You can view this article but not change it.")).toBeNull();
   await screen.findByRole("dialog");
   expect(screen.queryByText("You can view this article but not change it.")).toBeNull();
+});
+
+const lockTaken = (takenBy: { id: string; name: string | null }) => () => problem(409, { code: "lock_taken", detail: "Someone took over.", takenBy });
+const refused423 = (lockedBy: { id: string; name: string | null } | null) => () => problem(423, { code: "locked", detail: "Someone is editing this document.", lockedBy });
+// The tab coming back into view takes again with its token: a renew.
+const renewNow = () => fireEvent(document, new Event("visibilitychange"));
+const patches = () => calls().filter((c) => c === "PATCH /api/articles/a1");
+const since = (iso: string) => new RegExp(`Your changes since ${new Intl.DateTimeFormat("en", { dateStyle: "medium" }).format(Date.parse(iso)).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`);
+
+test("a renew answering lock_taken: read only, autosave stops, the banner names who", async () => {
+  session.schemas = [articles(undefined, { drafts: { autosave: { interval: 30 } } }), users];
+  renew = lockTaken({ id: "u2", name: "Ana" });
+  open();
+  const box = await titleBox();
+  await fireEvent.input(box, { target: { value: "Spring sale!" } });
+  await renewNow();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("Ana took over editing. Your changes since");
+  expect(alert.textContent).toContain("weren't saved.");
+  expect(box.readOnly).toBe(true);
+  expect(box.value).toBe("Spring sale!");
+  await new Promise((r) => setTimeout(r, 100));
+  expect(patches()).toEqual([]);
+});
+
+test("your own other tab taking over says so", async () => {
+  renew = lockTaken({ id: "u1", name: "Ann" });
+  open();
+  await titleBox();
+  await renewNow();
+  expect((await screen.findByRole("alert")).textContent).toContain("You took over in another tab.");
+});
+
+test("a save answering 423 does the same and keeps the typing", async () => {
+  patch = refused423({ id: "u2", name: "Ana" });
+  open();
+  const box = await titleBox();
+  await fireEvent.input(box, { target: { value: "Spring sale!" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("Ana took over editing.");
+  // Nothing saved yet: the time is when it was opened.
+  expect(alert.textContent).toMatch(since(new Date().toISOString()));
+  expect(screen.queryByText("Someone is editing this document.")).toBeNull();
+  expect(box.readOnly).toBe(true);
+  expect(box.value).toBe("Spring sale!");
+  expect(patches()).toHaveLength(1);
+  const sent = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")![1]!;
+  expect([new Headers(sent.headers).get("tachyon-if-not-locked"), new Headers(sent.headers).get("tachyon-lock-token")]).toEqual(["true", "tcl_a"]);
+  cleanup();
+  // Without a name to give, it's Someone.
+  open();
+  const again = await titleBox();
+  patch = refused423(null);
+  await fireEvent.input(again, { target: { value: "Spring sale!" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("Someone took over editing.");
+});
+
+test("Copy my changes puts label: value lines on the clipboard", async () => {
+  const writeText = vi.fn<(text: string) => Promise<void>>(async () => {});
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  renew = lockTaken({ id: "u2", name: "Ana" });
+  open();
+  await fireEvent.input(await titleBox(), { target: { value: "Spring sale!" } });
+  await renewNow();
+  await fireEvent.click(within(await screen.findByRole("alert")).getByRole("button", { name: "Copy my changes" }));
+  expect(writeText).toHaveBeenCalledWith("Title: Spring sale!");
+});
+
+test("Take back confirms, takes over and reloads", async () => {
+  renew = lockTaken({ id: "u2", name: "Ana" });
+  open();
+  await fireEvent.input(await titleBox(), { target: { value: "Spring sale!" } });
+  await renewNow();
+  await fireEvent.click(within(await screen.findByRole("alert")).getByRole("button", { name: "Take back" }));
+  const dialog = screen.getByRole("dialog", { name: "Taking back replaces your unsaved changes with Ana's last save." });
+  title = "Ana's save";
+  fetchMock.mockClear();
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Take back" }));
+  await vi.waitFor(async () => expect((await titleBox()).value).toBe("Ana's save"));
+  expect((await titleBox()).readOnly).toBe(false);
+  expect(JSON.parse(String(lockPosts()[0][1]!.body))).toEqual({ takeOver: true });
+  const c = calls();
+  expect(c.indexOf("POST /api/articles/a1/lock")).toBeLessThan(c.indexOf("GET /api/articles/a1"));
+  expect(c).toContain("GET /api/articles/a1/access");
+  expect(screen.queryByText(/took over editing/)).toBeNull();
+});
+
+test("a re-take after a lapse that finds someone says they're editing now", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"], shouldAdvanceTime: true });
+  session.schemas = [articles({ duration: 60 }), users];
+  open();
+  const box = await titleBox();
+  await vi.advanceTimersByTimeAsync(61_000);
+  renew = locked({ id: "u2", name: "Ana" });
+  await fireEvent.keyDown(box, { key: "a" });
+  expect((await screen.findByRole("alert")).textContent).toContain("Ana is editing now. Your changes since");
+  expect(box.readOnly).toBe(true);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("a full duration idle lapses quietly and the next key re-takes", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"], shouldAdvanceTime: true });
+  session.schemas = [articles({ duration: 60 }), users];
+  open();
+  const box = await titleBox();
+  await vi.advanceTimersByTimeAsync(61_000);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(lockPosts()).toHaveLength(1);
+  await fireEvent.keyDown(box, { key: "a" });
+  await vi.waitFor(() => expect(lockPosts()).toHaveLength(2));
+  expect(JSON.parse(String(lockPosts()[1][1]!.body))).toEqual({ lockToken: "tcl_a" });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(box.readOnly).toBe(false);
+});
+
+test("Reload the saved version reads the document afresh, access and all", async () => {
+  vi.stubGlobal("confirm", () => true);
+  patch = () => problem(409, { code: "stale", title: "Changed", detail: "Changed since." });
+  open();
+  const box = await titleBox();
+  await fireEvent.input(box, { target: { value: "Mine" } });
+  title = "Theirs";
+  fetchMock.mockClear();
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Reload the saved version" }));
+  await vi.waitFor(async () => expect((await titleBox()).value).toBe("Theirs"));
+  expect(calls()).toContain("GET /api/articles/a1/access");
 });

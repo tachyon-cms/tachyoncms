@@ -9,5 +9,11 @@
   "locks.editHere": "Edit here",
   "locks.viewing": "{name} is editing. You're viewing only.",
   "locks.editingThis": "{name} is editing this.",
-  "locks.unsure": "Couldn't check whether someone else is editing this."
+  "locks.unsure": "Couldn't check whether someone else is editing this.",
+  "locks.tookOver": "{name} took over editing. Your changes since {time} weren't saved.",
+  "locks.editingNow": "{name} is editing now. Your changes since {time} weren't saved.",
+  "locks.tookOverSelf": "You took over in another tab.",
+  "locks.copyChanges": "Copy my changes",
+  "locks.takeBack": "Take back",
+  "locks.takeBackAsk": "Taking back replaces your unsaved changes with {name}'s last save."
 }

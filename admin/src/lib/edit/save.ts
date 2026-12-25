@@ -4,6 +4,7 @@ import { ApiError } from "#lib/api/errors.ts";
 import type { Query } from "#lib/api/where.ts";
 import type { Form } from "#lib/form/form.svelte.ts";
 import { sendFile } from "#lib/media/upload.ts";
+import { lockHeaders } from "#lib/locks/lock.ts";
 import { docHref } from "#lib/nav.ts";
 import { held, heldRequest } from "#lib/session.svelte.ts";
 import type { Diff, Schedule } from "./state.ts";
@@ -135,11 +136,14 @@ export async function save(
   return patch(form, docPath(slug, id), draft, autosave, autosave ? undefined : extra, extra && !autosave ? signal : undefined);
 }
 
+/** A save's headers: the `updatedAt` it goes on, when known (without one no precondition can
+ * be right), and the edit screen's lock (D9), when it holds one. */
+const writeHeaders = (form: Form): Record<string, string> => ({ ...(form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {}), ...lockHeaders() });
+
 async function patch(form: Form, path: string, draft: boolean, autosave = false, extra?: Record<string, string>, signal?: AbortSignal): Promise<Obj> {
   const sent = form.beginSave();
   const json = { ...form.patch(), ...extra };
-  // Without a known `updatedAt` no precondition can be right, so none is sent.
-  const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
+  const headers = writeHeaders(form);
   const answer = await heldRequest<Obj>("PATCH", path, { json, headers, query: autosave ? { autosave: true } : undefined, signal });
   await form.markSaved(answer, sent, () => request<Obj>("GET", path, { query: { depth: 1, draft: draft || undefined } }));
   return answer;
@@ -155,7 +159,7 @@ export async function replaceFile(
   opts: { onProgress: (loaded: number, total: number) => void; signal?: AbortSignal; onHold?: () => void },
 ): Promise<Obj> {
   const sent = form.beginSave();
-  const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
+  const headers = writeHeaders(form);
   const answer = await sendFile(slug, file, form.patch(), { ...opts, id, headers });
   await form.markSaved(answer, sent, () => request<Obj>("GET", docPath(slug, id), { query: { depth: 1, draft: draft || undefined } }));
   return answer;
@@ -171,7 +175,7 @@ export async function editImage(
   opts: { onHold?: () => void } = {},
 ): Promise<Obj> {
   const sent = form.beginSave();
-  const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
+  const headers = writeHeaders(form);
   const path = docPath(slug, id);
   const json = { ...form.patch(), uploadEdits };
   const answer = await held(() => request<Obj>("PATCH", path, { json, headers, query: { wait: true } }), path, opts);
@@ -198,21 +202,21 @@ async function written(form: Form, target: Target, send: () => Promise<Obj>): Pr
 /** Publishes the draft as stored, on the `updatedAt` the form holds; the caller saves first. */
 export const publish = (form: Form, target: Target): Promise<Obj> =>
   written(form, target, () =>
-    heldRequest<Obj>("POST", `${pathOf(target)}/publish`, { json: form.updatedAt ? { updatedAt: form.updatedAt } : {} }),
+    heldRequest<Obj>("POST", `${pathOf(target)}/publish`, { json: form.updatedAt ? { updatedAt: form.updatedAt } : {}, headers: lockHeaders() }),
   );
 
 /** Takes the published copy down; the answer is the draft. */
 export const unpublish = (form: Form, target: Target): Promise<Obj> =>
-  written(form, target, () => heldRequest<Obj>("POST", `${pathOf(target)}/unpublish`));
+  written(form, target, () => heldRequest<Obj>("POST", `${pathOf(target)}/unpublish`, { headers: lockHeaders() }));
 
 /** Sets or cancels either time. It never moves `updatedAt` (neither the job nor the version a
  * publish time records touches the document), so the form is left as it is. */
 export const putSchedule = (target: Target, times: Partial<Schedule>): Promise<Schedule> =>
-  heldRequest<Schedule>("PUT", `${pathOf(target)}/schedule`, { json: times });
+  heldRequest<Schedule>("PUT", `${pathOf(target)}/schedule`, { json: times, headers: lockHeaders() });
 
 /** Cancels both times. */
 export async function cancelSchedule(target: Target): Promise<void> {
-  await heldRequest("DELETE", `${pathOf(target)}/schedule`);
+  await heldRequest("DELETE", `${pathOf(target)}/schedule`, { headers: lockHeaders() });
 }
 
 /** What's scheduled for the document. */

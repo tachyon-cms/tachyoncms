@@ -46,7 +46,7 @@
   import { t } from "#lib/i18n/t.ts";
   import { accountHref, builderHref, docHref, historyHref, listHref } from "#lib/nav.ts";
   import { countVersions } from "#lib/history/versions.ts";
-  import { createLock, type Holder, type Lock, lockSeconds } from "#lib/locks/lock.ts";
+  import { createLock, type Holder, type Lock, type LockEvent, lockHeaders, lockSeconds } from "#lib/locks/lock.ts";
   import { locksText } from "#lib/locks/text.ts";
   import FilePanel from "#lib/media/FilePanel.svelte";
   import { uploadOf } from "#lib/media/upload.ts";
@@ -125,10 +125,18 @@
   // locks.json is loaded: the banner and the publish box's line can say who holds it.
   let lockWords = $state(false);
   let lockError = $state<Problem>();
+  // Someone took the lock from this tab (D9): the form goes read only, autosave stops, and the
+  // TakenBanner, loaded only then, keeps what was typed to copy until Take back.
+  let taken = $state.raw<{ by: Holder; mode: "taken" | "retake" | "self" } | null>(null);
+  let TakenBanner = $state<typeof import("#lib/locks/TakenBanner.svelte").default>();
+  let changedText: typeof import("#lib/locks/changes.ts").changedText | undefined;
+  // When this screen last saved, or opened the document: the banner's "since".
+  let savedAt = $state("");
+  const holder = $derived(heldBy ?? taken?.by ?? null);
   // Held by you, in another tab [B2].
-  const lockSelf = $derived(!!heldBy && heldBy.id === session.me?.id);
+  const lockSelf = $derived(!!holder && holder.id === session.me?.id);
   // The publish box's read-only line while someone holds the lock, once locks.json is loaded.
-  const lockLine = $derived(heldBy && lockWords ? (lockSelf ? t("locks.otherTab") : t("locks.editingThis", { name: heldBy.name?.trim() || t("locks.someone") })) : "");
+  const lockLine = $derived(holder && lockWords ? (lockSelf ? t("locks.otherTab") : t("locks.editingThis", { name: holder.name?.trim() || t("locks.someone") })) : "");
   let lock: Lock | undefined;
   // The open document's full read (document, access, schedule, diff), for a Take over.
   let reread: (() => Promise<boolean>) | undefined;
@@ -251,7 +259,7 @@
     keysCtl?.abort();
     keysCtl = undefined;
     form = access = loadError = problem = staleAsk = lockAsk = lockError = undefined;
-    heldBy = null;
+    heldBy = taken = null;
     lockFailed = false;
     lockUnsure = "";
     createdId = "";
@@ -284,6 +292,7 @@
     const start = (doc: Obj | null, a: DocAccess) => {
       const [left, created, restored] = first ? [handed, made, back] : [undefined, false, undefined];
       first = false;
+      savedAt = new Date().toISOString();
       access = a;
       stored = doc;
       loaded = doc && accountOf(doc);
@@ -343,7 +352,7 @@
       void read();
       return () => ctl.abort();
     }
-    const l = (lock = createLock({ path: pathOf({ slug: s, id: i, global }), seconds, me: session.me?.id ?? "", on: () => {} }));
+    const l = (lock = createLock({ path: pathOf({ slug: s, id: i, global }), seconds, me: session.me?.id ?? "", on: onLock }));
     // The take first, so the copy read is never older than it [B8]. A take that fails outright
     // leaves the document unlocked here; the server still checks every write.
     void l
@@ -362,9 +371,53 @@
     };
   }
 
+  /** What the lock loop says after the first take, which the load handles: a renew or a write
+   * found it taken, or a re-take after a lapse found someone [B5]. A lapse itself is quiet (R7). */
+  function onLock(ev: LockEvent) {
+    if (ev.kind === "taken") void tookAway(ev.by, ev.by.id === session.me?.id ? "self" : "taken");
+    else if (ev.kind === "locked" && ev.retake) void tookAway(ev.by, ev.self ? "self" : "retake");
+  }
+
+  /** The form goes read only and the TakenBanner says who, once its words and code load. */
+  async function tookAway(by: Holder, mode: "taken" | "retake" | "self") {
+    taken = { by, mode };
+    lockAsk = lockError = undefined;
+    try {
+      const [b, c] = await Promise.all([import("#lib/locks/TakenBanner.svelte"), import("#lib/locks/changes.ts"), locksText().then(() => (lockWords = true))]);
+      [TakenBanner, changedText] = [b.default, c.changedText];
+    } catch (err) {
+      lockError = errorText(err);
+    }
+  }
+
+  /** A write refused with 423 (D9): someone took over or holds a lapsed lock. Not a problem to
+   * show: the lock says it was taken, and the banner follows. */
+  function lockRefused(err: unknown): boolean {
+    if (!lock || !(err instanceof ApiError && err.status === 423 && err.code === "locked")) return false;
+    lock.taken((err.extra.lockedBy as Holder | null | undefined) ?? { id: "", name: null });
+    return true;
+  }
+
+  /** Any input, click or key in the form keeps the lock renewing (R7), and after a failed take
+   * takes again (P32). */
+  function onActivity() {
+    lock?.activity();
+    void activity();
+  }
+  $effect(() => {
+    const el = formEl;
+    if (!el) return;
+    // Listened for here: svelte-check refuses click and key handlers on a <form>.
+    for (const k of ["input", "click", "keydown"]) el.addEventListener(k, onActivity);
+    return () => {
+      for (const k of ["input", "click", "keydown"]) el.removeEventListener(k, onActivity);
+    };
+  });
+
   /** The form goes read only, and the dialog says who holds it once its words and code load. */
   async function locked(ev: { by: Holder; lastActive: string; self: boolean }) {
     heldBy = ev.by;
+    taken = null;
     lockError = undefined;
     try {
       const [m] = await Promise.all([import("#lib/locks/LockedDialog.svelte"), locksText().then(() => (lockWords = true))]);
@@ -406,8 +459,8 @@
     }
   }
 
-  /** Take over (or Edit here): take the lock from whoever holds it, read their last save, then
-   * edit (D9). Someone else taking it meanwhile asks again. */
+  /** Take over, Edit here or a confirmed Take back: take the lock from whoever holds it, read
+   * their last save, then edit (D9). Someone else taking it meanwhile asks again. */
   async function takeOver() {
     const l = lock;
     if (!l || taking) return;
@@ -423,7 +476,7 @@
       // The banner keeps Take over to try again, and the load error shows above it.
       if (!ok) return void (lockAsk = undefined);
       lockAsk = undefined;
-      heldBy = null;
+      heldBy = taken = null;
       await tick();
       title?.focus();
     } catch (err) {
@@ -449,7 +502,7 @@
   // Access answers name a field in a list's rows without the row's index (`items.label`).
   const answer = (path: string) => access?.fields?.[accessPath(path)];
   const readOnly = (f: Field, path: string) =>
-    answer(path)?.[action] !== true || !!adminOf(f).readOnly || !!f.virtual || (mode === "edit" && access?.update !== true) || !!heldBy;
+    answer(path)?.[action] !== true || !!adminOf(f).readOnly || !!f.virtual || (mode === "edit" && access?.update !== true) || !!holder;
   const fieldState = (f: Field, path: string): FieldState => ({
     readOnly: readOnly(f, path),
     errors: fieldErrors.get(path) ?? [],
@@ -492,6 +545,7 @@
   async function refused(err: unknown) {
     // Left while it was held: nothing was sent, and there's nowhere to say so.
     if (err instanceof DOMException && err.name === "AbortError") return;
+    if (lockRefused(err)) return;
     // A new user whose answer never came may exist (D20 Network): said so, and a retry's 409
     // isn't taken for someone else's account. Nothing is sent again by itself.
     if (users && mode === "create" && err instanceof ApiError && (err.status === 0 || err.status >= 500)) {
@@ -662,7 +716,12 @@
         problem = { text: t("account.user.changedThere") };
         return undefined;
       }
-      if (got.outcome === "reloaded") reload(got.doc);
+      // Theirs, read whole as opening reads it: access, schedule and diff afresh.
+      if (got.outcome === "reloaded") {
+        changes = {};
+        if (reread) await reread();
+        else reload(got.doc);
+      }
       // Kept: an autosave would only ask again every interval, so it waits for a save by hand.
       held = got.outcome === "kept";
       return got.outcome === "retried" || got.outcome === "mine" ? got.value : undefined;
@@ -789,6 +848,7 @@
       );
       auto = done ? { kind: "saved", at: new Date().toISOString() } : null;
     } catch (err) {
+      if (lockRefused(err)) return void (auto = null);
       const detail = err instanceof ApiError && err.status === 0 ? t("autosave.offline") : errorText(err).text;
       auto = { kind: "failed", detail };
       // The autosaver waits for the next change; Try again is the editor's call.
@@ -831,6 +891,8 @@
       await saved(answer);
       return true;
     } catch (err) {
+      // Taken over: the panel keeps the old file, and the file picked is picked again after Take back.
+      if (lockRefused(err)) return false;
       // The panel says it wasn't replaced; what the server said of other fields goes on them, and
       // a refusal of the whole write (no right to it, another account here) where a save's goes.
       if (err instanceof ApiError && (err.status === 403 || session.switched)) await refused(err);
@@ -853,6 +915,7 @@
       await saved(answer);
       return true;
     } catch (err) {
+      if (lockRefused(err)) return false;
       const others = err instanceof ApiError ? err.errors.filter((e) => !e.path.startsWith("uploadEdits")) : [];
       if (err instanceof ApiError && (err.status === 403 || session.switched)) await refused(err);
       else if (others.length) await showErrors(others);
@@ -889,6 +952,7 @@
     // A save by hand landed (Save, or the save before Publish, Unpublish or Schedule):
     // autosave held after "Keep editing" can go on.
     held = false;
+    savedAt = new Date().toISOString();
     if (!drafts) return;
     stored = answer;
     if (sched?.publishAt) waiting = true;
@@ -970,7 +1034,7 @@
       try {
         sched = await putSchedule(target, { unpublishAt });
       } catch (err) {
-        problem = { ...errorText(err), text: t("publish.unpublishNotSet") };
+        if (!lockRefused(err)) problem = { ...errorText(err), text: t("publish.unpublishNotSet") };
       }
     });
     return done;
@@ -1061,12 +1125,12 @@
     try {
       // Set before the chain moves on, so an autosave queued behind it finds the screen leaving.
       await serial(async () => {
-        await heldRequest("DELETE", `/api/${slug}/${encodeURIComponent(id)}`);
+        await heldRequest("DELETE", `/api/${slug}/${encodeURIComponent(id)}`, { headers: lockHeaders() });
         leaving = true;
       });
       await goto(listHref(slug), { state: { trashed: { slug, id, title: heading } } });
     } catch (err) {
-      problem = errorText(err);
+      if (!lockRefused(err)) problem = errorText(err);
     } finally {
       saving = false;
     }
@@ -1078,7 +1142,7 @@
     await goto(listHref(slug), { state: { trashed: { slug, id, title: heading } } });
   }
 
-  const editable = $derived(!!form && (mode === "create" || access?.update === true) && !heldBy);
+  const editable = $derived(!!form && (mode === "create" || access?.update === true) && !holder);
   // A boolean, so an access reload (D19) that leaves the answer as it was keeps the autosaver.
   // A new user is made with its account keys, which only Create user sends (D6).
   const mayAutosave = $derived(editable && (mode !== "create" || (!upload && !users && session.access?.collections[slug]?.update === true)));
@@ -1132,6 +1196,7 @@
   }
 </script>
 
+<svelte:document onvisibilitychange={() => lock?.visible(document.visibilityState === "visible")} />
 <svelte:window {onkeydown} onclickcapture={(e) => (clicked = e.target instanceof Element ? e.target.closest("button") : null)} />
 
 <svelte:head>
@@ -1179,11 +1244,20 @@
         <button type="button" onclick={takeOver}>{lockSelf ? t("locks.editHere") : t("locks.takeOver")}</button>
       </Banner>
     {/if}
+    {#if taken && TakenBanner}
+      <TakenBanner
+        by={taken.by}
+        since={zoned(savedAt)}
+        mode={taken.mode}
+        onretake={takeOver}
+        changes={() => (form && schema && changedText ? changedText(form, schema.fields) : "")}
+      />
+    {/if}
     {#if notice}<Banner tone="info" live={false} text={notice} />{/if}
     <div role="status">{#if said}<Banner tone="info" live={false} text={said} />{/if}</div>
     {#if form}
       {#if failures.length}<ErrorSummary items={failures} onreveal={reveal} bind:element={summary} />{/if}
-      <form onsubmit={save} oninput={activity} novalidate bind:this={formEl}>
+      <form onsubmit={save} novalidate bind:this={formEl}>
         <div class="doc-columns">
           <div>
             <!-- A reload makes a new form: its editors start afresh, rather than keep what the
