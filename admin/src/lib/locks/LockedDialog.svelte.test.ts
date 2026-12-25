@@ -52,6 +52,11 @@ test("a withheld name reads Someone", () => {
   expect(screen.getByRole("dialog", { name: "Someone is editing this article." })).toBeTruthy();
 });
 
+test("a global is named with its label as it is (P35)", () => {
+  render(LockedDialog, { props: props({ label: "Site Settings", global: true }) });
+  expect(screen.getByRole("dialog", { name: "Ana is editing Site Settings." })).toBeTruthy();
+});
+
 test("your other tab: Edit here takes over, and View only", async () => {
   const p = props({ by: { id: "u1", name: "Ann" }, self: true });
   render(LockedDialog, { props: p });

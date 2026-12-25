@@ -11,6 +11,7 @@
     lastActive,
     self,
     label,
+    global = false,
     onback,
     onview,
     ontake,
@@ -19,8 +20,10 @@
     lastActive: string;
     /** The holder is you, in another tab [B2]: "Edit here" moves the lock without asking. */
     self: boolean;
-    /** The type's singular, as it reads in a sentence. */
+    /** The type's singular, as it reads in a sentence; a global's label as it is. */
     label: string;
+    /** A global is named, not "this {label}" (P35). */
+    global?: boolean;
     onback: () => void;
     onview: () => void;
     ontake: () => void;
@@ -31,7 +34,7 @@
 
 <!-- Escape is View only: it leaves nothing behind and takes nothing from anyone. -->
 <Dialog
-  title={self ? t("locks.otherTab") : t("locks.editing", { name, label })}
+  title={self ? t("locks.otherTab") : global ? t("locks.editingGlobal", { name, label }) : t("locks.editing", { name, label })}
   focusTitle
   describedby={self ? undefined : `${id}-body`}
   onescape={onview}

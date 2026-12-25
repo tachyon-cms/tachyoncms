@@ -1,6 +1,7 @@
 {
   "locks.someone": "Someone",
   "locks.editing": "{name} is editing this {label}.",
+  "locks.editingGlobal": "{name} is editing {label}.",
   "locks.lastActive": "Last active {ago}.",
   "locks.otherTab": "You're editing this in another tab.",
   "locks.back": "Go back",

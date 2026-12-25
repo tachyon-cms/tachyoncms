@@ -1433,7 +1433,8 @@
           by={lockAsk.by}
           lastActive={lockAsk.lastActive}
           self={lockAsk.self}
-          label={inline}
+          label={global ? label.singular : inline}
+          {global}
           onback={() => goto(global ? resolve("/") : listHref(slug))}
           onview={viewOnly}
           ontake={takeOver}
