@@ -3,7 +3,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use tachyon_core::FieldError;
 use tachyon_db::DbError;
-use tachyon_db::documents::MISSING_LINK;
+use tachyon_db::documents::is_missing_link;
 use uuid::Uuid;
 
 /// What a write whose `updatedAt` no longer matches the copy it writes is told: a publish's
@@ -299,7 +299,7 @@ impl ApiError {
             ),
             Self::Validation(e) => {
                 // Judged before capping: a hidden error is no missing link.
-                if !e.is_empty() && e.iter().all(|e| e.message == MISSING_LINK) {
+                if !e.is_empty() && e.iter().all(|e| is_missing_link(&e.message)) {
                     code = Some("missing-link");
                 }
                 (
@@ -399,6 +399,7 @@ impl IntoResponse for ApiError {
 mod tests {
     use super::*;
     use sqlx::PgPool;
+    use tachyon_db::documents::MISSING_LINK;
 
     #[tokio::test]
     async fn a_long_list_of_errors_is_sent_capped() {
@@ -448,6 +449,15 @@ mod tests {
         let max = tachyon_core::validate::MAX_ERRORS;
         assert_eq!(code(vec![e(MISSING_LINK); max + 5]), "missing-link");
         assert_eq!(code(vec![e(MISSING_LINK), e("is required")]), json!(null));
+        // A restore's errors each say their copy, with drafts.
+        let draft = e(&format!("the draft: {MISSING_LINK}"));
+        let published = e(&format!("the published copy: {MISSING_LINK}"));
+        assert_eq!(code(vec![draft.clone(), published]), "missing-link");
+        assert_eq!(code(vec![draft, e("the draft: is required")]), json!(null));
+        assert_eq!(
+            code(vec![e(&format!("a copy: {MISSING_LINK}"))]),
+            json!(null)
+        );
         let hidden = e(tachyon_core::validate::HIDDEN_ERRORS);
         assert_eq!(code(vec![e(MISSING_LINK), hidden]), json!(null));
         assert_eq!(code(vec![]), json!(null));
