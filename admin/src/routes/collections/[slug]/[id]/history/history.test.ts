@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { goto } from "$app/navigation";
 import { zonedTime } from "#lib/edit/state.ts";
 import { browserZone } from "#lib/fields/dates.ts";
 import Compare from "#lib/history/Compare.svelte";
@@ -12,6 +13,14 @@ import GlobalHistory from "../../../../globals/[slug]/history/+page.svelte";
 
 vi.mock("$app/state", async () => ({ page: (await import("../../../../test-page.svelte.ts")).page }));
 vi.mock("$app/navigation", () => ({ goto: vi.fn(), beforeNavigate: vi.fn(), afterNavigate: vi.fn() }));
+
+// jsdom has no modal dialogs.
+HTMLDialogElement.prototype.showModal = function () {
+  this.open = true;
+};
+HTMLDialogElement.prototype.close = function () {
+  this.open = false;
+};
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": status >= 400 ? "application/problem+json" : "application/json" } });
@@ -69,6 +78,7 @@ beforeEach(() => {
   pages = { 1: { docs: [v3, v2, v1], limit: 20, page: 1, hasNextPage: false, totalDocs: 3 } };
   changes = [{ path: "title", op: "changed", before: "Spring sale", after: "Spring sale 2027", rowId: null }];
   answers = {};
+  vi.mocked(goto).mockClear();
   vi.stubGlobal("matchMedia", (q: string) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} }));
   vi.stubGlobal(
     "fetch",
@@ -293,11 +303,157 @@ test("narrow screens get a select", async () => {
 test("the oldest of all is shown on its own, and said", async () => {
   render(History);
   (await radio(/^Draft · Ana · 2d ago/)).click();
-  await vi.waitFor(() => expect(screen.getByRole("status").textContent).toBe("Nothing came before this revision, so there's nothing to compare it with."));
+  await vi.waitFor(() => expect(screen.getByRole("status").textContent).toBe("The first revision."));
   // The Compare select claims no side; nothing is fetched to compare.
   expect((screen.getByRole("combobox", { name: "Compare" }) as HTMLSelectElement).value).toBe("");
   expect(diffs()).toEqual(["/api/posts/a1/diff?from=v2&to=v3"]);
   expect(screen.queryByRole("table")).toBeNull();
+});
+
+const restoreButton = async () => (await screen.findAllByRole("button", { name: "Restore this version" }))[0];
+const openRestore = async () => {
+  render(History);
+  await screen.findByRole("table");
+  (await restoreButton()).click();
+  return screen.findByRole("dialog");
+};
+const restoreCalls = () => vi.mocked(fetch).mock.calls.filter((c) => String(c[0]).endsWith("/versions/v3/restore"));
+
+test("the drafts confirm says it doesn't publish", async () => {
+  const dialog = await openRestore();
+  const time = zonedTime(v3.createdAt, browserZone());
+  expect(within(dialog).getByRole("heading").textContent).toBe("Restore this version?");
+  expect(dialog.textContent).toContain(`This copies the version from ${time} into the draft. Nothing changes on the site until you publish.`);
+  expect(dialog.textContent).not.toContain("Fields you can't edit keep their current values.");
+  expect(within(dialog).getByRole("button", { name: "Restore to draft" })).toBeTruthy();
+  within(dialog).getByRole("button", { name: "Cancel" }).click();
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(restoreCalls()).toEqual([]);
+});
+
+test("the no-drafts confirm says it's live at once", async () => {
+  session.schemas = [{ ...entry, schema: { ...entry.schema, versions: {} } }, site];
+  const dialog = await openRestore();
+  const time = zonedTime(v3.createdAt, browserZone());
+  expect(dialog.textContent).toContain(`This replaces the document with the version from ${time}. The change is live at once.`);
+  expect(within(dialog).getByRole("button", { name: "Restore" })).toBeTruthy();
+  expect(within(dialog).queryByRole("button", { name: "Restore to draft" })).toBeNull();
+});
+
+test("unwritable fields add their line", async () => {
+  access = { ...access, fields: { title: { read: true, update: false }, body: { read: true, update: true } } };
+  const dialog = await openRestore();
+  expect(dialog.textContent).toContain("Fields you can't edit keep their current values.");
+});
+
+test("success lands on the edit screen with the banner text", async () => {
+  const dialog = await openRestore();
+  within(dialog).getByRole("button", { name: "Restore to draft" }).click();
+  const time = zonedTime(v3.createdAt, browserZone());
+  await vi.waitFor(() =>
+    expect(goto).toHaveBeenCalledWith("/admin/collections/posts/a1/", { state: { restored: `Restored the version from ${time}. It's in the draft; publish when you're ready.` } }),
+  );
+  const [, init] = restoreCalls()[0] as [string, RequestInit];
+  expect(init.method).toBe("POST");
+  // History holds no lock: the server refuses while someone else edits [B11].
+  expect(new Headers(init.headers).get("tachyon-if-not-locked")).toBe("true");
+});
+
+test("a no-drafts restore says it's live", async () => {
+  session.schemas = [{ ...entry, schema: { ...entry.schema, versions: {} } }, site];
+  const dialog = await openRestore();
+  within(dialog).getByRole("button", { name: "Restore" }).click();
+  const time = zonedTime(v3.createdAt, browserZone());
+  await vi.waitFor(() => expect(goto).toHaveBeenCalledWith("/admin/collections/posts/a1/", { state: { restored: `Restored the version from ${time}. It's live.` } }));
+});
+
+test("a 423 names who is editing", async () => {
+  let name: string | null = "Ana";
+  answers["/api/posts/a1/versions/v3/restore"] = () => json({ title: "Locked", status: 423, code: "locked", lockedBy: { id: "u2", name } }, 423);
+  const dialog = await openRestore();
+  within(dialog).getByRole("button", { name: "Restore to draft" }).click();
+  expect(await within(dialog).findByText("Ana is editing this. Restore when they're done, or take over first.")).toBeTruthy();
+  expect(goto).not.toHaveBeenCalledWith("/admin/collections/posts/a1/", expect.anything());
+  // A name the server withholds reads as "Someone".
+  name = null;
+  within(dialog).getByRole("button", { name: "Restore to draft" }).click();
+  expect(await within(dialog).findByText("Someone is editing this. Restore when they're done, or take over first.")).toBeTruthy();
+});
+
+test("a 409 shows the server's sentence and Try again", async () => {
+  let fail = true;
+  answers["/api/posts/a1/versions/v3/restore"] = () =>
+    fail ? json({ title: "Conflict", status: 409, detail: "Another post took this slug while restoring. Try again." }, 409) : json(doc);
+  const dialog = await openRestore();
+  within(dialog).getByRole("button", { name: "Restore to draft" }).click();
+  expect(await within(dialog).findByText("Another post took this slug while restoring. Try again.")).toBeTruthy();
+  fail = false;
+  within(dialog).getByRole("button", { name: "Try again" }).click();
+  await vi.waitFor(() => expect(goto).toHaveBeenCalledWith("/admin/collections/posts/a1/", expect.anything()));
+  expect(restoreCalls()).toHaveLength(2);
+});
+
+test("a 422 opens the refusal with errors at their fields", async () => {
+  answers["/api/posts/a1/versions/v3/restore"] = () =>
+    json({ title: "Invalid", status: 422, code: "invalid", errors: [{ path: "title", message: "the draft: This field is required." }] }, 422);
+  const dialog = await openRestore();
+  within(dialog).getByRole("button", { name: "Restore to draft" }).click();
+  const why = await screen.findByRole("dialog", { name: "Spring sale" });
+  const item = within(why).getByRole("listitem");
+  expect(item.querySelector(".field")?.textContent).toBe("Title");
+  expect(item.querySelector(".tag")?.textContent).toBe("Draft");
+  expect(item.querySelector(".message")?.textContent).toBe("This field is required.");
+  // A live document has no Trash view to open (P24).
+  expect(within(why).queryByRole("button", { name: "Open read only" })).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "Restore this version?" })).toBeNull();
+});
+
+test("the oldest version shows read only with the right heading", async () => {
+  pages = { 1: { docs: [v3, v2, v1], limit: 20, page: 1, hasNextPage: false, totalDocs: 100 } };
+  session.schemas = [{ ...entry, schema: { ...entry.schema, versions: { drafts: true, maxVersions: 100 } } }, site];
+  render(History);
+  (await radio(/^Draft · Ana · 2d ago/)).click();
+  const text = "The oldest revision kept. Older ones were removed after 100.";
+  expect(await screen.findByRole("heading", { name: text })).toBeTruthy();
+  await vi.waitFor(() => expect(screen.getByRole("status").textContent).toBe(text));
+  // The version's own values, nothing to type into.
+  const title = (await screen.findByRole("textbox", { name: "Title" })) as HTMLInputElement;
+  expect(title.value).toBe("Spring sale");
+  expect(title.readOnly).toBe(true);
+  expect(calls()).toContain("/api/posts/a1/versions/v1");
+  // It can still be restored.
+  expect((await restoreButton()).hasAttribute("disabled")).toBe(false);
+});
+
+test("an unset maxVersions counts as 100, and page 1's total survives paging", async () => {
+  for (const [count, text] of [
+    [100, "The oldest revision kept. Older ones were removed after 100."],
+    [7, "The first revision."],
+  ] as const) {
+    pages = {
+      1: { docs: [v3, v2], limit: 2, page: 1, hasNextPage: true, totalDocs: count },
+      2: { docs: [v1], limit: 2, page: 2, hasNextPage: false },
+    };
+    render(History);
+    await screen.findByRole("table");
+    screen.getByRole("button", { name: "Older" }).click();
+    (await radio(/^Draft · Ana · 2d ago/)).click();
+    expect(await screen.findByRole("heading", { name: text })).toBeTruthy();
+    cleanup();
+  }
+});
+
+test("Restore is hidden without update, and off for the current draft", async () => {
+  render(History);
+  await screen.findByRole("table");
+  (await radio("Current draft")).click();
+  await vi.waitFor(() => expect(diffs().at(-1)).toBe("/api/posts/a1/diff?from=v3&to=draft"));
+  expect((await restoreButton()).hasAttribute("disabled")).toBe(true);
+  cleanup();
+  access = { ...access, update: false };
+  render(History);
+  await screen.findByRole("table");
+  expect(screen.queryByRole("button", { name: "Restore this version" })).toBeNull();
 });
 
 const paged = () => {

@@ -33,5 +33,17 @@
   "history.refused": "You can't see this document's history.",
   "history.empty": "No revisions yet.",
   "history.arrow": "→",
-  "history.alone": "Nothing came before this revision, so there's nothing to compare it with."
+  "history.oldestKept": "The oldest revision kept. Older ones were removed after {maxVersions}.",
+  "history.first": "The first revision.",
+  "history.restore": "Restore this version",
+  "history.restoreTitle": "Restore this version?",
+  "history.restoreDraftBody": "This copies the version from {time} into the draft. Nothing changes on the site until you publish.",
+  "history.restoreDraft": "Restore to draft",
+  "history.restoreLiveBody": "This replaces the document with the version from {time}. The change is live at once.",
+  "history.restoreLiveBodyGlobal": "This replaces {name} with the version from {time}. The change is live at once.",
+  "history.restoreLive": "Restore",
+  "history.restoreFields": "Fields you can't edit keep their current values.",
+  "history.restoredDraft": "Restored the version from {time}. It's in the draft; publish when you're ready.",
+  "history.restoredLive": "Restored the version from {time}. It's live.",
+  "history.restoreLocked": "{name} is editing this. Restore when they're done, or take over first."
 }

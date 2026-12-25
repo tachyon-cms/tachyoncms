@@ -4,7 +4,10 @@
   import "./text.ts";
   import { tick, untrack } from "svelte";
   import { MediaQuery } from "svelte/reactivity";
+  import { goto } from "$app/navigation";
   import { page } from "$app/state";
+  import { ApiError } from "#lib/api/errors.ts";
+  import ReadOnlyDoc from "#lib/edit/ReadOnlyDoc.svelte";
   import { loadDocument, pathOf, type DocAccess, type Target } from "#lib/edit/save.ts";
   import { legacyStatus, zonedTime } from "#lib/edit/state.ts";
   import { browserZone } from "#lib/fields/dates.ts";
@@ -18,10 +21,13 @@
   import Banner from "#lib/ui/Banner.svelte";
   import LiveRegion from "#lib/ui/LiveRegion.svelte";
   import Skeleton from "#lib/ui/Skeleton.svelte";
+  import type RestoreProblem from "#lib/trash/RestoreProblem.svelte";
+  import type { Refusal } from "#lib/trash/RestoreProblem.svelte";
+  import Confirm from "#lib/users/Confirm.svelte";
   import { author } from "./author.ts";
   import Compare from "./Compare.svelte";
   import { rowsOf, type DiffRow } from "./diff.ts";
-  import { before, diffBetween, getVersion, listVersions, type Side, type Version, type VersionPage } from "./versions.ts";
+  import { before, diffBetween, getVersion, listVersions, restoreVersion, type Side, type Version, type VersionPage } from "./versions.ts";
 
   type Obj = Record<string, unknown>;
   let { global = false }: { global?: boolean } = $props();
@@ -67,6 +73,9 @@
   const kind = (v: Version) => (v.kind === "published" ? t("list.status.published") : t("list.status.draft"));
   const who = (v: Version) => author(v, session.me?.id);
   const optionText = (v: Version) => t("history.option", { kind: kind(v), time: zonedTime(v.createdAt, zone), who: who(v) });
+  // The oldest of all, on its own [B4]: kept as the last of `maxVersions` (unset reads as 100), or the first.
+  const max = $derived((entry?.schema.versions?.maxVersions as number | undefined) ?? 100);
+  const aloneText = $derived(total === max ? t("history.oldestKept", { maxVersions: max }) : t("history.first"));
   const sideText = (s: Side) => fixed.find(([v]) => v === s)?.[1] ?? optionText(loaded.find((v) => v.id === s)!);
 
   $effect(() => {
@@ -161,6 +170,7 @@
   }
 
   let rows = $state.raw<DiffRow[]>();
+  let alone = $state.raw<Obj>();
   let diffFailed = $state<Problem>();
   let diffReads = $state(0);
   let said = $state("");
@@ -183,12 +193,23 @@
   $effect(() => {
     const [a, b, where, e] = [compare, withSide, target, entry];
     void diffReads;
-    rows = diffFailed = undefined;
+    rows = diffFailed = alone = undefined;
     said = "";
-    // The oldest of all, with nothing before it, is shown on its own (8.3).
-    if (b && a === null) said = t("history.alone");
-    if (!a || !b || !e) return;
     const ctl = new AbortController();
+    // The oldest of all, with nothing before it, shows its values read only [B4].
+    if (b && a === null && e) {
+      said = untrack(() => aloneText);
+      dataOf(where, b, ctl.signal).then(
+        (d) => {
+          if (!ctl.signal.aborted) alone = d;
+        },
+        (err: unknown) => {
+          if (!ctl.signal.aborted) diffFailed = errorText(err);
+        },
+      );
+      return () => ctl.abort();
+    }
+    if (!a || !b || !e) return;
     Promise.all([diffBetween(where, a, b, ctl.signal), dataOf(where, b, ctl.signal)]).then(
       async ([d, after]) => {
         // An answer for a pair since changed (one already in hand when the abort came) is dropped.
@@ -206,12 +227,58 @@
     );
     return () => ctl.abort();
   });
+  // Restore (D7): the "with" side, when it's a version and the caller may update the document.
+  const mayRestore = $derived(access?.update === true);
+  const restorable = $derived(!!withSide && withSide !== "draft" && withSide !== "published");
+  const versionTime = $derived.by(() => {
+    const v = restorable ? loaded.find((x) => x.id === withSide) : undefined;
+    return v ? zonedTime(v.createdAt, zone) : "";
+  });
+  // Fields the per-document access says the caller can't write keep their values.
+  const unwritable = $derived(Object.values(access?.fields ?? {}).some((a) => a?.update === false));
+  let busy = $state(false);
+  // The open confirm: what the last try said, and whether its action is now "Try again" (409).
+  let restoring = $state<{ opener: HTMLElement; problem?: Problem; retry?: boolean }>();
+  // Why the server refused, with the dialog loaded only then (refusals.ts brings its own code).
+  let why = $state<{ Dialog: typeof RestoreProblem; refusals: Refusal[]; missingLink: boolean; opener: HTMLElement }>();
+
+  async function restore() {
+    if (busy || !restoring || !entry || !withSide) return;
+    const { opener } = restoring;
+    const time = versionTime;
+    busy = true;
+    try {
+      await restoreVersion(target, withSide);
+      await goto(back, { state: { restored: drafts ? t("history.restoredDraft", { time }) : t("history.restoredLive", { time }) } });
+    } catch (e) {
+      if (e instanceof ApiError && e.errors.length) {
+        // A 422's reasons, at their fields; a live document has no read-only Trash view (P24).
+        try {
+          const m = await import("#lib/trash/RestoreProblem.svelte");
+          restoring = undefined;
+          why = { Dialog: m.default, refusals: m.refusals(entry.schema.fields, e.errors, session.schemas), missingLink: e.code === "missing-link", opener };
+        } catch (err) {
+          restoring = { opener, problem: errorText(err) };
+        }
+      } else if (e instanceof ApiError && e.status === 423) {
+        const holder = (e.extra.lockedBy as { name?: string | null } | undefined)?.name?.trim();
+        restoring = { opener, problem: { text: t("history.restoreLocked", { name: holder || t("history.someone") }), requestId: e.requestId } };
+      } else restoring = { opener, problem: errorText(e), retry: e instanceof ApiError && e.status === 409 };
+    } finally {
+      busy = false;
+    }
+  }
+
   // A new document starts its own reads of the sides.
   $effect(() => {
     void [slug, id, reads];
     sides.clear();
   });
 </script>
+
+{#snippet restoreButton()}
+  <button type="button" class="primary" disabled={!restorable || busy} onclick={(e) => (restoring = { opener: e.currentTarget })}>{t("history.restore")}</button>
+{/snippet}
 
 {#snippet options(list: Version[])}
   {#each fixed as [value, text] (value)}<option {value}>{text}</option>{/each}
@@ -231,7 +298,10 @@
     <Skeleton label={t("app.loading")} rows={6} />
   {:else}
     <p class="crumb"><a href={back}>{global ? t("history.backGlobal", { name }) : t("history.back", { title })}</a></p>
-    <h1 class="doc-title">{t("history.title", { title })}</h1>
+    <div class="head">
+      <h1 class="doc-title">{t("history.title", { title })}</h1>
+      {#if mayRestore && access.readVersions === true && loaded.length}{@render restoreButton()}{/if}
+    </div>
     {#if access.readVersions !== true}
       <p>{t("history.refused")}</p>
     {:else if !current}
@@ -285,14 +355,44 @@
             <Banner text={diffFailed.text} requestId={diffFailed.requestId}><button type="button" onclick={() => diffReads++}>{t("errors.retry")}</button></Banner>
           {:else if rows && compare && withSide}
             <Compare {rows} caption={t("history.caption", { a: sideText(compare), b: sideText(withSide) })} />
+          {:else if compare === null && withSide}
+            <h3 class="alone">{aloneText}</h3>
+            {#if alone && entry}
+              {#key alone}<div class="oldest"><ReadOnlyDoc {entry} data={alone} /></div>{/key}
+            {:else}
+              <Skeleton label={t("app.loading")} rows={3} />
+            {/if}
           {:else if compare}
             <Skeleton label={t("app.loading")} rows={3} />
           {/if}
-          <LiveRegion text={said} />
+          {#if narrow.current && mayRestore}<p class="again">{@render restoreButton()}</p>{/if}
+          <!-- The oldest's heading already shows what's said, so it's only read out. -->
+          <div class:vh={compare === null}><LiveRegion text={said} /></div>
         </section>
       </div>
     {/if}
   {/if}
+  {#if restoring}
+    <Confirm
+      title={t("history.restoreTitle")}
+      action={restoring.retry ? t("errors.retry") : drafts ? t("history.restoreDraft") : t("history.restoreLive")}
+      {busy}
+      problem={restoring.problem}
+      opener={restoring.opener}
+      onconfirm={restore}
+      oncancel={() => (restoring = undefined)}
+    >
+      <p>
+        {drafts
+          ? t("history.restoreDraftBody", { time: versionTime })
+          : global
+            ? t("history.restoreLiveBodyGlobal", { name, time: versionTime })
+            : t("history.restoreLiveBody", { time: versionTime })}
+      </p>
+      {#if unwritable}<p>{t("history.restoreFields")}</p>{/if}
+    </Confirm>
+  {/if}
+  {#if why}<why.Dialog {title} refusals={why.refusals} missingLink={why.missingLink} opener={why.opener} onclose={() => (why = undefined)} />{/if}
 </main>
 
 <style>
@@ -302,8 +402,29 @@
     gap: 1.5rem;
     align-items: start;
   }
-  h1 {
+  .head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem 1rem;
+    align-items: center;
+    justify-content: space-between;
     margin-bottom: 1.5rem;
+  }
+  .alone {
+    margin: 0 0 0.75rem;
+    font-size: 1rem;
+    font-weight: 400;
+  }
+  /* The version's values in one column: the comparison is narrower than the edit screen. */
+  .oldest :global(.doc-columns) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .oldest :global(.doc-side) {
+    position: static;
+    max-height: none;
+  }
+  .again {
+    margin: 1rem 0 0;
   }
   h2 {
     margin: 0 0 0.5rem;
