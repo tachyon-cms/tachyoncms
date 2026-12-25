@@ -1,12 +1,16 @@
 import type { APIRequestContext, Page } from "@playwright/test";
-import { USERS, apiAs, expect, expectAccessible, signIn, signOut, test, uniqueTitle } from "./fixtures.ts";
+import { USERS, apiAs, expect, expectAccessible, signIn, signOut, tab, test, uniqueTitle } from "./fixtures.ts";
 
 // Each test has collections of its own: other specs trash articles, so a shared collection's
 // Trash count would change under these.
 
+/** The collections this test made, removed after it so runs don't pile them up. */
+let made: string[] = [];
+
 /** A hidden collection of its own, called Notes unless `schema` says otherwise. Returns its slug. */
 async function collection(admin: APIRequestContext, schema: Record<string, unknown> = {}) {
   const slug = `trash_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 5)}`;
+  made.push(slug);
   const res = await admin.post("/api/admin/collections", {
     data: {
       slug,
@@ -43,10 +47,10 @@ const rowBox = (page: Page, title: string) => page.getByRole("checkbox", { name:
 const bar = (page: Page) => page.getByRole("region", { name: "Bulk actions" });
 
 /** Posts that link to writers, and a post trashed before its writer: its restore is refused for
- * the missing link. Without drafts: with them, each error names its copy, and the server's
- * `missing-link` code needs every message to be the bare one. Returns the posts' slug and the
- * post's title. */
-async function orphan(admin: APIRequestContext) {
+ * the missing link. Without drafts unless asked: with them, each error names its copy, and
+ * until fix/trash-missing-link-code merges the server's `missing-link` code needs every message
+ * to be the bare one. Returns the posts' slug and the post's title. */
+async function orphan(admin: APIRequestContext, drafts = false) {
   const authors = await collection(admin, {
     labels: { singular: "Writer", plural: "Writers" },
     admin: { hidden: true, useAsTitle: "name" },
@@ -54,6 +58,7 @@ async function orphan(admin: APIRequestContext) {
   });
   const posts = await collection(admin, {
     labels: { singular: "Post", plural: "Posts" },
+    ...(drafts && { versions: { drafts: true } }),
     fields: [
       { name: "title", type: "text", required: true },
       { name: "writer", type: "relationship", relationTo: authors, label: "Writer" },
@@ -62,6 +67,10 @@ async function orphan(admin: APIRequestContext) {
   const writer = await make(admin, authors, { name: "Wren" });
   const title = uniqueTitle("Orphan");
   const post = await make(admin, posts, { title, writer });
+  if (drafts) {
+    const res = await admin.post(`/api/${posts}/${post}/publish`);
+    expect(res.status(), await res.text()).toBe(200);
+  }
   // The post first: a live link keeps the writer out of the Trash.
   await trash(admin, posts, post);
   await trash(admin, authors, writer);
@@ -69,6 +78,18 @@ async function orphan(admin: APIRequestContext) {
 }
 
 test.describe("the Trash", () => {
+  test.afterEach(async ({ admin }) => {
+    // Last made first: posts link to writers.
+    for (const slug of made.reverse()) {
+      const res = await admin.get(`/api/admin/collections/${slug}`);
+      if (!res.ok()) continue;
+      const { schemaVersion } = (await res.json()) as { schemaVersion: number };
+      const gone = await admin.delete(`/api/admin/collections/${slug}?schemaVersion=${schemaVersion}&confirm=true`);
+      expect(gone.ok(), await gone.text()).toBe(true);
+    }
+    made = [];
+  });
+
   test("trash, find it in Trash, restore, it's back", { tag: "@cross" }, async ({ page, admin }) => {
     const slug = await collection(admin, {
       labels: { singular: "Article", plural: "Articles" },
@@ -106,8 +127,7 @@ test.describe("the Trash", () => {
 
     const why = bar(page).getByRole("button", { name: `See why ${title}`, exact: true });
     await why.click();
-    const dialog = page.getByRole("dialog", { name: /^Orphan / });
-    await expect(dialog).toHaveAccessibleName(title);
+    const dialog = page.getByRole("dialog", { name: title, exact: true });
     await expect(dialog.getByText("A document it links to has been deleted. Restore that first, or remove the link after restoring.")).toBeVisible();
     // The field by its label, then the server's own words.
     await expect(dialog.locator("li .field")).toHaveText(["Writer"]);
@@ -119,6 +139,23 @@ test.describe("the Trash", () => {
     await expect(why).toBeFocused();
     // Still in the Trash: nothing came back.
     await expect(names(page)).toHaveText([title]);
+  });
+
+  // Enable once fix/trash-missing-link-code merges: today a drafts restore's errors carry the
+  // copy prefixes, so the server leaves out `code: "missing-link"` and the line doesn't show.
+  test.fixme("a drafts document's restore refused for a missing link explains it too", async ({ page, admin }) => {
+    const { posts, title } = await orphan(admin, true);
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${posts}/?status=trash`);
+    await rowBox(page, title).check();
+    await bar(page).getByRole("button", { name: "Restore", exact: true }).click();
+    await bar(page).getByRole("button", { name: `See why ${title}`, exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: title, exact: true });
+    // Both copies link to the writer: the prefixes became tags [R2], one row each.
+    await expect(dialog.locator("li .field")).toHaveText(["Writer", "Writer"]);
+    await expect(dialog.locator("li .tag")).toHaveText(["Draft", "Published"]);
+    await expect(dialog.getByText("A document it links to has been deleted. Restore that first, or remove the link after restoring.")).toBeVisible();
+    await expectAccessible(page);
   });
 
   test("delete permanently and Empty Trash", async ({ page, admin }) => {
@@ -159,6 +196,10 @@ test.describe("the Trash", () => {
     // The rest with Empty Trash, which names the count.
     await page.getByRole("button", { name: "Empty Trash" }).click();
     const empty = page.getByRole("dialog", { name: "Permanently delete all 2 documents in the Trash? This can't be undone." });
+    // D12: the question takes focus, and the first control after it is the safe one.
+    await expect(empty.getByRole("heading")).toBeFocused();
+    await tab(page);
+    await expect(empty.getByRole("button", { name: "Cancel" })).toBeFocused();
     await empty.getByRole("button", { name: "Empty Trash" }).click();
     await expect(page.getByText("Deleted 2.", { exact: true })).toBeVisible();
     await expect(page.getByText("The Trash is empty.")).toBeVisible();
@@ -195,6 +236,8 @@ test.describe("the Trash", () => {
 
     // The Admin still finds the other person's.
     await signOut(page);
+    // The app sends itself to sign-in after signing out; a goto that starts first is aborted.
+    await expect(page).toHaveURL(/\/admin\/sign-in\//);
     await signIn(page, "admin");
     await page.goto(`/admin/collections/${slug}/?status=trash`);
     await expect(names(page)).toHaveText(["Theirs"]);
@@ -225,7 +268,7 @@ test.describe("the Trash", () => {
     await rowBox(page, title).check();
     await bar(page).getByRole("button", { name: "Restore", exact: true }).click();
     await bar(page).getByRole("button", { name: `See why ${title}`, exact: true }).click();
-    const why = page.getByRole("dialog", { name: /^Orphan / });
+    const why = page.getByRole("dialog", { name: title, exact: true });
     await expect(why.getByText(/A document it links to has been deleted/)).toBeVisible();
     await expectAccessible(page);
   });
