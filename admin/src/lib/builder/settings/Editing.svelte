@@ -5,6 +5,7 @@
   import { labelOf } from "#lib/schema/labels.ts";
   import type { Draft } from "../draft.svelte.ts";
   import Check from "../options/Check.svelte";
+  import { FOLDERS } from "#lib/list/folders.ts";
   import { count } from "../options/write.ts";
   import { inSentence } from "../types.ts";
 
@@ -40,6 +41,22 @@
   });
   const badSeconds = $derived(!!secondsText.trim() && parseNumber(secondsText) === null);
   const badKept = $derived(count(keptText) === null);
+  // Locking (R3): `false`, or absent at the default 5 minutes, else `{duration}` in seconds.
+  const lock = $derived(s.lockDocuments);
+  const locking = $derived(lock !== false);
+  const minutes = $derived(isObj(lock) && typeof lock.duration === "number" ? lock.duration / 60 : 5);
+  const lockable = $derived(s.slug !== FOLDERS);
+  let lockTyped = $state<string | null>(null);
+  const lockText = $derived.by(() => {
+    const n = lockTyped === null ? null : count(lockTyped);
+    return lockTyped !== null && (n === null || n === undefined || n === minutes || n < 1 || n > 1440) ? lockTyped : String(minutes);
+  });
+  const badLock = $derived.by(() => {
+    const n = count(lockText);
+    return n === null || (typeof n === "number" && (n < 1 || n > 1440));
+  });
+  const writeLock = (v: false | { duration: number } | undefined) => draft.set(s, "lockDocuments", v);
+  const lockSentence = $derived(t("builder.settings.lockMinutes", { n: "\u0000" }).split("\u0000"));
   const autosaveErrors = $derived(errorsAt("versions.drafts.autosave"));
   const draftErrors = $derived(errorsAt(null, "statusReferrers"));
   // Each sentence either side of its control. The checkbox is named by the whole sentence with
@@ -125,3 +142,28 @@
   <span>{versions[1]}</span>
 </div>
 {#if badKept}<p class="field-error" id="{uid}-kept">{t("check.integer")}</p>{/if}
+{#if lockable}
+  <Check id="setting-lockDocuments" label={t("builder.settings.lockDocuments")} checked={locking} onchange={(on) => writeLock(on ? undefined : false)} />
+  {#if locking}
+    <div class="sentence sub">
+      <label for="setting-lockDocuments.duration">{lockSentence[0]}</label>
+      <input
+        id="setting-lockDocuments.duration"
+        type="text"
+        size="4"
+        inputmode="numeric"
+        value={lockText}
+        aria-invalid={badLock ? "true" : undefined}
+        aria-describedby={badLock ? `${uid}-lock` : undefined}
+        onblur={() => !lockTyped?.trim() && (lockTyped = null)}
+        oninput={(e) => {
+          lockTyped = e.currentTarget.value;
+          const n = count(lockTyped);
+          if (typeof n === "number" && n >= 1 && n <= 1440) writeLock(n === 5 ? undefined : { duration: n * 60 });
+        }}
+      />
+      <span>{lockSentence[1]}</span>
+    </div>
+    {#if badLock}<p class="field-error" id="{uid}-lock">{t("builder.settings.lockRange")}</p>{/if}
+  {/if}
+{/if}

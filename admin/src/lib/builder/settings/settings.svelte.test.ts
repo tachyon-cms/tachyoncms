@@ -469,3 +469,39 @@ test("the Danger zone deletes the stored type, whatever the draft's unsaved name
     vi.unstubAllGlobals();
   }
 });
+
+test("locking is on by default and the checkbox turns it off", async () => {
+  const draft = open(posts());
+  expect((box("Warn when someone else is editing") as HTMLInputElement).checked).toBe(true);
+  await fireEvent.click(box("Warn when someone else is editing"));
+  expect(own(draft).lockDocuments).toBe(false);
+  expect(screen.queryByRole("textbox", { name: /^Lock lasts/ })).toBeNull();
+  await fireEvent.click(box("Warn when someone else is editing"));
+  expect("lockDocuments" in own(draft)).toBe(false);
+  expect(draft.dirty).toBe(false);
+});
+
+test("a lock length in minutes writes seconds", async () => {
+  const draft = open(posts());
+  expect((text(/^Lock lasts/) as HTMLInputElement).value).toBe("5");
+  await type(/^Lock lasts/, "10");
+  expect(own(draft).lockDocuments).toEqual({ duration: 600 });
+  await type(/^Lock lasts/, "5");
+  expect("lockDocuments" in own(draft)).toBe(false);
+  await type(/^Lock lasts/, "1441");
+  expect(own(draft).lockDocuments).toBeUndefined();
+  expect(screen.getAllByText("Set the lock between 1 and 1440 minutes").length).toBeGreaterThan(0);
+});
+
+test("a stored lock length shows in minutes", () => {
+  open(posts({ lockDocuments: { duration: 7200 } }));
+  expect((text(/^Lock lasts/) as HTMLInputElement).value).toBe("120");
+});
+
+test("no lock settings on users, folders or blocks", () => {
+  for (const s of [{ slug: "users", kind: "collection", fields: [] }, { slug: "folders", kind: "collection", fields: [] }, { slug: "cta", kind: "block", fields: [] }] as Schema[]) {
+    open(s);
+    expect(screen.queryByRole("checkbox", { name: "Warn when someone else is editing" }), s.slug).toBeNull();
+    cleanup();
+  }
+});
