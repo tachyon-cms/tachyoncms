@@ -9,9 +9,12 @@ import { limited } from "./folders.ts";
 export type Item = { id: string; title: string };
 export type Result<T> = { ok: true; value: T } | { ok: false; error: unknown };
 /** What a bulk action did: the ones it changed, and each one it couldn't with the reason (and
- * the server's `code` and request ID, when it answered). */
-export type Outcome = { done: Item[]; failed: { item: Item; reason: string; code?: string; requestId?: string }[] };
-export type Kind = "trash" | "restore" | "publish" | "unpublish" | "move" | "delete";
+ * the server's `code`, request ID and field errors, when it answered). */
+export type Outcome = {
+  done: Item[];
+  failed: { item: Item; reason: string; code?: string; requestId?: string; errors?: { path: string; message: string }[] }[];
+};
+export type Kind = "trash" | "restore" | "publish" | "unpublish" | "move" | "delete" | "purge";
 
 /** At most this many writes at once (D16), so a big selection doesn't swamp the server. */
 const AT_ONCE = 4;
@@ -54,7 +57,12 @@ function sort(items: Item[], results: Result<unknown>[]): Outcome {
 }
 
 const reason = (e: unknown) => (e instanceof DOMException && e.name === "AbortError" ? t("bulk.stopped") : errorText(e).text);
-const why = (e: unknown) => ({ reason: reason(e), code: e instanceof ApiError ? e.code : undefined, requestId: e instanceof ApiError ? e.requestId : undefined });
+const why = (e: unknown) => ({
+  reason: reason(e),
+  code: e instanceof ApiError ? e.code : undefined,
+  requestId: e instanceof ApiError ? e.requestId : undefined,
+  ...(e instanceof ApiError && e.errors.length ? { errors: e.errors } : {}),
+});
 
 const doc = (slug: string, id: string) => `/api/${slug}/${encodeURIComponent(id)}`;
 
@@ -71,9 +79,21 @@ export const trash = (slug: string, items: Item[], onProgress?: Progress, signal
     signal,
   );
 
-/** Brings each back from the Trash: Undo passes only the ones the trash moved. */
-export const restore = (slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal) =>
-  each(items, (i) => request("POST", `/api/${slug}/trash/${encodeURIComponent(i.id)}/restore`), onProgress, signal);
+/** Brings each back from the Trash: Undo passes only the ones the trash moved. A refusal's
+ * reason is its first error, since its title ("Validation failed") says nothing (D8). */
+export async function restore(slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal): Promise<Outcome> {
+  const out = await each(items, (i) => request("POST", `/api/${slug}/trash/${encodeURIComponent(i.id)}/restore`), onProgress, signal);
+  // Raw, prefix and all: R2's tags are RestoreProblem's, and parsing here would pull refusals.ts into the list chunk.
+  for (const f of out.failed) if (f.errors) f.reason = f.errors[0].message;
+  return out;
+}
+
+/** Deletes each from the Trash for good. Only the Trash calls it, with the Trash's code loaded. */
+export async function purge(slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal): Promise<Outcome> {
+  // Imported here, so the other lists' chunk doesn't carry the Trash's text.
+  const { purgeOne } = await import("#lib/trash/trash.ts");
+  return each(items, (i) => purgeOne(slug, i.id), onProgress, signal);
+}
 
 /** Takes each one's published copy down. */
 export const unpublish = (slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal) =>
@@ -131,13 +151,14 @@ export function undoChange(box: { checked: boolean; indeterminate: boolean }, pa
 }
 
 /** Every document `query` matches (the list's search, filters, tab and folder), read 100 at a
- * time, or "too-many" past `max` (D16). `query.select` should name `id` and the title. */
-export async function allMatching(slug: string, query: Query, max = MAX_MATCHING, signal?: AbortSignal): Promise<({ id: string } & Record<string, unknown>)[] | "too-many"> {
+ * time from `path` (the list's route, or the Trash's), or "too-many" past `max` (D16).
+ * `query.select` should name `id` and the title. */
+export async function allMatching(path: string, query: Query, max = MAX_MATCHING, signal?: AbortSignal): Promise<({ id: string } & Record<string, unknown>)[] | "too-many"> {
   // By ID, as a document added or removed meanwhile shifts the pages and one can come round again.
   const out = new Map<string, { id: string } & Record<string, unknown>>();
   const select = query.select ?? { id: true };
   for (let page = 1; ; page++) {
-    const a = await request<{ docs: ({ id: string } & Record<string, unknown>)[]; totalDocs: number }>("GET", `/api/${slug}`, {
+    const a = await request<{ docs: ({ id: string } & Record<string, unknown>)[]; totalDocs: number }>("GET", path, {
       query: { ...query, depth: 0, select, page, limit: BATCH, count: true },
       signal,
     });
@@ -176,6 +197,12 @@ const words: Record<Kind, { done: (v: Values) => string; failed: (v: Values) => 
     done: (v) => t("users.bulk.delete.done", v),
     failed: (v) => t("users.bulk.delete.failed", v),
     running: (v) => t("users.bulk.delete.running", v),
+  },
+  // In trash.json, which the Trash loads before it shows a row.
+  purge: {
+    done: (v) => t("trash.bulk.purge.done", v),
+    failed: (v) => t("trash.bulk.purge.failed", v),
+    running: (v) => t("trash.bulk.purge.running", v),
   },
 };
 

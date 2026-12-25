@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import { encodeQuery, type Where } from "#lib/api/where.ts";
 import type { Schema } from "#lib/session.svelte.ts";
-import { countKey, forSchema, listQuery, listState, listUrl, pageSizes, searchFields, type ListState } from "./query.ts";
+import { countKey, forSchema, listPath, listQuery, listState, listUrl, pageSizes, searchFields, type ListState } from "./query.ts";
 
 const posts: Schema = {
   slug: "posts",
@@ -90,8 +90,8 @@ test("the GET: depth 1, a count, the columns selected, drafts where allowed, new
 test("the total is counted once per set of matches, not per page or order", () => {
   const first = listQuery(posts, { ...empty, search: "x" }, true);
   expect(first.count).toBe(true);
-  const key = countKey(first);
-  expect(countKey(listQuery(posts, { ...empty, search: "x", page: 3, sort: "title", limit: 50 }, true))).toBe(key);
+  const key = countKey({ ...first, status: undefined });
+  expect(countKey({ ...listQuery(posts, { ...empty, search: "x", page: 3, sort: "title", limit: 50 }, true), status: undefined })).toBe(key);
   // Another page, order or size reuses the total it has.
   expect(listQuery(posts, { ...empty, search: "x", page: 2 }, true, undefined, key).count).toBeUndefined();
   expect(listQuery(posts, { ...empty, search: "x", sort: "-title" }, true, undefined, key).count).toBeUndefined();
@@ -168,4 +168,41 @@ test("Updated is after a day sends the next day's midnight; the address keeps th
   const where: Where = { and: [{ updatedAt: { gt: day } }] };
   expect(listQuery(posts, { ...empty, where }, true).where).toEqual({ updatedAt: { gt: new Date(2026, 11, 6).toISOString() } });
   expect(forSchema(posts, { ...empty, where }).where).toEqual(where);
+});
+
+test("trash is a list state of its own", () => {
+  const trash = at("?status=trash");
+  expect(trash.status).toBe("trash");
+  expect(at(listUrl(trash))).toEqual(trash);
+  const q = listQuery(posts, { ...trash, search: "x" }, true);
+  expect(JSON.stringify(q.where)).not.toContain("_status");
+  // The trash route takes neither depth nor draft, and sorts newest deleted first.
+  expect(q).toMatchObject({ depth: undefined, draft: undefined, sort: "-deletedAt" });
+  // Nor a select that could hold deletedAt (not a selectable field), which a select would drop.
+  expect(q.select).toBeUndefined();
+  // Nor does it browse folders: a trashed document's folder may be gone.
+  expect(listQuery({ ...posts, folders: true }, trash, true).where).toBeUndefined();
+  expect(listPath("posts", trash)).toBe("/api/posts/trash");
+  expect(listPath("posts", empty)).toBe("/api/posts");
+  // The Trash's total isn't All's, though they match the same.
+  const all = listQuery({ ...posts, versions: undefined }, empty, true);
+  expect(listQuery({ ...posts, versions: undefined }, trash, true, undefined, countKey({ ...all, status: undefined })).count).toBe(true);
+  const inTrash = listQuery({ ...posts, versions: undefined }, trash, true);
+  expect(listQuery({ ...posts, versions: undefined }, trash, true, undefined, countKey({ ...inTrash, status: "trash" })).count).toBeUndefined();
+  expect(listQuery({ ...posts, versions: undefined }, empty, true, undefined, countKey({ ...inTrash, status: "trash" })).count).toBe(true);
+});
+
+test("trash survives a collection without drafts when the caller may trash", () => {
+  const plain = { ...posts, versions: undefined };
+  const trash = at("?status=trash");
+  expect(forSchema(plain, trash, true, undefined, true).status).toBe("trash");
+  expect(forSchema(plain, trash, true).status).toBeUndefined();
+  expect(forSchema(posts, trash, true, undefined, false).status).toBeUndefined();
+  expect(forSchema(posts, { ...trash, folder: "0193a5b2-7c1d-7000-8000-000000000001" }, true, undefined, true).folder).toBeUndefined();
+});
+
+test("deletedAt sorts only in Trash", () => {
+  expect(listUrl(forSchema(posts, at("?status=trash&sort=-deletedAt"), true, undefined, true))).toBe("?sort=-deletedAt&status=trash");
+  expect(listUrl(forSchema(posts, at("?sort=-deletedAt"), true, undefined, true))).toBe("");
+  expect(listUrl(forSchema(posts, at("?status=draft&sort=deletedAt"), true, undefined, true))).toBe("?status=draft");
 });

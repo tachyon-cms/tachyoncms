@@ -15,7 +15,7 @@ export type ListState = {
   sort: string | undefined;
   page: number;
   limit: number | undefined;
-  status: Status | undefined;
+  status: Status | "trash" | undefined;
   folder: string | undefined;
 };
 
@@ -55,7 +55,7 @@ export function listState(url: { searchParams: { get(name: string): string | nul
     sort: q.get("sort") || undefined,
     page: whole(q.get("page")) ?? 1,
     limit: whole(q.get("limit")),
-    status: STATUSES.find((s) => s === status),
+    status: status === "trash" ? "trash" : STATUSES.find((s) => s === status),
     // Anything but an ID would be refused by the server, so it's the top level instead.
     folder: UUID.test(q.get("folder") ?? "") ? q.get("folder")! : undefined,
   };
@@ -90,21 +90,24 @@ export const searches = (schema: Schema, state: ListState, readable: (field: str
  * offer (the server would cap it, and the pager would count wrong), a sort by a field that
  * can't sort or that the caller can't read, a status tab where there are no drafts or
  * the caller can't read them, a folder where there are no folders to browse, and each
- * filter the builder couldn't have made here (a field gone or unreadable, a bad value). */
+ * filter the builder couldn't have made here (a field gone or unreadable, a bad value). The
+ * Trash stays only when `canTrash`, drafts or not, and browses no folders. */
 export function forSchema(
   schema: Schema,
   state: ListState,
   canReadDrafts = true,
   readable: (field: string) => boolean = () => true,
+  canTrash = false,
 ): ListState {
   const field = state.sort?.replace(/^-/, "");
+  // Without drafts, or the right to read them, there are no tabs to choose but the Trash.
+  const status = state.status === "trash" ? (canTrash ? "trash" : undefined) : schema.versions?.drafts && canReadDrafts ? state.status : undefined;
   return {
     ...state,
     limit: state.limit && pageSizes(schema).limits.includes(state.limit) ? state.limit : undefined,
-    sort: field && sortable(schema, field) && readable(field) ? state.sort : undefined,
-    // Without drafts, or the right to read them, there are no tabs to choose.
-    status: schema.versions?.drafts && canReadDrafts ? state.status : undefined,
-    folder: foldersOn(schema, readable) ? state.folder : undefined,
+    sort: field && sortable(schema, field, status) && readable(field) ? state.sort : undefined,
+    status,
+    folder: status !== "trash" && foldersOn(schema, readable) ? state.folder : undefined,
     where: toWhere(fromWhere(state.where, filterableFields(schema, readable)).rows),
   };
 }
@@ -126,9 +129,14 @@ export function searchFields(schema: Schema): string[] {
   return title && fieldOf(schema, title)?.type === "text" ? [title] : [];
 }
 
-/** What a list's total depends on: what it matches and whether drafts are read, never the
- * page, the page size or the order. */
-export const countKey = (q: Query): string => encodeQuery({ where: q.where, draft: q.draft });
+/** What a list's total depends on: what it matches, whether drafts are read and whether it's
+ * the Trash, never the page, the page size or the order. `status` is required, so no caller
+ * forgets the Trash. */
+export const countKey = (q: Query & Pick<ListState, "status">): string =>
+  `${q.status === "trash" ? "trash:" : ""}${encodeQuery({ where: q.where, draft: q.draft })}`;
+
+/** Where the list reads from: the Trash has its own route. */
+export const listPath = (slug: string, s: ListState) => (s.status === "trash" ? `/api/${slug}/trash` : `/api/${slug}`);
 
 /** `GET /api/{slug}`'s query for the list (D11): one page of the columns, with the search,
  * the filters, the status tab and, unless searching, the folder ANDed. `readable` keeps out of `select` what
@@ -141,30 +149,33 @@ export function listQuery(
   readable: (field: string) => boolean = () => true,
   counted?: string,
 ): Query {
-  state = forSchema(schema, state, canReadDrafts, readable);
+  // The Trash was kept or dropped by the caller's own `forSchema`, which knew `canTrash`.
+  const trash = state.status === "trash";
+  state = forSchema(schema, state, canReadDrafts, readable, trash);
   const parts: Where[] = [];
   const fields = searchFields(schema).filter(readable);
   if (state.search && fields.length) parts.push({ or: fields.map((f) => ({ [f]: { like: state.search } })) });
   const filters = filterableFields(schema, readable);
   const sent = toWhere(forServer(fromWhere(state.where, filters).rows, filters)) as { and?: Where[] } | undefined;
   if (sent?.and) parts.push(...sent.and);
-  if (state.status) parts.push({ _status: { equals: state.status } });
-  if (foldersOn(schema, readable) && !searches(schema, state, readable)) parts.push(folderWhere(state.folder ?? null));
+  if (state.status && !trash) parts.push({ _status: { equals: state.status } });
+  if (!trash && foldersOn(schema, readable) && !searches(schema, state, readable)) parts.push(folderWhere(state.folder ?? null));
   const title = titleField(schema);
   // A title read through a relationship (`author.name`) is selected by its first step.
   const selected = [...(title ? [title.split(".")[0]] : []), ...columnsFor(schema).map((c) => c.split(".")[0])];
-  const draft = (!!schema.versions?.drafts && canReadDrafts) || undefined;
+  // The Trash route takes neither: its links stay IDs and it reads each copy itself.
+  const draft = (!trash && !!schema.versions?.drafts && canReadDrafts) || undefined;
   const where = parts.length > 1 ? { and: parts } : parts[0];
   return {
-    depth: 1,
+    depth: trash ? undefined : 1,
     page: state.page,
     limit: state.limit ?? pageSizes(schema).defaultLimit,
-    count: countKey({ where, draft }) !== counted || undefined,
-    sort: state.sort ?? "-updatedAt",
+    count: countKey({ where, draft, status: state.status }) !== counted || undefined,
+    sort: state.sort ?? (trash ? "-deletedAt" : "-updatedAt"),
     draft,
     where,
     // A thumbnail is worked out from the filename, the type and the sizes, so a library
-    // reads whole documents.
-    select: schema.upload ? undefined : Object.fromEntries(selected.filter(readable).map((c) => [c, true])),
+    // reads whole documents. So does the Trash: a select can't name deletedAt, and drops it.
+    select: schema.upload || trash ? undefined : Object.fromEntries(selected.filter(readable).map((c) => [c, true])),
   };
 }
