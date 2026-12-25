@@ -230,6 +230,13 @@
     "fields": [{ "name": "title", "type": "text", "required": true }]
   },
   {
+    "slug": "notes_unlocked",
+    "labels": { "singular": "Page", "plural": "Unlocked pages" },
+    "admin": { "hidden": true },
+    "lockDocuments": false,
+    "fields": [{ "name": "title", "type": "text", "required": true }]
+  },
+  {
     "slug": "events",
     "labels": { "singular": "Event", "plural": "Events" },
     "admin": { "hideAPIURL": true },
