@@ -1,0 +1,292 @@
+// @vitest-environment jsdom
+import { cleanup, render, screen, within } from "@testing-library/svelte";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { session, type SchemaEntry } from "#lib/session.svelte.ts";
+import ListPage from "./collections/[slug]/+page.svelte";
+import { page } from "./test-page.svelte.ts";
+
+vi.mock("$app/state", async () => ({
+  page: (await import("./test-page.svelte.ts")).page,
+}));
+vi.mock("$app/navigation", () => ({
+  goto: vi.fn(),
+  beforeNavigate: vi.fn(),
+  afterNavigate: vi.fn(),
+}));
+
+const answer = (body: unknown, status = 200) =>
+  new Response(status === 204 ? null : JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+const entry = (drafts: boolean): SchemaEntry => ({
+  id: "posts",
+  schemaVersion: 1,
+  builtin: false,
+  dataOnly: [],
+  schema: {
+    slug: "posts",
+    admin: { useAsTitle: "title" },
+    versions: drafts ? { drafts: true } : undefined,
+    fields: [{ name: "title", type: "text" }],
+  },
+});
+const at = (search: string) =>
+  (page.url = new URL(`https://cms.test/admin/collections/posts/${search}`));
+// `Entry` types `fields` through its index signature; the server sends it beside the answers.
+const as = (a: Record<string, boolean | "conditional">) => {
+  session.access = {
+    collections: {
+      posts: { read: true, ...a, fields: { title: { read: true } } as never },
+    },
+    globals: {},
+    schemas: false,
+    users: false,
+  };
+};
+
+const deletedAt = new Date(Date.now() - 3 * 3600_000).toISOString();
+let bin: { id: string; title: string; deletedAt: string }[] = [];
+// What the next trash list read answers instead of the bin, once.
+let failNext: Response | undefined;
+let emptied = 0;
+const calls = () =>
+  vi
+    .mocked(fetch)
+    .mock.calls.map(
+      (c) =>
+        `${(c[1] as RequestInit | undefined)?.method ?? "GET"} ${String(c[0])}`,
+    );
+
+beforeEach(() => {
+  bin = [
+    { id: "s1", title: "Spring sale", deletedAt },
+    { id: "s2", title: "Old news", deletedAt },
+    { id: "s3", title: "Draft idea", deletedAt },
+  ];
+  failNext = undefined;
+  emptied = 0;
+  at("");
+  session.schemas = [entry(true)];
+  as({ readDrafts: true, delete: true });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      const path = url.split("?")[0];
+      if (method === "POST" && /\/trash\/[^/]+\/restore$/.test(path)) {
+        const id = decodeURIComponent(path.split("/")[4]);
+        const doc = bin.find((d) => d.id === id)!;
+        bin = bin.filter((d) => d.id !== id);
+        return answer({ id, title: doc.title });
+      }
+      if (method === "DELETE" && path === "/api/posts/trash") {
+        bin = [];
+        return answer({ deleted: emptied });
+      }
+      if (method === "DELETE" && path.startsWith("/api/posts/trash/")) {
+        const id = decodeURIComponent(path.split("/")[4]);
+        bin = bin.filter((d) => d.id !== id);
+        return answer(null, 204);
+      }
+      if (path === "/api/posts/trash") {
+        if (url.includes("limit=1&"))
+          return answer({ docs: [], totalDocs: bin.length });
+        if (failNext) {
+          const r = failNext;
+          failNext = undefined;
+          return r;
+        }
+        return answer({ docs: bin, totalDocs: bin.length, hasNextPage: false });
+      }
+      if (path === "/api/posts/access") return answer({});
+      return answer({
+        docs: [{ id: "p1", title: "Live one" }],
+        totalDocs: 2,
+        hasNextPage: false,
+      });
+    }),
+  );
+});
+// jsdom has no modal dialogs.
+HTMLDialogElement.prototype.showModal = function () {
+  this.open = true;
+};
+HTMLDialogElement.prototype.close = function () {
+  this.open = false;
+};
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  session.access = null;
+});
+
+const tabs = async () => {
+  const nav = await screen.findByRole("navigation", {
+    name: "Filter by status",
+  });
+  const links = within(nav).getAllByRole("link");
+  await vi.waitFor(() =>
+    expect(links.some((l) => l.textContent!.includes("…"))).toBe(false),
+  );
+  return within(nav)
+    .getAllByRole("link")
+    .map((l) => l.textContent!.replace(/\s+/g, " ").trim());
+};
+
+test("Trash (3) is the last status link for a trasher", async () => {
+  render(ListPage);
+  expect(await tabs()).toEqual([
+    "All (2)",
+    "Published (2)",
+    "Drafts (2)",
+    "Scheduled (2)",
+    "Trash (3)",
+  ]);
+  expect(
+    screen.getByRole("link", { name: "Trash (3)" }).getAttribute("href"),
+  ).toBe("/admin/collections/posts/?status=trash");
+});
+
+test("without drafts the links are All and Trash only when non-empty", async () => {
+  session.schemas = [entry(false)];
+  as({ delete: true });
+  render(ListPage);
+  expect(await tabs()).toEqual(["All (2)", "Trash (3)"]);
+  cleanup();
+  bin = [];
+  render(ListPage);
+  await screen.findByRole("link", { name: "Live one" });
+  await vi.waitFor(() =>
+    expect(calls().some((c) => c.includes("/api/posts/trash?"))).toBe(true),
+  );
+  await new Promise((r) => setTimeout(r));
+  expect(
+    screen.queryByRole("navigation", { name: "Filter by status" }),
+  ).toBeNull();
+});
+
+test("an Author without readDrafts on a drafts collection sees no Trash", async () => {
+  as({ delete: "conditional" });
+  render(ListPage);
+  await screen.findByRole("link", { name: "Live one" });
+  expect(screen.queryByRole("link", { name: /Trash/ })).toBeNull();
+  expect(calls().some((c) => c.includes("/trash"))).toBe(false);
+  // The address can't open it either.
+  cleanup();
+  at("?status=trash");
+  render(ListPage);
+  await screen.findByRole("link", { name: "Live one" });
+  expect(calls().some((c) => c.includes("/trash"))).toBe(false);
+});
+
+test("trash rows show Deleted, not Status, newest first", async () => {
+  at("?status=trash");
+  render(ListPage);
+  const table = await screen.findByRole("table");
+  expect(
+    calls().some(
+      (c) =>
+        c.startsWith("GET /api/posts/trash?") &&
+        c.includes("sort=-deletedAt") &&
+        !c.includes("limit=1&"),
+    ),
+  ).toBe(true);
+  expect(
+    within(table).getByRole("columnheader", { name: /^Deleted/ }),
+  ).toBeTruthy();
+  expect(
+    within(table).queryByRole("columnheader", { name: /Status/ }),
+  ).toBeNull();
+  // Sortable by when it went, and by title.
+  expect(
+    within(table)
+      .getByRole("link", { name: /Deleted/ })
+      .getAttribute("href"),
+  ).toContain("sort=deletedAt");
+  expect(
+    within(table).getByRole("link", { name: /Title/ }).getAttribute("href"),
+  ).toContain("sort=title");
+  // Titles are plain text, with the full time on the age.
+  expect(within(table).queryByRole("link", { name: "Spring sale" })).toBeNull();
+  const time = within(table).getAllByText("3h ago")[0];
+  expect(time.getAttribute("title")).toMatch(/\d{4}/);
+  expect(
+    screen
+      .getByRole("link", { name: "Trash (3)" })
+      .getAttribute("aria-current"),
+  ).toBe("page");
+});
+
+test("Restore says the title is back with Edit it", async () => {
+  at("?status=trash");
+  render(ListPage);
+  (await screen.findByRole("button", { name: "Restore Spring sale" })).click();
+  expect(await screen.findByText("“Spring sale” is back.")).toBeTruthy();
+  expect(
+    screen.getByRole("link", { name: "Edit it" }).getAttribute("href"),
+  ).toBe("/admin/collections/posts/s1/");
+  expect(calls()).toContain("POST /api/posts/trash/s1/restore");
+  await vi.waitFor(() => expect(screen.queryByText("Spring sale")).toBeNull());
+  expect(await screen.findByRole("link", { name: "Trash (2)" })).toBeTruthy();
+});
+
+test("Delete permanently confirms one document, then deletes it", async () => {
+  at("?status=trash");
+  render(ListPage);
+  (
+    await screen.findByRole("button", { name: "Delete permanently Old news" })
+  ).click();
+  const dialog = await screen.findByRole("dialog", {
+    name: "Permanently delete 1 document? This can't be undone.",
+  });
+  within(dialog).getByRole("button", { name: "Delete permanently" }).click();
+  await vi.waitFor(() =>
+    expect(calls()).toContain("DELETE /api/posts/trash/s2"),
+  );
+  await vi.waitFor(() => expect(screen.queryByText("Old news")).toBeNull());
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("Empty Trash confirms with the count and reports what went", async () => {
+  emptied = 2;
+  at("?status=trash");
+  render(ListPage);
+  await screen.findByRole("link", { name: "Trash (3)" });
+  screen.getByRole("button", { name: "Empty Trash" }).click();
+  const dialog = await screen.findByRole("dialog", {
+    name: "Permanently delete all 3 documents in the Trash? This can't be undone.",
+  });
+  within(dialog).getByRole("button", { name: "Empty Trash" }).click();
+  await vi.waitFor(() => expect(calls()).toContain("DELETE /api/posts/trash"));
+  expect(
+    await screen.findByText(
+      "Deleted 2. 1 changed while emptying and was left.",
+    ),
+  ).toBeTruthy();
+  expect(await screen.findByText("The Trash is empty.")).toBeTruthy();
+});
+
+test("an empty Trash says so", async () => {
+  bin = [];
+  at("?status=trash");
+  render(ListPage);
+  expect(await screen.findByText("The Trash is empty.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Empty Trash" })).toBeNull();
+});
+
+test("a failed trash load shows Retry and the request id", async () => {
+  failNext = new Response(
+    JSON.stringify({ title: "Boom", status: 500, requestId: "r9" }),
+    { status: 500, headers: { "content-type": "application/problem+json" } },
+  );
+  at("?status=trash");
+  render(ListPage);
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("r9");
+  within(alert).getByRole("button", { name: "Try again" }).click();
+  expect(
+    await screen.findByRole("button", { name: "Restore Spring sale" }),
+  ).toBeTruthy();
+});

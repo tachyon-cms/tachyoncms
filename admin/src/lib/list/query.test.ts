@@ -178,6 +178,8 @@ test("trash is a list state of its own", () => {
   expect(JSON.stringify(q.where)).not.toContain("_status");
   // The trash route takes neither depth nor draft, and sorts newest deleted first.
   expect(q).toMatchObject({ depth: undefined, draft: undefined, sort: "-deletedAt" });
+  // Nor a select that could hold deletedAt (not a selectable field), which a select would drop.
+  expect(q.select).toBeUndefined();
   // Nor does it browse folders: a trashed document's folder may be gone.
   expect(listQuery({ ...posts, folders: true }, trash, true).where).toBeUndefined();
   expect(listPath("posts", trash)).toBe("/api/posts/trash");

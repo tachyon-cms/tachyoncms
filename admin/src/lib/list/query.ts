@@ -175,7 +175,7 @@ export function listQuery(
     draft,
     where,
     // A thumbnail is worked out from the filename, the type and the sizes, so a library
-    // reads whole documents.
-    select: schema.upload ? undefined : Object.fromEntries(selected.filter(readable).map((c) => [c, true])),
+    // reads whole documents. So does the Trash: a select can't name deletedAt, and drops it.
+    select: schema.upload || trash ? undefined : Object.fromEntries(selected.filter(readable).map((c) => [c, true])),
   };
 }
