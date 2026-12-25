@@ -1,19 +1,10 @@
 import "./text.ts";
 import { ApiError } from "#lib/api/errors.ts";
 import { t } from "#lib/i18n/t.ts";
-import { can, heldRequest, type Schema } from "#lib/session.svelte.ts";
-import { isUsers } from "#lib/users/users.ts";
+import { heldRequest } from "#lib/session.svelte.ts";
 
 const trashOf = (slug: string) => `/api/${slug}/trash`;
 const one = (slug: string, id: string) => `${trashOf(slug)}/${encodeURIComponent(id)}`;
-
-/** Whether the caller sees the Trash (D2): the server's own test, `delete`, plus `readDrafts`
- * where there are drafts. Users have no trash. */
-export const mayTrash = (slug: string, schema: Schema): boolean =>
-  !isUsers(slug) && can(slug, "delete") && (!schema.versions?.drafts || can(slug, "readDrafts"));
-
-export const trashCount = async (slug: string, signal?: AbortSignal): Promise<number> =>
-  (await heldRequest<{ totalDocs?: number }>("GET", trashOf(slug), { query: { limit: 1, count: true }, signal })).totalDocs ?? 0;
 
 /** Takes `id` out of the Trash; a 422's `errors[]` say what stops it, for `refusals.ts`. */
 export const restoreOne = (slug: string, id: string): Promise<Record<string, unknown>> =>

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { session, type Schema } from "#lib/session.svelte.ts";
-import { emptied, emptyTrash, mayTrash, purgeOne, restoreOne, trashCount } from "./trash";
+import { mayTrash, trashCount } from "./link";
+import { emptied, emptyTrash, purgeOne, restoreOne } from "./trash";
 
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
 

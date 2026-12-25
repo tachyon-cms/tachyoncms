@@ -38,8 +38,8 @@
   import { ago } from "#lib/i18n/ago.ts";
   import { zonedTime } from "#lib/edit/state.ts";
   import { browserZone } from "#lib/fields/dates.ts";
-  import { emptied, emptyTrash, mayTrash as seesTrash, purgeOne, restoreOne, trashCount } from "#lib/trash/trash.ts";
-  import TrashActions from "#lib/trash/TrashActions.svelte";
+  import { mayTrash as seesTrash, trashCount } from "#lib/trash/link.ts";
+  import type TrashActions from "#lib/trash/TrashActions.svelte";
   import Confirm from "#lib/users/Confirm.svelte";
 
   type Doc = { id: string } & Record<string, unknown>;
@@ -56,7 +56,6 @@
     updatedAt: t("list.column.updatedAt"),
     filename: t("list.column.filename"),
     status: t("list.column.status"),
-    deletedAt: t("trash.column.deleted"),
   };
   const tabNames: Record<string, string> = {
     all: t("list.tab.all"),
@@ -100,6 +99,14 @@
   const trashTab = $derived(!!schema && seesTrash(slug, schema));
   const list = $derived(schema ? forSchema(schema, listState(page.url), readDrafts, readable, trashTab) : listState(page.url));
   const inTrash = $derived(list.status === "trash");
+  // The Trash's calls, row actions and text, loaded the first time its tab opens.
+  let trashKit = $state<{ calls: typeof import("#lib/trash/trash.ts"); Actions: typeof TrashActions }>();
+  $effect(() => {
+    if (!inTrash || trashKit) return;
+    Promise.all([import("#lib/trash/trash.ts"), import("#lib/trash/TrashActions.svelte")])
+      .then(([calls, a]) => (trashKit = { calls, Actions: a.default }))
+      .catch(fail);
+  });
   const title = $derived(schema && titleField(schema));
   // U2: email and role come with every row the server lists; they aren't fields, so neither sorts nor filters.
   const account = (c: string) => users && (c === "email" || c === "role");
@@ -230,7 +237,8 @@
   // `key` is the query it answers, so a re-read of the same list can be told from another list.
   let answer = $state<Answer & { slug: string; key: string }>();
   // Users rows wait for their text and roles (C11), so a row never shows a role it can't name.
-  const rows = $derived(answer?.slug === slug && ready && (!users || staff) ? answer : undefined);
+  // Trash rows wait for the Trash's text, as users rows wait for theirs.
+  const rows = $derived(answer?.slug === slug && ready && (!users || staff) && (!inTrash || trashKit) ? answer : undefined);
   let counts = $state<Record<string, number>>({});
   // Bumped when a folder is made here, so the folders are read again.
   let madeFolder = $state(0);
@@ -509,7 +517,7 @@
 
   function header(c: string): Column {
     const field = schema && fieldOf(schema, c);
-    const text = c === "email" && users ? t("users.column.email") : c === "role" && users ? t("users.column.role") : field ? fieldLabel(field) : (builtIn[c] ?? c);
+    const text = c === "deletedAt" ? t("trash.column.deleted") : c === "email" && users ? t("users.column.email") : c === "role" && users ? t("users.column.role") : field ? fieldLabel(field) : (builtIn[c] ?? c);
     if (!schema || account(c) || !sortable(schema, c, list.status)) return { key: c, label: text };
     const now = list.sort ?? (inTrash ? "-deletedAt" : "-updatedAt");
     const sort = now === c ? "ascending" : now === `-${c}` ? "descending" : undefined;
@@ -580,7 +588,7 @@
     error = undefined;
     report = undefined;
     try {
-      await restoreOne(slug, doc.id);
+      await trashKit!.calls.restoreOne(slug, doc.id);
       back = { slug, id: doc.id, title: titleOf(schema!, doc) };
       recount();
     } catch (e) {
@@ -602,6 +610,7 @@
     back = undefined;
     report = undefined;
     try {
+      const { emptied, emptyTrash, purgeOne } = trashKit!.calls;
       if (doc) await purgeOne(slug, doc.id);
       else report = { slug, text: emptied(count, (await emptyTrash(slug)).deleted).join(" ") };
       purging = undefined;
@@ -733,7 +742,7 @@
     {/if}
     {#if report?.slug === slug}<Banner tone="info" text={report.text} />{/if}
     <!-- WordPress's place for it: above the table, while there's something to empty. -->
-    {#if inTrash && counts.trash}
+    {#if inTrash && counts.trash && trashKit}
       <div class="empty-trash">
         <button
           type="button"
@@ -895,11 +904,11 @@
               {#if c === linkColumn}
                 {@const name = titleOf(schema, doc)}
                 <td class="title">
-                  {#if inTrash}
+                  {#if inTrash && trashKit}
                     <!-- Plain text until the trashed view has its route (P22). -->
                     <span class="name">{#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}</span>
                     <div class="actions">
-                      <TrashActions title={name} {busy} onrestore={() => restore(doc)} onpurge={() => (purging = { doc, count: 1 })} />
+                      <trashKit.Actions title={name} {busy} onrestore={() => restore(doc)} onpurge={() => (purging = { doc, count: 1 })} />
                     </div>
                   {:else}
                     <a class="name" href={hrefOf(doc)}>

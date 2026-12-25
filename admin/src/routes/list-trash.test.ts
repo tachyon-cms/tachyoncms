@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { t } from "#lib/i18n/t.ts";
 import { session, type SchemaEntry } from "#lib/session.svelte.ts";
 import ListPage from "./collections/[slug]/+page.svelte";
 import { page } from "./test-page.svelte.ts";
@@ -135,6 +136,18 @@ const tabs = async () => {
     .map((l) => l.textContent!.replace(/\s+/g, " ").trim());
 };
 
+// First in the file: once a Trash tab has loaded its text, it stays for the run.
+test("the Trash's text loads only with the Trash tab", async () => {
+  render(ListPage);
+  await screen.findByRole("link", { name: "Trash (3)" });
+  expect(() => t("trash.restore")).toThrow();
+  cleanup();
+  at("?status=trash");
+  render(ListPage);
+  await screen.findByRole("button", { name: "Restore Spring sale" });
+  expect(t("trash.restore")).toBe("Restore");
+});
+
 test("Trash (3) is the last status link for a trasher", async () => {
   render(ListPage);
   expect(await tabs()).toEqual([
@@ -266,6 +279,16 @@ test("Empty Trash confirms with the count and reports what went", async () => {
     ),
   ).toBeTruthy();
   expect(await screen.findByText("The Trash is empty.")).toBeTruthy();
+});
+
+test("Empty Trash with one document says the 1 document", async () => {
+  bin = bin.slice(0, 1);
+  emptied = 1;
+  at("?status=trash");
+  render(ListPage);
+  await screen.findByRole("link", { name: "Trash (1)" });
+  screen.getByRole("button", { name: "Empty Trash" }).click();
+  expect(await screen.findByRole("dialog", { name: "Permanently delete the 1 document in the Trash? This can't be undone." })).toBeTruthy();
 });
 
 test("an empty Trash says so", async () => {
