@@ -1,5 +1,6 @@
 {
   "locks.someone": "Someone",
+  "locks.marker": "{name} is editing",
   "locks.editing": "{name} is editing this {label}.",
   "locks.editingGlobal": "{name} is editing {label}.",
   "locks.lastActive": "Last active {ago}.",

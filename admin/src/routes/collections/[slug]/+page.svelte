@@ -43,9 +43,13 @@
   import type RestoreProblem from "#lib/trash/RestoreProblem.svelte";
   import type { Refusal } from "#lib/trash/RestoreProblem.svelte";
   import Confirm from "#lib/users/Confirm.svelte";
+  import { lockSeconds, type Holder } from "#lib/locks/lock.ts";
+  import { locksText } from "#lib/locks/text.ts";
 
   type Doc = { id: string } & Record<string, unknown>;
-  type Answer = { docs: Doc[]; totalDocs: number; hasNextPage: boolean; own?: Map<string, DocAccess> };
+  // `held`: who holds a live lock on each row, as `GET /api/{slug}/locks` says (D10).
+  type Held = Record<string, { lockedBy: Holder }>;
+  type Answer = { docs: Doc[]; totalDocs: number; hasNextPage: boolean; own?: Map<string, DocAccess>; held?: Held };
   type Sub = Crumb & { count?: number };
   // The row under the folders that loads the next lot of them.
   const MORE = { id: "folders-more" };
@@ -315,6 +319,19 @@
   // Another set of filters starts again from the first page.
   const applyFilters = (rows: Row[]) => goto(go({ where: toWhere(rows), page: 1 }), { reset: false });
 
+  // D10: the locks are read with each page only where the server answers them [B1, B3]; a
+  // trashed document has no lock.
+  const locking = $derived(!!schema && !users && !inTrash && lockSeconds(schema) !== null && can(slug, "update"));
+  const heldBy = async (from: string, signal: AbortSignal) => {
+    await locksText();
+    return (await request<{ locks: Held }>("GET", `/api/${from}/locks`, { signal })).locks;
+  };
+  /** Who else is editing `doc`, if anyone: your own locks show nothing. */
+  const holder = (doc: Doc) => {
+    const by = rows?.held?.[doc.id]?.lockedBy;
+    return by && by.id !== session.me?.id ? by : undefined;
+  };
+
   const fail = (e: unknown) => {
     if (e instanceof DOMException && e.name === "AbortError") return;
     // A changed content model has its own banner, with the reload that fixes it.
@@ -327,7 +344,7 @@
     const ctl = new AbortController();
     const known = total?.slug === slug ? total : undefined;
     const query = listQuery(schema, list, readDrafts, readable, known?.key);
-    const [at, from, filters] = [list.page, slug, applied];
+    const [at, from, filters, locks] = [list.page, slug, applied, locking];
     // Without `count`: a re-read that reuses the total is still the same list.
     const key = `${slug}?${encodeQuery({ ...query, count: undefined })}`;
     error = undefined;
@@ -351,7 +368,14 @@
         const again = answer?.slug === from;
         // The rows show at once. Until their own answers come, a re-read keeps the last ones
         // for the rows they cover (so their picks stay), and any other row is read-only.
-        answer = { ...a, own: again ? answer?.own : undefined, slug: from, key };
+        answer = { ...a, own: again ? answer?.own : undefined, held: again && locks ? answer?.held : undefined, slug: from, key };
+        // A failed read leaves the rows as they are, unmarked.
+        if (locks)
+          heldBy(from, ctl.signal)
+            .then((held) => {
+              if (!ctl.signal.aborted && answer) answer = { ...answer, held };
+            })
+            .catch(() => {});
         answers(from, a.docs, ctl.signal)
           .then((own) => {
             if (!ctl.signal.aborted && answer) answer = { ...answer, own };
@@ -953,6 +977,7 @@
             {#each columns as c (c)}
               {#if c === linkColumn}
                 {@const name = titleOf(schema, doc)}
+                {@const by = holder(doc)}
                 <td class="title">
                   {#if inTrash && trashKit}
                     <a class="name" href={trashedHref(slug, doc.id)}>{#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}</a>
@@ -961,7 +986,10 @@
                     </div>
                   {:else}
                     <a class="name" href={hrefOf(doc)}>
+                      {#if by}<Icon name="lock" />{/if}
                       {#if c === title}{own(doc) ? t("users.you", { name }) : name}{:else}<Cell {schema} column={c} {doc} />{/if}
+                      <!-- In the link, so its name says it too (D10). -->
+                      {#if by}<span class="held">{t("locks.marker", { name: by.name?.trim() || t("locks.someone") })}</span>{/if}
                     </a>
                     <!-- Beside the link, so it isn't part of the file's name. -->
                     {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
@@ -1194,9 +1222,21 @@
   .link.more {
     color: var(--c-accent);
   }
-  /* Row actions show on hover and on focus within the row, and always on a narrow screen. */
+  .name :global(svg.icon) {
+    margin-right: 0.25rem;
+    vertical-align: -0.2em;
+  }
+  .held {
+    display: block;
+    color: var(--c-muted);
+    font-size: 0.875rem;
+    font-weight: 400;
+  }
+  /* Row actions and the lock's words show on hover and on focus within the row, and always on
+     a narrow screen. Opacity, not visibility, keeps the words in the link's name. */
   @media (min-width: 960px) and (hover: hover) {
-    :global(tr):not(:hover):not(:focus-within) .actions {
+    :global(tr):not(:hover):not(:focus-within) .actions,
+    :global(tr):not(:hover):not(:focus-within) .held {
       opacity: 0;
     }
   }

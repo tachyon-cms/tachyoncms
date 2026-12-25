@@ -308,6 +308,22 @@ test.describe("Locks", () => {
     await openHeld(page, slug, id);
   });
 
+  test("the list marks a row someone else is editing", async ({ page, admin }) => {
+    const slug = await collection(admin);
+    const id = await make(admin, slug);
+    const editor = await apiAs(USERS.editor.email);
+    const took = await editor.post(`/api/${slug}/${id}/lock`, { data: {} });
+    expect(took.status(), await took.text()).toBe(200);
+    await signIn(page, "admin");
+    await page.goto(`/admin/collections/${slug}/`);
+    const link = page.getByRole("link", { name: /Spring sale.* Eddie Editor is editing$/ });
+    await link.focus();
+    await expect(link.getByText("Eddie Editor is editing", { exact: true })).toBeVisible();
+    await expect(link.locator("svg.icon")).toBeVisible();
+    await expectAccessible(page);
+    await atNarrow(page);
+  });
+
   test("a content type with locking off, and users, open without a lock", async ({ page, admin, newContext }) => {
     const slug = await collection(admin, { lockDocuments: false });
     const id = await make(admin, slug);

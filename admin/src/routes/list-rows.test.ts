@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/svelte";
+import { tick } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { beforeNavigate } from "$app/navigation";
 import { page } from "$app/state";
@@ -543,4 +544,71 @@ test("no leaving while a bulk delete runs, so the ones deleted are always report
   expect(running.cancel).toHaveBeenCalled();
   release();
   await vi.waitFor(() => expect(bar.getByRole("status").textContent).toBe("Deleted 2 users."));
+});
+
+// D10: who else is editing a row, from `GET /api/{slug}/locks` read with each page.
+const until = "2026-12-25T10:05:00.000Z";
+const withLocks = (locks: unknown) => {
+  session.schemas = [
+    { id: "posts", schemaVersion: 1, builtin: false, dataOnly: [], schema: { slug: "posts", fields: [{ name: "title", type: "text" }] } },
+  ] as typeof session.schemas;
+  session.me = { id: "u1", email: "", role: "editor" } as typeof session.me;
+  vi.mocked(fetch).mockImplementation(async (url) => {
+    const u = String(url);
+    if (u === "/api/posts/locks") return locks instanceof Response ? locks : answer({ locks });
+    return answer({ docs, totalDocs: 2 });
+  });
+};
+
+test("rows someone else holds show the marker and its words", async () => {
+  as(true);
+  withLocks({ theirs: { lockedBy: { id: "u2", name: "Ana" }, until }, mine: { lockedBy: { id: "u3", name: null }, until } });
+  render(ListPage);
+  const link = await screen.findByRole("link", { name: "Theirs Ana is editing" });
+  expect(link.querySelector("svg.icon")).toBeTruthy();
+  // A name withheld from the caller reads as the edit screen's does.
+  expect(await screen.findByRole("link", { name: "Mine Someone is editing" })).toBeTruthy();
+  expect(sent().filter((u) => u.includes("/locks"))).toEqual(["/api/posts/locks"]);
+});
+
+test("your own locks show nothing", async () => {
+  as(true);
+  withLocks({ mine: { lockedBy: { id: "u1", name: "Me" }, until } });
+  render(ListPage);
+  await vi.waitFor(() => expect(sent()).toContain("/api/posts/locks"));
+  await tick();
+  const mine = await screen.findByRole("link", { name: "Mine" });
+  expect(mine.querySelector("svg.icon")).toBeNull();
+  expect(screen.queryByText(/is editing/)).toBeNull();
+});
+
+test("no /locks request without update, on users or with locking off", async () => {
+  as(false);
+  withLocks({});
+  const { unmount } = render(ListPage);
+  await row("Theirs");
+  unmount();
+
+  as(true);
+  withLocks({});
+  session.schemas[0]!.schema.lockDocuments = false;
+  const off = render(ListPage);
+  await row("Theirs");
+  off.unmount();
+
+  asAdmin();
+  render(ListPage);
+  await row("Ann");
+  expect(sent().filter((u) => u.includes("/locks"))).toEqual([]);
+});
+
+test("a failed /locks request leaves the list as it was", async () => {
+  as(true);
+  withLocks(new Response("{}", { status: 500, headers: { "content-type": "application/json" } }));
+  render(ListPage);
+  await vi.waitFor(() => expect(sent()).toContain("/api/posts/locks"));
+  await tick();
+  expect(await screen.findByRole("link", { name: "Theirs" })).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByText(/is editing|went wrong/i)).toBeNull();
 });
