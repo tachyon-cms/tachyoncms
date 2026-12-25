@@ -14,7 +14,8 @@ export type Result<T> = { ok: true; value: T } | { ok: false; error: unknown };
  * document someone is editing leaves the rest `held`, neither done nor failed (P16, P25). */
 export type Outcome = {
   done: Item[];
-  failed: { item: Item; reason: string; code?: string; requestId?: string; errors?: { path: string; message: string }[] }[];
+  // `named`: the reason starts with a holder's name, whose capital stays in a sentence.
+  failed: { item: Item; reason: string; named?: true; code?: string; requestId?: string; errors?: { path: string; message: string }[] }[];
   held?: Item[];
 };
 export type Kind = "trash" | "restore" | "publish" | "unpublish" | "move" | "delete" | "purge";
@@ -59,19 +60,19 @@ function sort(items: Item[], results: Result<unknown>[]): Outcome {
   return out;
 }
 
-/** "Ana is editing it" for a 423's `lockedBy`, "Someone" when the name is withheld [B1], made
- * to sit in a sentence already, since a name keeps its capital. With no token of its own, the
- * bar is refused for the signed-in user's other tab too. */
-const editing = (by: unknown): string => {
+/** "Ana is editing it" for a 423's `lockedBy`, marked `named` so the name keeps its capital;
+ * "Someone is editing it" when the name is withheld [B1]. With no token of its own, the bar is
+ * refused for the signed-in user's other tab too. */
+const editing = (by: unknown): { reason: string; named?: true } => {
   const b = typeof by === "object" && by ? (by as { id?: unknown; name?: unknown }) : {};
-  if (b.id !== undefined && b.id === session.me?.id) return inSentence(t("locks.otherTab"));
-  return t("locks.editingIt", { name: (typeof b.name === "string" && b.name.trim()) || t("locks.someone") });
+  if (b.id !== undefined && b.id === session.me?.id) return { reason: t("locks.otherTab") };
+  const name = typeof b.name === "string" ? b.name.trim() : "";
+  return name ? { reason: t("locks.editingIt", { name }), named: true } : { reason: t("locks.editingIt", { name: t("locks.someone") }) };
 };
 const isLocked = (e: unknown): e is ApiError => e instanceof ApiError && e.status === 423;
-const reason = (e: unknown) =>
-  e instanceof DOMException && e.name === "AbortError" ? t("bulk.stopped") : isLocked(e) ? editing(e.extra.lockedBy) : errorText(e).text;
+const reason = (e: unknown) => (e instanceof DOMException && e.name === "AbortError" ? t("bulk.stopped") : errorText(e).text);
 const why = (e: unknown) => ({
-  reason: reason(e),
+  ...(isLocked(e) ? editing(e.extra.lockedBy) : { reason: reason(e) }),
   code: e instanceof ApiError ? e.code : undefined,
   requestId: e instanceof ApiError ? e.requestId : undefined,
   ...(e instanceof ApiError && e.errors.length ? { errors: e.errors } : {}),
@@ -154,7 +155,7 @@ export async function publish(slug: string, items: Item[], onProgress?: Progress
         const named = chunk.some((_, k) => locked.has(k));
         const rest: Item[] = [];
         chunk.forEach((item, k) => {
-          if (!named || locked.has(k)) out.failed.push({ item, ...why(e), ...(named ? { reason: editing(locked.get(k)) } : {}) });
+          if (!named || locked.has(k)) out.failed.push({ item, code: e.code, requestId: e.requestId, ...editing(named ? locked.get(k) : e.extra.lockedBy) });
           else rest.push(item);
         });
         const held = [...rest, ...items.slice(at + BATCH)];
@@ -208,8 +209,8 @@ export async function allMatching(path: string, query: Query, max = MAX_MATCHING
 }
 
 /** "Spring sale (you can only trash your own posts)": the reason made to sit in a sentence. */
-export const failure = ({ item, reason, code }: Outcome["failed"][number]): string =>
-  t("bulk.failure", { title: item.title, reason: code === "locked" ? reason : inSentence(reason) });
+export const failure = ({ item, reason, named }: Outcome["failed"][number]): string =>
+  t("bulk.failure", { title: item.title, reason: named ? reason : inSentence(reason) });
 
 /** A server sentence made to sit inside another: no full stop, and lowercased only where the
  * next letter is too, so "API keys" stays as it is. */
@@ -254,6 +255,8 @@ export const running = (kind: Kind, done: number, count: number) => words[kind].
 export function summary(kind: Kind, out: Outcome, label: { one: string; other: string }, folder = ""): string {
   const count = out.done.length;
   const said = words[kind].done({ count, label: count === 1 ? label.one : label.other, folder });
-  if (!out.failed.length) return said;
-  return `${said} ${words[kind].failed({ count: out.failed.length, failures: inWords.format(out.failed.map(failure)) })}`;
+  const failed = out.failed.length ? ` ${words[kind].failed({ count: out.failed.length, failures: inWords.format(out.failed.map(failure)) })}` : "";
+  // P39: only a publish holds any, after a 423 loaded locks.json.
+  const held = out.held?.length ? ` ${t("locks.notPublished", { count: out.held.length })}` : "";
+  return said + failed + held;
 }

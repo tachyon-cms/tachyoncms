@@ -270,12 +270,13 @@ test("a publish someone's editing stopped offers Publish the others, which sends
   render(BulkBar, props({ count: 3, actions: { trash: false, publish: true, unpublish: false, move: false, restore: false, purge: false }, items: async () => three }));
   await fireEvent.click(screen.getByRole("button", { name: "Publish" }));
   const others = await screen.findByRole("button", { name: "Publish the others" });
-  expect(screen.getByRole("status").textContent).toContain("Beta (Ana is editing it)");
+  expect(screen.getByRole("status").textContent).toBe("Published 0 posts. 1 couldn't be published: Beta (Ana is editing it). 2 not published yet.");
   expect(urls).toEqual(["POST /api/publish-batch"]);
   await fireEvent.click(others);
   await waitFor(() => expect(urls).toHaveLength(2));
   expect(urls[1]).toBe("POST /api/publish-batch");
   expect((JSON.parse(bodies[1]) as { documents: { id: string }[] }).documents.map((d) => d.id)).toEqual(["a", "c"]);
-  await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published 2 posts."));
+  // The first run's refusal stays (P39).
+  await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published 2 posts. 1 couldn't be published: Beta (Ana is editing it)."));
   expect(screen.queryByRole("button", { name: "Publish the others" })).toBeNull();
 });

@@ -359,7 +359,7 @@ test.describe("Locks", () => {
     const refused = page.waitForResponse((r) => r.url().endsWith("/api/publish-batch"));
     await bar.getByRole("button", { name: "Publish", exact: true }).click();
     expect((await refused).status()).toBe(423);
-    await expect(bar.getByRole("status")).toContainText(`Published 0 locked articles. 1 couldn't be published: ${heldTitle} (Eddie Editor is editing it).`);
+    await expect(bar.getByRole("status")).toHaveText(`Published 0 locked articles. 1 couldn't be published: ${heldTitle} (Eddie Editor is editing it). 2 not published yet.`);
     const others = bar.getByRole("button", { name: "Publish the others" });
     await expect(others).toBeVisible();
     await expectAccessible(page);
@@ -368,7 +368,8 @@ test.describe("Locks", () => {
     const sent = page.waitForRequest((r) => r.url().endsWith("/api/publish-batch"));
     await others.click();
     expect(((await sent).postDataJSON() as { documents: { id: string }[] }).documents.map((d) => d.id).sort()).toEqual([ids[0], ids[2]].sort());
-    await expect(bar.getByRole("status")).toHaveText("Published 2 locked articles.");
+    // P39: the first refusal stays in the summary.
+    await expect(bar.getByRole("status")).toHaveText(`Published 2 locked articles. 1 couldn't be published: ${heldTitle} (Eddie Editor is editing it).`);
     await expect(others).toHaveCount(0);
     expect(singles).toEqual([]);
     const status = async (id: string) => ((await (await admin.get(`/api/${slug}/${id}?draft=true`)).json()) as { status: string }).status;

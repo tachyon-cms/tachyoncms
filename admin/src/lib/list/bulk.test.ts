@@ -338,7 +338,15 @@ test("a 423 reads as who is editing it", async () => {
   );
   const out = await trash("posts", [items(1)[0], { id: "id1", title: "Spring sale" }, items(1, 2)[0]]);
   expect(out.failed.map((f) => f.reason)).toEqual(["Ana is editing it", "Someone is editing it"]);
-  expect(summary("trash", { done: [], failed: out.failed.slice(0, 1) }, { one: "post", other: "posts" })).toContain("Spring sale (Ana is editing it)");
+  // A name keeps its capital in the sentence; the withheld one reads as any other reason.
+  expect(summary("trash", { done: [], failed: out.failed }, { one: "post", other: "posts" })).toContain("Spring sale (Ana is editing it) and Doc 2 (someone is editing it).");
+});
+
+test("a 423 without the locked code still keeps the holder's capital", async () => {
+  fetchMock.mockImplementation(async () => json(423, { title: "Locked", status: 423, lockedBy: { id: "u2", name: "Ana" } }));
+  for (const out of [await trash("posts", items(1)), await unpublish("posts", items(1)), await move("posts", items(1), null)]) {
+    expect(failure(out.failed[0])).toBe("Doc 0 (Ana is editing it)");
+  }
 });
 
 test("a locked entry stops the batch and publishes nothing until Publish the others", async () => {
@@ -346,8 +354,10 @@ test("a locked entry stops the batch and publishes nothing until Publish the oth
   const out = await publish("posts", items(3));
   expect(calls().map((c) => c.url)).toEqual(["/api/publish-batch"]);
   expect(out.done).toEqual([]);
-  expect(out.failed).toEqual([{ item: items(1, 1)[0], reason: "Ana is editing it", code: "locked" }]);
+  expect(out.failed).toEqual([{ item: items(1, 1)[0], reason: "Ana is editing it", named: true, code: "locked" }]);
   expect(out.held).toEqual([items(1)[0], items(1, 2)[0]]);
+  expect(summary("publish", out, { one: "post", other: "posts" })).toBe("Published 0 posts. 1 couldn't be published: Doc 1 (Ana is editing it). 2 not published yet.");
+  expect(summary("publish", { done: [], failed: [], held: items(1) }, { one: "post", other: "posts" })).toBe("Published 0 posts. 1 not published yet.");
   fetchMock.mockReset();
   fetchMock.mockImplementation(async () => json(200, { docs: [] }));
   const again = await publish("posts", out.held!);
@@ -378,7 +388,8 @@ test("a 423 for your own other tab says so", async () => {
   try {
     fetchMock.mockImplementation(async () => locked({ lockedBy: { id: "me", name: "Me" } }));
     const out = await unpublish("posts", items(1));
-    expect(out.failed[0].reason).toBe("you're editing this in another tab");
+    expect(out.failed[0].reason).toBe("You're editing this in another tab.");
+    expect(failure(out.failed[0])).toBe("Doc 0 (you're editing this in another tab)");
   } finally {
     session.me = null;
   }

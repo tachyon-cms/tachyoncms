@@ -21,5 +21,7 @@
   "locks.takeBackAskSelf": "Taking back replaces your unsaved changes with your other tab's last save.",
   "locks.copyFailed": "Couldn't copy. Select and copy the text below.",
   "locks.editingIt": "{name} is editing it",
-  "locks.publishOthers": "Publish the others"
+  "locks.publishOthers": "Publish the others",
+  "locks.notPublished_one": "{count} not published yet.",
+  "locks.notPublished_other": "{count} not published yet."
 }
