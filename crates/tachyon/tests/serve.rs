@@ -236,6 +236,62 @@ async fn a_stored_token_in_a_preview_url_is_warned_of_at_startup(pool: sqlx::PgP
     assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
 }
 
+/// Two servers started at once on an empty database both come up, with every migration
+/// applied and startup heal's time indexes built. Each start runs the migrations under
+/// sqlx's blocking lock, so a migration that waits on other sessions, such as a
+/// `CREATE INDEX CONCURRENTLY`, would deadlock here (#584, #652).
+#[sqlx::test(migrations = false)]
+async fn two_servers_started_together_both_come_up(pool: sqlx::PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = [dir.path().join("a.log"), dir.path().join("b.log")];
+    // Both bound at once, so the OS can't hand the same port out twice.
+    let held = [(); 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let ports = held.each_ref().map(|l| l.local_addr().unwrap().port());
+    drop(held);
+    let pool_ref = &pool;
+    let started: Vec<(Server, bool)> = std::thread::scope(|s| {
+        let both: Vec<_> = (0..2)
+            .map(|i| {
+                let (port, log) = (ports[i], &logs[i]);
+                s.spawn(move || serve(pool_ref, port, log))
+            })
+            .collect();
+        both.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let stderr = || {
+        logs.each_ref()
+            .map(|l| std::fs::read_to_string(l).unwrap_or_default())
+    };
+    for (i, (_, up)) in started.iter().enumerate() {
+        assert!(up, "server {i} never started listening:\n{}", stderr()[i]);
+    }
+    let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE success")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(applied as usize, tachyon_db::MIGRATOR.iter().count());
+    // Heal runs in the background after listening; it's done once all three are valid.
+    let built = "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+                 WHERE i.indisvalid AND c.relname IN \
+                 ('documents_updated', 'documents_published_updated', 'documents_created')";
+    let mut seen = 0_i64;
+    for _ in 0..300 {
+        seen = sqlx::query_scalar(built).fetch_one(&pool).await.unwrap();
+        if seen == 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    drop(started);
+    let logs = stderr();
+    assert_eq!(seen, 3, "heal never built the time indexes:\n{logs:?}");
+    for log in &logs {
+        assert!(!log.contains("couldn't drop indexes"), "{log}");
+        assert!(!log.contains("couldn't build the indexes"), "{log}");
+        assert!(!log.contains("deadlock"), "{log}");
+    }
+}
+
 /// `tachyon <args>` against the test database `pool` names, run in `dir`, with no
 /// `RUST_LOG`: its exit, stdout and stderr.
 fn tachyon(pool: &sqlx::PgPool, dir: &std::path::Path, args: &[&str]) -> (bool, String, String) {
