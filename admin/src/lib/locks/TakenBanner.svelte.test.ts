@@ -81,8 +81,9 @@ test("a copy that fails shows the text, focused and selected, to copy by hand (P
   render(TakenBanner, props({ changes: () => "Title: Spring" }));
   await fireEvent.click(screen.getByRole("button", { name: "Copy my changes" }));
   const said = "Couldn't copy. Select and copy the text below.";
-  await vi.waitFor(() => expect(screen.getByRole("status").textContent).toBe(said));
-  const box = screen.getByRole("textbox", { name: said }) as HTMLTextAreaElement;
+  // The focused field's label says it, once: the status line is for "Copied" only.
+  const box = (await screen.findByRole("textbox", { name: said })) as HTMLTextAreaElement;
+  expect(screen.getByRole("status").textContent).toBe("");
   expect([box.value, box.readOnly, document.activeElement === box]).toEqual(["Title: Spring", true, true]);
   expect([box.selectionStart, box.selectionEnd]).toEqual([0, "Title: Spring".length]);
   // Inside the Take back dialog too.
@@ -91,6 +92,19 @@ test("a copy that fails shows the text, focused and selected, to copy by hand (P
   const dialog = screen.getByRole("dialog");
   await fireEvent.click(within(dialog).getByRole("button", { name: "Copy my changes" }));
   await vi.waitFor(() => expect((within(dialog).getByRole("textbox", { name: said }) as HTMLTextAreaElement).value).toBe("Title: Spring"));
+});
+
+test("the Take back dialog is described by nothing but its sentence: no buttons or pasted text", async () => {
+  render(TakenBanner, props());
+  await fireEvent.click(screen.getByRole("button", { name: "Take back" }));
+  expect(screen.getByRole("dialog").hasAttribute("aria-describedby")).toBe(false);
+});
+
+test("a re-take that finds your own other tab says you're editing there", async () => {
+  render(TakenBanner, props({ mode: "otherTab", by: { id: "u1", name: "Ann" } }));
+  expect(screen.getByRole("alert").textContent).toContain("You're editing this in another tab.");
+  await fireEvent.click(screen.getByRole("button", { name: "Take back" }));
+  expect(screen.getByRole("dialog", { name: "Taking back replaces your unsaved changes with your other tab's last save." })).toBeTruthy();
 });
 
 test("Take back from your own other tab names your other tab (P34)", async () => {

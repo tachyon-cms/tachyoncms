@@ -19,4 +19,6 @@ test("changedText lists dirty top-level fields only", () => {
   expect(changedText(form, fields)).toBe("Title: Spring\nBody: New words");
   form.values.tags = [{ tag: "sale" }];
   expect(changedText(form, fields).split("\n").at(-1)).toMatch(/^Tags: \[\{.*"tag":"sale".*\}\]$/);
+  form.values.tags = null;
+  expect(changedText(form, fields).split("\n").at(-1)).toBe("Tags:");
 });

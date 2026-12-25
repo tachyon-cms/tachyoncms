@@ -18,14 +18,16 @@
     by: Holder;
     /** The last save's time, or when it was opened, as the screen shows times. */
     since: string;
-    /** Taken over; found someone on a re-take after a lapse; or you, in another tab. */
-    mode: "taken" | "retake" | "self";
+    /** Taken over; found someone on a re-take after a lapse; you took over in another tab; or a
+     * re-take found you editing in another tab. */
+    mode: "taken" | "retake" | "self" | "otherTab";
     onretake: () => void;
     /** The unsaved changes as text, a "{label}: {value}" line per field. */
     changes: () => string;
   } = $props();
   const name = $derived(by.name?.trim() || t("locks.someone"));
-  const text = $derived(mode === "self" ? t("locks.tookOverSelf") : mode === "retake" ? t("locks.editingNow", { name, time: since }) : t("locks.tookOver", { name, time: since }));
+  const self = $derived(mode === "self" || mode === "otherTab");
+  const text = $derived(mode === "self" ? t("locks.tookOverSelf") : mode === "otherTab" ? t("locks.otherTab") : mode === "retake" ? t("locks.editingNow", { name, time: since }) : t("locks.tookOver", { name, time: since }));
   // Dropped once the person acts on it or moves into it.
   let alerting = $state(true);
   let asking = $state(false);
@@ -45,7 +47,7 @@
     );
     await tick();
     if (ok) said = t("media.copied");
-    else [said, failed] = [t("locks.copyFailed"), text];
+    else failed = text;
   }
   /** The failed copy's text takes focus, selected. */
   function grab(el: HTMLTextAreaElement) {
@@ -71,13 +73,17 @@
   {@render result(!asking)}
 </div>
 {#snippet result(here: boolean)}
-  <!-- Mounted empty and filled after, so it's read out. -->
-  <p id="{id}-said-{here}" class:live={!failed} role="status">{here ? said : ""}</p>
-  {#if here && failed}<textarea class="taken-copy" readonly rows="4" aria-labelledby="{id}-said-{here}" value={failed} {@attach grab}></textarea>{/if}
+  <!-- "Copied", read out. A failure is said once, as the label of the field that takes focus. -->
+  <p class="live" role="status">{here ? said : ""}</p>
+  {#if here && failed}
+    <p id="{id}-failed">{t("locks.copyFailed")}</p>
+    <textarea class="taken-copy" readonly rows="4" aria-labelledby="{id}-failed" value={failed} {@attach grab}></textarea>
+  {/if}
 {/snippet}
 {#if asking}
   <Confirm
-    title={mode === "self" ? t("locks.takeBackAskSelf") : t("locks.takeBackAsk", { name })}
+    described={false}
+    title={self ? t("locks.takeBackAskSelf") : t("locks.takeBackAsk", { name })}
     action={t("locks.takeBack")}
     busy={false}
     {opener}

@@ -5,10 +5,15 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { goto } from "$app/navigation";
 import { listHref } from "#lib/nav.ts";
 import { type Access, session, type SchemaEntry } from "#lib/session.svelte.ts";
+import { ApiError } from "#lib/api/errors.ts";
+import { sendFile } from "#lib/media/upload.ts";
 import Edit from "./Edit.svelte";
 
 vi.mock("$app/state", () => ({ page: { state: {}, params: {}, url: new URL("https://cms.test/admin/collections/articles/a1/") } }));
 vi.mock("$app/navigation", () => ({ goto: vi.fn(), beforeNavigate: vi.fn(), afterNavigate: vi.fn() }));
+// The file panel's two writes as plain buttons; Replace file's multipart send is watched.
+vi.mock("#lib/media/FilePanel.svelte", async () => ({ default: (await import("#lib/edit/fixtures/FilePanelStub.svelte")).default }));
+vi.mock("#lib/media/upload.ts", async (actual) => ({ ...(await actual<typeof import("#lib/media/upload.ts")>()), sendFile: vi.fn() }));
 // Each lock's path when it's stopped, so a move to another document can be seen to end the last.
 const stopped = vi.hoisted(() => [] as string[]);
 vi.mock("#lib/locks/lock.ts", async (load) => {
@@ -30,7 +35,7 @@ vi.mock("#lib/locks/lock.ts", async (load) => {
 const answer = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
 const problem = (status: number, body: object) => new Response(JSON.stringify({ status, title: "Locked", ...body }), { status, headers: { "content-type": "application/problem+json" } });
 const fieldAnswers = { title: { read: true, create: true, update: true }, name: { read: true, create: true, update: true } };
-const full = { read: true, create: true, update: true, delete: true, fields: fieldAnswers } as unknown as Access["collections"][string];
+const full = { read: true, create: true, update: true, delete: true, publish: true, fields: fieldAnswers } as unknown as Access["collections"][string];
 const access: Access = { collections: { articles: full, users: full }, globals: {}, schemas: false, users: true };
 const articles = (lockDocuments?: false | { duration: number }, versions?: Record<string, unknown>): SchemaEntry => ({
   id: "articles",
@@ -53,10 +58,20 @@ let renew: () => Response = () => answer({ lockToken: "tcl_a", until: "2026-12-2
 let patch: () => Response = () => answer({ id: "a1", title, updatedAt: "2026-12-01T00:05:00.000Z" });
 // The stored title, read by each GET of the document.
 let title = "Spring sale";
+// The stored status, for a drafts collection.
+let status = "draft";
+// A write ("METHOD /suffix", "" for the document itself) the server refuses with 423.
+let refuse = "";
+// Each GET of the document's access fails while set.
+let accessFails = false;
 
 const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   const path = new URL(url, "https://cms.test").pathname;
-  const doc = /^\/api\/articles\/(a[12])(\/lock|\/access|\/schedule)?$/.exec(path);
+  const doc = /^\/api\/articles\/(a[12])(\/lock|\/access|\/schedule|\/publish|\/unpublish)?$/.exec(path);
+  if (doc && refuse === `${init?.method ?? "GET"} ${doc[2] ?? ""}`) return problem(423, { code: "locked", detail: "Someone is editing this document.", lockedBy: { id: "u2", name: "Ana" } });
+  if (init?.method === "POST" && doc?.[2] === "/publish") return answer({ id: doc[1], title, status: "published", updatedAt: "2026-12-01T00:06:00.000Z" });
+  if (init?.method === "POST" && doc?.[2] === "/unpublish") return answer({ id: doc[1], title, status: "draft", updatedAt: "2026-12-01T00:06:00.000Z" });
+  if (init?.method === "PUT" && doc?.[2] === "/schedule") return new Response(init.body as string, { headers: { "content-type": "application/json" } });
   if (init?.method === "POST" && doc?.[2] === "/lock") {
     const body = JSON.parse(String(init.body ?? "{}"));
     return body.takeOver ? answer({ lockToken: "tcl_b", until: "2026-12-25T12:05:00Z" }) : body.lockToken ? renew() : take();
@@ -64,8 +79,9 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   if (init?.method === "DELETE" && doc?.[2] === "/lock") return new Response(null, { status: 204 });
   if (init?.method === "PATCH" && doc && !doc[2]) return patch();
   if (doc?.[2] === "/schedule") return answer({ publishAt: null, unpublishAt: null });
-  if (doc?.[2] === "/access") return answer({ update: true, delete: true, fields: fieldAnswers });
-  if (doc && !doc[2]) return answer({ id: doc[1], title: doc[1] === "a2" ? "Winter sale" : title, updatedAt: "2026-12-01T00:00:00.000Z" });
+  if (doc?.[2] === "/access" && accessFails) return problem(500, { title: "Server error" });
+  if (doc?.[2] === "/access") return answer({ update: true, delete: true, publish: true, fields: fieldAnswers });
+  if (doc && !doc[2]) return answer({ id: doc[1], title: doc[1] === "a2" ? "Winter sale" : title, status, updatedAt: "2026-12-01T00:00:00.000Z" });
   if (path === "/api/users/u2/access") return answer({ update: true, delete: true, fields: fieldAnswers });
   if (path === "/api/users/u2") return answer({ id: "u2", name: "Bob", email: "bob@example.com", role: "author", updatedAt: "2026-12-01T00:00:00.000Z" });
   if (path === "/api/users/u1/access") return answer({ update: true, delete: true, fields: fieldAnswers });
@@ -93,6 +109,10 @@ afterEach(() => {
   renew = () => answer({ lockToken: "tcl_a", until: "2026-12-25T12:05:00Z" });
   patch = () => answer({ id: "a1", title, updatedAt: "2026-12-01T00:05:00.000Z" });
   title = "Spring sale";
+  status = "draft";
+  refuse = "";
+  accessFails = false;
+  vi.mocked(sendFile).mockReset();
   vi.useRealTimers();
   stopped.length = 0;
   vi.mocked(goto).mockClear();
@@ -392,4 +412,99 @@ test("Reload the saved version reads the document afresh, access and all", async
   await fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Reload the saved version" }));
   await vi.waitFor(async () => expect((await titleBox()).value).toBe("Theirs"));
   expect(calls()).toContain("GET /api/articles/a1/access");
+});
+
+const pickTime = async (group: string | RegExp) => {
+  const g = screen.getByRole("group", { name: group });
+  await fireEvent.input(g.querySelector('input[type="date"]')!, { target: { value: "2030-12-06" } });
+  await fireEvent.input(g.querySelector('input[type="time"]')!, { target: { value: "09:00" } });
+};
+const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+const both = (init: RequestInit | undefined) => [new Headers(init?.headers).get("tachyon-if-not-locked"), new Headers(init?.headers).get("tachyon-lock-token")];
+const drafts = { drafts: true };
+
+test.each<[string, string, Record<string, unknown> | undefined, () => Promise<unknown>]>([
+  ["an autosave", "PATCH ", { drafts: { autosave: { interval: 30 } } }, async () => fireEvent.input(await titleBox(), { target: { value: "Spring sale!" } })],
+  ["Publish", "POST /publish", drafts, () => press("Publish")],
+  ["Unpublish", "POST /unpublish", drafts, async () => {
+    vi.stubGlobal("confirm", () => true);
+    await press("Unpublish");
+  }],
+  ["Schedule", "PUT /schedule", drafts, async () => {
+    await press("Edit publish time");
+    await pickTime("Publish on");
+    await press("Schedule");
+  }],
+  ["Publish's unpublish time", "PUT /schedule", drafts, async () => {
+    await press("Edit publish time");
+    await pickTime(/^Unpublish on\s\(optional\)$/);
+    await press("Publish");
+  }],
+  ["Move to Trash", "DELETE ", undefined, () => press("Move to Trash")],
+  ["Edit image", "PATCH ", undefined, () => press("Stub edit")],
+])("a 423 from %s shows the banner, not a problem, and the write carried the lock", async (_, write, versions, act) => {
+  if (write === "POST /unpublish") status = "published";
+  const upload = _ === "Edit image";
+  session.schemas = [articles(undefined, versions), users];
+  if (upload) (session.schemas[0].schema as { upload?: unknown }).upload = { mimeTypes: ["image/*"] };
+  refuse = write;
+  open();
+  await titleBox();
+  await act();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("Ana took over editing.");
+  expect(screen.queryByText(/Someone is editing this document/)).toBeNull();
+  const [method, suffix] = write.split(" ");
+  const sent = fetchMock.mock.calls.find(([u, init]) => (init?.method ?? "GET") === method && new URL(u, "https://cms.test").pathname === `/api/articles/a1${suffix}`);
+  expect(both(sent?.[1])).toEqual(["true", "tcl_a"]);
+});
+
+test("a 423 from Replace file shows the banner, not a problem, and the send carried the lock", async () => {
+  session.schemas = [articles(), users];
+  (session.schemas[0].schema as { upload?: unknown }).upload = { mimeTypes: ["image/*"] };
+  vi.mocked(sendFile).mockRejectedValue(new ApiError({ status: 423, title: "Locked", code: "locked", detail: "Someone is editing this document.", extra: { lockedBy: { id: "u2", name: "Ana" } } }));
+  open();
+  await titleBox();
+  await press("Stub replace");
+  expect((await screen.findByRole("alert")).textContent).toContain("Ana took over editing.");
+  expect(screen.queryByText(/Someone is editing this document/)).toBeNull();
+  expect(vi.mocked(sendFile).mock.calls[0][3].headers).toMatchObject({ "tachyon-if-not-locked": "true", "tachyon-lock-token": "tcl_a" });
+});
+
+test("a Take back whose read fails: the banner goes, as this tab holds the lock, and the load error shows", async () => {
+  renew = lockTaken({ id: "u2", name: "Ana" });
+  open();
+  await fireEvent.input(await titleBox(), { target: { value: "Spring sale!" } });
+  await renewNow();
+  await fireEvent.click(within(await screen.findByRole("alert")).getByRole("button", { name: "Take back" }));
+  accessFails = true;
+  await fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Take back" }));
+  await vi.waitFor(() => expect(screen.queryByText(/took over editing/)).toBeNull());
+  expect(lockPosts().at(-1)![1]!.body).toBe(JSON.stringify({ takeOver: true }));
+  expect(screen.getByRole("alert").textContent).toContain("Server error");
+});
+
+test("Reload the saved version whose read fails still shows theirs, so autosave doesn't meet the stale answer again", async () => {
+  vi.stubGlobal("confirm", () => true);
+  patch = () => problem(409, { code: "stale", title: "Changed", detail: "Changed since." });
+  open();
+  const box = await titleBox();
+  await fireEvent.input(box, { target: { value: "Mine" } });
+  title = "Theirs";
+  accessFails = true;
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Reload the saved version" }));
+  await vi.waitFor(async () => expect((await titleBox()).value).toBe("Theirs"));
+  expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+test("a re-take after a lapse that finds your own other tab says you're editing there", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"], shouldAdvanceTime: true });
+  session.schemas = [articles({ duration: 60 }), users];
+  open();
+  const box = await titleBox();
+  await vi.advanceTimersByTimeAsync(61_000);
+  renew = locked({ id: "u1", name: "Ann" });
+  await fireEvent.keyDown(box, { key: "a" });
+  expect((await screen.findByRole("alert")).textContent).toContain("You're editing this in another tab.");
 });

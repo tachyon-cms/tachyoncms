@@ -127,7 +127,7 @@
   let lockError = $state<Problem>();
   // Someone took the lock from this tab (D9): the form goes read only, autosave stops, and the
   // TakenBanner, loaded only then, keeps what was typed to copy until Take back.
-  let taken = $state.raw<{ by: Holder; mode: "taken" | "retake" | "self" } | null>(null);
+  let taken = $state.raw<{ by: Holder; mode: "taken" | "retake" | "self" | "otherTab" } | null>(null);
   let TakenBanner = $state<typeof import("#lib/locks/TakenBanner.svelte").default>();
   let changedText: typeof import("#lib/locks/changes.ts").changedText | undefined;
   // When this screen last saved, or opened the document: the banner's "since".
@@ -375,11 +375,11 @@
    * found it taken, or a re-take after a lapse found someone [B5]. A lapse itself is quiet (R7). */
   function onLock(ev: LockEvent) {
     if (ev.kind === "taken") void tookAway(ev.by, ev.by.id === session.me?.id ? "self" : "taken");
-    else if (ev.kind === "locked" && ev.retake) void tookAway(ev.by, ev.self ? "self" : "retake");
+    else if (ev.kind === "locked" && ev.retake) void tookAway(ev.by, ev.self ? "otherTab" : "retake");
   }
 
   /** The form goes read only and the TakenBanner says who, once its words and code load. */
-  async function tookAway(by: Holder, mode: "taken" | "retake" | "self") {
+  async function tookAway(by: Holder, mode: "taken" | "retake" | "self" | "otherTab") {
     taken = { by, mode };
     lockAsk = lockError = undefined;
     try {
@@ -473,8 +473,9 @@
       // the form stays read only.
       const ok = await reread?.();
       if (lock !== l) return;
-      // The banner keeps Take over to try again, and the load error shows above it.
-      if (!ok) return void (lockAsk = undefined);
+      // The banner keeps Take over to try again, and the load error shows above it. After a Take
+      // back this tab holds the lock again, so the TakenBanner goes and only the error stays.
+      if (!ok) return void ([lockAsk, taken] = [undefined, null]);
       lockAsk = undefined;
       heldBy = taken = null;
       await tick();
@@ -719,8 +720,8 @@
       // Theirs, read whole as opening reads it: access, schedule and diff afresh.
       if (got.outcome === "reloaded") {
         changes = {};
-        if (reread) await reread();
-        else reload(got.doc);
+        // A failed read still shows theirs, so autosave doesn't meet the stale answer again.
+        if (!(reread && (await reread()))) reload(got.doc);
       }
       // Kept: an autosave would only ask again every interval, so it waits for a save by hand.
       held = got.outcome === "kept";

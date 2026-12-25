@@ -12,8 +12,9 @@ export function changedText(form: Form, fields: Field[]): string {
     .map((name) => {
       const f = byName.get(name);
       const v = form.values[name];
-      const text = typeof v === "string" ? v : f?.type === "richText" ? plainText(v) : JSON.stringify(v ?? null);
-      return `${fieldLabel(f ?? { name })}: ${text}`;
+      // A cleared value has no wording of its own: the label stands alone.
+      const text = typeof v === "string" ? v : v == null ? "" : f?.type === "richText" ? plainText(v) : JSON.stringify(v);
+      return text ? `${fieldLabel(f ?? { name })}: ${text}` : `${fieldLabel(f ?? { name })}:`;
     })
     .join("\n");
 }

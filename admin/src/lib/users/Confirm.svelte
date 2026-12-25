@@ -15,6 +15,7 @@
     busy,
     problem,
     danger = false,
+    described = true,
     opener,
     onconfirm,
     oncancel,
@@ -27,6 +28,8 @@
     problem?: Problem;
     /** The action ends or deletes something: a red button. */
     danger?: boolean;
+    /** False when the body holds controls rather than words, so it isn't read as the description. */
+    described?: boolean;
     /** What gets focus back on close. A click doesn't focus a button in Safari, so the caller
      * passes the one clicked; else whatever had focus when the dialog opened. */
     opener?: HTMLElement;
@@ -42,7 +45,7 @@
 </script>
 
 <!-- Escape is Cancel, except while the action runs, when Cancel is disabled too. -->
-<Dialog {title} focusTitle describedby={children ? `${id}-body` : undefined} onescape={busy ? undefined : oncancel}>
+<Dialog {title} focusTitle describedby={children && described ? `${id}-body` : undefined} onescape={busy ? undefined : oncancel}>
   {#if children}<div id="{id}-body">{@render children()}</div>{/if}
   {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
   <div class="buttons">
