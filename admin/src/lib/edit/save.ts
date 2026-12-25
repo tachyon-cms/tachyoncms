@@ -13,7 +13,7 @@ type Obj = Record<string, unknown>;
  * or nodes the user can't write: with none stored, `update` is true, and none may be added. */
 type Answers = { read?: boolean; create?: boolean; update?: boolean; lockedBlocks?: string[]; lockedUploads?: string[] };
 /** S5's answer for one document: `/api/access`'s entry with each "conditional" settled. */
-export type DocAccess = { update?: boolean; delete?: boolean; publish?: boolean; fields?: Record<string, Answers> };
+export type DocAccess = { update?: boolean; delete?: boolean; publish?: boolean; readVersions?: boolean; readDrafts?: boolean; fields?: Record<string, Answers> };
 
 /** What the create screen hands the edit screen when the save after its POST failed. */
 export type Unsaved = App.PageState["unsaved"];
@@ -181,7 +181,7 @@ export async function editImage(
 
 /** Which document the publishing calls act on: a collection's, or a global. */
 export type Target = { slug: string; id?: string; global?: boolean };
-const pathOf = ({ slug, id, global }: Target) => (global ? globalPath(slug) : docPath(slug, id ?? ""));
+export const pathOf = ({ slug, id, global }: Target) => (global ? globalPath(slug) : docPath(slug, id ?? ""));
 
 /** A write that isn't a save (publish, unpublish), taken as one: its answer is the new
  * baseline and `updatedAt`, so the next save's precondition holds (D15). */

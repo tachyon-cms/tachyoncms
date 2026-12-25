@@ -39,6 +39,7 @@ test("a broken problem body still becomes an ApiError", () => {
 test("a 503 with Retry-After says how long to wait", () => {
   const e = toApiError(503, headers({ "content-type": "application/problem+json", "retry-after": "7" }), "{}");
   expect(e.detail).toBe("The server is busy; try again in 7 seconds");
+  expect(e.extra.retryAfter).toBe(7);
 });
 
 test("a Retry-After that isn't a positive number of seconds gives no wait time", () => {

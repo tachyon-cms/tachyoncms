@@ -42,6 +42,8 @@ export type Schema = {
   fields: Field[];
   upload?: unknown;
   versions?: { drafts?: unknown } & Record<string, unknown>;
+  /** Absent means on; `{ duration }` is whole seconds, 60 to 86400 (P7). */
+  lockDocuments?: boolean | { duration: number };
 } & Record<string, unknown>;
 /** One entry of that list: the schema, and what the server works out beside it (S2). */
 export type SchemaEntry = {
