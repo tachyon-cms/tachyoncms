@@ -50,8 +50,12 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
   let active = false;
   let shown = true;
   let lapsed = false;
-  let busy = false;
   let stopped = false;
+  /** When the last take or renew answered; a lock older than a duration has lapsed at the server. */
+  let renewedAt = 0;
+  /** Bumped by release and stop, so a take still on its way can tell it is no longer wanted. */
+  let gen = 0;
+  let inflight: Promise<LockEvent> | null = null;
 
   const halt = () => {
     clearInterval(timer);
@@ -70,54 +74,62 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
     halt();
     return emit({ kind: "taken", by });
   };
+  /** What a take released or stopped on its way comes to: no lock, and nobody told. */
+  const GONE: LockEvent = { kind: "refused" };
 
   const tick = () => {
     if (now() - lastActivity >= o.seconds * 1000) {
       halt();
       lapsed = true;
       emit({ kind: "lapsed" });
-    } else if (shown && active && !busy) {
+    } else if (shown && active && !inflight) {
       active = false;
       // A renew that fails outright tries again at the next tick.
       take().catch(() => {});
     }
   };
 
-  async function post(takeOver?: boolean): Promise<{ lockToken: string; until: string }> {
+  async function post(g: number, takeOver?: boolean): Promise<{ lockToken: string; until: string }> {
     const json = { ...(token ? { lockToken: token } : {}), ...(takeOver ? { takeOver: true } : {}) };
     for (let tries = 0; ; tries++) {
       try {
         return await request("POST", url, { json });
       } catch (e) {
-        if (!(e instanceof ApiError && e.status === 503 && e.code === "busy") || tries >= RETRIES) throw e;
+        const busy = e instanceof ApiError && e.status === 503 && e.code === "busy";
+        if (!busy || tries >= RETRIES || g !== gen) throw e;
         const wait = e.extra.retryAfter;
         await sleep((typeof wait === "number" ? wait : 1) * 1000);
+        if (g !== gen) throw e;
       }
     }
   }
 
-  async function take(takeOver?: boolean): Promise<LockEvent> {
+  async function run(takeOver?: boolean): Promise<LockEvent> {
     const sent = token;
-    busy = true;
+    const g = gen;
+    // This tab lapsed (idle, or hidden, a full duration): a new token is just a new take.
+    const expired = lapsed || now() - renewedAt >= o.seconds * 1000;
     try {
-      const r = await post(takeOver);
-      if (stopped) {
-        // Nobody is left to use it.
-        if (r.lockToken !== sent) give(r.lockToken);
-        return { kind: "held", until: r.until };
+      const r = await post(g, takeOver);
+      if (g !== gen) {
+        // Released or stopped meanwhile: whatever came back is nobody's.
+        give(r.lockToken);
+        return GONE;
       }
-      if (sent && !takeOver && r.lockToken !== sent) {
-        // The lock lapsed or was taken over and released: the form may be behind what's stored.
+      if (sent && !takeOver && !expired && r.lockToken !== sent) {
+        // A lock this tab kept renewing was taken over and released: the form may be behind.
         give(r.lockToken);
         return lost(SOMEONE);
       }
       token = r.lockToken;
       lapsed = false;
+      renewedAt = now();
       halt();
       timer = setInterval(tick, (o.seconds * 1000) / 3);
       return emit({ kind: "held", until: r.until });
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
+      if (g !== gen) return GONE;
       if (e.status === 409 && e.code === "locked") {
         token = null;
         halt();
@@ -136,9 +148,17 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
         return emit({ kind: e.status === 404 && e.code === "locking_off" ? "off" : "refused" });
       }
       throw e;
-    } finally {
-      busy = false;
     }
+  }
+
+  /** One take at a time: a second plain take shares the first; a takeover waits for it. */
+  function take(takeOver?: boolean): Promise<LockEvent> {
+    if (inflight) return takeOver ? inflight.catch(() => {}).then(() => take(takeOver)) : inflight;
+    const p = run(takeOver).finally(() => {
+      if (inflight === p) inflight = null;
+    });
+    inflight = p;
+    return p;
   }
 
   const lock: Lock = {
@@ -146,19 +166,17 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
     activity() {
       lastActivity = now();
       active = true;
-      if (lapsed && token) {
-        lapsed = false;
-        take().catch(() => {});
-      }
+      if (lapsed && token) take().catch(() => {});
     },
     visible(v) {
       shown = v;
       if (!v) halt();
       // Only a lock this tab holds is taken again; a lost one waits for the person.
-      else if (token && !busy) take().catch(() => {});
+      else if (token) take().catch(() => {});
     },
     taken: (by) => void lost(by),
     release(keepalive = false) {
+      gen++;
       halt();
       if (token) give(token, keepalive);
       token = null;
@@ -166,6 +184,7 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
     headers: () => ({ "tachyon-if-not-locked": "true", ...(token ? { "tachyon-lock-token": token } : {}) }),
     stop() {
       stopped = true;
+      gen++;
       halt();
       if (current === lock) current = null;
     },
