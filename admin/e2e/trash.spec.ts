@@ -143,13 +143,82 @@ test.describe("the Trash", () => {
     // The field by its label, then the server's own words.
     await expect(dialog.locator("li .field")).toHaveText(["Writer"]);
     await expect(dialog.locator("li .message")).toHaveText(["doesn't match any document in the related collection"]);
-    // No read-only view yet (P24), so Close is the only way out.
-    await expect(dialog.getByRole("button", { name: "Open read only" })).toHaveCount(0);
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
     await expect(why).toBeFocused();
     // Still in the Trash: nothing came back.
     await expect(names(page)).toHaveText([title]);
+
+    // Open read only (P24): the post as it went, with the link that stops it.
+    await why.click();
+    await dialog.getByRole("button", { name: "Open read only" }).click();
+    await expect(page).toHaveURL(new RegExp(`/admin/collections/${posts}/trash/[^/]+/$`));
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(title);
+  });
+
+  test("open a trashed post read only, then restore it", async ({ page, admin }) => {
+    const slug = await collection(admin, {
+      fields: [
+        { name: "title", type: "text", required: true },
+        { name: "body", type: "textarea", label: "Body" },
+        { name: "pinned", type: "checkbox", label: "Pinned", admin: { position: "sidebar" } },
+      ],
+    });
+    const title = uniqueTitle("Kept");
+    const id = await make(admin, slug, { title, body: "Ten percent off.", pinned: true });
+    await trash(admin, slug, id);
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/?status=trash`);
+    await page.getByRole("link", { name: title, exact: true }).click();
+    await expect(page).toHaveURL(`/admin/collections/${slug}/trash/${id}/`);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(title);
+    await expect(page.getByText("Deleted just now.", { exact: true })).toBeVisible();
+    await expect(page.getByLabel("Title")).toHaveValue(title);
+    await expect(page.getByLabel("Body")).toHaveValue("Ten percent off.");
+    // Every field as it was, none of them open to change.
+    for (const field of [page.getByLabel("Title"), page.getByLabel("Body")]) await expect(field).not.toBeEditable();
+    await expect(page.getByLabel("Pinned")).toBeChecked();
+    await page.getByLabel("Pinned").click({ force: true });
+    await expect(page.getByLabel("Pinned")).toBeChecked();
+    await expect(page.getByRole("button", { name: /^(Save|Publish)/ })).toHaveCount(0);
+
+    await page.getByRole("button", { name: `Restore ${title}`, exact: true }).click();
+    await expect(page).toHaveURL(`/admin/collections/${slug}/${id}/`);
+    await expect(page.getByText(`“${title}” is back.`, { exact: true })).toBeVisible();
+    await expect(page.getByLabel("Title")).toBeEditable();
+    // Said once: a reload doesn't say it again.
+    await page.reload();
+    await expect(page.getByLabel("Title")).toHaveValue(title);
+    await expect(page.getByText(`“${title}” is back.`, { exact: true })).toHaveCount(0);
+    expect((await admin.get(`/api/${slug}/trash/${id}`)).status()).toBe(404);
+  });
+
+  test("the trashed view passes axe", async ({ page, admin }) => {
+    const slug = await collection(admin);
+    const title = uniqueTitle("Gone");
+    const id = await make(admin, slug, { title });
+    await trash(admin, slug, id);
+    const live = await make(admin, slug, { title: uniqueTitle("Live") });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/trash/${id}/`);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(title);
+    await expectAccessible(page);
+
+    // Delete permanently confirms, then goes back to the Trash.
+    await page.getByRole("button", { name: `Delete permanently ${title}`, exact: true }).click();
+    const single = page.getByRole("dialog", { name: "Permanently delete 1 document? This can't be undone." });
+    await expect(single).toContainText(title);
+    await expectAccessible(page);
+    await single.getByRole("button", { name: "Delete permanently" }).click();
+    await expect(page).toHaveURL(`/admin/collections/${slug}/?status=trash`);
+    await expect(page.getByText("The Trash is empty.")).toBeVisible();
+
+    // A live document isn't in the Trash: said, with the way back.
+    await page.goto(`/admin/collections/${slug}/trash/${live}/`);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("That document isn't in the Trash.");
+    await expectAccessible(page);
+    await page.getByRole("main").getByRole("link", { name: "Trash", exact: true }).last().click();
+    await expect(page).toHaveURL(`/admin/collections/${slug}/?status=trash`);
   });
 
   // Enable once fix/trash-missing-link-code merges: today a drafts restore's errors carry the

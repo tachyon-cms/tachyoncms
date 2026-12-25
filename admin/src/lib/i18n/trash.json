@@ -19,5 +19,7 @@
   "trash.bulk.purge.running": "Deleting {done} of {count}…",
   "trash.seeWhy": "See why",
   "trash.problem.missingLink": "A document it links to has been deleted. Restore that first, or remove the link after restoring.",
-  "trash.problem.open": "Open read only"
+  "trash.problem.open": "Open read only",
+  "trash.view.deleted": "Deleted {time}.",
+  "trash.view.missing": "That document isn't in the Trash."
 }

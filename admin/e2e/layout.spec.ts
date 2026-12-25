@@ -88,7 +88,7 @@ test.describe("layout, conditions and errors", { tag: "@cross" }, () => {
   test("sidebar-positioned fields sit under the publish box, save and reload", async ({ page }) => {
     await signIn(page, "admin");
     await page.goto("/admin/collections/layouts/new/");
-    const side = page.locator(".side").getByLabel("Side");
+    const side = page.locator(".doc-side").getByLabel("Side");
     await expect(side).toBeVisible();
     // Under the publish box, beside the other fields.
     const publish = page.getByRole("group", { name: "Publish" });
@@ -102,7 +102,7 @@ test.describe("layout, conditions and errors", { tag: "@cross" }, () => {
     await save(page).click();
     await expect(page).toHaveURL(/\/layouts\/[0-9a-f-]{36}\/$/);
     await page.reload();
-    await expect(page.locator(".side").getByLabel("Side")).toHaveValue("on the side");
+    await expect(page.locator(".doc-side").getByLabel("Side")).toHaveValue("on the side");
   });
 
   test("a field that can be read but not changed is read-only in a row and in a tab", async ({ page, admin }) => {

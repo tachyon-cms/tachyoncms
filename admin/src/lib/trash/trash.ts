@@ -6,6 +6,11 @@ import { heldRequest } from "#lib/session.svelte.ts";
 const trashOf = (slug: string) => `/api/${slug}/trash`;
 const one = (slug: string, id: string) => `${trashOf(slug)}/${encodeURIComponent(id)}`;
 
+/** One trashed document, as a Trash row has it (S28). No `depth`, which S28 refuses, so its
+ * links show by id (P27). */
+export const readTrashed = (slug: string, id: string, signal?: AbortSignal): Promise<{ id: string } & Record<string, unknown>> =>
+  heldRequest("GET", one(slug, id), { signal });
+
 /** Takes `id` out of the Trash; a 422's `errors[]` say what stops it, for `refusals.ts`. */
 export const restoreOne = (slug: string, id: string): Promise<Record<string, unknown>> =>
   heldRequest("POST", `${one(slug, id)}/restore`);

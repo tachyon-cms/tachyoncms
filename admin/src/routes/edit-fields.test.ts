@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { goto } from "$app/navigation";
+import { page } from "$app/state";
+import Edit from "#lib/edit/Edit.svelte";
 import { session, type Access } from "#lib/session.svelte.ts";
 import ListPage from "./collections/[slug]/+page.svelte";
 import GlobalPage from "./globals/[slug]/+page.svelte";
@@ -65,4 +68,15 @@ test("the folders list has no Edit fields: folders stay out of the builder", asy
   render(ListPage);
   await screen.findByRole("heading", { level: 1 });
   expect(editFields()).toBeNull();
+});
+
+test("the edit screen shows a restored banner once", async () => {
+  at.slug = "posts";
+  session.access = access(false);
+  page.state = { restored: "“Spring sale” is back." };
+  render(Edit, { mode: "edit", slug: "posts", id: "p1" });
+  await vi.waitFor(() => expect(document.querySelector(".banner.info")?.textContent?.trim()).toBe("“Spring sale” is back."));
+  // Taken off the history entry at once, so Back or a reload doesn't say it again.
+  expect(goto).toHaveBeenCalledWith("https://cms.test/admin/x/posts/", { shallow: true, replace: true, state: {} });
+  page.state = {};
 });

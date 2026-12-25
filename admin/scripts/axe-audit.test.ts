@@ -145,3 +145,10 @@ test("axe-audit knows the trash list", () => {
   expect(screenOf("`/admin/collections/${slug}/?search=a&status=trash`", "")).toBe("trash list");
   expect(screenOf("`/admin/collections/${slug}/?status=draft`", "")).toBe("list");
 });
+
+test("axe-audit knows the trashed document", () => {
+  expect(screenOf('"/admin/collections/x/trash/y/"', "")).toBe("trashed document");
+  expect(screenOf("`/admin/collections/${slug}/trash/${id}/`", "")).toBe("trashed document");
+  // A document whose id happens to start with "trash" is still an edit screen.
+  expect(screenOf('"/admin/collections/x/trashy/"', "")).toBe("edit screen");
+});
