@@ -290,7 +290,7 @@ test.describe("publish box", { tag: "@cross" }, () => {
     const [box, first, side] = [
       await publish.boundingBox(),
       await page.getByLabel(/^Title/).boundingBox(),
-      await page.locator(".side").getByLabel("Side").boundingBox(),
+      await page.locator(".doc-side").getByLabel("Side").boundingBox(),
     ];
     expect(box!.y + box!.height).toBeLessThanOrEqual(first!.y);
     expect(side!.y).toBeGreaterThan(first!.y);
@@ -456,11 +456,11 @@ test.describe("publish box", { tag: "@cross" }, () => {
     for (const width of [1280, 600]) {
       await page.setViewportSize({ width, height: 900 });
       await page.goto("/admin/collections/layouts/new/");
-      await page.locator(".side").getByLabel("Side").focus();
+      await page.locator(".doc-side").getByLabel("Side").focus();
       await tab(page);
       await expect(page.getByRole("button", { name: "Create" })).toBeFocused();
       // Above the sidebar on screen.
-      const [box, side] = [await page.getByRole("group", { name: "Publish" }).boundingBox(), await page.locator(".side").getByLabel("Side").boundingBox()];
+      const [box, side] = [await page.getByRole("group", { name: "Publish" }).boundingBox(), await page.locator(".doc-side").getByLabel("Side").boundingBox()];
       expect(box!.y).toBeLessThan(side!.y);
     }
   });

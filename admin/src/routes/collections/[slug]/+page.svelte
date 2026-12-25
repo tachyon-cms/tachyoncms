@@ -22,7 +22,7 @@
   import Library from "#lib/media/Library.svelte";
   import { processing, uploadOf } from "#lib/media/upload.ts";
   import Uploads from "#lib/media/Uploads.svelte";
-  import { accountHref, builderHref, docHref, listHref, rolesHref } from "#lib/nav.ts";
+  import { accountHref, builderHref, docHref, listHref, rolesHref, trashedHref } from "#lib/nav.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import DeleteUser from "#lib/users/DeleteUser.svelte";
@@ -609,13 +609,13 @@
   }
 
   // A refused bulk restore's "See why" (D8): the dialog, loaded the first time it's asked for
-  // with the refusal parser, so neither rides in the list's chunk. No "Open read only" until
-  // the trashed view has its route (P24).
-  let why = $state<{ Dialog: typeof RestoreProblem; title: string; refusals: Refusal[]; missingLink: boolean; opener: HTMLElement }>();
+  // with the refusal parser, so neither rides in the list's chunk. "Open read only" goes to the
+  // trashed view (P24).
+  let why = $state<{ Dialog: typeof RestoreProblem; id: string; title: string; refusals: Refusal[]; missingLink: boolean; opener: HTMLElement }>();
   async function seeWhy(f: Outcome["failed"][number], opener: HTMLElement) {
     try {
       const m = await import("#lib/trash/RestoreProblem.svelte");
-      why = { Dialog: m.default, title: f.item.title, refusals: m.refusals(schema!.fields, f.errors ?? [], session.schemas), missingLink: f.code === "missing-link", opener };
+      why = { Dialog: m.default, id: f.item.id, title: f.item.title, refusals: m.refusals(schema!.fields, f.errors ?? [], session.schemas), missingLink: f.code === "missing-link", opener };
     } catch (e) {
       fail(e);
     }
@@ -955,8 +955,7 @@
                 {@const name = titleOf(schema, doc)}
                 <td class="title">
                   {#if inTrash && trashKit}
-                    <!-- Plain text until the trashed view has its route (P22). -->
-                    <span class="name">{#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}</span>
+                    <a class="name" href={trashedHref(slug, doc.id)}>{#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}</a>
                     <div class="actions">
                       <trashKit.Actions title={name} {busy} onrestore={(opener) => restore(doc, opener)} onpurge={() => (purging = { doc, count: 1 })} />
                     </div>
@@ -999,7 +998,10 @@
     {/if}
   {/if}
   {#if deleting && users}<DeleteUser users={deleting.users} opener={deleting.opener} ondone={answered} oncancel={() => answered()} />{/if}
-  {#if why}<why.Dialog title={why.title} refusals={why.refusals} missingLink={why.missingLink} opener={why.opener} onclose={() => (why = undefined)} />{/if}
+  {#if why}
+    {@const open = trashedHref(slug, why.id)}
+    <why.Dialog title={why.title} refusals={why.refusals} missingLink={why.missingLink} opener={why.opener} onopen={() => void goto(open)} onclose={() => (why = undefined)} />
+  {/if}
   {#if purging && schema}
     <Confirm
       title={purging.doc ? t("trash.purge.title", { count: 1 }) : t("trash.empty.title", { count: purging.count })}
