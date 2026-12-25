@@ -113,7 +113,14 @@ The docs at [docs.tachyoncms.com](https://docs.tachyoncms.com) live in [tachyon-
 
 ## Commit messages
 
-We use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, with an optional scope such as `feat(api):`. Keep the subject under 72 characters and say what changed for the user, not which file you touched. Pull requests are squash-merged, so the PR title becomes the commit on `main`. Please give it the same care.
+We use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `test:`, `docs:`, `perf:`, `refactor:`, `build:`, `ci:`, `style:` or `chore:`, with an optional scope such as `fix(admin):`.
+
+After the prefix, name the problem the change fixes, not the action it takes. Say what was wrong before it, in words a person using TachyonCMS would recognise. Features count too: before one lands, there's something you can't do.
+
+- Instead of `fix(api): large schema changes timed out; run them on the jobs worker`
+- write `fix(api): a large schema change times out` ([#189](https://github.com/tachyon-cms/tachyoncms/pull/189) as it would read today), and put the fix in the body.
+
+Keep the subject to 72 characters at most, prefix included. Pull requests are squash-merged, so the PR title becomes the commit on `main`. Please give it the same care.
 
 ## How review works
 
