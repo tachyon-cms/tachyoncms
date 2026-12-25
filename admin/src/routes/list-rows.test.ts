@@ -612,3 +612,17 @@ test("a failed /locks request leaves the list as it was", async () => {
   expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.queryByText(/is editing|went wrong/i)).toBeNull();
 });
+
+test("a file someone else holds shows the marker on its tile, from the same read", async () => {
+  as(true);
+  withLocks({ theirs: { lockedBy: { id: "u2", name: "Ana" }, until }, mine: { lockedBy: { id: "u1", name: "Me" }, until } });
+  session.schemas[0]!.schema.upload = true;
+  render(ListPage);
+  const link = await screen.findByRole("link", { name: /theirs Ana is editing/ });
+  expect(link.closest("ul")!.classList.contains("grid")).toBe(true);
+  expect(link.querySelector("svg.icon")).toBeTruthy();
+  const mine = screen.getByRole("link", { name: /mine/ });
+  expect(mine.textContent).not.toMatch(/is editing/);
+  expect(mine.querySelector("svg.icon")).toBeNull();
+  expect(sent().filter((u) => u.includes("/locks"))).toEqual(["/api/posts/locks"]);
+});

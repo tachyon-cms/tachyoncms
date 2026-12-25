@@ -326,10 +326,10 @@
     await locksText();
     return (await request<{ locks: Held }>("GET", `/api/${from}/locks`, { signal })).locks;
   };
-  /** Who else is editing `doc`, if anyone: your own locks show nothing. */
-  const holder = (doc: Doc) => {
+  /** "{name} is editing" when someone else holds `doc`'s lock: your own locks show nothing. */
+  const marker = (doc: Doc) => {
     const by = rows?.held?.[doc.id]?.lockedBy;
-    return by && by.id !== session.me?.id ? by : undefined;
+    return by && by.id !== session.me?.id ? t("locks.marker", { name: by.name?.trim() || t("locks.someone") }) : undefined;
   };
 
   const fail = (e: unknown) => {
@@ -914,6 +914,7 @@
         {loadingMore}
         onmore={moreOfThem}
         own={rows.own}
+        held={marker}
         {busy}
         ontrash={trash}
         picked={selectable ? (id) => picks.has(id) : undefined}
@@ -977,7 +978,7 @@
             {#each columns as c (c)}
               {#if c === linkColumn}
                 {@const name = titleOf(schema, doc)}
-                {@const by = holder(doc)}
+                {@const by = marker(doc)}
                 <td class="title">
                   {#if inTrash && trashKit}
                     <a class="name" href={trashedHref(slug, doc.id)}>{#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}</a>
@@ -989,7 +990,7 @@
                       {#if by}<Icon name="lock" />{/if}
                       {#if c === title}{own(doc) ? t("users.you", { name }) : name}{:else}<Cell {schema} column={c} {doc} />{/if}
                       <!-- In the link, so its name says it too (D10). -->
-                      {#if by}<span class="held">{t("locks.marker", { name: by.name?.trim() || t("locks.someone") })}</span>{/if}
+                      {#if by}<span class="held">{by}</span>{/if}
                     </a>
                     <!-- Beside the link, so it isn't part of the file's name. -->
                     {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}

@@ -322,6 +322,23 @@ test.describe("Locks", () => {
     await expect(link.locator("svg.icon")).toBeVisible();
     await expectAccessible(page);
     await atNarrow(page);
+
+    // A media library's grid marks the file's tile the same way (P38).
+    const files = await collection(admin, { upload: {}, versions: undefined, admin: { hidden: true }, fields: [] });
+    const made = await admin.post(`/api/${files}`, {
+      multipart: { file: { name: "menu.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\n%%EOF\n") }, _data: "{}" },
+    });
+    expect(made.status(), await made.text()).toBe(201);
+    const file = ((await made.json()) as { id: string }).id;
+    const held = await editor.post(`/api/${files}/${file}/lock`, { data: {} });
+    expect(held.status(), await held.text()).toBe(200);
+    await page.goto(`/admin/collections/${files}/`);
+    const tile = page.getByRole("list", { name: "Locked articles" }).getByRole("link", { name: /menu\.pdf Eddie Editor is editing$/ });
+    await tile.focus();
+    await expect(tile.getByText("Eddie Editor is editing", { exact: true })).toBeVisible();
+    await expect(tile.locator("svg.icon")).toBeVisible();
+    await expectAccessible(page);
+    await atNarrow(page);
   });
 
   test("a content type with locking off, and users, open without a lock", async ({ page, admin, newContext }) => {
