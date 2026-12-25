@@ -104,3 +104,52 @@ test("the edit screen shows a restored banner once", async () => {
   expect(goto).toHaveBeenCalledWith("https://cms.test/admin/x/posts/", { shallow: true, replace: true, state: {} });
   page.state = {};
 });
+
+const withVersions = (readVersions: boolean | undefined, versions = true) => {
+  session.access = { ...access(false), collections: { posts: { ...all, readVersions } } } as unknown as Access;
+  if (versions) (session.schemas[0].schema as { versions?: object }).versions = { drafts: true };
+  at.slug = "posts";
+  const counts: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      const u = new URL(url, "https://cms.test");
+      if (u.pathname.endsWith("/versions")) return (counts.push(u.search), answer({ docs: [], totalDocs: 7 }));
+      if (u.pathname.endsWith("/access")) return answer({ update: true, delete: true, publish: true, readVersions, readDrafts: true, fields: { title: { read: true, create: true, update: true } } });
+      if (u.pathname.endsWith("/schedule")) return answer({});
+      return answer({ id: "a1", title: "T", status: "draft", updatedAt: "2026-12-01T00:00:00.000Z" });
+    }),
+  );
+  return counts;
+};
+
+test("the edit screen counts revisions for a reader of versions", async () => {
+  const counts = withVersions(true);
+  render(Edit, { props: { mode: "edit", slug: "posts", id: "a1" } });
+  expect(await screen.findByText("Revisions: 7")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Browse" }).getAttribute("href")).toBe("/admin/collections/posts/a1/history/");
+  expect(counts).toEqual(["?limit=1&count=true"]);
+});
+
+test.each([
+  ["no readVersions", false, true, "edit"],
+  ["no versions", true, false, "edit"],
+  ["a new document", true, true, "create"],
+] as const)("%s: no Revisions line and no count", async (_, read, versions, mode) => {
+  const counts = withVersions(read, versions);
+  render(Edit, { props: { mode, slug: "posts", id: mode === "edit" ? "a1" : undefined } });
+  await screen.findByRole("heading", { name: "Publish" });
+  await new Promise((r) => setTimeout(r, 20));
+  expect(screen.queryByRole("link", { name: "Browse" })).toBeNull();
+  expect(counts).toEqual([]);
+});
+
+test("a global's line links to the global history", async () => {
+  withVersions(true, false);
+  (session.schemas[2].schema as { versions?: object }).versions = { drafts: true };
+  session.access = { ...access(false), globals: { site: { ...all, readVersions: true } } } as unknown as Access;
+  at.slug = "site";
+  render(Edit, { props: { mode: "edit", slug: "site", global: true } });
+  await screen.findByText("Revisions: 7");
+  expect(screen.getByRole("link", { name: "Browse" }).getAttribute("href")).toBe("/admin/globals/site/history/");
+});

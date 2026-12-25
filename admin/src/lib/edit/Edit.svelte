@@ -42,7 +42,8 @@
   import { createForm, type Form } from "#lib/form/form.svelte.ts";
   import { defaultsToCaller } from "#lib/form/values.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { accountHref, builderHref, docHref, listHref } from "#lib/nav.ts";
+  import { accountHref, builderHref, docHref, historyHref, listHref } from "#lib/nav.ts";
+  import { countVersions } from "#lib/history/versions.ts";
   import FilePanel from "#lib/media/FilePanel.svelte";
   import { uploadOf } from "#lib/media/upload.ts";
   import { labelOf } from "#lib/schema/labels.ts";
@@ -566,6 +567,24 @@
   }
 
   const target = $derived<Target>({ slug, id, global });
+
+  // The Revisions line (D2): on a stored document whose versions the caller may read. null
+  // while counted; 0 hides it. A save adds a version, so the count follows `updatedAt`.
+  const countable = $derived(mode === "edit" && !!schema?.versions && access?.readVersions === true && !account && !users);
+  const revKey = $derived(`${global ? "g" : "c"}/${slug}/${id}`);
+  let counted = $state<{ key: string; n: number } | null>(null);
+  $effect(() => {
+    if (!countable) return;
+    void form?.updatedAt;
+    const key = untrack(() => revKey);
+    const ctl = new AbortController();
+    countVersions(untrack(() => target), ctl.signal).then(
+      (n) => (counted = { key, n }),
+      () => {},
+    );
+    return () => ctl.abort();
+  });
+  const revisions = $derived(counted?.key === revKey ? counted.n : null);
   context.read = (query) => readDoc(target, drafts && can(slug, "readDrafts"), query);
 
   // Autosave (D15), where the collection asks for it.
@@ -1107,6 +1126,7 @@
                 problem={failures.length ? undefined : problem}
                 mayTrash={!global && access?.delete === true}
                 ontrash={trash}
+                revisions={countable && revisions !== 0 ? { count: revisions, href: global ? historyHref(slug) : historyHref(slug, id) } : undefined}
                 drafts={drafts
                   ? {
                       state: where,

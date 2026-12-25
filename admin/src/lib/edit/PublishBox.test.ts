@@ -289,3 +289,26 @@ test("with drafts, a Save draft that dropped focus gives it to the status line",
   await rerender({ ...props, saving: false, disabled: true });
   expect(document.activeElement).toBe(screen.getByText("Status:", { exact: false }).closest("p"));
 });
+
+const rev = (count: number | null) => ({ revisions: { count, href: "/admin/collections/posts/a1/history/" as never } });
+
+test.each([
+  ["without drafts", {}],
+  ["with drafts", { drafts: { state: "draft" as const, mayPublish: true, schedule: null, onpublish: () => {}, onunpublish: () => {}, onschedule: () => {}, oncancelschedule: () => {} } }],
+])("Revisions: 12 Browse links to the history, %s", (_, extra) => {
+  render(PublishBox, { props: { ...base, ...extra, ...rev(12) } });
+  expect(screen.getByText("Revisions: 12")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Browse" }).getAttribute("href")).toBe("/admin/collections/posts/a1/history/");
+});
+
+test("Revisions without a count while it loads", () => {
+  render(PublishBox, { props: { ...base, ...rev(null) } });
+  expect(screen.getByText("Revisions")).toBeTruthy();
+  expect(screen.queryByText(/Revisions:/)).toBeNull();
+  expect(screen.getByRole("link", { name: "Browse" })).toBeTruthy();
+});
+
+test("no revisions prop: no line", () => {
+  render(PublishBox, { props: base });
+  expect(screen.queryByRole("link", { name: "Browse" })).toBeNull();
+});

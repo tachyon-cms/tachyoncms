@@ -41,6 +41,7 @@
   // saved. With drafts: Save draft, where the document stands, its schedule, and the publish
   // buttons D15's table gives each state. It sits in the form, so Save submits it.
   import { tick } from "svelte";
+  import type { ResolvedPathname } from "$app/types";
   import { browserZone } from "#lib/fields/dates.ts";
   import { ago } from "#lib/i18n/ago.ts";
   import { t } from "#lib/i18n/t.ts";
@@ -64,6 +65,7 @@
     ontrash,
     drafts,
     timeZone = browserZone(),
+    revisions,
   }: {
     mode: "create" | "edit";
     /** The singular label as it reads mid-sentence; a global's as written. */
@@ -81,6 +83,8 @@
     ontrash: () => void;
     drafts?: Drafts;
     timeZone?: string;
+    /** The Revisions line (D2); `count` is null while it loads. Left out, there's no line. */
+    revisions?: { count: number | null; href: ResolvedPathname };
   } = $props();
 
   // Ticks so "5m ago" keeps up while the screen stays open, and a picked time can pass.
@@ -172,6 +176,12 @@
   }
 </script>
 
+{#snippet revisionsLine()}
+  {#if revisions}
+    <p class="meta">{revisions.count === null ? t("publish.revisionsLoading") : t("publish.revisions", { count: revisions.count })} <a href={revisions.href}>{t("publish.browse")}</a></p>
+  {/if}
+{/snippet}
+
 {#if readOnly}
   <p class="box publish">{global ? t("publish.readOnlyGlobal", { label }) : t("publish.readOnly", { label })}</p>
 {:else if drafts}
@@ -183,6 +193,7 @@
       <p tabindex="-1" bind:this={statusEl}>
         {t("publish.status")} <strong>{stateText()[drafts.state === "scheduled" && drafts.live ? drafts.live : drafts.state]}</strong>
       </p>
+      {@render revisionsLine()}
       {#if drafts.state === "scheduled" && drafts.schedule?.publishAt}
         <p>
           {t("publish.scheduledFor", { time: fmtZoned(drafts.schedule.publishAt) })}
@@ -284,6 +295,7 @@
     </button>
     <LiveRegion text={status} />
     {#if saved}<p class="meta">{t("publish.lastSaved", { time: saved })}</p>{/if}
+    {@render revisionsLine()}
     <!-- Under the button, so a message appearing can't move it from under the pointer. -->
     {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
     {#if mayTrash && mode === "edit"}
