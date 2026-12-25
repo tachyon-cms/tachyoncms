@@ -1,6 +1,7 @@
 <script lang="ts">
   // A trashed document, read only (D1, D8): what it held, when it went, and Restore or Delete
   // permanently in the publish box's place.
+  import { tick } from "svelte";
   import { goto } from "$app/navigation";
   import { page } from "$app/state";
   import { ApiError } from "#lib/api/errors.ts";
@@ -31,19 +32,35 @@
   let missing = $state(false);
   let failed = $state<Problem>();
   let reads = $state(0);
+  // "This is in the Trash." goes into its live region once that's mounted, so it's read out
+  // rather than already there (D12).
+  let said = $state(false);
+  // Try again's focus holder, then the heading once the read lands: never the page itself.
+  let area = $state<HTMLElement>();
+  let again = false;
+  const landed = async () => {
+    await tick();
+    said = !!doc;
+    if (again) area?.querySelector<HTMLElement>("h1")?.focus();
+    again = false;
+  };
   $effect(() => {
     const [s, i] = [slug, id];
     void reads;
     doc = failed = undefined;
-    missing = false;
+    missing = said = false;
     if (!entry) return;
     const ctl = new AbortController();
     readTrashed(s, i, ctl.signal).then(
-      (d) => (doc = d),
+      (d) => {
+        doc = d;
+        void landed();
+      },
       (e: unknown) => {
         if (ctl.signal.aborted) return;
         if (e instanceof ApiError && e.status === 404) missing = true;
         else failed = errorText(e);
+        void landed();
       },
     );
     return () => ctl.abort();
@@ -108,17 +125,27 @@
       <span aria-hidden="true">›</span>
       <a href={trashHref(slug)}>{t("list.tab.trash")}</a>
     </p>
+    <div tabindex="-1" bind:this={area}>
     {#if missing}
-      <h1 class="doc-title">{t("trash.view.missing")}</h1>
+      <h1 class="doc-title" tabindex="-1">{t("trash.view.missing")}</h1>
       <p><a href={trashHref(slug)}>{t("list.tab.trash")}</a></p>
     {:else if failed}
-      <Banner text={failed.text} requestId={failed.requestId}><button type="button" onclick={() => reads++}>{t("errors.retry")}</button></Banner>
+      <Banner text={failed.text} requestId={failed.requestId}
+        ><button
+          type="button"
+          onclick={() => {
+            again = true;
+            area?.focus();
+            reads++;
+          }}>{t("errors.retry")}</button
+        ></Banner
+      >
     {:else if doc}
-      <h1 class="doc-title">{title}</h1>
+      <h1 class="doc-title" tabindex="-1">{title}</h1>
       {#if deletedAt}
         <p class="doc-meta"><time datetime={deletedAt} title={zonedTime(deletedAt, browserZone())}>{t("trash.view.deleted", { time: ago(deletedAt) })}</time></p>
       {/if}
-      <Banner tone="info" text={t("trash.view.inTrash")} />
+      <div role="status">{#if said}<Banner tone="info" live={false} text={t("trash.view.inTrash")} />{/if}</div>
       {#if refused}<Banner text={refused.text} requestId={refused.requestId} />{/if}
       {#key doc}
         <ReadOnlyDoc {entry} data={doc}>
@@ -131,6 +158,7 @@
     {:else}
       <Skeleton label={t("app.loading")} rows={5} />
     {/if}
+    </div>
   {/if}
   {#if why}<why.Dialog {title} refusals={why.refusals} missingLink={why.missingLink} opener={why.opener} onclose={() => (why = undefined)} />{/if}
   {#if purging}

@@ -14,12 +14,18 @@
   let { entry, data, children }: { entry: SchemaEntry; data: Record<string, unknown>; children?: Snippet } = $props();
 
   // No field may be written, so the form never counts as changed.
-  const fieldsAllRead = {};
+  const noneWritable = {};
   // svelte-ignore state_referenced_locally (a new document mounts a new view)
-  const form = createForm(entry, data, "edit", () => session.schemas, fieldsAllRead);
+  const form = createForm(entry, data, "edit", () => session.schemas, noneWritable);
+  // Read without depth (S28, P27): a link the read didn't title shows by its id, not as "(no access)".
+  class ById extends Map<string, { title: string; thumbnail?: string }> {
+    override get(key: string) {
+      return super.get(key) ?? { title: key.slice(key.indexOf(":") + 1) };
+    }
+  }
   const context: FormContext = {
     mode: "edit",
-    links: form.links,
+    links: new ById(form.links),
     // svelte-ignore state_referenced_locally
     fields: entry.schema.fields,
     get schemas() {
@@ -32,9 +38,17 @@
   };
   setContext(FORM, context);
 
-  // What the caller may read, as the create screen asks it: the collection's field answers.
+  // What the caller may read: the collection's field answers, or, where a rule depends on the
+  // document, whether the server sent the value (it leaves out what the caller can't read).
   const answers = $derived((entry.schema.kind === "global" ? session.access?.globals : session.access?.collections)?.[entry.schema.slug]?.fields);
-  const shown = (f: Field, path: string) => !!editorFor(f) && (isLayout(f) || (!!f.name && answers?.[path]?.read === true));
+  /** Whether `data` holds `path`; past a list, its rows decide, so a row's field counts. */
+  function sent(obj: unknown, keys: string[]): boolean {
+    if (!keys.length) return true;
+    if (Array.isArray(obj)) return obj.some((row) => sent(row, keys));
+    return !!obj && typeof obj === "object" && Object.hasOwn(obj, keys[0]) && sent((obj as Record<string, unknown>)[keys[0]], keys.slice(1));
+  }
+  const readable = (path: string) => answers?.[path]?.read === true || (answers?.[path]?.read !== false && sent(data, path.split(".")));
+  const shown = (f: Field, path: string) => !!editorFor(f) && (isLayout(f) || (!!f.name && readable(path)));
   const columns = $derived(splitSidebar(prune(entry.schema.fields, shown, session.schemas)));
 </script>
 

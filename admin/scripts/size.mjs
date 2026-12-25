@@ -33,7 +33,7 @@ export const CEILINGS = {
  * On 2026-12-24 admin step 3's screens (spec D23, M1) raised the total from 400 to 420 when
  * Your account's Password and sessions tab took it to 403.1; the other budgets stay. On
  * 2026-12-24 admin step 4's Trash tab took the total to 421.4, and its one allowed raise [R1]
- * set it to 440; over that, step 4 cuts in R1's order rather than raising again. On 2026-12-25
+ * set it to 440; over that, step 4 cuts in R1's order rather than raising again. On 2026-12-24
  * the trashed view took CSS to 22.0 after sharing the edit screen's frame (forms.css doc-*), with
  * History and the lock screens still to come, so ruling R11 raised `css` from 22 to 24. */
 export const BUDGETS = { signIn: 67, largest: 148, total: 440, css: 24, builder: 50, roles: 10, accountProfile: 10, accountSecurity: 10, accountKeys: 10, trashed: 10 };

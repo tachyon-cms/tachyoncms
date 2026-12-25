@@ -45,6 +45,20 @@ HTMLDialogElement.prototype.showModal = function () {
 HTMLDialogElement.prototype.close = function () {
   this.open = false;
 };
+
+/** The status regions as each was inserted, with the words it held then: a region read out
+ * must arrive empty and gain its words after (D12). */
+function watchStatus() {
+  const seen: { el: Element; text: string }[] = [];
+  const watch = new MutationObserver((records) => {
+    for (const r of records)
+      for (const n of r.addedNodes)
+        if (n instanceof Element) for (const el of [n, ...n.querySelectorAll("[role=status]")]) if (el.getAttribute("role") === "status") seen.push({ el, text: el.textContent?.trim() ?? "" });
+  });
+  watch.observe(document.body, { childList: true, subtree: true });
+  return { seen, stop: () => watch.disconnect() };
+}
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -52,11 +66,14 @@ afterEach(() => {
 });
 
 test("the trashed view loads by id and shows Deleted", async () => {
+  const status = watchStatus();
   render(Trashed);
   expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("Spring sale");
   expect(screen.getByText("Deleted 3h ago.")).toBeTruthy();
-  // Said, and read out, before anyone tries to type into it (P28).
-  expect(screen.getByRole("status").textContent?.trim()).toBe("This is in the Trash. Restore it to edit.");
+  // Said, and read out, before anyone tries to type into it (P28): its region arrives empty.
+  await vi.waitFor(() => expect(screen.getByRole("status").textContent?.trim()).toBe("This is in the Trash. Restore it to edit."));
+  status.stop();
+  expect(status.seen.find((s) => s.el === screen.getByRole("status"))?.text).toBe("");
   expect((screen.getByRole("textbox", { name: "Title" }) as HTMLInputElement).readOnly).toBe(true);
   // S28 takes `select` only: no depth, no draft.
   expect(calls()).toEqual(["GET /api/posts/trash/a1"]);
@@ -107,5 +124,9 @@ test("a failed load shows the error with Retry, and Retry reads again", async ()
   expect(alert.textContent).toContain("The database is down.");
   fail = false;
   within(alert).getByRole("button", { name: "Try again" }).click();
-  expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("Spring sale");
+  // The button goes with the banner; focus waits nearby, never on the page itself.
+  expect(document.activeElement).not.toBe(document.body);
+  const heading = await screen.findByRole("heading", { level: 1 });
+  expect(heading.textContent).toBe("Spring sale");
+  await vi.waitFor(() => expect(document.activeElement).toBe(heading));
 });

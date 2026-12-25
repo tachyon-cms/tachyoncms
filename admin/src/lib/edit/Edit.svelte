@@ -119,8 +119,9 @@
   let status = $state("");
   // What a save did that stays on screen as well as being read out: a user invited or a new password set.
   let notice = $state("");
-  // The notice is read out by its own banner: no status line says it (a restore, D12).
-  let noticeLive = $state(false);
+  // A restore's "“Spring sale” is back." (D8), put into its live region once that's mounted, so
+  // it's read out rather than already there (D12).
+  let said = $state("");
   // A create of a user whose answer never came: they may have been added.
   let lost = false;
   // Said once the Account box's live region is there to say it.
@@ -231,8 +232,7 @@
     waiting = schedUnknown = diffUnknown = false;
     file = sending = null;
     scheduleErrors = {};
-    status = notice = pending = "";
-    noticeLive = false;
+    status = notice = pending = said = "";
     failures = [];
     fieldErrors.clear();
     changes = {};
@@ -250,7 +250,6 @@
     const restored = m === "edit" ? page.state.restored : undefined;
     // eslint-disable-next-line svelte/no-navigation-without-resolve
     if (created || restored) void goto(page.url.href, { shallow: true, replace: true, state: {} });
-    if (restored) [notice, noticeLive] = [restored, true];
     const start = (doc: Obj | null, a: DocAccess) => {
       access = a;
       stored = doc;
@@ -266,6 +265,12 @@
       }
       Object.assign(context, { mode: m, links: form.links, fields: e.schema.fields, source: e.schema.slug });
       if (created) void arrived(left, published, invited);
+      // Focus starts on the title, as after Create's handover.
+      if (restored)
+        void tick().then(() => {
+          said = restored;
+          title?.focus();
+        });
     };
     if (m === "create") {
       // Nothing is stored yet for a document's own answer to judge.
@@ -468,7 +473,7 @@
 
   /** Clears what the last action said: its message, the summary and each field's errors. */
   function reset() {
-    status = notice = "";
+    status = notice = said = "";
     problem = undefined;
     scheduleErrors = {};
     fieldErrors.clear();
@@ -1004,7 +1009,8 @@
     </div>
     {#if loadError}<Banner text={loadError.text} requestId={loadError.requestId} />{/if}
     {#if liveCopy}<Banner tone="info" text={t("edit.liveCopy")} />{/if}
-    {#if notice}<Banner tone="info" live={noticeLive} text={notice} />{/if}
+    {#if notice}<Banner tone="info" live={false} text={notice} />{/if}
+    <div role="status">{#if said}<Banner tone="info" live={false} text={said} />{/if}</div>
     {#if form}
       {#if failures.length}<ErrorSummary items={failures} onreveal={reveal} bind:element={summary} />{/if}
       <form onsubmit={save} novalidate bind:this={formEl}>
