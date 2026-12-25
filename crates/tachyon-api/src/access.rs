@@ -1290,6 +1290,31 @@ impl Access {
         Ok((read, write))
     }
 
+    /// Which of `ids` the caller may update, as an update judges each one (`may_change`):
+    /// read as the update's copy, under the read and update filters together, and only
+    /// their own with an own-only right. Refuses only as `guard_rules` refuses the whole
+    /// collection; a document they may not update is just left out.
+    pub(crate) async fn updatable_ids(
+        &self,
+        pool: &PgPool,
+        c: &Collection,
+        ids: &[Uuid],
+    ) -> Result<HashSet<Uuid>, ApiError> {
+        let (read, write) = self.guard_rules(Action::Update, c)?;
+        let own = self
+            .actor(Action::Update, c)
+            .filter(|a| a.own_only)
+            .map(|a| a.id);
+        let may = Readable {
+            filter: both(read.filter, write),
+            copy: read.copy,
+            owner: own.or(read.owner),
+            otherwise: None,
+        };
+        let one = HashMap::from([(c.id, may)]);
+        Ok(readable_ids(pool, ids, &one).await?.into_iter().collect())
+    }
+
     /// The refusals an update or delete (`action`) of `c` meets before any document is
     /// looked at, as `write_guard` gives them: so a refused caller hears that first, before
     /// anything about the request's parameters.

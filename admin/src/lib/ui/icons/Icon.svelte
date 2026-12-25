@@ -28,6 +28,8 @@
     rule: "M3 12h18M7 7h10M7 17h10",
     link: "M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1",
     table: "M3 5h18v14H3zM3 10h18M3 15h18M9 5v14M15 5v14",
+    // Someone else is editing (D10).
+    lock: "M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4",
   };
   export type IconName = keyof typeof paths;
 </script>
