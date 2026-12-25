@@ -1,6 +1,5 @@
-import { request } from "#lib/api/client.ts";
 import { ApiError } from "#lib/api/errors.ts";
-import type { Schema } from "#lib/session.svelte.ts";
+import { heldRequest, type Schema } from "#lib/session.svelte.ts";
 
 export type Holder = { id: string; name: string | null };
 export type LockEvent =
@@ -24,7 +23,7 @@ export type Lock = {
 /** How long a lock on `schema`'s documents lasts, in seconds, or null when they don't lock (P7). */
 export function lockSeconds(schema: Schema): number | null {
   const l = schema.lockDocuments;
-  if (l === false || schema.slug === "users" || schema.slug === "folders") return null;
+  if (l === false || schema.kind === "block" || schema.slug === "users" || schema.slug === "folders") return null;
   return typeof l === "object" && l ? l.duration : 300;
 }
 
@@ -67,7 +66,7 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
   };
   const give = (t: string, keepalive = false) => {
     // A same-origin fetch, so a pagehide's release still carries the cookie; failures don't matter.
-    fetch(url, { method: "DELETE", keepalive, credentials: "same-origin", headers: { "tachyon-lock-token": t } }).catch(() => {});
+    fetch(url, { method: "DELETE", keepalive, credentials: "same-origin", redirect: "error", headers: { "tachyon-lock-token": t } }).catch(() => {});
   };
   const lost = (by: Holder) => {
     token = null;
@@ -93,7 +92,9 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
     const json = { ...(token ? { lockToken: token } : {}), ...(takeOver ? { takeOver: true } : {}) };
     for (let tries = 0; ; tries++) {
       try {
-        return await request("POST", url, { json });
+        // Held over a re-sign-in as every other call is: a session that ended mid-edit renews
+        // once the same person signs back in (D7).
+        return await heldRequest("POST", url, { json });
       } catch (e) {
         const busy = e instanceof ApiError && e.status === 503 && e.code === "busy";
         if (!busy || tries >= RETRIES || g !== gen) throw e;

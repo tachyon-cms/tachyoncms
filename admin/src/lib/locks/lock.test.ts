@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { Schema } from "#lib/session.svelte.ts";
+import { heldRequest, type Schema } from "#lib/session.svelte.ts";
 import { createLock, lockHeaders, lockSeconds, type LockEvent } from "./lock.ts";
+
+vi.mock("#lib/session.svelte.ts", async (load) => {
+  const real = await load<typeof import("#lib/session.svelte.ts")>();
+  return { ...real, heldRequest: vi.fn(real.heldRequest) };
+});
 
 const PATH = "/api/posts/d1";
 type Answer = { status: number; body?: unknown; headers?: Record<string, string> };
@@ -13,7 +18,9 @@ const problem = (status: number, body: Record<string, unknown>, headers: Record<
 beforeEach(() => {
   vi.useFakeTimers();
   answers = [];
-  fetchMock = vi.fn(async () => {
+  fetchMock = vi.fn(async (url: string) => {
+    // A 401 makes the session watcher ask who is signed in; nobody is.
+    if (url === "/api/auth/me") return new Response(null, { status: 401 });
     const a = answers.shift() ?? { status: 204 };
     const type = a.status >= 400 ? "application/problem+json" : "application/json";
     return new Response(a.body === undefined ? null : JSON.stringify(a.body), { status: a.status, headers: { "content-type": type, ...a.headers } });
@@ -166,6 +173,34 @@ test("a take after a release starts afresh", async () => {
   answers.push(ok("tcl_c"));
   expect(await lock.take()).toMatchObject({ kind: "held" });
   expect(lock.headers()["tachyon-lock-token"]).toBe("tcl_c");
+  lock.stop();
+});
+
+test("takes and renews are held over a re-sign-in, as every other call is", async () => {
+  const { lock } = make();
+  answers.push(ok("tcl_a"), ok("tcl_a"));
+  await lock.take();
+  lock.activity();
+  await vi.advanceTimersByTimeAsync(100_000);
+  expect(vi.mocked(heldRequest).mock.calls.slice(-2)).toEqual([
+    ["POST", `${PATH}/lock`, { json: {} }],
+    ["POST", `${PATH}/lock`, { json: { lockToken: "tcl_a" } }],
+  ]);
+  lock.stop();
+});
+
+test("a renew refused 401 with nobody to hold it for emits nothing and keeps renewing", async () => {
+  const { lock, events } = make();
+  answers.push(ok("tcl_a"), problem(401, { title: "Sign in" }), ok("tcl_a"));
+  await lock.take();
+  lock.activity();
+  await vi.advanceTimersByTimeAsync(100_000);
+  expect(events.map((e) => e.kind)).toEqual(["held"]);
+  lock.activity();
+  await vi.advanceTimersByTimeAsync(100_000);
+  expect(posts()).toHaveLength(3);
+  expect(bodyOf(posts()[2])).toEqual({ lockToken: "tcl_a" });
+  expect(events.map((e) => e.kind)).toEqual(["held", "held"]);
   lock.stop();
 });
 
@@ -335,7 +370,7 @@ test("release sends the token with keepalive and forgets it", async () => {
   lock.release(true);
   const [url, init] = fetchMock.mock.calls[1];
   expect(url).toBe(`${PATH}/lock`);
-  expect(init).toMatchObject({ method: "DELETE", keepalive: true, credentials: "same-origin", headers: { "tachyon-lock-token": "tcl_a" } });
+  expect(init).toMatchObject({ method: "DELETE", keepalive: true, credentials: "same-origin", redirect: "error", headers: { "tachyon-lock-token": "tcl_a" } });
   expect(lock.headers()).toEqual({ "tachyon-if-not-locked": "true" });
   lock.release(true);
   expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -385,6 +420,7 @@ test("lockSeconds reads the schema", () => {
   expect(lockSeconds(s({ lockDocuments: false }))).toBeNull();
   expect(lockSeconds(s({ slug: "users" }))).toBeNull();
   expect(lockSeconds(s({ slug: "folders" }))).toBeNull();
+  expect(lockSeconds(s({ slug: "hero", kind: "block" }))).toBeNull();
   expect(lockSeconds(s({ lockDocuments: { duration: 600 } }))).toBe(600);
   expect(lockSeconds(s({ lockDocuments: true }))).toBe(300);
   expect(lockSeconds(s({}))).toBe(300);
