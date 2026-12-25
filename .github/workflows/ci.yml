@@ -242,7 +242,8 @@ jobs:
   # WebKit runs every test too, in admin-webkit, so neither job nears its timeout.
   admin:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Chromium and Firefox in one job; the suite passed 24 minutes before document locks added theirs.
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:17
