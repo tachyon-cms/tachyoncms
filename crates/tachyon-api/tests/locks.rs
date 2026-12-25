@@ -1398,3 +1398,151 @@ async fn a_write_that_changes_nothing_is_refused_too(pool: PgPool) {
     .await;
     locked_by_editor(&res, p.editor_id);
 }
+
+/// A day from now, as a schedule takes it.
+fn tomorrow() -> String {
+    (OffsetDateTime::now_utc() + time::Duration::days(1))
+        .replace_nanosecond(0)
+        .unwrap()
+        .format(&Rfc3339)
+        .unwrap()
+}
+
+/// The ID of the oldest version of the document at `doc`.
+async fn first_version(app: &Router, doc: &str) -> String {
+    let list = ok(app, "GET", &format!("{doc}/versions"), None).await;
+    let docs = list["docs"].as_array().unwrap();
+    id_of(docs.last().unwrap())
+}
+
+async fn versions_of(pool: &PgPool, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM versions WHERE document_id = $1::uuid")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn every_document_write_respects_the_header(pool: PgPool) {
+    let p = posts(&pool).await;
+    let doc = format!("/api/posts/{}", p.id);
+    ok(&p.admin, "PATCH", &doc, Some(json!({"title": "Two"}))).await;
+    let vid = first_version(&p.admin, &doc).await;
+    let t = token(&lock(&p.editor, "POST", &p.uri, None, None).await);
+    let writes = [
+        ("POST", format!("{doc}/publish"), None),
+        ("POST", format!("{doc}/unpublish"), None),
+        (
+            "PUT",
+            format!("{doc}/schedule"),
+            Some(json!({"publishAt": tomorrow()})),
+        ),
+        ("DELETE", format!("{doc}/schedule"), None),
+        ("POST", format!("{doc}/versions/{vid}/restore"), None),
+    ];
+    for (method, uri, body) in &writes {
+        let res = write(&p.editor2, method, uri, body.clone(), &[IF_NOT_LOCKED]).await;
+        locked_by_editor(&res, p.editor_id);
+        let res = write(
+            &p.editor,
+            method,
+            uri,
+            body.clone(),
+            &[IF_NOT_LOCKED, ("tachyon-lock-token", &t)],
+        )
+        .await;
+        assert!(res.status.is_success(), "{method} {uri}: {}", res.json);
+        if let Some(doc) = uri.strip_suffix("/unpublish") {
+            ok(&p.admin, "POST", &format!("{doc}/publish"), None).await;
+        }
+        let res = write(&p.editor2, method, uri, body.clone(), &[]).await;
+        assert!(res.status.is_success(), "{method} {uri}: {}", res.json);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_refused_restore_records_no_version(pool: PgPool) {
+    let p = posts(&pool).await;
+    let doc = format!("/api/posts/{}", p.id);
+    ok(&p.admin, "PATCH", &doc, Some(json!({"title": "Two"}))).await;
+    let vid = first_version(&p.admin, &doc).await;
+    token(&lock(&p.editor, "POST", &p.uri, None, None).await);
+    let before = versions_of(&pool, &p.id).await;
+    let restore = format!("{doc}/versions/{vid}/restore");
+    let res = write(&p.editor2, "POST", &restore, None, &[IF_NOT_LOCKED]).await;
+    locked_by_editor(&res, p.editor_id);
+    assert_eq!(versions_of(&pool, &p.id).await, before);
+    assert_eq!(draft_title(&p.admin, &p.id).await, "Two");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn global_publish_and_restore_respect_it(pool: PgPool) {
+    let p = posts(&pool).await;
+    ok(
+        &p.admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "site", "kind": "global", "versions": {"drafts": true},
+                    "fields": [{"name": "title", "type": "text"}]}),
+        ),
+    )
+    .await;
+    let global = "/api/globals/site";
+    ok(&p.admin, "PATCH", global, Some(json!({"title": "A"}))).await;
+    ok(&p.admin, "PATCH", global, Some(json!({"title": "B"}))).await;
+    let vid = first_version(&p.admin, global).await;
+    let t = token(&lock(&p.editor, "POST", "/api/globals/site/lock", None, None).await);
+    let writes = [
+        format!("{global}/publish"),
+        format!("{global}/unpublish"),
+        format!("{global}/versions/{vid}/restore"),
+    ];
+    for uri in &writes {
+        let res = write(&p.editor2, "POST", uri, None, &[IF_NOT_LOCKED]).await;
+        locked_by_editor(&res, p.editor_id);
+        let res = write(
+            &p.editor,
+            "POST",
+            uri,
+            None,
+            &[IF_NOT_LOCKED, ("tachyon-lock-token", &t)],
+        )
+        .await;
+        assert!(res.status.is_success(), "{uri}: {}", res.json);
+        if let Some(doc) = uri.strip_suffix("/unpublish") {
+            ok(&p.admin, "POST", &format!("{doc}/publish"), None).await;
+        }
+        let res = write(&p.editor2, "POST", uri, None, &[]).await;
+        assert!(res.status.is_success(), "{uri}: {}", res.json);
+    }
+    let schedule = format!("{global}/schedule");
+    let body = json!({"publishAt": tomorrow()});
+    let res = write(
+        &p.editor2,
+        "PUT",
+        &schedule,
+        Some(body.clone()),
+        &[IF_NOT_LOCKED],
+    )
+    .await;
+    locked_by_editor(&res, p.editor_id);
+    let res = write(&p.editor2, "DELETE", &schedule, None, &[IF_NOT_LOCKED]).await;
+    locked_by_editor(&res, p.editor_id);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_trash_restore_ignores_the_header(pool: PgPool) {
+    let p = posts(&pool).await;
+    ok(&p.admin, "DELETE", &format!("/api/posts/{}", p.id), None).await;
+    let res = write(
+        &p.editor2,
+        "POST",
+        &format!("/api/posts/trash/{}/restore", p.id),
+        None,
+        &[IF_NOT_LOCKED],
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+}

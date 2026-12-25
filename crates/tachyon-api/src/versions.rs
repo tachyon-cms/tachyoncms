@@ -10,6 +10,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, State};
+use axum::http::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tachyon_core::CollectionKind;
@@ -34,8 +35,9 @@ use crate::documents::{
 };
 use crate::files::{direct_urls, fill_upload_urls};
 use crate::globals::global;
+use crate::locks::{named, refuse_if_held};
 use crate::names::names;
-use crate::params::{diff_params, no_params, version_page_params};
+use crate::params::{LockCheck, diff_params, lock_check, no_params, version_page_params};
 use crate::populate::{
     LinkTargets, Sent, check_links, filtered_links, link_ids, link_targets, prepare,
     published_links, vouched_links,
@@ -163,6 +165,7 @@ async fn publish_doc(
     d: Doc,
     raw: Option<String>,
     body: Bytes,
+    check: Option<LockCheck>,
 ) -> Result<Json<Value>, ApiError> {
     let c = &d.c;
     // A collection's handler checked it before reading the ID.
@@ -178,6 +181,7 @@ async fn publish_doc(
     paused("publish", d.id).await;
     let doc = in_tx::<_, ApiError>(&state.pool, async |tx| {
         let locked = lock(tx, &d, &guard).await?;
+        refuse_if_held(tx, check.as_ref(), &d).await?;
         let body = body?;
         if let Some(p) = judged(tx, access, &d, &body, &locked).await? {
             // Nothing to write, but what's live is what they meant: a scheduled publish of an
@@ -193,7 +197,8 @@ async fn publish_doc(
         let doc = published(tx, access, &d, &prepared).await?;
         Ok(End::Commit(doc))
     })
-    .await?;
+    .await;
+    let doc = named(state, access, &d, doc).await?;
     answer(state, access, &d, &doc, DocCopy::Published).await
 }
 
@@ -646,6 +651,7 @@ async fn unpublish_doc(
     access: &Access,
     d: Doc,
     raw: Option<String>,
+    check: Option<LockCheck>,
 ) -> Result<Json<Value>, ApiError> {
     let c = &d.c;
     // A collection's handler checked it before reading the ID.
@@ -667,6 +673,7 @@ async fn unpublish_doc(
             guard.owner,
         )
         .await?;
+        refuse_if_held(tx, check.as_ref(), &d).await?;
         let doc = documents::unpublish_in(tx, c, d.id, access.user_id()).await?;
         // A scheduled publish would undo this, and a scheduled unpublish has nothing left to do.
         for kind in [PUBLISH, UNPUBLISH] {
@@ -674,7 +681,8 @@ async fn unpublish_doc(
         }
         Ok(End::Commit(doc))
     })
-    .await?;
+    .await;
+    let doc = named(state, access, &d, doc).await?;
     answer(state, access, &d, &doc, copy).await
 }
 
@@ -822,6 +830,7 @@ async fn restore_version(
     d: Doc,
     vid: String,
     raw: Option<String>,
+    check: Option<LockCheck>,
 ) -> Result<Json<Value>, ApiError> {
     let c = &d.c;
     let action = d.update();
@@ -935,6 +944,8 @@ async fn restore_version(
             )
             .await
             .map_err(|e| access.hide(c, unique_error(c, e), None))?;
+            // After the row lock `update_in` took, and only once its checks pass [B9].
+            refuse_if_held(tx, check.as_ref(), &d).await?;
             let renamed = files::renumber_in(tx, d.id).await?;
             if !copied.covers(&renamed) {
                 return Ok(End::Rollback(ControlFlow::Continue(renamed)));
@@ -956,7 +967,8 @@ async fn restore_version(
             crate::media_jobs::forget_old_in(tx, &renamed).await?;
             Ok(End::Commit(ControlFlow::Break(doc)))
         })
-        .await?;
+        .await;
+        let round = named(state, access, &d, round).await?;
         match round {
             ControlFlow::Break(doc) => return answer(state, access, &d, &doc, copy).await,
             ControlFlow::Continue(renamed) => copied.copy(state, &renamed).await?,
@@ -1023,11 +1035,12 @@ pub async fn publish(
     access: Access,
     path: DocPath,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
     let d = in_collection(&state, &access, Action::Publish, &slug, &id)?;
-    publish_doc(&state, &access, d, raw, body).await
+    publish_doc(&state, &access, d, raw, body, lock_check(&headers)?).await
 }
 
 pub async fn unpublish(
@@ -1035,10 +1048,11 @@ pub async fn unpublish(
     access: Access,
     path: DocPath,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
     let d = in_collection(&state, &access, Action::Publish, &slug, &id)?;
-    unpublish_doc(&state, &access, d, raw).await
+    unpublish_doc(&state, &access, d, raw, lock_check(&headers)?).await
 }
 
 pub async fn list(
@@ -1068,10 +1082,11 @@ pub async fn restore(
     access: Access,
     path: VersionPath,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, id, vid)) = path.map_err(|_| ApiError::NotFound)?;
     let d = in_collection(&state, &access, Action::Update, &slug, &id)?;
-    restore_version(&state, &access, d, vid, raw).await
+    restore_version(&state, &access, d, vid, raw, lock_check(&headers)?).await
 }
 
 pub async fn diff(
@@ -1091,10 +1106,12 @@ pub async fn publish_global(
     access: Access,
     path: GlobalPath,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
-    publish_doc(&state, &access, of_global(&state, slug)?, raw, body).await
+    let check = lock_check(&headers)?;
+    publish_doc(&state, &access, of_global(&state, slug)?, raw, body, check).await
 }
 
 pub async fn unpublish_global(
@@ -1102,9 +1119,11 @@ pub async fn unpublish_global(
     access: Access,
     path: GlobalPath,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
-    unpublish_doc(&state, &access, of_global(&state, slug)?, raw).await
+    let check = lock_check(&headers)?;
+    unpublish_doc(&state, &access, of_global(&state, slug)?, raw, check).await
 }
 
 pub async fn list_global(
@@ -1132,9 +1151,11 @@ pub async fn restore_global(
     access: Access,
     path: GlobalVersionPath,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, vid)) = path.map_err(|_| ApiError::NotFound)?;
-    restore_version(&state, &access, of_global(&state, slug)?, vid, raw).await
+    let check = lock_check(&headers)?;
+    restore_version(&state, &access, of_global(&state, slug)?, vid, raw, check).await
 }
 
 pub async fn diff_global(
