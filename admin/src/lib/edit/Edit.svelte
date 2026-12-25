@@ -119,6 +119,8 @@
   let status = $state("");
   // What a save did that stays on screen as well as being read out: a user invited or a new password set.
   let notice = $state("");
+  // The notice is read out by its own banner: no status line says it (a restore, D12).
+  let noticeLive = $state(false);
   // A create of a user whose answer never came: they may have been added.
   let lost = false;
   // Said once the Account box's live region is there to say it.
@@ -230,6 +232,7 @@
     file = sending = null;
     scheduleErrors = {};
     status = notice = pending = "";
+    noticeLive = false;
     failures = [];
     fieldErrors.clear();
     changes = {};
@@ -247,7 +250,7 @@
     const restored = m === "edit" ? page.state.restored : undefined;
     // eslint-disable-next-line svelte/no-navigation-without-resolve
     if (created || restored) void goto(page.url.href, { shallow: true, replace: true, state: {} });
-    if (restored) notice = restored;
+    if (restored) [notice, noticeLive] = [restored, true];
     const start = (doc: Obj | null, a: DocAccess) => {
       access = a;
       stored = doc;
@@ -1001,7 +1004,7 @@
     </div>
     {#if loadError}<Banner text={loadError.text} requestId={loadError.requestId} />{/if}
     {#if liveCopy}<Banner tone="info" text={t("edit.liveCopy")} />{/if}
-    {#if notice}<Banner tone="info" live={false} text={notice} />{/if}
+    {#if notice}<Banner tone="info" live={noticeLive} text={notice} />{/if}
     {#if form}
       {#if failures.length}<ErrorSummary items={failures} onreveal={reveal} bind:element={summary} />{/if}
       <form onsubmit={save} novalidate bind:this={formEl}>

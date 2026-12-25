@@ -55,6 +55,8 @@ test("the trashed view loads by id and shows Deleted", async () => {
   render(Trashed);
   expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("Spring sale");
   expect(screen.getByText("Deleted 3h ago.")).toBeTruthy();
+  // Said, and read out, before anyone tries to type into it (P28).
+  expect(screen.getByRole("status").textContent?.trim()).toBe("This is in the Trash. Restore it to edit.");
   expect((screen.getByRole("textbox", { name: "Title" }) as HTMLInputElement).readOnly).toBe(true);
   // S28 takes `select` only: no depth, no draft.
   expect(calls()).toEqual(["GET /api/posts/trash/a1"]);

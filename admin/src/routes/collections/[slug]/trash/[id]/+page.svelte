@@ -118,6 +118,7 @@
       {#if deletedAt}
         <p class="doc-meta"><time datetime={deletedAt} title={zonedTime(deletedAt, browserZone())}>{t("trash.view.deleted", { time: ago(deletedAt) })}</time></p>
       {/if}
+      <Banner tone="info" text={t("trash.view.inTrash")} />
       {#if refused}<Banner text={refused.text} requestId={refused.requestId} />{/if}
       {#key doc}
         <ReadOnlyDoc {entry} data={doc}>

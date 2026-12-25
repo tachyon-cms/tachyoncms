@@ -75,7 +75,8 @@ test("the edit screen shows a restored banner once", async () => {
   session.access = access(false);
   page.state = { restored: "“Spring sale” is back." };
   render(Edit, { mode: "edit", slug: "posts", id: "p1" });
-  await vi.waitFor(() => expect(document.querySelector(".banner.info")?.textContent?.trim()).toBe("“Spring sale” is back."));
+  // Read out: a status region, as nothing else on arrival says it.
+  await vi.waitFor(() => expect(screen.getAllByRole("status").map((s) => s.textContent?.trim())).toContain("“Spring sale” is back."));
   // Taken off the history entry at once, so Back or a reload doesn't say it again.
   expect(goto).toHaveBeenCalledWith("https://cms.test/admin/x/posts/", { shallow: true, replace: true, state: {} });
   page.state = {};

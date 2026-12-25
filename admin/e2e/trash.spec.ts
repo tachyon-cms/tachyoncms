@@ -173,6 +173,7 @@ test.describe("the Trash", () => {
     await expect(page).toHaveURL(`/admin/collections/${slug}/trash/${id}/`);
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(title);
     await expect(page.getByText("Deleted just now.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: "This is in the Trash. Restore it to edit." })).toBeVisible();
     await expect(page.getByLabel("Title")).toHaveValue(title);
     await expect(page.getByLabel("Body")).toHaveValue("Ten percent off.");
     // Every field as it was, none of them open to change.
@@ -184,7 +185,7 @@ test.describe("the Trash", () => {
 
     await page.getByRole("button", { name: `Restore ${title}`, exact: true }).click();
     await expect(page).toHaveURL(`/admin/collections/${slug}/${id}/`);
-    await expect(page.getByText(`“${title}” is back.`, { exact: true })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: `“${title}” is back.` })).toBeVisible();
     await expect(page.getByLabel("Title")).toBeEditable();
     // Said once: a reload doesn't say it again.
     await page.reload();
