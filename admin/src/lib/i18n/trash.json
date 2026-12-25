@@ -3,6 +3,7 @@
   "trash.restore": "Restore",
   "trash.purge": "Delete permanently",
   "trash.purge.title_one": "Permanently delete 1 document? This can't be undone.",
+  "trash.purge.title_other": "Permanently delete {count} documents? This can't be undone.",
   "trash.empty": "Empty Trash",
   "trash.empty.title_one": "Permanently delete the 1 document in the Trash? This can't be undone.",
   "trash.empty.title_other": "Permanently delete all {count} documents in the Trash? This can't be undone.",
@@ -13,5 +14,11 @@
   "trash.emptiedLeft_one": "{count} changed while emptying and was left.",
   "trash.emptiedLeft_other": "{count} changed while emptying and were left.",
   "trash.bulk.purge.done_one": "Deleted {count} {label}.",
-  "trash.bulk.purge.done_other": "Deleted {count} {label}."
+  "trash.bulk.purge.done_other": "Deleted {count} {label}.",
+  "trash.bulk.purge.failed": "{count} couldn't be deleted: {failures}.",
+  "trash.bulk.purge.running": "Deleting {done} of {count}…",
+  "trash.seeWhy": "See why",
+  "trash.problem.missingLink": "A document it links to has been deleted. Restore that first, or remove the link after restoring.",
+  "trash.problem.open": "Open read only",
+  "trash.problem.close": "Close"
 }

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { addText } from "#lib/i18n/t.ts";
+import trashText from "#lib/i18n/trash.json";
 import usersText from "#lib/i18n/users.json";
-import { allMatching, failure, undoChange, move, pool, publish, restore, running, summary, trash, unpublish, type Item } from "./bulk.ts";
+import { allMatching, failure, undoChange, move, pool, publish, purge, restore, running, summary, trash, unpublish, type Item } from "./bulk.ts";
 
 const fetchMock = vi.fn<typeof fetch>();
 const json = (status: number, body: unknown) =>
@@ -115,7 +116,7 @@ test("allMatching pages through the ids, 100 at a time, with the list's query", 
     const n = p < 3 ? 100 : 50;
     return json(200, { totalDocs: 250, docs: items(n, (p - 1) * 100).map(({ id, title }) => ({ id, title })) });
   });
-  const out = await allMatching("posts", { where: { title: { like: "a" } }, sort: "-updatedAt", page: 4, limit: 10, select: { id: true, title: true } });
+  const out = await allMatching("/api/posts", { where: { title: { like: "a" } }, sort: "-updatedAt", page: 4, limit: 10, select: { id: true, title: true } });
   expect(out).not.toBe("too-many");
   expect((out as unknown[]).length).toBe(250);
   const urls = calls().map((c) => c.url);
@@ -130,7 +131,7 @@ test("allMatching pages through the ids, 100 at a time, with the list's query", 
 
 test("over 1000 matching refuses", async () => {
   fetchMock.mockImplementation(async () => json(200, { totalDocs: 1001, docs: items(100) }));
-  expect(await allMatching("posts", {})).toBe("too-many");
+  expect(await allMatching("/api/posts", {})).toBe("too-many");
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
 
@@ -211,7 +212,7 @@ test("allMatching names each document once when pages overlap", async () => {
     // A document added meanwhile pushes the first page's last one onto the second.
     return json(200, { totalDocs: 150, docs: p === 1 ? items(100) : items(51, 99) });
   });
-  const out = await allMatching("posts", {});
+  const out = await allMatching("/api/posts", {});
   expect((out as Item[]).map((d) => d.id)).toEqual(items(150).map((d) => d.id));
 });
 
@@ -273,4 +274,39 @@ test("undoing a change on an inert box puts back its partial state too", () => {
   expect(box).toEqual({ checked: false, indeterminate: true });
   undoChange(box);
   expect(box).toEqual({ checked: true, indeterminate: true });
+});
+
+test("purge words", () => {
+  addText(trashText);
+  const label = { one: "post", other: "posts" };
+  expect(summary("purge", { done: items(2), failed: [] }, label)).toBe("Deleted 2 posts.");
+  expect(summary("purge", { done: items(1), failed: [{ item: { id: "x", title: "Ann" }, reason: "Forbidden" }] }, label)).toBe(
+    "Deleted 1 post. 1 couldn't be deleted: Ann (forbidden).",
+  );
+  expect(running("purge", 1, 3)).toBe("Deleting 1 of 3…");
+});
+
+test("purge deletes each from the Trash, one already gone counting as done", async () => {
+  fetchMock.mockImplementation(async (url) =>
+    String(url).endsWith("/id1") ? json(404, { title: "Not Found", status: 404 }) : String(url).endsWith("/id2") ? refused("No.") : new Response(null, { status: 204 }),
+  );
+  const out = await purge("posts", items(4));
+  expect(calls().map((c) => `${c.method} ${c.url}`).sort()).toEqual([
+    "DELETE /api/posts/trash/id0",
+    "DELETE /api/posts/trash/id1",
+    "DELETE /api/posts/trash/id2",
+    "DELETE /api/posts/trash/id3",
+  ]);
+  expect(out.done.map((i) => i.id)).toEqual(["id0", "id1", "id3"]);
+  expect(out.failed.map((f) => [f.item.id, f.reason])).toEqual([["id2", "No."]]);
+});
+
+test("a refused restore keeps its first error and the server's errors", async () => {
+  const errors = [
+    { path: "slug", message: "the draft: must be unique" },
+    { path: "title", message: "is required" },
+  ];
+  fetchMock.mockImplementation(async (url) => (String(url).includes("/id1/") ? json(422, { title: "Validation failed", status: 422, errors }) : json(200, {})));
+  const out = await restore("posts", items(2));
+  expect(out.failed).toEqual([{ item: { id: "id1", title: "Doc 1" }, reason: "the draft: must be unique", errors, code: undefined, requestId: undefined }]);
 });

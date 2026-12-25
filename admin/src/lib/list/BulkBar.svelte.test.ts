@@ -1,10 +1,19 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { addText } from "#lib/i18n/t.ts";
+import trashText from "#lib/i18n/trash.json";
 import BulkBar from "./BulkBar.svelte";
 import type { Item } from "./bulk.ts";
 
+// jsdom has no modal dialogs.
+HTMLDialogElement.prototype.showModal = function () {
+  this.open = true;
+};
+HTMLDialogElement.prototype.close = function () {
+  this.open = false;
+};
 const urls: string[] = [];
 beforeEach(() => {
   urls.length = 0;
@@ -34,7 +43,7 @@ const picked: Item[] = [
 const props = (over: Record<string, unknown> = {}) => ({
   slug: "posts",
   label: { one: "post", other: "posts" },
-  actions: { trash: true, publish: false, unpublish: false, move: false },
+  actions: { trash: true, publish: false, unpublish: false, move: false, restore: false, purge: false },
   count: 2,
   onPage: 2,
   pageFull: true,
@@ -64,7 +73,7 @@ test("over 1000 matching says to narrow the list, and selects nothing more", asy
 });
 
 test("only the actions allowed show", () => {
-  render(BulkBar, props({ actions: { trash: false, publish: true, unpublish: true, move: false } }));
+  render(BulkBar, props({ actions: { trash: false, publish: true, unpublish: true, move: false, restore: false, purge: false } }));
   expect(screen.queryByRole("button", { name: "Move to Trash" })).toBeNull();
   expect(screen.getByRole("button", { name: "Publish" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "Unpublish" })).toBeTruthy();
@@ -159,4 +168,66 @@ test("a new list while the matches are read stops the action before any write", 
   expect(urls).toEqual([]);
   expect(p.ondone).not.toHaveBeenCalled();
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+const inTrash = { trash: false, publish: false, unpublish: false, move: false, restore: true, purge: true };
+
+test("in the Trash only Restore and Delete permanently show", () => {
+  addText(trashText);
+  render(BulkBar, props({ actions: inTrash }));
+  expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Restore", "Delete permanently"]);
+});
+
+test("bulk restore lists failures by title with See why", async () => {
+  addText(trashText);
+  const errors = [{ path: "slug", message: "the published copy: must be unique" }];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      urls.push(`${init?.method} ${decodeURIComponent(url)}`);
+      if (url.includes("/b/")) {
+        return new Response(JSON.stringify({ title: "Validation failed", status: 422, errors }), {
+          status: 422,
+          headers: { "content-type": "application/problem+json" },
+        });
+      }
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    }),
+  );
+  const three: Item[] = [...picked, { id: "c", title: "Gamma" }];
+  const onwhy = vi.fn();
+  render(BulkBar, props({ actions: inTrash, items: async () => three, count: 3, onwhy }));
+  await fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+  const status = screen.getByRole("status");
+  await waitFor(() => expect(status.textContent).toBe("2 posts are back from the Trash. 1 couldn't be brought back: Beta (the published copy: must be unique)."));
+  expect(urls.sort()).toEqual(["POST /api/posts/trash/a/restore", "POST /api/posts/trash/b/restore", "POST /api/posts/trash/c/restore"]);
+  expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+  await fireEvent.click(screen.getByRole("button", { name: "See why Beta" }));
+  expect(onwhy).toHaveBeenCalledWith(expect.objectContaining({ item: { id: "b", title: "Beta" }, errors }));
+});
+
+test("bulk delete permanently confirms and deletes one by one", async () => {
+  addText(trashText);
+  const four: Item[] = ["a", "c", "d", "e"].map((id) => ({ id, title: id.toUpperCase() }));
+  const p = props({ actions: inTrash, items: async () => four, count: 4 });
+  render(BulkBar, p);
+  await fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+  const dialog = await screen.findByRole("dialog", { name: "Permanently delete 4 documents? This can't be undone." });
+  expect(urls).toEqual([]);
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Delete permanently" }));
+  await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Deleted 4 posts."));
+  expect(urls.sort()).toEqual(["DELETE /api/posts/trash/a", "DELETE /api/posts/trash/c", "DELETE /api/posts/trash/d", "DELETE /api/posts/trash/e"]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(p.ondone).toHaveBeenCalledTimes(1);
+});
+
+test("cancelling the permanent delete sends nothing", async () => {
+  addText(trashText);
+  const p = props({ actions: inTrash });
+  render(BulkBar, p);
+  await fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+  await fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(urls).toEqual([]);
+  expect(p.ondone).not.toHaveBeenCalled();
 });

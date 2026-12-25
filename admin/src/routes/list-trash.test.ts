@@ -340,3 +340,32 @@ test("a failed trash load shows Retry and the request id", async () => {
     await screen.findByRole("button", { name: "Restore Spring sale" }),
   ).toBeTruthy();
 });
+
+test("a bulk restore's See why opens RestoreProblem with the server's words", async () => {
+  const real = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) =>
+    init?.method === "POST" && String(url).includes("/s2/")
+      ? new Response(JSON.stringify({ title: "Validation failed", status: 422, errors: [{ path: "title", message: "the published copy: must be unique" }] }), {
+          status: 422,
+          headers: { "content-type": "application/problem+json" },
+        })
+      : real(url, init),
+  );
+  at("?status=trash");
+  render(ListPage);
+  const bar = await screen.findByRole("region", { name: "Bulk actions" });
+  expect(within(bar).queryByRole("button", { name: "Move to Trash" })).toBeNull();
+  (await screen.findByRole("checkbox", { name: "Select Spring sale" })).click();
+  screen.getByRole("checkbox", { name: "Select Old news" }).click();
+  (await within(bar).findByRole("button", { name: "Restore" })).click();
+  const why = await within(bar).findByRole("button", { name: "See why Old news" });
+  expect(within(bar).getByRole("status").textContent).toBe("1 post is back from the Trash. 1 couldn't be brought back: Old news (the published copy: must be unique).");
+  expect(calls()).toEqual(expect.arrayContaining(["POST /api/posts/trash/s1/restore", "POST /api/posts/trash/s2/restore"]));
+  why.click();
+  const dialog = await screen.findByRole("dialog", { name: "Old news" });
+  const row = within(dialog).getByRole("listitem");
+  expect(row.textContent?.replace(/\s+/g, " ").trim()).toBe("Title Published must be unique");
+  expect(within(dialog).queryByRole("button", { name: "Open read only" })).toBeNull();
+  within(dialog).getByRole("button", { name: "Close" }).click();
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});

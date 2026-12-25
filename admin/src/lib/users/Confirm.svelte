@@ -20,7 +20,8 @@
     oncancel,
   }: {
     title: string;
-    children: Snippet;
+    /** What follows from it; a title that says it all needs none. */
+    children?: Snippet;
     action: string;
     busy: boolean;
     problem?: Problem;
@@ -40,8 +41,8 @@
   });
 </script>
 
-<Dialog {title} focusTitle describedby="{id}-body">
-  <div id="{id}-body">{@render children()}</div>
+<Dialog {title} focusTitle describedby={children ? `${id}-body` : undefined}>
+  {#if children}<div id="{id}-body">{@render children()}</div>{/if}
   {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
   <div class="buttons">
     <button type="button" disabled={busy} onclick={oncancel}>{t("session.cancel")}</button>

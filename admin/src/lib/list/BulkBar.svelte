@@ -5,7 +5,8 @@
   import { errorText } from "#lib/session.svelte.ts";
   import Combobox, { type Option } from "#lib/ui/Combobox.svelte";
   import Dialog from "#lib/ui/Dialog.svelte";
-  import { MAX_MATCHING, move, running as runningText, publish, restore, summary, trash, unpublish, type Item, type Kind, type Outcome } from "./bulk.ts";
+  import Confirm from "#lib/users/Confirm.svelte";
+  import { MAX_MATCHING, move, running as runningText, publish, purge, restore, summary, trash, unpublish, type Item, type Kind, type Outcome } from "./bulk.ts";
   import { FOLDERS } from "./folders.ts";
 
   // The bar above a list (D16): how many are picked, the actions the caller may take on them,
@@ -27,11 +28,13 @@
     lead,
     listKey = "",
     remove,
+    onwhy,
   }: {
     slug: string;
     /** The collection's name as it reads in a sentence. */
     label: { one: string; other: string };
-    actions: { trash: boolean; publish: boolean; unpublish: boolean; move: boolean };
+    /** `restore` and `purge` are the Trash's, offered there alone. */
+    actions: { trash: boolean; publish: boolean; unpublish: boolean; move: boolean; restore: boolean; purge: boolean };
     /** How many are picked (every match, once all are). */
     count: number;
     /** How many documents the page shows. */
@@ -58,14 +61,20 @@
      * this, which asks first and answers what it deleted, or nothing on Cancel. No Undo.
      * `opener` is the button, for focus to go back to. */
     remove?: (items: Item[], opener?: HTMLElement) => Promise<Outcome | undefined>;
+    /** A restore refused with field errors gets "See why", which calls this with the refusal. */
+    onwhy?: (failure: Outcome["failed"][number]) => void;
   } = $props();
 
   const uid = $props.id();
   let running = $state<{ kind: Kind; done: number; of: number }>();
   let gathering = $state(false);
   let tooMany = $state(false);
-  // The last action's summary, and for a trash the ones Undo brings back.
-  let said = $state<{ text: string; undo?: Item[] }>();
+  // The last action's summary, for a trash the ones Undo brings back, and for a restore the
+  // refusals "See why" explains.
+  let said = $state<{ text: string; undo?: Item[]; why?: Outcome["failed"] }>();
+  // Delete permanently's confirm, open with the documents it asks about.
+  let purging = $state<{ items: Item[]; opener?: HTMLElement }>();
+  let purgeButton = $state<HTMLButtonElement>();
   let undoButton = $state<HTMLButtonElement>();
   let trashButton = $state<HTMLButtonElement>();
   let saidBox = $state<HTMLElement>();
@@ -97,24 +106,32 @@
     else onselectall();
   }
 
-  async function act(kind: Exclude<Kind, "restore">, folder?: Option) {
+  async function act(kind: Kind, folder?: Option, confirmed?: Item[]) {
     if (busy) return;
     [error, said, tooMany] = ["", undefined, false];
-    gathering = true;
-    const gather = (gatherCtl = new AbortController());
     let picked: Item[] | "too-many";
-    try {
-      picked = await items(gather.signal);
-    } catch (e) {
-      if (!gather.signal.aborted) error = errorText(e).text;
-      return;
-    } finally {
-      gathering = false;
-      gatherCtl = undefined;
+    if (confirmed) picked = confirmed;
+    else {
+      gathering = true;
+      const gather = (gatherCtl = new AbortController());
+      try {
+        picked = await items(gather.signal);
+      } catch (e) {
+        if (!gather.signal.aborted) error = errorText(e).text;
+        return;
+      } finally {
+        gathering = false;
+        gatherCtl = undefined;
+      }
+      if (gather.signal.aborted) return;
     }
-    if (gather.signal.aborted) return;
     if (picked === "too-many") {
       tooMany = true;
+      return;
+    }
+    // Asked first, with the count gathered: it can't be undone (D8).
+    if (kind === "purge" && !confirmed) {
+      purging = { items: picked, opener: purgeButton };
       return;
     }
     let out: Outcome | undefined;
@@ -124,6 +141,8 @@
       const step = (n: number) => running && (running.done = n);
       const { signal } = (ctl = new AbortController());
       if (kind === "trash") out = await trash(slug, picked, step, signal);
+      else if (kind === "restore") out = await restore(slug, picked, step, signal);
+      else if (kind === "purge") out = await purge(slug, picked, step, signal);
       else if (kind === "publish") out = await publish(slug, picked, step, signal);
       else if (kind === "unpublish") out = await unpublish(slug, picked, step, signal);
       else out = await move(slug, picked, folder?.value || null, step, signal);
@@ -131,7 +150,11 @@
       running = undefined;
     }
     if (!out) return;
-    said = { text: summary(kind, out, label, folder?.label), undo: kind === "trash" && out.done.length ? out.done : undefined };
+    said = {
+      text: summary(kind, out, label, folder?.label),
+      undo: kind === "trash" && out.done.length ? out.done : undefined,
+      why: kind === "restore" && onwhy ? out.failed.filter((f) => f.errors) : undefined,
+    };
     ondone();
     await land();
   }
@@ -153,6 +176,12 @@
   async function land() {
     await tick();
     (undoButton ?? saidBox)?.focus();
+  }
+
+  function purgeConfirmed() {
+    const picked = purging!.items;
+    purging = undefined;
+    void act("purge", undefined, picked);
   }
 
   async function folders(q: string): Promise<Option[]> {
@@ -202,6 +231,12 @@
       {#if actions.move}
         <button type="button" disabled={!count || busy} onclick={chooseFolder}>{t("bulk.move")}</button>
       {/if}
+      {#if actions.restore}
+        <button type="button" disabled={!count || busy} onclick={() => act("restore")}>{t("trash.restore")}</button>
+      {/if}
+      {#if actions.purge}
+        <button type="button" class="danger" bind:this={purgeButton} disabled={!count || busy} onclick={() => act("purge")}>{t("trash.purge")}</button>
+      {/if}
     </div>
   </div>
 
@@ -234,8 +269,30 @@
     {#if said?.undo}
       <button type="button" bind:this={undoButton} disabled={busy} onclick={undo}>{t("bulk.undo")}</button>
     {/if}
+    {#if said?.why?.length}
+      <ul class="why">
+        {#each said.why as f (f.item.id)}
+          <li>
+            <span>{f.item.title}</span>
+            <button type="button" class="link" onclick={() => onwhy?.(f)}>{t("trash.seeWhy")} <span class="vh">{f.item.title}</span></button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
   </div>
 </div>
+
+{#if purging}
+  <Confirm
+    title={t("trash.purge.title", { count: purging.items.length })}
+    action={t("trash.purge")}
+    danger
+    busy={false}
+    opener={purging.opener}
+    onconfirm={purgeConfirmed}
+    oncancel={() => (purging = undefined)}
+  />
+{/if}
 
 {#if moving}
   <Dialog title={t("bulk.moveTitle", { count, label: count === 1 ? label.one : label.other })}>
@@ -349,6 +406,24 @@
   .said button {
     min-height: 2rem;
     padding: 0.25rem 0.75rem;
+  }
+  /* Under the summary, each refused restore with the way to its reasons. */
+  .why {
+    flex-basis: 100%;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .why .link {
+    min-height: 1.5rem;
+    padding: 0;
+  }
+  .why li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 0.75rem;
+    align-items: center;
+    overflow-wrap: anywhere;
   }
   .dialog-actions {
     display: flex;

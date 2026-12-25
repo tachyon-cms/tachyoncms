@@ -40,6 +40,8 @@
   import { browserZone } from "#lib/fields/dates.ts";
   import { mayTrash as seesTrash, trashCount } from "#lib/trash/link.ts";
   import type TrashActions from "#lib/trash/TrashActions.svelte";
+  import type RestoreProblem from "#lib/trash/RestoreProblem.svelte";
+  import type { Refusal } from "#lib/trash/RestoreProblem.svelte";
   import Confirm from "#lib/users/Confirm.svelte";
 
   type Doc = { id: string } & Record<string, unknown>;
@@ -165,14 +167,16 @@
   const mayFolder = $derived(can(FOLDERS, "create") && can(slug, "update"));
   // The bulk actions the caller may take here (D16); with none, no checkboxes.
   const mayPublish = $derived(!!schema?.versions?.drafts && can(slug, "publish"));
+  // In the Trash only Restore and Delete permanently, which every trash route allows with `delete`.
   const bulk = $derived({
-    trash: mayTrash,
-    publish: mayPublish,
-    unpublish: mayPublish,
-    move: browsing && can(slug, "update") && fieldAccess(slug, "folder").update,
+    trash: !inTrash && mayTrash,
+    publish: !inTrash && mayPublish,
+    unpublish: !inTrash && mayPublish,
+    move: !inTrash && browsing && can(slug, "update") && fieldAccess(slug, "folder").update,
+    restore: inTrash && mayTrash,
+    purge: inTrash && mayTrash,
   });
-  // None of them works on what's in the Trash.
-  const selectable = $derived(!inTrash && Object.values(bulk).some(Boolean));
+  const selectable = $derived(Object.values(bulk).some(Boolean));
   // What's picked, by ID with its title for the summary; or, with `matching`, every
   // document the list matches.
   const picks = new SvelteMap<string, string>();
@@ -411,7 +415,8 @@
   let loading = $state<string>();
   const switching = $derived(loading !== undefined && loading !== answer?.key);
   // The rows that can be picked: one no bulk action on offer may touch has no checkbox.
-  const picksRow = (doc: Doc) => pickable(slug, bulk, rows?.own, doc.id) && !locked(doc);
+  // The Trash lists only what the caller may restore and delete, so each of its rows can be.
+  const picksRow = (doc: Doc) => (inTrash ? selectable : pickable(slug, bulk, rows?.own, doc.id)) && !locked(doc);
   const onPage = $derived((rows?.docs ?? []).filter(picksRow));
   // Picks are of the rows shown; a reload that drops one drops its pick (all matching aside).
   $effect(() => {
@@ -448,7 +453,7 @@
     if (!matching || !schema) return [...picks].map(([id, title]) => ({ id, title }));
     const root = title?.split(".")[0];
     const select = { id: true, ...(root && readable(root) ? { [root]: true } : {}), ...(upload ? { filename: true } : {}) };
-    const docs = await allMatching(slug, { ...listQuery(schema, list, readDrafts, readable), select }, undefined, signal);
+    const docs = await allMatching(listPath(slug, list), { ...listQuery(schema, list, readDrafts, readable), select }, undefined, signal);
     // Users rows come with their role, so a locked one is left out here too (U4).
     return docs === "too-many" ? docs : docs.filter((d) => !locked(d)).map((d) => ({ id: d.id, title: titleOf(schema, d) }));
   }
@@ -597,6 +602,19 @@
       fail(e);
     } finally {
       busy = false;
+    }
+  }
+
+  // A refused bulk restore's "See why" (D8): the dialog, loaded the first time it's asked for
+  // with the refusal parser, so neither rides in the list's chunk. No "Open read only" until
+  // the trashed view has its route (P24).
+  let why = $state<{ Dialog: typeof RestoreProblem; title: string; refusals: Refusal[]; missingLink: boolean }>();
+  async function seeWhy(f: Outcome["failed"][number]) {
+    try {
+      const m = await import("#lib/trash/RestoreProblem.svelte");
+      why = { Dialog: m.default, title: f.item.title, refusals: m.refusals(schema!.fields, f.errors ?? [], session.schemas), missingLink: f.code === "missing-link" };
+    } catch (e) {
+      fail(e);
     }
   }
 
@@ -808,6 +826,7 @@
           }}
           lead={upload && view === "grid" ? gridBox : undefined}
           remove={users ? ask : undefined}
+          onwhy={inTrash ? seeWhy : undefined}
         />
       {/key}
     {/if}
@@ -975,6 +994,7 @@
     {/if}
   {/if}
   {#if deleting && users}<DeleteUser users={deleting.users} opener={deleting.opener} ondone={answered} oncancel={() => answered()} />{/if}
+  {#if why}<why.Dialog title={why.title} refusals={why.refusals} missingLink={why.missingLink} onclose={() => (why = undefined)} />{/if}
   {#if purging && schema}
     <Confirm
       title={purging.doc ? t("trash.purge.title", { count: 1 }) : t("trash.empty.title", { count: purging.count })}
