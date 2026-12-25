@@ -603,3 +603,25 @@ test("without an unanswered take, or held by someone else, a 409 still asks", as
   expect(posts().map(bodyOf).some((x) => x.takeOver)).toBe(false);
   b.lock.stop();
 });
+
+test("only the take straight after an unanswered one is silent: after a release, or a retry that used it, a 409 naming you asks (P37)", async () => {
+  const mine = () => problem(409, { code: "locked", lockedBy: { id: "u1", name: "Ann" }, lastActive: "2026-12-24T12:00:00Z" });
+  // Released after the unanswered take: the next take asks.
+  const a = make();
+  fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+  await expect(a.lock.take()).rejects.toMatchObject({ status: 0 });
+  void a.lock.release();
+  answers.push(mine());
+  expect(await a.lock.take()).toMatchObject({ kind: "locked", self: true });
+  a.lock.stop();
+  // A retry that failed on a server error used it up; the one after asks.
+  const b = make();
+  fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+  await expect(b.lock.take()).rejects.toMatchObject({ status: 0 });
+  answers.push(problem(500, { title: "Server error" }));
+  await expect(b.lock.take()).rejects.toMatchObject({ status: 500 });
+  answers.push(mine());
+  expect(await b.lock.take()).toMatchObject({ kind: "locked", self: true });
+  expect(posts().map(bodyOf).some((x) => x.takeOver)).toBe(false);
+  b.lock.stop();
+});

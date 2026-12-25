@@ -143,6 +143,9 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
   async function run(takeOver?: boolean): Promise<LockEvent> {
     const sent = token;
     const g = gen;
+    // Only the take straight after an unanswered one may read a lock in your name as its own (P37).
+    const doubt = unanswered && !sent && !takeOver;
+    unanswered = false;
     try {
       const r = await post(g, takeOver);
       if (g !== gen) {
@@ -162,7 +165,6 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
         return lost(SOMEONE);
       }
       token = r.lockToken;
-      unanswered = false;
       lapsed = false;
       renewedAt = now();
       halt();
@@ -173,14 +175,12 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
       if (g !== gen) return GONE;
       const by = e.extra.lockedBy as Holder | undefined;
       // The unanswered take landed after all: the lock in your name is this tab's own, so it's
-      // taken back without asking. Had your other tab opened it meanwhile, it's told as after
-      // Edit here [B2], typing kept; telling the two apart would need the token never received.
-      if (unanswered && !sent && !takeOver && e.status === 409 && e.code === "locked" && by?.id === o.me) {
-        unanswered = false;
-        return run(true);
-      }
-      if (e.status !== 0) unanswered = false;
-      else if (!sent) unanswered = true;
+      // taken back without asking. Accepted gap: had your other tab opened it in the moments
+      // between the two takes, it's taken from that tab silently, which is told as after
+      // Edit here [B2], typing kept; telling the two apart needs the token never received.
+      // Any later 409 naming you asks, as the dialog does.
+      if (doubt && e.status === 409 && e.code === "locked" && by?.id === o.me) return run(true);
+      if (e.status === 0 && !sent) unanswered = true;
       if (e.status === 409 && e.code === "locked") {
         token = null;
         halt();
@@ -228,6 +228,7 @@ export function createLock(o: { path: string; seconds: number; me: string; on: (
     taken: (by) => void lost(by),
     release(keepalive = false) {
       gen++;
+      unanswered = false;
       // A take after this one starts afresh, not on the one now given up.
       inflight = null;
       halt();
