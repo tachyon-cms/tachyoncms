@@ -463,13 +463,17 @@ test.each<[string, string, Record<string, unknown> | undefined, () => Promise<un
 test("a 423 from Replace file shows the banner, not a problem, and the send carried the lock", async () => {
   session.schemas = [articles(), users];
   (session.schemas[0].schema as { upload?: unknown }).upload = { mimeTypes: ["image/*"] };
-  vi.mocked(sendFile).mockRejectedValue(new ApiError({ status: 423, title: "Locked", code: "locked", detail: "Someone is editing this document.", extra: { lockedBy: { id: "u2", name: "Ana" } } }));
+  let headers: Record<string, string> | undefined;
+  vi.mocked(sendFile).mockImplementation(async (_s, _f, _d, o) => {
+    headers = o.headers?.();
+    throw new ApiError({ status: 423, title: "Locked", code: "locked", detail: "Someone is editing this document.", extra: { lockedBy: { id: "u2", name: "Ana" } } });
+  });
   open();
   await titleBox();
   await press("Stub replace");
   expect((await screen.findByRole("alert")).textContent).toContain("Ana took over editing.");
   expect(screen.queryByText(/Someone is editing this document/)).toBeNull();
-  expect(vi.mocked(sendFile).mock.calls[0][3].headers).toMatchObject({ "tachyon-if-not-locked": "true", "tachyon-lock-token": "tcl_a" });
+  expect(headers).toMatchObject({ "tachyon-if-not-locked": "true", "tachyon-lock-token": "tcl_a" });
 });
 
 test("a Take back whose read fails: the banner goes, as this tab holds the lock, and the load error shows", async () => {

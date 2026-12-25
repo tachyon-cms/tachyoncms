@@ -7,7 +7,9 @@ type Options = {
   query?: Query;
   json?: unknown;
   form?: FormData;
-  headers?: Record<string, string>;
+  /** A function is read at each send, so a write held over a re-sign-in goes with the lock
+   * token current then, not the one it started with. */
+  headers?: Record<string, string> | (() => Record<string, string>);
   signal?: AbortSignal;
 };
 
@@ -39,7 +41,7 @@ const blocked = (method: string) =>
 export async function request<T>(method: string, path: string, opts: Options = {}): Promise<T> {
   const refused = blocked(method);
   if (refused) throw refused;
-  const headers = new Headers(opts.headers);
+  const headers = new Headers(typeof opts.headers === "function" ? opts.headers() : opts.headers);
   // The session is the HttpOnly cookie; a token never travels from here.
   headers.delete("authorization");
   let body: BodyInit | undefined = opts.form;
