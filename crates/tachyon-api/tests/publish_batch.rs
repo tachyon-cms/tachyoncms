@@ -925,3 +925,45 @@ async fn a_bad_lock_header_is_a_400(pool: PgPool) {
     assert_problem(&res, 400);
     assert!(live(&admin, &a).await.is_none());
 }
+
+/// Without the header, a bad body refuses as soon as its entry is locked, before a later
+/// entry's row lock fails.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn without_the_header_a_bad_body_beats_a_later_row_lock(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let a = draft(&admin, json!({})).await;
+    let b = draft(&admin, json!({})).await;
+    // Nothing links `c`, so it can go to the trash.
+    let c = draft(&admin, json!({})).await;
+    let mut bad = entry(&b);
+    bad["bogus"] = json!(1);
+    let pause = tachyon_api::pause_next_batch_lock(a.parse().unwrap());
+    let publishing = tokio::spawn({
+        let (admin, a, c) = (admin.clone(), a.clone(), c.clone());
+        async move { batch(&admin, vec![entry(&a), bad, entry(&c)]).await }
+    });
+    pause.reached().await;
+    let res = call(&admin, "DELETE", &format!("/api/posts/{c}"), None).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    pause.resume();
+    let res = publishing.await.unwrap();
+    assert_problem(&res, 400);
+    assert_eq!(res.json["documents"], json!([1]), "{}", res.json);
+}
+
+/// Without the header, every body is judged before any entry's `updatedAt`.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn without_the_header_a_bad_body_beats_an_earlier_stale_entry(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let (a, b) = (
+        draft(&admin, json!({})).await,
+        draft(&admin, json!({})).await,
+    );
+    let mut stale = entry(&a);
+    stale["updatedAt"] = json!("2000-01-01T00:00:00Z");
+    let mut bad = entry(&b);
+    bad["bogus"] = json!(1);
+    let res = batch(&admin, vec![stale, bad]).await;
+    assert_problem(&res, 400);
+    assert_eq!(res.json["documents"], json!([1]), "{}", res.json);
+}

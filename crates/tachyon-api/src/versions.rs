@@ -37,7 +37,7 @@ use crate::files::{direct_urls, fill_upload_urls};
 use crate::globals::global;
 use crate::locks::{holder, named, named_entries, refuse_if_held};
 use crate::names::names;
-use crate::params::{LockCheck, diff_params, lock_check, no_params, version_page_params};
+use crate::params::{diff_params, lock_check, no_params, version_page_params};
 use crate::populate::{
     LinkTargets, Sent, check_links, filtered_links, link_ids, link_targets, prepare,
     published_links, vouched_links,
@@ -165,13 +165,15 @@ async fn publish_doc(
     d: Doc,
     raw: Option<String>,
     body: Bytes,
-    check: Option<LockCheck>,
+    headers: &HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let c = &d.c;
     // A collection's handler checked it before reading the ID.
     if d.global() {
         access.scope(Action::Publish, &c.schema.slug)?;
     }
+    // After the scope, so a key without it hears 403 whatever header it sent.
+    let check = lock_check(headers)?;
     no_params(raw.as_deref())?;
     let guard = access.publish_guard(&state.pool, c, d.id).await?;
     let targets = link_targets(state, c).await?;
@@ -599,20 +601,30 @@ pub async fn publish_batch(
             if let Some(user) = holder(tx, check.as_ref(), &m.d).await? {
                 held.push((i, user));
             }
-            // The body is refused only once the lock says they may publish the document,
-            // and after any held member, as a single publish refuses for the lock first.
-            locked.push((i, draft, entry_body(std::mem::take(&mut m.rest))));
+            // The body is refused only once the lock says they may publish the document.
+            let body = entry_body(std::mem::take(&mut m.rest)).map_err(|e| entry_error(i, e));
+            // Without the header, at once, as always; with it, after any held member, as a
+            // single publish refuses for the lock first.
+            let body = match check {
+                None => Ok(body?),
+                Some(_) => body,
+            };
+            locked.push((i, draft, body));
         }
         if !held.is_empty() {
             held.sort_unstable();
             return Err(ApiError::HeldIn(held));
         }
+        // The first bad body in lock order, as without the header.
+        let mut locked = locked
+            .into_iter()
+            .map(|(i, draft, body)| body.map(|body| (i, draft, body)))
+            .collect::<Result<Vec<_>, _>>()?;
         locked.sort_by_key(|l| l.0);
         let mut written = Vec::with_capacity(locked.len());
         for (i, draft, body) in locked {
             let m = &members[i];
             let entry = |e| entry_error(i, e);
-            let body = body.map_err(entry)?;
             // It took no `skipUnchanged`, so it never answers with the published copy.
             judged(tx, &access, &m.d, &body, &draft)
                 .await
@@ -671,13 +683,15 @@ async fn unpublish_doc(
     access: &Access,
     d: Doc,
     raw: Option<String>,
-    check: Option<LockCheck>,
+    headers: &HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let c = &d.c;
     // A collection's handler checked it before reading the ID.
     if d.global() {
         access.scope(Action::Publish, &c.schema.slug)?;
     }
+    // After the scope, so a key without it hears 403 whatever header it sent.
+    let check = lock_check(headers)?;
     no_params(raw.as_deref())?;
     let guard = access.publish_guard(&state.pool, c, d.id).await?;
     // The answer is the draft, its links read as a draft's are.
@@ -850,11 +864,12 @@ async fn restore_version(
     d: Doc,
     vid: String,
     raw: Option<String>,
-    check: Option<LockCheck>,
+    headers: &HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let c = &d.c;
     let action = d.update();
     access.scope(action, &c.schema.slug)?;
+    let check = lock_check(headers)?;
     if !d.global() {
         access.may_write(action, c)?;
     }
@@ -1060,7 +1075,7 @@ pub async fn publish(
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
     let d = in_collection(&state, &access, Action::Publish, &slug, &id)?;
-    publish_doc(&state, &access, d, raw, body, lock_check(&headers)?).await
+    publish_doc(&state, &access, d, raw, body, &headers).await
 }
 
 pub async fn unpublish(
@@ -1072,7 +1087,7 @@ pub async fn unpublish(
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
     let d = in_collection(&state, &access, Action::Publish, &slug, &id)?;
-    unpublish_doc(&state, &access, d, raw, lock_check(&headers)?).await
+    unpublish_doc(&state, &access, d, raw, &headers).await
 }
 
 pub async fn list(
@@ -1106,7 +1121,7 @@ pub async fn restore(
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, id, vid)) = path.map_err(|_| ApiError::NotFound)?;
     let d = in_collection(&state, &access, Action::Update, &slug, &id)?;
-    restore_version(&state, &access, d, vid, raw, lock_check(&headers)?).await
+    restore_version(&state, &access, d, vid, raw, &headers).await
 }
 
 pub async fn diff(
@@ -1131,7 +1146,7 @@ pub async fn publish_global(
 ) -> Result<Json<Value>, ApiError> {
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
     let d = of_global(&state, slug)?;
-    publish_doc(&state, &access, d, raw, body, lock_check(&headers)?).await
+    publish_doc(&state, &access, d, raw, body, &headers).await
 }
 
 pub async fn unpublish_global(
@@ -1143,7 +1158,7 @@ pub async fn unpublish_global(
 ) -> Result<Json<Value>, ApiError> {
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
     let d = of_global(&state, slug)?;
-    unpublish_doc(&state, &access, d, raw, lock_check(&headers)?).await
+    unpublish_doc(&state, &access, d, raw, &headers).await
 }
 
 pub async fn list_global(
@@ -1175,7 +1190,7 @@ pub async fn restore_global(
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, vid)) = path.map_err(|_| ApiError::NotFound)?;
     let d = of_global(&state, slug)?;
-    restore_version(&state, &access, d, vid, raw, lock_check(&headers)?).await
+    restore_version(&state, &access, d, vid, raw, &headers).await
 }
 
 pub async fn diff_global(
