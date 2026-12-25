@@ -558,6 +558,15 @@ pub(crate) fn trash_params(
     )
 }
 
+/// The parameters of one trashed document: `select` only, as the trash list's rows take it.
+pub(crate) fn trash_one_params(
+    raw: Option<&str>,
+    c: &Collection,
+    access: &Access,
+) -> Result<ListParams, ApiError> {
+    list_params_of(raw, c, access, &["select"], true)
+}
+
 /// `list_params`, taking only the parameters in `allowed`, and with `trash` sorting by
 /// `deletedAt` too.
 fn list_params_of(
