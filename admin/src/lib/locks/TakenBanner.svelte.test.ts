@@ -75,3 +75,26 @@ test("Take back asks first, with Copy my changes inside, and only then takes bac
   await fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Take back" }));
   expect(onretake).toHaveBeenCalledOnce();
 });
+
+test("a copy that fails shows the text, focused and selected, to copy by hand (P33)", async () => {
+  writeText.mockRejectedValueOnce(new Error("denied"));
+  render(TakenBanner, props({ changes: () => "Title: Spring" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Copy my changes" }));
+  const said = "Couldn't copy. Select and copy the text below.";
+  await vi.waitFor(() => expect(screen.getByRole("status").textContent).toBe(said));
+  const box = screen.getByRole("textbox", { name: said }) as HTMLTextAreaElement;
+  expect([box.value, box.readOnly, document.activeElement === box]).toEqual(["Title: Spring", true, true]);
+  expect([box.selectionStart, box.selectionEnd]).toEqual([0, "Title: Spring".length]);
+  // Inside the Take back dialog too.
+  writeText.mockRejectedValueOnce(new Error("denied"));
+  await fireEvent.click(screen.getByRole("button", { name: "Take back" }));
+  const dialog = screen.getByRole("dialog");
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Copy my changes" }));
+  await vi.waitFor(() => expect((within(dialog).getByRole("textbox", { name: said }) as HTMLTextAreaElement).value).toBe("Title: Spring"));
+});
+
+test("Take back from your own other tab names your other tab (P34)", async () => {
+  render(TakenBanner, props({ mode: "self", by: { id: "u1", name: "Ann" } }));
+  await fireEvent.click(screen.getByRole("button", { name: "Take back" }));
+  expect(screen.getByRole("dialog", { name: "Taking back replaces your unsaved changes with your other tab's last save." })).toBeTruthy();
+});

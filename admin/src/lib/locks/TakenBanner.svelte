@@ -31,15 +31,26 @@
   let asking = $state(false);
   let opener = $state<HTMLElement>();
   let said = $state("");
+  // A copy that failed (P33): the text, shown to select and copy by hand, so nothing is lost unseen.
+  let failed = $state("");
+  const id = $props.id();
 
   async function copy() {
     alerting = false;
-    said = "";
-    // A failed copy says nothing: "Copied" not said is the sign, and the text is still on screen.
-    await navigator.clipboard.writeText(changes()).then(async () => {
-      await tick();
-      said = t("media.copied");
-    }, () => {});
+    said = failed = "";
+    const text = changes();
+    const ok = await navigator.clipboard.writeText(text).then(
+      () => true,
+      () => false,
+    );
+    await tick();
+    if (ok) said = t("media.copied");
+    else [said, failed] = [t("locks.copyFailed"), text];
+  }
+  /** The failed copy's text takes focus, selected. */
+  function grab(el: HTMLTextAreaElement) {
+    el.focus();
+    el.select();
   }
 </script>
 
@@ -52,16 +63,21 @@
       onclick={(e) => {
         opener = e.currentTarget;
         alerting = false;
-        said = "";
+        said = failed = "";
         asking = true;
       }}>{t("locks.takeBack")}</button
     >
   </div>
-  <p class="live" role="status">{asking ? "" : said}</p>
+  {@render result(!asking)}
 </div>
+{#snippet result(here: boolean)}
+  <!-- Mounted empty and filled after, so it's read out. -->
+  <p id="{id}-said-{here}" class:live={!failed} role="status">{here ? said : ""}</p>
+  {#if here && failed}<textarea class="taken-copy" readonly rows="4" aria-labelledby="{id}-said-{here}" value={failed} {@attach grab}></textarea>{/if}
+{/snippet}
 {#if asking}
   <Confirm
-    title={t("locks.takeBackAsk", { name })}
+    title={mode === "self" ? t("locks.takeBackAskSelf") : t("locks.takeBackAsk", { name })}
     action={t("locks.takeBack")}
     busy={false}
     {opener}
@@ -72,7 +88,7 @@
     }}
   >
     <button type="button" onclick={copy}>{t("locks.copyChanges")}</button>
-    <p class="live" role="status">{said}</p>
+    {@render result(true)}
   </Confirm>
 {/if}
 
@@ -82,5 +98,10 @@
     flex-wrap: wrap;
     gap: 0.5rem;
     margin-top: 0.75rem;
+  }
+  .taken-copy {
+    box-sizing: border-box;
+    width: 100%;
+    margin-top: 0.5rem;
   }
 </style>

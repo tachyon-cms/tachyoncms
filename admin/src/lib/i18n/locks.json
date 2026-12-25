@@ -15,5 +15,7 @@
   "locks.tookOverSelf": "You took over in another tab.",
   "locks.copyChanges": "Copy my changes",
   "locks.takeBack": "Take back",
-  "locks.takeBackAsk": "Taking back replaces your unsaved changes with {name}'s last save."
+  "locks.takeBackAsk": "Taking back replaces your unsaved changes with {name}'s last save.",
+  "locks.takeBackAskSelf": "Taking back replaces your unsaved changes with your other tab's last save.",
+  "locks.copyFailed": "Couldn't copy. Select and copy the text below."
 }
