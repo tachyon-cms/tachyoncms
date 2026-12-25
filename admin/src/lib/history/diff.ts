@@ -5,6 +5,7 @@ import { t } from "#lib/i18n/t.ts";
 import { plainText } from "#lib/richtext/normalise.ts";
 import { blockLabel, resolveBlocks, rowTitle, type Block } from "#lib/schema/blocks.ts";
 import { dataFields } from "#lib/schema/data-fields.ts";
+import { optionLabel } from "#lib/list/columns.ts";
 import { fieldLabel } from "#lib/schema/labels.ts";
 import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
 import { wordDiff, type Part } from "./words.ts";
@@ -67,7 +68,8 @@ function walk(fields: Field[], path: string, schemas: SchemaEntry[], rowAt: (pat
       const blocks = resolveBlocks(f, schemas, segs.slice(0, i - 1).filter((s) => !/^\d+$/.test(s)).join(".")).map((b) => ({ ...b, fields: dataFields(b.fields) }));
       const b = blocks.find((b) => b.slug === (row as Obj | undefined)?.blockType);
       labels.push(b ? t("rows.blockName", { title: blockLabel(b), n }) : t("rows.row", { n }));
-      // Without the row (P27) a field inside it is looked for in every block type.
+      // Without the row (P27) a field inside it is looked for in every block type; the first
+      // type with that name wins, so two types sharing a name may give the other's label.
       here = b ? b.fields : blocks.flatMap((b) => b.fields);
       end = { field: f, row: { n, blocks } };
     }
@@ -100,6 +102,9 @@ function show(field: Field | undefined, v: unknown, links: LinkCache, zone: stri
       const hit = to.map((c) => links.get(`${c}:${id}`)).find(Boolean);
       return hit?.title ?? String(id);
     }
+    case "select":
+    case "radio":
+      return optionLabel(field, v);
     case "date":
       if (typeof v === "string") return zonedTime(v, zone);
   }
@@ -128,8 +133,14 @@ export function rowsOf(fields: Field[], changes: Change[], ctx: { after: Record<
         const r = Array.isArray(list) ? list.find((r) => isObj(r) && id != null && r.id === id) : undefined;
         return blocks && r ? rowTitle(blocks, r) : t("rows.row", { n: k + 1 });
       });
-      const named = (ids: unknown[]) => ids.map((id) => titles[old.indexOf(id)] ?? String(id)).join(", ");
-      return { ...base, kind: "reorder", before: named(old), after: named(c.after) };
+      // Each entry takes the first unused place with its id, so rows without one (null) keep theirs.
+      const used = old.map(() => false);
+      const place = (id: unknown) => {
+        const k = old.findIndex((x, j) => !used[j] && x === id);
+        if (k >= 0) used[k] = true;
+        return titles[k] ?? String(id);
+      };
+      return { ...base, kind: "reorder", before: titles.join(", "), after: c.after.map(place).join(", ") };
     }
     if (field?.type === "richText") {
       const [b, a] = [plainText(c.before), plainText(c.after)];
@@ -142,7 +153,10 @@ export function rowsOf(fields: Field[], changes: Change[], ctx: { after: Record<
         formatOnly: c.op === "changed" && b === a,
       };
     }
-    if (field?.type === "json" || field?.type === "point" || (!field && [c.before, c.after].some((v) => typeof v === "object" && v !== null))) {
+    // JSON and points, a group or list held whole when its value isn't the shape the schema
+    // says, and an object at a path the schema no longer has.
+    const whole = field ? ["json", "point", "group", "array", "blocks"].includes(field.type) : [c.before, c.after].some((v) => typeof v === "object" && v !== null);
+    if (whole) {
       const [b, a] = [c.before == null ? none() : JSON.stringify(c.before), c.after == null ? none() : JSON.stringify(c.after)];
       const long = b.length > MAX_JSON || a.length > MAX_JSON;
       return { ...base, kind: "json", before: cut(b), after: cut(a), ...(long ? { full: { before: b, after: a } } : {}) };

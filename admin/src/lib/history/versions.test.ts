@@ -43,6 +43,8 @@ test("the version before is the next row, then the next page", () => {
   expect(before(page, 1, [c])).toBe(c);
   expect(before({ ...page, hasNextPage: false }, 1)).toBeNull();
   expect(before(page, 1, [])).toBeNull();
+  expect(before(page, 5)).toBe("load");
+  expect(before({ ...page, hasNextPage: false }, 5)).toBeNull();
 });
 
 test("restore sends Tachyon-If-Not-Locked", async () => {

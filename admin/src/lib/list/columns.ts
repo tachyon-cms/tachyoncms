@@ -48,3 +48,10 @@ export function plainText(value: unknown, max: number): string {
   const text = [...parts.join("").replace(/\s+/g, " ").trim()];
   return text.length > max ? `${text.slice(0, max).join("")}…` : text.join("");
 }
+
+/** A select or radio value as its option's label, else as stored. */
+export function optionLabel(field: Field | undefined, v: unknown): string {
+  const options = (field?.options ?? []) as (string | { label?: string; value: string })[];
+  const o = options.find((o) => (typeof o === "string" ? o : o.value) === v);
+  return typeof o === "object" ? (o.label ?? o.value) : String(v);
+}

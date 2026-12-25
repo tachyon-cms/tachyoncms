@@ -20,6 +20,9 @@ const fields: Field[] = [
   { name: "author", type: "relationship", relationTo: "users" },
   { name: "meta", type: "json" },
   { name: "when", type: "date" },
+  { name: "stage", type: "select", options: ["draft", { label: "In review", value: "in_review" }] },
+  { name: "stages", type: "select", hasMany: true, options: [{ label: "One", value: "one" }, "two"] },
+  { name: "ref", type: "relationship", relationTo: ["users", "pages"] },
 ];
 const after = {
   layout: [
@@ -48,6 +51,10 @@ test("labels follow groups, rows and blocks", () => {
 test("values read as people read them", () => {
   expect(one(ch({ path: "featured", before: false, after: true }))).toMatchObject({ kind: "value", before: "No", after: "Yes" });
   expect(one(ch({ path: "author", before: "u9", after: "u1" }))).toMatchObject({ before: "u9", after: "Ana" });
+  expect(one(ch({ path: "stage", before: "draft", after: "in_review" }))).toMatchObject({ before: "draft", after: "In review" });
+  expect(one(ch({ path: "stages", before: ["one"], after: ["one", "two"] }))).toMatchObject({ before: "One", after: "One, two" });
+  const poly = (relationTo: string, value: string) => ({ relationTo, value });
+  expect(one(ch({ path: "ref", before: poly("pages", "p1"), after: poly("users", "u1") }))).toMatchObject({ kind: "value", before: "p1", after: "Ana" });
   const iso = "2026-12-24T09:02:00.000Z";
   expect(one(ch({ path: "when", op: "added", after: iso }))).toMatchObject({ before: "—", after: zonedTime(iso, "UTC") });
   expect(one(ch({ path: "title", before: "Spring sale", after: "Spring sale 2027" }))).toMatchObject({
@@ -63,6 +70,9 @@ test("values read as people read them", () => {
   expect(row.after).toHaveLength(MAX_JSON + 1);
   expect(row.full).toEqual({ before: '{"a":1}', after: JSON.stringify(big) });
   expect(one(ch({ path: "meta", before: { a: 1 }, after: { a: 2 } })).full).toBeUndefined();
+  const odd = one(ch({ path: "seo", before: "x".repeat(3000), after: ["not", "a", "group"] }));
+  expect(odd).toMatchObject({ label: "SEO", kind: "json", after: '["not","a","group"]' });
+  expect(odd.before).toHaveLength(MAX_JSON + 1);
   expect(one(ch({ path: "gone", before: "a", after: "b" }))).toMatchObject({ label: "gone", known: false, before: "a", after: "b" });
 });
 
@@ -102,5 +112,10 @@ test("a reorder shows both orders by row title", () => {
     kind: "reorder",
     before: "Row 1, Row 2, Row 3",
     after: "Row 3, Row 1, Row 2",
+  });
+  // Rows without an id come as null: each keeps its own place.
+  expect(one(ch({ path: "gallery", before: [null, "b", null], after: ["b", null, null] }))).toMatchObject({
+    before: "Row 1, Row 2, Row 3",
+    after: "Row 2, Row 1, Row 3",
   });
 });

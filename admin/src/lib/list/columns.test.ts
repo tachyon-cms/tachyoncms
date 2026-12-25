@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Schema } from "#lib/session.svelte.ts";
-import { columnsFor, plainText, sortable } from "./columns.ts";
+import { columnsFor, optionLabel, plainText, sortable } from "./columns.ts";
 
 const fields: Schema["fields"] = [
   { name: "title", type: "text" },
@@ -47,4 +47,12 @@ test("plainText flattens rich text to its first characters", () => {
   // Rich text stored as a string before the JSON format.
   expect(plainText("Old <b>text</b>", 80)).toBe("Old <b>text</b>");
   expect(plainText({ type: "paragraph", content: [{ type: "text", text: "  a \n b " }] }, 80)).toBe("a b");
+});
+
+test("a choice reads as its option's label, else as stored", () => {
+  const f = { name: "stage", type: "select", options: ["draft", { label: "In review", value: "in_review" }, { value: "done" }] };
+  expect(optionLabel(f, "in_review")).toBe("In review");
+  expect(optionLabel(f, "draft")).toBe("draft");
+  expect(optionLabel(f, "done")).toBe("done");
+  expect(optionLabel(f, "gone")).toBe("gone");
 });
