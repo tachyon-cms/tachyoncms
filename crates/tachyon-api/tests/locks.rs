@@ -71,8 +71,13 @@ async fn editor_named(pool: &PgPool, name: &str) -> (Router, Uuid) {
     .execute(pool)
     .await
     .unwrap();
+    (signed_in_as(pool, name).await, id)
+}
+
+/// A new API signed in as the user named `name`.
+async fn signed_in_as(pool: &PgPool, name: &str) -> Router {
     let app = tachyon_api::router(pool.clone()).await.unwrap();
-    (signed_in(app, &email).await, id)
+    signed_in(app, &format!("{name}@example.com")).await
 }
 
 struct Posts {
@@ -87,6 +92,13 @@ struct Posts {
 
 /// `posts`, with drafts, holding one document, and two Editors, "editor" and "editor2".
 async fn posts(pool: &PgPool) -> Posts {
+    posts_with(pool, &[]).await
+}
+
+/// `posts`, and `schemas` created by the Admin before the Editors sign in. A router loads
+/// every schema when it's built and hears of a later change only through its listener, a
+/// moment after it lands, so a test that needs one an Editor acts on makes it here.
+async fn posts_with(pool: &PgPool, schemas: &[Value]) -> Posts {
     let admin = admin_app(pool.clone()).await;
     ok(
         &admin,
@@ -96,6 +108,15 @@ async fn posts(pool: &PgPool) -> Posts {
                     "fields": [{"name": "title", "type": "text"}]})),
     )
     .await;
+    for schema in schemas {
+        ok(
+            &admin,
+            "POST",
+            "/api/admin/collections",
+            Some(schema.clone()),
+        )
+        .await;
+    }
     let id = id_of(&ok(&admin, "POST", "/api/posts", Some(json!({"title": "Hi"}))).await);
     let (editor, editor_id) = editor_named(pool, "editor").await;
     let (editor2, editor2_id) = editor_named(pool, "editor2").await;
@@ -447,13 +468,10 @@ async fn users_have_no_lock_route(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_global_locks_the_same_way(pool: PgPool) {
-    let p = posts(&pool).await;
-    ok(
-        &p.admin,
-        "POST",
-        "/api/admin/collections",
-        Some(json!({"slug": "site", "kind": "global",
-                    "fields": [{"name": "title", "type": "text"}]})),
+    let p = posts_with(
+        &pool,
+        &[json!({"slug": "site", "kind": "global",
+                    "fields": [{"name": "title", "type": "text"}]})],
     )
     .await;
     let uri = "/api/globals/site/lock";
@@ -920,13 +938,10 @@ async fn only_the_last_displaced_token_hears_lock_taken(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_global_lock_route_is_busy_too(pool: PgPool) {
-    let p = posts(&pool).await;
-    ok(
-        &p.admin,
-        "POST",
-        "/api/admin/collections",
-        Some(json!({"slug": "site", "kind": "global",
-                    "fields": [{"name": "title", "type": "text"}]})),
+    let p = posts_with(
+        &pool,
+        &[json!({"slug": "site", "kind": "global",
+                    "fields": [{"name": "title", "type": "text"}]})],
     )
     .await;
     let uri = "/api/globals/site/lock";
@@ -1096,18 +1111,15 @@ async fn a_refused_trash_leaves_the_document_and_the_lock(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_refused_trash_of_a_hidden_document_says_nothing_of_the_lock(pool: PgPool) {
-    let p = posts(&pool).await;
+    let p = posts_with(
+        &pool,
+        &[json!({"slug": "notes", "fields": [
+            {"name": "post", "type": "relationship", "relationTo": "posts"}]})],
+    )
+    .await;
     token(&lock(&p.editor, "POST", &p.uri, None, None).await);
     let doc = format!("/api/posts/{}", p.id);
     // A document something links to is refused for that first, as without the header.
-    ok(
-        &p.admin,
-        "POST",
-        "/api/admin/collections",
-        Some(json!({"slug": "notes", "fields": [
-            {"name": "post", "type": "relationship", "relationTo": "posts"}]})),
-    )
-    .await;
     ok(&p.admin, "POST", &format!("{doc}/publish"), None).await;
     ok(&p.admin, "POST", "/api/notes", Some(json!({"post": p.id}))).await;
     let res = write(&p.editor2, "DELETE", &doc, None, &[IF_NOT_LOCKED]).await;
@@ -1120,13 +1132,10 @@ async fn a_refused_trash_of_a_hidden_document_says_nothing_of_the_lock(pool: PgP
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_global_patch_checks_too(pool: PgPool) {
-    let p = posts(&pool).await;
-    ok(
-        &p.admin,
-        "POST",
-        "/api/admin/collections",
-        Some(json!({"slug": "site", "kind": "global",
-                    "fields": [{"name": "title", "type": "text"}]})),
+    let p = posts_with(
+        &pool,
+        &[json!({"slug": "site", "kind": "global",
+                    "fields": [{"name": "title", "type": "text"}]})],
     )
     .await;
     let (uri, global) = ("/api/globals/site/lock", "/api/globals/site");
@@ -1236,11 +1245,13 @@ async fn locking_off_never_refuses(pool: PgPool) {
         ),
     )
     .await;
+    // Signed in after the change, so its schemas have it.
+    let editor2 = signed_in_as(&pool, "editor2").await;
     // The row from before locking went off is still live, and counts for nothing.
     assert_eq!(rows(&pool).await, 1);
     let doc = format!("/api/posts/{}", p.id);
     let res = write(
-        &p.editor2,
+        &editor2,
         "PATCH",
         &doc,
         Some(json!({"title": "B"})),
@@ -1248,7 +1259,7 @@ async fn locking_off_never_refuses(pool: PgPool) {
     )
     .await;
     assert_eq!(res.status, 200, "{}", res.json);
-    let res = write(&p.editor2, "DELETE", &doc, None, &[IF_NOT_LOCKED]).await;
+    let res = write(&editor2, "DELETE", &doc, None, &[IF_NOT_LOCKED]).await;
     assert_eq!(res.status, 204, "{}", res.json);
     // Users never lock: the header changes nothing for them.
     let user = add_user(&pool, "u@example.com", "editor").await;
@@ -1319,16 +1330,13 @@ async fn a_trash_checks_after_the_row_lock_too(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_trash_by_who_may_not_update_withholds_the_holder(pool: PgPool) {
-    let p = posts(&pool).await;
-    ok(
-        &p.admin,
-        "POST",
-        "/api/admin/collections",
-        Some(
+    let p = posts_with(
+        &pool,
+        &[
             json!({"slug": "pages", "access": {"update": {"frozen": {"equals": false}}},
                     "fields": [{"name": "title", "type": "text"},
                                {"name": "frozen", "type": "checkbox"}]}),
-        ),
+        ],
     )
     .await;
     let page = id_of(
@@ -1356,7 +1364,12 @@ async fn a_trash_by_who_may_not_update_withholds_the_holder(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_write_that_changes_nothing_is_refused_too(pool: PgPool) {
-    let p = posts(&pool).await;
+    let p = posts_with(
+        &pool,
+        &[json!({"slug": "site", "kind": "global",
+                    "fields": [{"name": "title", "type": "text"}]})],
+    )
+    .await;
     token(&lock(&p.editor, "POST", &p.uri, None, None).await);
     let doc = format!("/api/posts/{}?skipUnchanged=true", p.id);
     let res = write(
@@ -1372,14 +1385,6 @@ async fn a_write_that_changes_nothing_is_refused_too(pool: PgPool) {
     let res = write(&p.editor2, "PATCH", &doc, Some(json!({"title": "Hi"})), &[]).await;
     assert_eq!(res.status, 200, "{}", res.json);
 
-    ok(
-        &p.admin,
-        "POST",
-        "/api/admin/collections",
-        Some(json!({"slug": "site", "kind": "global",
-                    "fields": [{"name": "title", "type": "text"}]})),
-    )
-    .await;
     ok(
         &p.admin,
         "PATCH",
@@ -1478,15 +1483,12 @@ async fn a_refused_restore_records_no_version(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn global_publish_and_restore_respect_it(pool: PgPool) {
-    let p = posts(&pool).await;
-    ok(
-        &p.admin,
-        "POST",
-        "/api/admin/collections",
-        Some(
+    let p = posts_with(
+        &pool,
+        &[
             json!({"slug": "site", "kind": "global", "versions": {"drafts": true},
                     "fields": [{"name": "title", "type": "text"}]}),
-        ),
+        ],
     )
     .await;
     let global = "/api/globals/site";
@@ -1728,15 +1730,12 @@ async fn a_global_write_judges_the_scope_before_the_header(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_global_schedule_takes_the_holders_token_and_no_header(pool: PgPool) {
-    let p = posts(&pool).await;
-    ok(
-        &p.admin,
-        "POST",
-        "/api/admin/collections",
-        Some(
+    let p = posts_with(
+        &pool,
+        &[
             json!({"slug": "site", "kind": "global", "versions": {"drafts": true},
                     "fields": [{"name": "title", "type": "text"}]}),
-        ),
+        ],
     )
     .await;
     ok(
@@ -1761,15 +1760,12 @@ async fn a_global_schedule_takes_the_holders_token_and_no_header(pool: PgPool) {
 /// A caller who may publish a document but not change it hears that it is held, not by whom.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_publish_by_who_may_not_update_withholds_the_holder(pool: PgPool) {
-    let p = posts(&pool).await;
-    ok(
-        &p.admin,
-        "POST",
-        "/api/admin/collections",
-        Some(json!({"slug": "pages", "versions": {"drafts": true},
+    let p = posts_with(
+        &pool,
+        &[json!({"slug": "pages", "versions": {"drafts": true},
                     "access": {"update": {"frozen": {"equals": false}}},
                     "fields": [{"name": "title", "type": "text"},
-                               {"name": "frozen", "type": "checkbox"}]})),
+                               {"name": "frozen", "type": "checkbox"}]})],
     )
     .await;
     let page = id_of(
