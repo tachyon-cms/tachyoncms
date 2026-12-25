@@ -565,8 +565,8 @@ pub async fn put_global(
     body: Body,
 ) -> Result<Json<Value>, ApiError> {
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
-    let check = lock_check(&headers)?;
-    put_schedule(&state, &access, of_global(&state, slug)?, raw, body, check).await
+    let d = of_global(&state, slug)?;
+    put_schedule(&state, &access, d, raw, body, lock_check(&headers)?).await
 }
 
 pub async fn get_global(
@@ -587,8 +587,8 @@ pub async fn delete_global(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
-    let check = lock_check(&headers)?;
-    delete_schedule(&state, &access, of_global(&state, slug)?, raw, check).await
+    let d = of_global(&state, slug)?;
+    delete_schedule(&state, &access, d, raw, lock_check(&headers)?).await
 }
 
 #[cfg(test)]

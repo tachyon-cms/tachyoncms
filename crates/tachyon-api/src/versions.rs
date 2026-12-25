@@ -181,6 +181,7 @@ async fn publish_doc(
     paused("publish", d.id).await;
     let doc = in_tx::<_, ApiError>(&state.pool, async |tx| {
         let locked = lock(tx, &d, &guard).await?;
+        // Before the body is judged, on purpose: the lock has judged their rights first.
         refuse_if_held(tx, check.as_ref(), &d).await?;
         let body = body?;
         if let Some(p) = judged(tx, access, &d, &body, &locked).await? {
@@ -1110,8 +1111,8 @@ pub async fn publish_global(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
-    let check = lock_check(&headers)?;
-    publish_doc(&state, &access, of_global(&state, slug)?, raw, body, check).await
+    let d = of_global(&state, slug)?;
+    publish_doc(&state, &access, d, raw, body, lock_check(&headers)?).await
 }
 
 pub async fn unpublish_global(
@@ -1122,8 +1123,8 @@ pub async fn unpublish_global(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
-    let check = lock_check(&headers)?;
-    unpublish_doc(&state, &access, of_global(&state, slug)?, raw, check).await
+    let d = of_global(&state, slug)?;
+    unpublish_doc(&state, &access, d, raw, lock_check(&headers)?).await
 }
 
 pub async fn list_global(
@@ -1154,8 +1155,8 @@ pub async fn restore_global(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, vid)) = path.map_err(|_| ApiError::NotFound)?;
-    let check = lock_check(&headers)?;
-    restore_version(&state, &access, of_global(&state, slug)?, vid, raw, check).await
+    let d = of_global(&state, slug)?;
+    restore_version(&state, &access, d, vid, raw, lock_check(&headers)?).await
 }
 
 pub async fn diff_global(

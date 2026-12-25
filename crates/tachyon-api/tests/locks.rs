@@ -1546,3 +1546,76 @@ async fn a_trash_restore_ignores_the_header(pool: PgPool) {
     .await;
     assert_eq!(res.status, 200, "{}", res.json);
 }
+
+async fn queued_for(pool: &PgPool, id: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE document_id = $1::uuid AND state = 'queued'",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_refused_schedule_changes_no_job(pool: PgPool) {
+    let p = posts(&pool).await;
+    let t = token(&lock(&p.editor, "POST", &p.uri, None, None).await);
+    let schedule = format!("/api/posts/{}/schedule", p.id);
+    let when = tomorrow();
+    let body = json!({"publishAt": when});
+    let res = write(
+        &p.editor2,
+        "PUT",
+        &schedule,
+        Some(body.clone()),
+        &[IF_NOT_LOCKED],
+    )
+    .await;
+    locked_by_editor(&res, p.editor_id);
+    assert_eq!(queued_for(&pool, &p.id).await, 0);
+    assert_eq!(
+        ok(&p.admin, "GET", &schedule, None).await["publishAt"],
+        Value::Null
+    );
+    let res = write(
+        &p.editor,
+        "PUT",
+        &schedule,
+        Some(body),
+        &[IF_NOT_LOCKED, ("tachyon-lock-token", &t)],
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = write(&p.editor2, "DELETE", &schedule, None, &[IF_NOT_LOCKED]).await;
+    locked_by_editor(&res, p.editor_id);
+    assert_eq!(queued_for(&pool, &p.id).await, 1);
+    assert_eq!(
+        ok(&p.admin, "GET", &schedule, None).await["publishAt"],
+        when
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_refused_publish_changes_nothing(pool: PgPool) {
+    let p = posts(&pool).await;
+    let doc = format!("/api/posts/{}", p.id);
+    ok(&p.admin, "POST", &format!("{doc}/publish"), None).await;
+    ok(&p.admin, "PATCH", &doc, Some(json!({"title": "Two"}))).await;
+    token(&lock(&p.editor, "POST", &p.uri, None, None).await);
+    let before = ok(&p.admin, "GET", &doc, None).await;
+    let versions = versions_of(&pool, &p.id).await;
+    let res = write(
+        &p.editor2,
+        "POST",
+        &format!("{doc}/publish"),
+        None,
+        &[IF_NOT_LOCKED],
+    )
+    .await;
+    locked_by_editor(&res, p.editor_id);
+    let after = ok(&p.admin, "GET", &doc, None).await;
+    assert_eq!(after["publishedAt"], before["publishedAt"]);
+    assert_eq!(after["title"], "Hi");
+    assert_eq!(versions_of(&pool, &p.id).await, versions);
+}
