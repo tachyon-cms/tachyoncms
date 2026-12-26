@@ -201,8 +201,27 @@ async fn an_admin_lists_failures_from_the_last_day(pool: PgPool) {
     assert_eq!(row["state"], "failed");
     assert_eq!(row["maxAttempts"], jobs::DEFAULT_ATTEMPTS);
     assert_eq!(row["document"], Value::Null);
-    assert_eq!(row["canRetry"], false);
+    assert_eq!(row["canRetry"], true);
     assert_eq!(row["canCancel"], false);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_policy_decides_can_retry_and_can_cancel(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let failed = seed(&pool, "image_sizes", "failed", -1, Some(-1)).await;
+    let queued = seed(&pool, "publish", "queued", -1, None).await;
+    let list = get(&admin, "/api/admin/jobs").await;
+    for row in list["docs"].as_array().unwrap() {
+        let (retry, cancel) = if row["id"] == failed.to_string() {
+            (true, false)
+        } else {
+            assert_eq!(row["id"], queued.to_string());
+            (false, true)
+        };
+        assert_eq!(row["canRetry"], retry, "{row}");
+        assert_eq!(row["canCancel"], cancel, "{row}");
+    }
+    assert_eq!(list["docs"].as_array().unwrap().len(), 2, "{list}");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

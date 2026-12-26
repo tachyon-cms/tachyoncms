@@ -198,6 +198,7 @@ async fn rows_json(
     };
     rows.iter()
         .map(|r| {
+            let (retry, cancel) = policy(&r.kind, r.max_attempts);
             let c = r.collection_id.and_then(|id| collections.get(&id));
             // Only a document they can read lends its collection to the problem's check.
             let shown = c
@@ -228,12 +229,46 @@ async fn rows_json(
                 "document": document,
                 "createdBy": created_by,
                 "error": error_json(r.error_code.as_deref(), r.result.as_ref(), &viewer, shown),
-                // Step 12's policy table decides these.
-                "canRetry": false,
-                "canCancel": false,
+                "canRetry": r.state == "failed" && retry != RetryPolicy::Never,
+                "canCancel": r.state == "queued" && cancel != CancelPolicy::Never,
             }))
         })
         .collect()
+}
+
+/// What a retry must check before it re-queues a failed job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryPolicy {
+    Plain,
+    CheckedDocument,
+    CheckedSchema,
+    Never,
+}
+
+/// What a cancel must do for a queued job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelPolicy {
+    DocumentSchedule,
+    Plain,
+    Never,
+}
+
+/// Which jobs are safe to run again or cancel. `i32::MAX` attempts marks the cleanup
+/// sweep's endless job, which is never retried whatever its kind says.
+pub(crate) fn policy(kind: &str, max_attempts: i32) -> (RetryPolicy, CancelPolicy) {
+    use CancelPolicy as C;
+    use RetryPolicy as R;
+    if max_attempts == i32::MAX {
+        return (R::Never, C::Never);
+    }
+    match kind {
+        "file_cleanup" | "file_cleanup_sweep" | "image_sizes" | "regenerate_sizes"
+        | "file_attributes" | "hash_files" => (R::Plain, C::Never),
+        "publish" | "unpublish" => (R::CheckedDocument, C::DocumentSchedule),
+        SCHEMA_CHANGE | SCHEMA_CREATE | SCHEMA_DELETE => (R::CheckedSchema, C::Never),
+        SCHEMA_PREVIEW => (R::Never, C::Plain),
+        _ => (R::Never, C::Never),
+    }
 }
 
 /// `doc`'s title as `viewer` may read it: its `admin.useAsTitle` field, else a `title` or
@@ -271,6 +306,39 @@ mod tests {
     use crate::auth::principal::Principal;
     use crate::jobs::{LEASE, RunningJobs};
     use crate::schemas::Schemas;
+
+    #[test]
+    fn the_policy_matches_the_spec_table() {
+        use CancelPolicy as C;
+        use RetryPolicy as R;
+        let n = jobs::DEFAULT_ATTEMPTS;
+        for k in [
+            "file_cleanup",
+            "image_sizes",
+            "regenerate_sizes",
+            "file_attributes",
+            "hash_files",
+        ] {
+            assert_eq!(policy(k, n), (R::Plain, C::Never), "{k}");
+        }
+        assert_eq!(
+            policy("publish", n),
+            (R::CheckedDocument, C::DocumentSchedule)
+        );
+        assert_eq!(
+            policy("unpublish", n),
+            (R::CheckedDocument, C::DocumentSchedule)
+        );
+        for k in ["schema_change", "schema_create", "schema_delete"] {
+            assert_eq!(policy(k, n), (R::CheckedSchema, C::Never), "{k}");
+        }
+        assert_eq!(policy("schema_preview", n), (R::Never, C::Plain));
+        assert_eq!(policy("made_up_kind", n), (R::Never, C::Never));
+        // The sweep is created with i32::MAX attempts, so it never retries.
+        assert_eq!(policy("file_cleanup_sweep", i32::MAX).0, R::Never);
+        assert_eq!(policy("file_cleanup_sweep", n).0, R::Plain);
+        assert_eq!(policy("image_sizes", i32::MAX).0, R::Never);
+    }
 
     fn app_state(pool: &PgPool, schemas: Schemas) -> AppState {
         AppState {
