@@ -8,6 +8,7 @@ pub mod folders;
 pub mod indexes;
 pub mod jobs;
 pub mod query;
+pub mod rates;
 pub mod schema_change;
 pub mod tx;
 pub mod versions;

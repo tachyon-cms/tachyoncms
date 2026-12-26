@@ -3246,7 +3246,18 @@ async fn callers(
     )
     .await;
     let key = with_key(visitor(pool).await, made["key"].as_str().unwrap());
-    let mut callers = vec![("anonymous", visitor(pool).await, None)];
+    // Off: the probes make more anonymous writes than the production limit lets through.
+    let options = tachyon_api::Options {
+        limits: tachyon_api::LimitsConfig {
+            anonymous_writes: None,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let anonymous = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    let mut callers = vec![("anonymous", anonymous, None)];
     for role in ["viewer", "author", "editor"] {
         let email = format!("{role}@example.com");
         let id = add_user(pool, &email, role).await;

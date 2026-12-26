@@ -1916,6 +1916,7 @@ mod tests {
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn whole_file_reads_wait_for_a_permit(pool: sqlx::PgPool) {
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -1964,6 +1965,7 @@ mod tests {
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn an_unhashed_spool_is_refused(pool: sqlx::PgPool) {
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),

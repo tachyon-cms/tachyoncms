@@ -1565,6 +1565,7 @@ mod tests {
     async fn links_to_collections_the_cache_hasnt_seen_are_kept(pool: PgPool) {
         // Loaded before the collections exist, as on a server that hasn't heard the news yet.
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),

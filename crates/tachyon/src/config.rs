@@ -10,7 +10,7 @@ use serde::Deserialize;
 use sqlx::postgres::PgPoolOptions;
 use tachyon_api::auth::AuthConfig;
 use tachyon_api::auth::client::{ClientIpHeader, IpNet};
-use tachyon_api::{JobsConfig, LivePreviewConfig, UploadLimits, UploadsConfig};
+use tachyon_api::{JobsConfig, LimitsConfig, LivePreviewConfig, UploadLimits, UploadsConfig};
 use tachyon_db::files::PENDING_GRACE;
 use tachyon_media::storage::{Adapter, SignedDownloads, StorageConfig, Storages, credential_var};
 
@@ -50,6 +50,8 @@ pub struct Config {
     /// `[live_preview]` (or `TACHYON_LIVE_PREVIEW__*` in the environment).
     #[serde(default)]
     pub live_preview: LivePreviewConfig,
+    #[serde(default)]
+    pub limits: LimitsSettings,
 }
 
 /// `[auth]` in the config file (or `TACHYON_AUTH__*` in the environment).
@@ -99,6 +101,31 @@ impl Default for JobsSettings {
         Self {
             workers: 2,
             schema_inline_rows: 2000,
+        }
+    }
+}
+
+/// `[limits]` in the config file (or `TACHYON_LIMITS__*` in the environment).
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitsSettings {
+    /// Writes per client from callers who aren't signed in: `N/min`, `N/hour` or `off`.
+    pub anonymous_writes: String,
+    /// Failed sign-ins and bad keys per client: `N/min`, `N/hour` or `off`.
+    pub credential_failures: String,
+    /// Requests this server handles at once.
+    pub max_in_flight: usize,
+    /// Of those, the most from callers who aren't signed in.
+    pub anonymous_in_flight: usize,
+}
+
+impl Default for LimitsSettings {
+    fn default() -> Self {
+        Self {
+            anonymous_writes: "20/min".into(),
+            credential_failures: "30/min".into(),
+            max_in_flight: 512,
+            anonymous_in_flight: 384,
         }
     }
 }
@@ -636,6 +663,7 @@ impl Config {
             );
         }
         self.schema_inline_rows()?;
+        self.limits_config()?;
         Ok(())
     }
 
@@ -927,6 +955,32 @@ impl Config {
         Ok(lp)
     }
 
+    /// `[limits]`, checked: each rate parses, and the in-flight limits are at least 1 with
+    /// the anonymous one no more than the total.
+    pub fn limits_config(&self) -> Result<LimitsConfig, String> {
+        let l = &self.limits;
+        let rate = |key: &str, s: &str| {
+            tachyon_api::parse_rate(s).map_err(|m| format!("limits.{key}: {m}"))
+        };
+        if l.max_in_flight == 0 {
+            return Err("limits.max_in_flight must be at least 1".into());
+        }
+        if l.anonymous_in_flight == 0 || l.anonymous_in_flight > l.max_in_flight {
+            return Err(format!(
+                "limits.anonymous_in_flight is {}; it must be from 1 to max_in_flight ({})",
+                l.anonymous_in_flight, l.max_in_flight
+            ));
+        }
+        Ok(LimitsConfig {
+            anonymous_writes: rate("anonymous_writes", &l.anonymous_writes)?,
+            credential_failures: rate("credential_failures", &l.credential_failures)?,
+            max_in_flight: l.max_in_flight,
+            anonymous_in_flight: l.anonymous_in_flight,
+            // A slow count is refused after this; tests and embedders default to longer.
+            check_bound: std::time::Duration::from_secs(1),
+        })
+    }
+
     /// Defaults, then the TOML file, then `TACHYON_*` environment variables. With no
     /// `--config`, `tachyon.toml` is read if it exists; a file named with `--config` must exist.
     // figment's own error type; this runs once at startup.
@@ -1074,6 +1128,53 @@ mod tests {
                 .check_serve()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn the_binary_checks_rates_within_a_second() {
+        let bound = |toml| load(toml).limits_config().unwrap().check_bound;
+        assert_eq!(bound(""), std::time::Duration::from_secs(1));
+        assert_eq!(
+            bound("[limits]\nanonymous_writes = \"5/hour\""),
+            std::time::Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn limits_settings_are_checked() {
+        assert_eq!(
+            load("").limits_config().unwrap(),
+            tachyon_api::LimitsConfig {
+                check_bound: std::time::Duration::from_secs(1),
+                ..tachyon_api::LimitsConfig::default()
+            }
+        );
+        let l = load(
+            "[limits]\nanonymous_writes = \"5/hour\"\ncredential_failures = \"off\"\n\
+             max_in_flight = 10\nanonymous_in_flight = 10",
+        )
+        .limits_config()
+        .unwrap();
+        assert_eq!(l.anonymous_writes.unwrap().limit, 5);
+        assert_eq!(l.credential_failures, None);
+        assert_eq!((l.max_in_flight, l.anonymous_in_flight), (10, 10));
+        for (toml, message) in [
+            (
+                "anonymous_writes = \"10/sec\"",
+                "limits.anonymous_writes: `10/sec` isn't a rate; use N/min or N/hour with N at least 1, or off",
+            ),
+            (
+                "max_in_flight = 0",
+                "limits.max_in_flight must be at least 1",
+            ),
+            (
+                "anonymous_in_flight = 600",
+                "limits.anonymous_in_flight is 600; it must be from 1 to max_in_flight (512)",
+            ),
+        ] {
+            let config = load(&format!("[limits]\n{toml}"));
+            assert_eq!(config.limits_config().unwrap_err(), message, "{toml}");
+        }
     }
 
     #[test]
@@ -1362,7 +1463,7 @@ mod tests {
             let err = Config::load(None).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, storage, live_preview"
+                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, storage, live_preview, limits"
             );
             // A variable that isn't a setting, such as one for another tool, is left alone.
             jail.create_file(
