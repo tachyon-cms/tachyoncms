@@ -16,7 +16,9 @@ COPY --from=dirs --chown=65532:65532 /uploads /home/nonroot/uploads
 # database needs TACHYON_DATABASE_URL.
 ENV TACHYON_LISTEN=0.0.0.0:3000
 EXPOSE 3000
-# Orchestrators read this to tell a running server from a ready one.
-HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 CMD ["/usr/local/bin/tachyon", "health"]
+# Liveness, so an orchestrator that replaces unhealthy containers never kills a server
+# mid-migration or restarts the fleet over a database blip. For readiness, run
+# `tachyon health` from a readiness probe (see the docs).
+HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 CMD ["/usr/local/bin/tachyon", "health", "--live"]
 ENTRYPOINT ["/usr/local/bin/tachyon"]
 CMD ["serve"]

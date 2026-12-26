@@ -366,6 +366,6 @@ jobs:
           for p in linux/amd64 linux/arm64; do
             docker buildx build --platform "$p" -f release.Containerfile -t smoke --load image
             docker run --rm --platform "$p" smoke --version | grep -Fx "tachyon $VERSION"
-            docker inspect smoke --format '{{json .Config.Healthcheck}}' | grep -F 'tachyon","health"' \
+            docker inspect smoke --format '{{json .Config.Healthcheck}}' | grep -F 'tachyon","health","--live"' \
               || { echo "the $p image has no tachyon health check" >&2; exit 1; }
           done
