@@ -40,11 +40,13 @@ No site below takes text from a request. The kinds of input that do appear:
 
 ## Sites the test finds
 
-The test looks in `crates/*/src` for `AssertSqlSafe(`, `QueryBuilder::new(`,
-`QueryBuilder::<Postgres>::new(`, and `format!(` whose first argument is a string
-literal starting with `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`,
-`ALTER` or `WITH`. Each one must have a row naming its file and enclosing
-function.
+The test looks in `crates/*/src` for `AssertSqlSafe(`, for `QueryBuilder` followed
+by `::new(` or `::with_arguments(` (with or without `::<...>` between), and for
+`format!(` whose first argument is a string literal starting with `SELECT`,
+`INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER` or `WITH`. Each one must
+have a table row whose first two cells are its file and enclosing function. A
+function named only in prose, or in another row's reason, doesn't count. The test
+also fails on a row, in either table, whose function its file no longer declares.
 
 | File | Function | What is put into the text | Why it can't carry user text |
 |---|---|---|---|
@@ -97,6 +99,15 @@ reached only from the listed sites, and were reviewed by hand.
 | `crates/tachyon-db/src/query.rs` | `push_readable` | `push_copy`, `push_filter_in` | Read rules compile to the same `Filter` type as a query's filter, through the same schema checks. |
 | `crates/tachyon-db/src/query.rs` | `push_unreadable` | `push_readable` | As `push_readable`. |
 | `crates/tachyon-db/src/query.rs` | `push_filter_in` | `TRUE`, `FALSE`, `AND`, `OR`, brackets | Constants. |
+| `crates/tachyon-db/src/query.rs` | `push_filter` | Only what `push_filter_in` pushes | Constant text only: it calls `push_filter_in` with the top-level base. |
+| `crates/tachyon-db/src/query.rs` | `push_nested` | `NOT ` | Constant text only; the rest comes from `push_exists`. |
+| `crates/tachyon-db/src/query.rs` | `push_inner` | Nothing of its own | Constant text only: it hands over to `push_exists` or `push_cond`. |
+| `crates/tachyon-db/src/query.rs` | `push_linked` | `EXISTS (SELECT 1 FROM relations r ...)` | Constant text only. The tenant and link pattern are bound. |
+| `crates/tachyon-db/src/query.rs` | `push_source` | `(`, ` UNION ALL `, `) AS documents` | Constant text only; each part comes from `push_way`. |
+| `crates/tachyon-db/src/query.rs` | `push_join_where` | ` WHERE TRUE`, ` AND ` | Constant text only; the rest comes from `push_filter_in` and `push_linked`. |
+| `crates/tachyon-db/src/query.rs` | `push_trash_where` | ` AND id = ` | Constant text only; the rest comes from `push_from`. The id is bound. |
+| `crates/tachyon-db/src/query.rs` | `bind` | `::numeric` after a bind | Constant text only. Every value is bound. |
+| `crates/tachyon-db/src/query.rs` | `bind_list` | `::numeric[]` after a bind | Constant text only. Every list is bound. |
 | `crates/tachyon-db/src/query.rs` | `push_exists` | Aliases `r<n>`/`t<n>`, link paths, `array_at`, `guarded_uuid` | Number (`depth`), identifier (asserted). Block types, collection slugs and the tenant are bound. |
 | `crates/tachyon-db/src/query.rs` | `push_linked_copy` | `{alias}.` prefix | Alias from `push_exists` (number). |
 | `crates/tachyon-db/src/query.rs` | `push_guards` | `{alias}.collection_id = ...` | Alias (number). The slug and tenant are bound. |

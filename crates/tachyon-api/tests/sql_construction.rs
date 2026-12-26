@@ -9,12 +9,36 @@ const KEYWORDS: [&str; 8] = [
     "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "WITH",
 ];
 
-/// Text that hands a query string to sqlx without its compile-time check.
-const MARKERS: [&str; 3] = [
-    "AssertSqlSafe(",
-    "QueryBuilder::new(",
-    "QueryBuilder::<Postgres>::new(",
-];
+/// Whether `line` hands a query string to sqlx without its compile-time check:
+/// `AssertSqlSafe(`, or `QueryBuilder` then `::new(` or `::with_arguments(`, with any
+/// `::<...>` between.
+fn marked(line: &str) -> bool {
+    line.contains("AssertSqlSafe(")
+        || line.match_indices("QueryBuilder").any(|(i, m)| {
+            let rest = &line[i + m.len()..];
+            let rest = match rest.strip_prefix("::<") {
+                Some(generic) => generic.find('>').map_or("", |end| &generic[end + 1..]),
+                None => rest,
+            };
+            rest.starts_with("::new(") || rest.starts_with("::with_arguments(")
+        })
+}
+
+/// The (file, function) of each row of the document's tables: the first two cells, each
+/// one backquoted name.
+fn rows(doc: &str) -> Vec<(String, String)> {
+    doc.lines()
+        .filter_map(|l| {
+            let mut cells = l.trim().strip_prefix('|')?.split('|').map(str::trim);
+            let name = |c: &str| {
+                c.strip_prefix('`')
+                    .and_then(|c| c.strip_suffix('`'))
+                    .map(str::to_owned)
+            };
+            Some((name(cells.next()?)?, name(cells.next()?)?))
+        })
+        .collect()
+}
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -75,16 +99,10 @@ fn sites(file: &str, text: &str) -> Vec<(String, String)> {
     let mut offset = 0;
     for (n, line) in lines.iter().enumerate() {
         if !line.trim_start().starts_with("//") {
-            let mut hits: Vec<usize> = MARKERS
-                .iter()
-                .flat_map(|m| line.match_indices(m).map(|(i, _)| i))
-                .collect();
-            for (i, _) in line.match_indices("format!(") {
-                if sql_literal(&text[offset + i + "format!(".len()..]) {
-                    hits.push(i);
-                }
-            }
-            if !hits.is_empty() {
+            let built = line
+                .match_indices("format!(")
+                .any(|(i, m)| sql_literal(&text[offset + i + m.len()..]));
+            if marked(line) || built {
                 let function = lines[..=n]
                     .iter()
                     .rev()
@@ -127,14 +145,11 @@ fn every_built_sql_site_is_listed() {
             .any(|(f, _)| f == "crates/tachyon-db/src/query.rs"),
         "the walk found none of the known sites: {all:?}"
     );
-    // A site is listed when one line of the document names both its file and function.
+    // A site is listed when a table row names its file and function in its first two cells.
+    let listed = rows(&doc);
     let missing: Vec<String> = all
         .iter()
-        .filter(|(file, function)| {
-            let (file, function) = (format!("`{file}`"), format!("`{function}`"));
-            !doc.lines()
-                .any(|l| l.contains(&file) && l.contains(&function))
-        })
+        .filter(|site| !listed.contains(site))
         .map(|(file, function)| format!("  {file}  {function}"))
         .collect();
     assert!(
@@ -142,6 +157,22 @@ fn every_built_sql_site_is_listed() {
         "SQL built from strings, not listed in security/audit/sql-construction.md. \
          Review each and add a row saying why its inputs can't carry user text:\n{}",
         missing.join("\n")
+    );
+    // Every row still names a function its file declares, so the list can't drift.
+    let stale: Vec<String> = listed
+        .iter()
+        .filter(|(file, function)| {
+            std::fs::read_to_string(root.join(file)).map_or(true, |t| {
+                !t.lines().any(|l| declared_fn(l) == Some(function.as_str()))
+            })
+        })
+        .map(|(file, function)| format!("  {file}  {function}"))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "rows in security/audit/sql-construction.md whose function is gone from its file. \
+         Remove or update each:\n{}",
+        stale.join("\n")
     );
 }
 
@@ -155,6 +186,12 @@ fn the_detector_sees_what_it_should() {
     assert_eq!(declared_fn("    pub(crate) async fn ddl(conn"), Some("ddl"));
     assert_eq!(declared_fn("fn page_query<'q>(f"), Some("page_query"));
     assert_eq!(declared_fn("let f = fn_ptr;"), None);
+    assert!(marked("QueryBuilder::<sqlx::Postgres>::new(\"\")"));
+    assert!(marked("QueryBuilder::with_arguments(sql, args)"));
+    assert!(!marked("fn f(qb: &mut QueryBuilder<Postgres>) {"));
+    let doc =
+        "| File | Function |\n|---|---|\n| `a.rs` | `f` | names `g` too |\nSee `a.rs` and `h`.\n";
+    assert_eq!(rows(doc), [("a.rs".into(), "f".into())]);
     let text = "fn a() {\n    sqlx::query(sqlx::AssertSqlSafe(x));\n}\nfn b() {\n    let s = format!(\n        \"DROP INDEX {n}\"\n    );\n    // format!(\"DELETE\")\n}\n";
     assert_eq!(
         sites("f.rs", text),
