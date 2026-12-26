@@ -234,8 +234,11 @@ async fn serve(
     let uploads = config.uploads_config().map_err(anyhow::Error::msg)?;
     let live_preview = config.live_preview_config().map_err(anyhow::Error::msg)?;
     let health = tachyon_api::health::Health::new(connect.clone());
-    let switch =
-        tachyon_api::startup::Switch::new(health.clone(), public_url.starts_with("https://"));
+    let switch = tachyon_api::startup::Switch::new(
+        health.clone(),
+        public_url.starts_with("https://"),
+        &live_preview,
+    );
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(addr = %config.listen, "listening");
     // The peer's address, which wrong passwords are counted against.

@@ -7,24 +7,29 @@ use std::sync::Arc;
 use arc_swap::ArcSwapOption;
 use axum::Router;
 use axum::extract::Request;
+use axum::http::HeaderValue;
 use tower::ServiceExt;
 use tower::service_fn;
 
 use crate::ApiError;
 use crate::health::{self, Health};
+use crate::preview::{self, LivePreviewConfig};
 
 pub struct Switch {
     health: Arc<Health>,
     hsts: bool,
+    site: Option<HeaderValue>,
     app: Arc<ArcSwapOption<Router>>,
 }
 
 impl Switch {
-    /// `hsts` when the public URL is https, as the app sets it.
-    pub fn new(health: Arc<Health>, hsts: bool) -> Switch {
+    /// `hsts` when the public URL is https, as the app sets it. `live_preview`'s site
+    /// origin gets CORS on the starting answer, as it does on the app's.
+    pub fn new(health: Arc<Health>, hsts: bool, live_preview: &LivePreviewConfig) -> Switch {
         Switch {
             health,
             hsts,
+            site: preview::site_origin(live_preview),
             app: Arc::new(ArcSwapOption::empty()),
         }
     }
@@ -39,7 +44,9 @@ impl Switch {
             }
         };
         let own = crate::identified(
-            health::router(self.health.clone()).fallback(busy),
+            health::router(self.health.clone()).fallback(busy).layer(
+                axum::middleware::from_fn_with_state(self.site.clone(), preview::cors_any),
+            ),
             self.hsts,
         );
         let app = self.app.clone();
@@ -78,7 +85,63 @@ mod tests {
         Switch::new(
             Health::new(PgConnectOptions::new().host("127.0.0.1").port(port)),
             false,
+            &LivePreviewConfig::default(),
         )
+    }
+
+    fn site_switch() -> Switch {
+        let mut s = switch();
+        s.site = Some(HeaderValue::from_static("https://site.example"));
+        s
+    }
+
+    async fn from_origin(router: &Router, method: &str, origin: &str) -> (StatusCode, HeaderMap) {
+        let req = Request::builder()
+            .method(method)
+            .uri("/api/x/1/live-preview")
+            .header(header::ORIGIN, origin)
+            .body(Body::empty())
+            .unwrap();
+        let (parts, _) = router.clone().oneshot(req).await.unwrap().into_parts();
+        (parts.status, parts.headers)
+    }
+
+    #[tokio::test]
+    async fn the_starting_503_names_the_site_origin_and_exposes_retry_after() {
+        let router = site_switch().router();
+        let (status, headers) = from_origin(&router, "POST", "https://site.example").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://site.example"
+        );
+        assert_eq!(
+            headers[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+            "retry-after"
+        );
+        assert_eq!(headers[header::RETRY_AFTER], "5");
+        assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
+    }
+
+    #[tokio::test]
+    async fn the_starting_503_gives_another_origin_no_cors() {
+        let router = site_switch().router();
+        let (status, headers) = from_origin(&router, "POST", "https://evil.example").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        assert!(!headers.contains_key(header::ACCESS_CONTROL_EXPOSE_HEADERS));
+    }
+
+    #[tokio::test]
+    async fn a_preflight_from_the_site_is_answered_while_starting() {
+        let router = site_switch().router();
+        let (status, headers) = from_origin(&router, "OPTIONS", "https://site.example").await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://site.example"
+        );
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_METHODS], "POST");
     }
 
     fn app() -> Router {
