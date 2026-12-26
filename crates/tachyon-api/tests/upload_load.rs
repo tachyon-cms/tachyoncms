@@ -1,7 +1,7 @@
 //! Many large uploads at once: eight bodies near the 25 MB limit and two images at the
-//! 50-megapixel cap, all in flight together. The spool directory and the process's memory
-//! stay under stated bounds. Its own test binary, so no other test shares the process
-//! whose memory it measures.
+//! 50-megapixel cap, all in flight together. The spool directory and the memory the
+//! uploads hold stay under stated bounds. Its own test binary, so no other test shares the allocator
+//! that counts its memory.
 
 mod common;
 
@@ -35,18 +35,12 @@ fn bytes_in(dir: &Path) -> u64 {
         .sum()
 }
 
-/// This process's resident memory in bytes, as `ps` reports it.
-fn rss() -> u64 {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-        .output()
-        .expect("ps");
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<u64>()
-        .expect("ps prints kilobytes")
-        * 1024
-}
+/// Counts the bytes allocated and freed while a profiler runs. Resident memory measures
+/// the allocator as much as the uploads: glibc keeps what each thread's arena freed, and on
+/// Linux that read +331 to +614 MB for this test where one arena (`MALLOC_ARENA_MAX=1`)
+/// read +154 to +209 MB. Only Rust's allocator is counted; PNGs decode in Rust alone.
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
 
 /// `file` as a multipart body, shared rather than copied for each request.
 fn body(file: &[u8], name: &str) -> Bytes {
@@ -120,18 +114,18 @@ async fn many_large_uploads_stay_bounded(pool: PgPool) {
         .collect();
     let sent: u64 = bodies.iter().map(|b| b.len() as u64).sum();
 
-    let before = rss();
+    // Only what's allocated from here is counted, so `max_bytes` is the growth.
+    let profiler = dhat::Profiler::builder().testing().build();
     let watching = Arc::new(AtomicBool::new(true));
     let watcher = {
         let (watching, temp) = (watching.clone(), temp.clone());
         tokio::spawn(async move {
-            let (mut spool, mut memory) = (0, 0);
+            let mut spool = 0;
             while watching.load(Ordering::Relaxed) {
                 spool = spool.max(bytes_in(&temp));
-                memory = memory.max(tokio::task::spawn_blocking(rss).await.unwrap());
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            (spool, memory)
+            spool
         })
     };
     let started = Instant::now();
@@ -148,18 +142,18 @@ async fn many_large_uploads_stay_bounded(pool: PgPool) {
     let results = futures_util::future::join_all(uploads).await;
     let took = started.elapsed();
     watching.store(false, Ordering::Relaxed);
-    let (spool, memory) = watcher.await.unwrap();
-    let grew = memory.saturating_sub(before);
+    let spool = watcher.await.unwrap();
+    let heap = dhat::HeapStats::get();
+    drop(profiler);
+    let grew = heap.max_bytes as u64;
     println!(
-        "{} uploads, {} MB sent, in {:.1} s: spool peak {} MB, RSS {} MB before, peak {} MB \
-         (+{} MB)",
+        "{} uploads, {} MB sent, in {:.1} s: spool peak {} MB, heap peak +{} MB, +{} MB after",
         results.len(),
         sent / MB,
         took.as_secs_f64(),
         spool / MB,
-        before / MB,
-        memory / MB,
-        grew / MB
+        grew / MB,
+        heap.curr_bytes as u64 / MB
     );
     for (i, res) in &results {
         assert_eq!(res.status, 201, "{i}: {}", res.json);
@@ -183,9 +177,12 @@ async fn many_large_uploads_stay_bounded(pool: PgPool) {
         "spool peak {spool} bytes, bound {spool_bound}"
     );
     // Two decodes at a time, each at most 50 MP with its working copies, and the bodies
-    // streamed to disk rather than held: under 640 MB above where it started, 2.5 times
-    // the most measured (164 to 242 MB on an M-series Mac). Holding all eight bodies would
-    // add about 200 MB more.
-    assert!(grew < 640 * MB, "RSS grew {} MB", grew / MB);
+    // streamed to disk rather than held: under 320 MB allocated at the peak, 1.4 times the
+    // most measured (152 to 200 MB on an M-series Mac, 160 to 227 MB on Linux). Holding all
+    // eight bodies would add about 200 MB more; ten decodes at once read 403 to 478 MB.
+    assert!(grew < 320 * MB, "the heap grew {} MB", grew / MB);
+    // Measured: nothing left once the uploads answered.
+    let kept = heap.curr_bytes as u64;
+    assert!(kept < 25 * MB, "{} MB still held after", kept / MB);
     assert_eq!(bytes_in(&temp), 0, "the spool is empty after");
 }
