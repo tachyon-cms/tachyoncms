@@ -237,6 +237,19 @@ pub async fn cancel_queued(conn: &mut PgConnection, dedupe_key: &str) -> Result<
     Ok(done.rows_affected() > 0)
 }
 
+/// Cancels job `id` if it's queued, in the caller's transaction. Whether it was.
+pub async fn cancel_queued_by_id(tx: &mut PgConnection, id: Uuid) -> Result<bool, DbError> {
+    let done = sqlx::query!(
+        r#"UPDATE jobs SET state = 'cancelled', locked_until = NULL, finished_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2 AND state = 'queued'"#,
+        DEFAULT_TENANT,
+        id,
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// Adds `job` in place of a queued job with its `dedupe_key`, leaving a running one be:
 /// then nothing is added, and it's false.
 pub async fn replace_queued(conn: &mut PgConnection, job: &NewJob<'_>) -> Result<bool, DbError> {
@@ -686,4 +699,109 @@ pub async fn row(pool: &PgPool, id: Uuid) -> Result<Option<JobRow>, DbError> {
         .push(" AND id = ")
         .push_bind(id);
     Ok(qb.build_query_as().fetch_optional(pool).await?)
+}
+
+/// Job `id` as `list` reads it, its row locked for the caller's transaction.
+pub async fn row_locked(conn: &mut PgConnection, id: Uuid) -> Result<Option<JobRow>, DbError> {
+    let mut qb = QueryBuilder::new(ROW_COLUMNS);
+    qb.push(" WHERE tenant_id = ")
+        .push_bind(DEFAULT_TENANT)
+        .push(" AND id = ")
+        .push_bind(id)
+        .push(" FOR UPDATE");
+    Ok(qb.build_query_as().fetch_optional(&mut *conn).await?)
+}
+
+/// Job `id`'s payload, which the jobs list never shows.
+pub async fn payload(conn: &mut PgConnection, id: Uuid) -> Result<Option<Value>, DbError> {
+    let payload = sqlx::query_scalar!(
+        "SELECT payload FROM jobs WHERE tenant_id = $1 AND id = $2",
+        DEFAULT_TENANT,
+        id,
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(payload)
+}
+
+/// What `requeue_failed` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Requeue {
+    Done,
+    /// It isn't failed (or there's no such job): nothing changed.
+    NotFailed,
+    /// Another job with its dedupe key is pending: nothing changed.
+    NewerPending,
+}
+
+/// Queues failed job `id` again, due now, in the caller's transaction: its row locked, its
+/// outcome and deferrals cleared, and five more runs than it has had. `attempts` stays, so a
+/// run still holding an earlier attempt can't complete it.
+pub async fn requeue_failed(tx: &mut PgConnection, id: Uuid) -> Result<Requeue, DbError> {
+    let failed = sqlx::query_scalar!(
+        "SELECT state = 'failed' AS \"failed!\" FROM jobs WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        DEFAULT_TENANT,
+        id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if failed != Some(true) {
+        return Ok(Requeue::NotFailed);
+    }
+    // A savepoint, so a clash with a pending job leaves the caller's transaction open.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a savepoint in the caller's transaction, ended on every way out"
+    )]
+    let mut sp = sqlx::Connection::begin(&mut *tx).await?;
+    let done = sqlx::query!(
+        r#"UPDATE jobs SET state = 'queued', run_at = now(), finished_at = NULL,
+               locked_until = NULL, result = NULL, error_code = NULL,
+               payload = payload - 'deferred',
+               max_attempts = least(attempts::bigint + 5, 2147483647)::int
+           WHERE tenant_id = $1 AND id = $2"#,
+        DEFAULT_TENANT,
+        id,
+    )
+    .execute(&mut *sp)
+    .await
+    .map_err(map_unique);
+    match done {
+        Ok(_) => {
+            sp.commit().await?;
+            Ok(Requeue::Done)
+        }
+        Err(DbError::UniqueViolation(c)) if c == "jobs_one_pending" => {
+            sp.rollback().await?;
+            Ok(Requeue::NewerPending)
+        }
+        Err(e) => Err(roll_back(sp, e).await),
+    }
+}
+
+/// Whether the world moved on since job `job_id` failed: its document was written or
+/// published since, trashed or deleted, or a later job of its dedupe key was added. The
+/// caller locks the document first, so no edit commits while it decides. A write that
+/// began before the failure and committed after it carries its earlier `now()` stamp and
+/// isn't seen: accepted, since the retried run checks everything again as its creator.
+pub async fn changed_since(tx: &mut PgConnection, job_id: Uuid) -> Result<bool, DbError> {
+    let changed = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM jobs j
+               LEFT JOIN documents d ON d.id = j.document_id
+               WHERE j.tenant_id = $1 AND j.id = $2
+                 AND ((j.document_id IS NOT NULL
+                       AND (d.id IS NULL OR d.deleted_at IS NOT NULL
+                            OR d.updated_at > j.finished_at
+                            OR d.published_updated_at > j.finished_at))
+                      OR EXISTS (SELECT 1 FROM jobs o
+                                 WHERE o.tenant_id = j.tenant_id AND o.dedupe_key = j.dedupe_key
+                                   AND o.id <> j.id AND o.created_at > j.created_at))
+           ) AS "changed!""#,
+        DEFAULT_TENANT,
+        job_id,
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok(changed)
 }
