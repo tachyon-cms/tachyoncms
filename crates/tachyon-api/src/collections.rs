@@ -1072,19 +1072,7 @@ fn failed(job: &Job, e: ApiError, retry: bool) -> JobError {
 
 /// `failed`, recorded as `code`.
 fn failed_as(job: &Job, code: Code, e: ApiError, retry: bool) -> JobError {
-    // Logged and kept: as long as the answer, at most.
-    fn cap(e: ApiError) -> ApiError {
-        match e {
-            ApiError::Validation(errors) => ApiError::Validation(crate::error::capped(errors)),
-            ApiError::Coded { code, extra, inner } => ApiError::Coded {
-                code,
-                extra,
-                inner: Box::new(cap(*inner)),
-            },
-            e => e,
-        }
-    }
-    let e = cap(e);
+    let e = crate::jobs::capped(e);
     let error = format!("{e:?}");
     if retry && job.attempts < job.max_attempts {
         return JobError::retry(code, error);

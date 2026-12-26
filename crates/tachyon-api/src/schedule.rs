@@ -321,28 +321,33 @@ async fn delete_schedule(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Why a run failed, from an API error: only a fault of ours, or of the database, is worth
-/// running again. Anything else ends the job with what the route would have answered, its
-/// status and problem, as a failed collection job keeps it.
+/// Why a run failed, from an API error: only a fault of ours, or of the database, or a
+/// schema change, is worth running again. A refusal (`Invalid`, `Refused`) ends the job with
+/// what the route would have answered, its status and problem, as a failed collection job
+/// keeps it; anything else ends it with its code alone.
 fn why(e: ApiError) -> JobError {
     let code = match &e {
         ApiError::NotFound => Code::DocumentDeleted,
         e => Code::of(e),
     };
+    let e = crate::jobs::capped(e);
     let error = words(&e);
     match code {
-        Code::Fault => JobError::retry(code, error),
-        code => JobError::failed(code, error, crate::jobs::failed_answer(e)),
+        Code::Fault | Code::SchemaChanged => JobError::retry(code, error),
+        Code::Invalid | Code::Refused => {
+            JobError::failed(code, error, crate::jobs::failed_answer(e))
+        }
+        code => JobError::permanent(code, error),
     }
 }
 
-/// What a failed run is logged as: `e`'s words, for operators.
+/// What a failed run is logged as: `e`'s words, for operators. `e` is capped already.
 fn words(e: &ApiError) -> String {
     match e {
         // The code is for clients; the log keeps the words.
         ApiError::Coded { inner, .. } => words(inner),
         ApiError::Internal(cause) => cause.clone(),
-        ApiError::Validation(errors) => crate::error::capped(errors.clone())
+        ApiError::Validation(errors) => errors
             .iter()
             .map(|e| format!("{}: {}", e.path, e.message))
             .collect::<Vec<_>>()
@@ -694,6 +699,34 @@ mod tests {
         assert_eq!(code, Code::Refused);
         assert_eq!(error, "`x` isn't published");
         assert_eq!(result["status"], 409);
+    }
+
+    #[test]
+    fn a_schema_change_runs_again() {
+        assert!(matches!(
+            why(ApiError::SchemaChanged(Uuid::nil())),
+            JobError::Retry {
+                code: Code::SchemaChanged,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn only_a_refusal_keeps_a_problem() {
+        let busy = ApiError::Busy {
+            detail: "busy".into(),
+            retry_after: 1,
+        };
+        for (e, want) in [
+            (ApiError::NotFound, Code::DocumentDeleted),
+            (busy, Code::Busy),
+        ] {
+            assert!(
+                matches!(why(e), JobError::Permanent { code, .. } if code == want),
+                "{want:?}"
+            );
+        }
     }
 
     #[test]

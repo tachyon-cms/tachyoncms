@@ -674,11 +674,12 @@ pub async fn go_live_in(
     .fetch_optional(&mut *tx)
     .await?
     .filter(|r| r.state != "gone")
-    .ok_or_else(|| DbError::Refused(format!("the file `{id}` was deleted meanwhile")))?;
+    // Named by no ID: a scheduled publish keeps this as its problem's detail.
+    .ok_or_else(|| DbError::Refused("the file was deleted meanwhile".into()))?;
     if row.collection_id != collection_id {
-        return Err(DbError::Refused(format!(
-            "the file `{id}` belongs to another collection"
-        )));
+        return Err(DbError::Refused(
+            "the file belongs to another collection".into(),
+        ));
     }
     sqlx::query!(
         "UPDATE files SET state = 'live' WHERE tenant_id = $1 AND id = $2",

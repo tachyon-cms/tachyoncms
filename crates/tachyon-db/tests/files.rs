@@ -492,7 +492,10 @@ async fn lookups_find_live_files_and_their_holders(pool: PgPool) {
         .unwrap();
     let mut tx = pool.begin().await.unwrap();
     let refused = files::go_live_in(&mut tx, c.id, a.id).await;
-    assert!(matches!(refused, Err(DbError::Refused(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(DbError::Refused(ref why)) if !why.contains(&a.id.to_string())),
+        "{refused:?}"
+    );
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -838,7 +841,10 @@ async fn a_file_stays_in_its_collection(pool: PgPool) {
         None,
     )
     .await;
-    assert!(matches!(refused, Err(DbError::Refused(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(DbError::Refused(ref why)) if !why.contains(&theirs.to_string())),
+        "{refused:?}"
+    );
     drop(tx);
     assert_eq!(state(&pool, theirs).await, "pending");
 }

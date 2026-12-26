@@ -198,6 +198,19 @@ impl JobError {
     }
 }
 
+/// `e` with its errors capped, as logged and kept: as long as the answer, at most.
+pub(crate) fn capped(e: ApiError) -> ApiError {
+    match e {
+        ApiError::Validation(errors) => ApiError::Validation(crate::error::capped(errors)),
+        ApiError::Coded { code, extra, inner } => ApiError::Coded {
+            code,
+            extra,
+            inner: Box::new(capped(*inner)),
+        },
+        e => e,
+    }
+}
+
 /// What a failed job keeps as its result: the status and problem the route would have
 /// answered with `e`, without a request ID, there being no request.
 pub(crate) fn failed_answer(e: ApiError) -> Value {
