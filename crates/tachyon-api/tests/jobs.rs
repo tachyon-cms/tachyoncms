@@ -1160,3 +1160,182 @@ async fn never_give_up_jobs_are_not_retryable(pool: PgPool) {
     refused(&admin, preview, "not_retryable").await;
     assert_eq!(state(&pool, sweep).await.0, "failed");
 }
+
+async fn cancel(app: &Router, id: Uuid) -> Res {
+    send(app, "POST", &format!("/api/admin/jobs/{id}/cancel"), None).await
+}
+
+/// A cancel refused with a 409 and `code`.
+async fn cancel_refused(app: &Router, id: Uuid, code: &str) {
+    let res = cancel(app, id).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], code, "{}", res.json);
+}
+
+/// The Admin, and a draft post of a `posts` collection with drafts.
+async fn draft_post(pool: &PgPool) -> (Router, Uuid) {
+    let admin = admin(pool).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        json!({"slug": "posts", "versions": {"drafts": true},
+               "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let post = id_of(&ok(&admin, "POST", "/api/posts", json!({"title": "Draft"})).await);
+    (admin, post)
+}
+
+/// The id of `doc`'s job of `kind`.
+async fn job_of(pool: &PgPool, doc: Uuid, kind: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM jobs WHERE document_id = $1 AND kind = $2")
+        .bind(doc)
+        .bind(kind)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn cancelling_a_queued_publish_leaves_its_unpublish(pool: PgPool) {
+    let (admin, post) = draft_post(&pool).await;
+    let schedule = format!("/api/posts/{post}/schedule");
+    let (on, off) = (at(&pool, 1).await, at(&pool, 2).await);
+    ok(
+        &admin,
+        "PUT",
+        &schedule,
+        json!({"publishAt": on, "unpublishAt": off}),
+    )
+    .await;
+    let publish = job_of(&pool, post, "publish").await;
+    let unpublish = job_of(&pool, post, "unpublish").await;
+
+    let res = cancel(&admin, publish).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(keys(&res.json), ROW_KEYS, "{}", res.json);
+    assert_eq!(res.json["id"], publish.to_string(), "{}", res.json);
+    assert_eq!(res.json["state"], "cancelled", "{}", res.json);
+    assert_eq!(res.json["canCancel"], false, "{}", res.json);
+    assert!(res.json["finishedAt"].is_string(), "{}", res.json);
+    assert_eq!(state(&pool, unpublish).await.0, "queued");
+    let left = send(&admin, "GET", &schedule, None).await;
+    assert_eq!(
+        left.json,
+        json!({"publishAt": null, "unpublishAt": off}),
+        "the unpublish is still scheduled"
+    );
+    cancel_refused(&admin, publish, "not_queued").await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn cancel_clears_scheduled_and_the_job_never_runs(pool: PgPool) {
+    let (admin, post) = draft_post(&pool).await;
+    let one = format!("/api/posts/{post}");
+    let publish_at = at(&pool, 1).await;
+    ok(
+        &admin,
+        "PUT",
+        &format!("{one}/schedule"),
+        json!({"publishAt": publish_at}),
+    )
+    .await;
+    let draft = format!("{one}?draft=true");
+    assert_eq!(
+        send(&admin, "GET", &draft, None).await.json["status"],
+        "scheduled"
+    );
+    let job = job_of(&pool, post, "publish").await;
+    assert_eq!(cancel(&admin, job).await.status, 200);
+    assert_eq!(
+        send(&admin, "GET", &draft, None).await.json["status"],
+        "draft"
+    );
+
+    // Started now: workers run until the pool closes.
+    drop(app(&pool, 1).await);
+    run_due(&pool).await;
+    assert_eq!(doc_jobs(&pool, post).await, [(job, "cancelled".to_owned())]);
+    assert_eq!(
+        send(&admin, "GET", &draft, None).await.json["status"],
+        "draft"
+    );
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    assert_problem(&send(&anon, "GET", &one, None).await, 404);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn cancelling_a_running_job_is_409(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let running = seed(&pool, "schema_preview", "running", -1, None).await;
+    let res = cancel(&admin, running).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "running", "{}", res.json);
+    assert_eq!(
+        res.json["detail"], "Can't stop a running job.",
+        "{}",
+        res.json
+    );
+    assert_eq!(state(&pool, running).await.0, "running");
+    // Running comes first, whatever its kind.
+    let sweep = seed(&pool, "file_cleanup", "running", -1, None).await;
+    cancel_refused(&admin, sweep, "running").await;
+    for finished in ["done", "failed", "cancelled"] {
+        let id = seed(&pool, "schema_preview", finished, -1, Some(-1)).await;
+        cancel_refused(&admin, id, "not_queued").await;
+        assert_eq!(state(&pool, id).await.0, finished);
+    }
+    assert_problem(&cancel(&admin, Uuid::now_v7()).await, 404);
+    assert_problem(
+        &send(&admin, "POST", "/api/admin/jobs/nope/cancel", None).await,
+        404,
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn cancelling_a_cleanup_is_not_cancellable(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let cleanup = seed(&pool, "file_cleanup", "queued", 1, None).await;
+    cancel_refused(&admin, cleanup, "not_cancellable").await;
+    assert_eq!(state(&pool, cleanup).await.0, "queued");
+    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audited, 0, "a refused cancel writes no audit row");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_cancel_writes_its_audit_row(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let id = seed(&pool, "schema_preview", "queued", 1, None).await;
+    let res = cancel(&admin, id).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let me: Uuid = sqlx::query_scalar("SELECT user_id FROM accounts WHERE email = $1")
+        .bind(common::ADMIN)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('actor_type', actor_type, 'actor_id', actor_id,
+                    'action', action, 'subject_type', subject_type, 'subject_id', subject_id,
+                    'client', host(client), 'detail', detail)
+         FROM audit_log",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        [json!({
+            "actor_type": "user",
+            "actor_id": me,
+            "action": "job.cancelled",
+            "subject_type": "job",
+            "subject_id": id,
+            "client": null,
+            "detail": {"kind": "schema_preview"},
+        })]
+    );
+}

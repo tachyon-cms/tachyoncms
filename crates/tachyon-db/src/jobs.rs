@@ -237,6 +237,19 @@ pub async fn cancel_queued(conn: &mut PgConnection, dedupe_key: &str) -> Result<
     Ok(done.rows_affected() > 0)
 }
 
+/// Cancels job `id` if it's queued, in the caller's transaction. Whether it was.
+pub async fn cancel_queued_by_id(tx: &mut PgConnection, id: Uuid) -> Result<bool, DbError> {
+    let done = sqlx::query!(
+        r#"UPDATE jobs SET state = 'cancelled', locked_until = NULL, finished_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2 AND state = 'queued'"#,
+        DEFAULT_TENANT,
+        id,
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// Adds `job` in place of a queued job with its `dedupe_key`, leaving a running one be:
 /// then nothing is added, and it's false.
 pub async fn replace_queued(conn: &mut PgConnection, job: &NewJob<'_>) -> Result<bool, DbError> {

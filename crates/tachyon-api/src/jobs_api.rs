@@ -160,14 +160,7 @@ pub async fn retry(
     authorize(&principal, Action::Users, "users")?;
     let Path(id) = path.map_err(|_| ApiError::NotFound)?;
     let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
-    let actor = match &principal {
-        Principal::Key { key, .. } => Actor::Key(*key),
-        p => Actor::User(
-            p.identity()
-                .ok_or_else(|| ApiError::Internal("an authorized caller with no identity".into()))?
-                .user_id,
-        ),
-    };
+    let actor = actor(&principal)?;
     let refused = |code: &'static str, why: &str| -> Result<End<JobRow>, ApiError> {
         Err(ApiError::Conflict(why.into()).coded(code))
     };
@@ -246,22 +239,111 @@ pub async fn retry(
                 return refused("newer_pending", "a newer job for the same thing is pending");
             }
         }
-        let entry = Entry {
-            actor,
-            action: "job.retried",
-            subject: Some(("job", id)),
-            // The placeholder of a server without connect info is no one's address.
-            client: Some(client.ip).filter(|ip| !ip.is_unspecified()),
-            detail: json!({ "kind": row.kind }),
-        };
-        audit::write(tx, &entry).await?;
+        audited(tx, actor, &client, "job.retried", &row).await?;
         Ok(End::Commit(row))
     })
     .await?;
-    let row = jobs::row(&state.pool, row.id)
+    answer(&state, principal, row.id).await
+}
+
+/// `POST /api/admin/jobs/{id}/cancel`: cancels a queued job, for whoever manages users, when
+/// its kind may be cancelled. A scheduled publish or unpublish is cancelled under its
+/// document's write lock, taken before the job's as a running publish takes them, and
+/// leaves the document's other scheduled job be. The cancel and its audit row are one
+/// transaction.
+pub async fn cancel(
+    State(state): State<AppState>,
+    principal: Principal,
+    client: Client,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&principal, Action::Users, "users")?;
+    let Path(id) = path.map_err(|_| ApiError::NotFound)?;
+    let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
+    let actor = actor(&principal)?;
+    let refused = |code: &'static str, why: &str| -> Result<End<JobRow>, ApiError> {
+        Err(ApiError::Conflict(why.into()).coded(code))
+    };
+    let running = "Can't stop a running job.";
+    let peek = jobs::row(&state.pool, id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let mut docs = rows_json(&state, principal, std::slice::from_ref(&row)).await?;
+    let document = match (policy(&peek.kind, peek.max_attempts).1, peek.collection_id) {
+        (CancelPolicy::DocumentSchedule, Some(c)) => peek.document_id.map(|d| (c, d)),
+        _ => None,
+    };
+    let row = in_tx(&state.pool, async |tx: &mut PgConnection| {
+        if let Some((cid, doc)) = document
+            && let Some(c) = state.schemas.get_by_id(cid)
+        {
+            // A document trashed, deleted or under another schema since has no write to
+            // wait for, and its job is still worth cancelling.
+            match documents::lock_in(tx, c.id, c.schema_version, doc, DocCopy::Draft, None, None)
+                .await
+            {
+                Ok(_) | Err(DbError::NotFound | DbError::SchemaChanged(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let row = jobs::row_locked(tx, id).await?.ok_or(ApiError::NotFound)?;
+        match row.state.as_str() {
+            "running" => return refused("running", running),
+            "queued" => {}
+            _ => return refused("not_queued", "only a queued job can be cancelled"),
+        }
+        if policy(&row.kind, row.max_attempts).1 == CancelPolicy::Never {
+            return refused("not_cancellable", "this job can't be cancelled");
+        }
+        // Under the job's row lock a claim, which skips locked rows, can't take it now;
+        // should one have, it's running.
+        if !jobs::cancel_queued_by_id(tx, id).await? {
+            return refused("running", running);
+        }
+        audited(tx, actor, &client, "job.cancelled", &row).await?;
+        Ok(End::Commit(row))
+    })
+    .await?;
+    answer(&state, principal, row.id).await
+}
+
+/// Who `principal`, authorized, is in the audit log.
+fn actor(principal: &Principal) -> Result<Actor, ApiError> {
+    Ok(match principal {
+        Principal::Key { key, .. } => Actor::Key(*key),
+        p => Actor::User(
+            p.identity()
+                .ok_or_else(|| ApiError::Internal("an authorized caller with no identity".into()))?
+                .user_id,
+        ),
+    })
+}
+
+/// Records `action` on job `row` by `actor` from `client`, in `tx`.
+async fn audited(
+    tx: &mut PgConnection,
+    actor: Actor,
+    client: &Client,
+    action: &str,
+    row: &JobRow,
+) -> Result<(), ApiError> {
+    let entry = Entry {
+        actor,
+        action,
+        subject: Some(("job", row.id)),
+        // The placeholder of a server without connect info is no one's address.
+        client: Some(client.ip).filter(|ip| !ip.is_unspecified()),
+        detail: json!({ "kind": row.kind }),
+    };
+    audit::write(tx, &entry).await?;
+    Ok(())
+}
+
+/// Job `id` as `principal` is shown it, read again after the change committed.
+async fn answer(state: &AppState, principal: Principal, id: Uuid) -> Result<Json<Value>, ApiError> {
+    let row = jobs::row(&state.pool, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let mut docs = rows_json(state, principal, std::slice::from_ref(&row)).await?;
     Ok(Json(docs.pop().unwrap_or_default()))
 }
 

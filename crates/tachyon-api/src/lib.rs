@@ -264,6 +264,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .route("/api/admin/jobs", get(jobs_api::list))
         .route("/api/admin/jobs/{id}", get(jobs_api::get_one))
         .route("/api/admin/jobs/{id}/retry", post(jobs_api::retry))
+        .route("/api/admin/jobs/{id}/cancel", post(jobs_api::cancel))
         .route("/api/admin/uploads", get(collections::upload_limits))
         .route("/api/access", get(access::report))
         .route(
