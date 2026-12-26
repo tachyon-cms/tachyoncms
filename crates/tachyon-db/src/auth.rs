@@ -621,6 +621,90 @@ pub async fn reset_failures(
     Ok(())
 }
 
+/// Deletes every failure count of account `user_id`: from each client and from everywhere,
+/// so no lock of either kind is left on it. The counts of each client on every account (the
+/// nil user's rows) stay: they're about whoever tried from there, not this account. Taken in
+/// key order, as `count_attempt` takes them, so the two can't deadlock. Whether any of
+/// them was a lock still in force, rather than only counting failures.
+pub async fn clear_account_failures(
+    db: impl sqlx::PgExecutor<'_>,
+    user_id: Uuid,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"WITH gone AS (
+             DELETE FROM login_failures WHERE (user_id, client) IN (
+               SELECT user_id, client FROM login_failures
+               WHERE user_id = $1 AND user_id <> '00000000-0000-0000-0000-000000000000'
+               ORDER BY client FOR UPDATE)
+             RETURNING locked_until)
+           SELECT COALESCE(bool_or(locked_until > now()), false) AS "locked!" FROM gone"#,
+        user_id,
+    )
+    .fetch_one(db)
+    .await?)
+}
+
+/// How an account is locked out right now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LockState {
+    /// Locked for every client (but those it's signed in from) until then.
+    pub everyone_until: Option<OffsetDateTime>,
+    /// Clients (an IPv4 address or IPv6 /64 each) it's locked for.
+    pub addresses: i64,
+}
+
+/// A live user's account, as `list_accounts` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRow {
+    pub user_id: Uuid,
+    pub email: String,
+    pub role: String,
+    pub lock: LockState,
+}
+
+/// Every live user's account, or only those with `role`, by email, each with how it's
+/// locked out right now.
+pub async fn list_accounts(pool: &PgPool, role: Option<&str>) -> Result<Vec<AccountRow>, DbError> {
+    Ok(sqlx::query!(
+        r#"SELECT a.user_id, a.email, a.role, l.everyone_until, l.addresses AS "addresses!"
+           FROM accounts a JOIN documents d ON d.id = a.user_id AND d.deleted_at IS NULL
+           CROSS JOIN LATERAL (
+             SELECT max(f.locked_until) FILTER (WHERE f.client = '') AS everyone_until,
+                    count(*) FILTER (WHERE f.client <> '') AS addresses
+             FROM login_failures f
+             WHERE f.user_id = a.user_id AND f.locked_until > now()) l
+           WHERE a.tenant_id = $1 AND ($2::text IS NULL OR a.role = $2)
+           ORDER BY a.email"#,
+        DEFAULT_TENANT,
+        role,
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|r| AccountRow {
+        user_id: r.user_id,
+        email: r.email,
+        role: r.role,
+        lock: LockState {
+            everyone_until: r.everyone_until,
+            addresses: r.addresses,
+        },
+    })
+    .collect())
+}
+
+/// API keys of `user_id`'s that still work: not revoked, not expired.
+pub async fn live_key_count(db: impl sqlx::PgExecutor<'_>, user_id: Uuid) -> Result<i64, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM api_keys
+           WHERE user_id = $1 AND revoked_at IS NULL
+             AND (expires_at IS NULL OR expires_at > now())"#,
+        user_id,
+    )
+    .fetch_one(db)
+    .await?)
+}
+
 pub async fn set_password(
     db: impl sqlx::PgExecutor<'_>,
     user_id: Uuid,
@@ -813,6 +897,19 @@ pub async fn revoke_other_sessions(
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Ends every session of a user. Returns how many.
+pub async fn revoke_all_sessions(
+    db: impl sqlx::PgExecutor<'_>,
+    user_id: Uuid,
+) -> Result<u64, DbError> {
+    Ok(
+        sqlx::query!("DELETE FROM sessions WHERE user_id = $1", user_id)
+            .execute(db)
+            .await?
+            .rows_affected(),
+    )
 }
 
 /// Revokes every API key of a user, and deletes their preview tokens.
