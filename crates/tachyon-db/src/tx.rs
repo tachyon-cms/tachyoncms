@@ -23,7 +23,7 @@ pub enum End<T> {
 /// back as `work` says, rolled back when it fails. A failed commit is the error. A failed
 /// rollback is only logged: the outcome is already decided, and the pool closes a connection
 /// that can't roll back, which ends the transaction anyway. A failed commit's locks are gone
-/// by the time it's returned. Cancelled, or should `work` panic, the transaction is dropped
+/// by the time it's returned, unless the connection was lost too. Cancelled, or should `work` panic, the transaction is dropped
 /// as before (see the module's note).
 pub async fn in_tx<T, E>(
     pool: &PgPool,

@@ -483,6 +483,7 @@ mod tests {
             renewed,
             "no heartbeat after the heartbeats' connection died"
         );
+        // The `renewed` check above is the proof; this only confirms the lease still holds.
         assert!(
             jobs::claim(&other, lease).await.unwrap().is_none(),
             "still leased after the heartbeats' connection died"
