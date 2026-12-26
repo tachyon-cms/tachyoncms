@@ -1449,6 +1449,15 @@ mod tests {
     }
 
     #[test]
+    fn retention_reaches_the_jobs_config() {
+        let keep = load("[jobs]\nkeep_finished_days = 7\nkeep_failed_days = 14")
+            .jobs_config(10)
+            .unwrap()
+            .keep;
+        assert_eq!((keep.finished_days, keep.failed_days), (7, 14));
+    }
+
+    #[test]
     fn schema_inline_rows_of_one_is_accepted_and_a_string_is_refused() {
         assert_eq!(
             load("[jobs]\nschema_inline_rows = 1").schema_inline_rows(),

@@ -30,7 +30,8 @@ use crate::{DEFAULT_TENANT, DbError, map_unique, roll_back};
 
 /// How long finished jobs are kept, so their outcome can be looked into, before `claim`
 /// sweeps them away (Ruling F-3). A finished job holds no version. A failed one is the only
-/// trace of what went wrong, so it stays longer than a done or cancelled one.
+/// trace of what went wrong, so it stays longer than a done or cancelled one. The binary
+/// checks both are 1 to 3650 days; a library caller must pass at least 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retention {
     /// Days a done or cancelled job is kept.
@@ -327,10 +328,12 @@ pub async fn claim(
         r#"DELETE FROM jobs
            WHERE id IN (
                SELECT id FROM jobs
-               WHERE tenant_id = $1
+               WHERE tenant_id = $1 AND state IN ('done', 'cancelled', 'failed')
+                 -- The first bound is what `jobs_finished` can serve; the second picks
+                 -- each state's own age.
+                 AND finished_at < now() - make_interval(days => LEAST($2::int, $3::int))
                  AND finished_at < now() - make_interval(
-                         days => CASE state WHEN 'failed' THEN $3::int WHEN 'done' THEN $2::int
-                                            WHEN 'cancelled' THEN $2::int END)
+                         days => CASE state WHEN 'failed' THEN $3::int ELSE $2::int END)
                  -- A failed cleanup is the only record of objects left in storage, so it's
                  -- kept until the sweep gets it done: a file's while the file isn't live
                  -- again, stale sizes' while it ran out of attempts (a refused payload never
