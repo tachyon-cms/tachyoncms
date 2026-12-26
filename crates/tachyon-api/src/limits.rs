@@ -126,6 +126,9 @@ pub(crate) enum Verdict {
 /// The most refusals this server remembers.
 const DENIED_MAX: usize = 10_000;
 
+/// The longest `Limiter::check` takes, waiting in line included.
+const CHECK_BOUND: Duration = Duration::from_secs(1);
+
 /// How often a limiter warns that it can't reach the counts.
 const WARN_EVERY: Duration = Duration::from_secs(60);
 
@@ -148,6 +151,8 @@ pub(crate) struct Limiter {
     hits_now: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     hits_most: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    hits_total: std::sync::atomic::AtomicUsize,
 }
 
 impl Limiter {
@@ -185,33 +190,44 @@ impl Limiter {
         if let Some(refused) = self.refused(&key) {
             return refused;
         }
-        let gate = self.gate(&key);
-        let _held = gate.mutex.lock().await;
-        // Whoever held the gate may have just been refused.
-        if let Some(refused) = self.refused(&key) {
-            return refused;
-        }
-        #[cfg(test)]
-        let _counted = self.count_hit();
-        // A parsed rate's limit fits an i32.
-        let limit = i32::try_from(rate.limit).unwrap_or(i32::MAX);
-        match rates::hit(pool, rule.name(), client, rate.window, limit).await {
-            Ok(h) if h.allowed => Verdict::Allowed,
-            Ok(h) => {
-                let retry_after = retry_after(&h, &rate);
-                self.deny(key, Instant::now() + Duration::from_secs(retry_after));
-                Verdict::Refused { retry_after }
+        // One deadline for the wait in line and the query together: behind a starved
+        // pool, each waiter would otherwise wait out the pool's whole timeout in turn.
+        // Cut short, the gate goes with the dropped future; a hit already sent may count.
+        let checked = tokio::time::timeout(CHECK_BOUND, async {
+            let gate = self.gate(&key);
+            let _held = gate.mutex.lock().await;
+            // Whoever held the gate may have just been refused.
+            if let Some(refused) = self.refused(&key) {
+                return Ok::<_, tachyon_db::DbError>(refused);
             }
-            Err(error) => {
-                let now = Instant::now();
-                let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
-                if warned.is_none_or(|at| now >= at + WARN_EVERY) {
-                    *warned = Some(now);
-                    tracing::warn!(%error, "couldn't reach the rate counts");
-                }
-                Verdict::Unavailable
+            #[cfg(test)]
+            let _counted = self.count_hit();
+            // A limit past i32::MAX can never be reached; clamping it changes nothing.
+            let limit = i32::try_from(rate.limit).unwrap_or(i32::MAX);
+            let h = rates::hit(pool, rule.name(), client, rate.window, limit).await?;
+            if h.allowed {
+                return Ok(Verdict::Allowed);
             }
+            let retry_after = retry_after(&h, &rate);
+            self.deny(
+                key.clone(),
+                Instant::now() + Duration::from_secs(retry_after),
+            );
+            Ok(Verdict::Refused { retry_after })
+        })
+        .await;
+        let error = match checked {
+            Ok(Ok(verdict)) => return verdict,
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => format!("no answer within {CHECK_BOUND:?}"),
+        };
+        let now = Instant::now();
+        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        if warned.is_none_or(|at| now >= at + WARN_EVERY) {
+            *warned = Some(now);
+            tracing::warn!(%error, "couldn't reach the rate counts");
         }
+        Verdict::Unavailable
     }
 
     /// A live refusal for `key`, with the whole seconds left on it. A lapsed one is dropped.
@@ -228,20 +244,25 @@ impl Limiter {
     }
 
     /// Remembers that `key` is refused until `until`. When full, lapsed refusals go
-    /// first, then the one that lapses soonest.
+    /// first, then the one that lapses soonest, found in the same pass.
     fn deny(&self, key: Key, until: Instant) {
         let mut denied = self.denied.lock().unwrap_or_else(PoisonError::into_inner);
         if denied.len() >= DENIED_MAX && !denied.contains_key(&key) {
             let now = Instant::now();
-            denied.retain(|_, t| *t > now);
-            if denied.len() >= DENIED_MAX {
-                let soonest = denied
-                    .iter()
-                    .min_by_key(|(_, t)| **t)
-                    .map(|(k, _)| k.clone());
-                if let Some(soonest) = soonest {
-                    denied.remove(&soonest);
+            let mut soonest: Option<(Key, Instant)> = None;
+            denied.retain(|k, t| {
+                if *t <= now {
+                    return false;
                 }
+                if soonest.as_ref().is_none_or(|(_, s)| *t < *s) {
+                    soonest = Some((k.clone(), *t));
+                }
+                true
+            });
+            if denied.len() >= DENIED_MAX
+                && let Some((soonest, _)) = soonest
+            {
+                denied.remove(&soonest);
             }
         }
         denied.insert(key, until);
@@ -266,6 +287,7 @@ impl Limiter {
                 self.0.hits_now.fetch_sub(1, SeqCst);
             }
         }
+        self.hits_total.fetch_add(1, SeqCst);
         let now = self.hits_now.fetch_add(1, SeqCst) + 1;
         self.hits_most.fetch_max(now, SeqCst);
         Counted(self)
@@ -587,6 +609,76 @@ mod tests {
             limits.check(&held, Rule::AnonymousWrites, "2.2.2.2").await,
             Verdict::Unavailable
         );
+        assert!(limits.gates.lock().unwrap().is_empty(), "a gate was left");
+    }
+
+    /// Waits, a bounded while, until `done` holds.
+    async fn until(mut done: impl FnMut() -> bool) {
+        for _ in 0..2_000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("gave up waiting");
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_queued_waiter_on_a_starved_pool_gives_up_in_time(pool: PgPool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        // A query here would wait a minute for a connection.
+        let held = small_pool(&pool, 1, Duration::from_secs(60)).await;
+        let _conn = held.acquire().await.unwrap();
+        let limits = Arc::new(limiter(5));
+        let check = |limits: Arc<Limiter>, held: PgPool| {
+            tokio::spawn(async move {
+                let start = Instant::now();
+                let verdict = limits.check(&held, Rule::AnonymousWrites, "3.3.3.3").await;
+                (verdict, start.elapsed())
+            })
+        };
+        let first = check(limits.clone(), held.clone());
+        until(|| limits.hits_now.load(SeqCst) == 1).await;
+        // Queued behind the first, which is stuck on the pool.
+        let second = check(limits.clone(), held.clone());
+        for (verdict, took) in [first.await.unwrap(), second.await.unwrap()] {
+            assert_eq!(verdict, Verdict::Unavailable);
+            assert!(took < CHECK_BOUND + Duration::from_secs(2), "{took:?}");
+        }
+        assert!(limits.gates.lock().unwrap().is_empty(), "a gate was left");
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn waiters_behind_a_refusal_take_it_from_the_cache(pool: PgPool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let limits = Arc::new(limiter(1));
+        let key = (Rule::AnonymousWrites, "4.4.4.4".to_owned());
+        // Stand in for a holder mid-query.
+        let gate = limits.gate(&key);
+        let holding = gate.mutex.lock().await;
+        let waiters: Vec<_> = (0..20)
+            .map(|_| {
+                let (limits, pool) = (limits.clone(), pool.clone());
+                tokio::spawn(
+                    async move { limits.check(&pool, Rule::AnonymousWrites, "4.4.4.4").await },
+                )
+            })
+            .collect();
+        // The map's, ours, and one per waiter.
+        until(|| Arc::strong_count(&gate.mutex) == 22).await;
+        // The holder's query comes back refused.
+        limits.deny(key, Instant::now() + Duration::from_secs(60));
+        drop(holding);
+        drop(gate);
+        for waiter in waiters {
+            assert!(matches!(
+                waiter.await.unwrap(),
+                Verdict::Refused {
+                    retry_after: 1..=60
+                }
+            ));
+        }
+        assert_eq!(limits.hits_total.load(SeqCst), 0, "a waiter asked Postgres");
         assert!(limits.gates.lock().unwrap().is_empty(), "a gate was left");
     }
 }
