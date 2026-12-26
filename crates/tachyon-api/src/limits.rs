@@ -133,6 +133,12 @@ mod tests {
             "/min",
             "",
             "20/minute",
+            "+5/min",
+            "20 / min",
+            " 20/min",
+            "20/min ",
+            "2147483648/min",
+            "4294967296/min",
         ] {
             let err = parse_rate(bad).unwrap_err();
             assert!(err.contains("N/min or N/hour"), "{bad}: {err}");
