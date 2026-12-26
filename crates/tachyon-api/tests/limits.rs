@@ -514,25 +514,21 @@ async fn credential_failures_fail_closed_on_a_starved_pool(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn anonymous_writes_fail_open_on_a_starved_pool(pool: PgPool) {
-    let (logs, _guard) = Logs::capture();
-    let small = counted_pool(&pool, 2, Arc::default()).await;
-    let (app, _) = site(&small, limits("20/min", "off")).await;
-    let held = starve(&small).await;
-    let pending = tokio::spawn(async move { write(&app, "203.0.113.1").await });
-    // Once the limiter has given up on the counts, the write may have the pool back.
-    for _ in 0..2_000 {
-        if logs.count("couldn't reach the rate counts") > 0 {
-            break;
-        }
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    let (app, _) = site(&pool, limits("20/min", "off")).await;
+    // The counts' statement waits on this lock past the check's bound, as it would on a
+    // pool with no connection to give; the write itself doesn't touch the table. (A log
+    // line as the signal to free a starved pool isn't reliable across test threads.)
+    let mut lock = pool.acquire().await.unwrap();
+    for sql in [
+        "BEGIN",
+        "LOCK TABLE rate_counts IN SHARE ROW EXCLUSIVE MODE",
+    ] {
+        sqlx::query(sql).execute(&mut *lock).await.unwrap();
     }
-    assert_eq!(logs.count("couldn't reach the rate counts"), 1);
-    drop(held);
-    let res = pending.await.unwrap();
+    let res = write(&app, "203.0.113.1").await;
     assert_eq!(res.status, 201, "{}", res.json);
+    sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
     assert_eq!(counts(&pool, "anonymous_writes").await, []);
-    small.close().await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -561,6 +557,9 @@ async fn the_proxy_trap_is_warned_of_for_a_public_untrusted_peer(pool: PgPool) {
         201
     );
     assert_eq!(logs.count(PROXY_TRAP), 0, "only a refusal warns");
+    // Another test thread registering the warning's callsite while this one set its
+    // subscriber can leave the callsite marked as nobody's interest; asking again fixes it.
+    tracing::callsite::rebuild_interest_cache();
     for _ in 0..3 {
         assert_limited(&write_via(&app, "203.0.113.9", "198.51.100.2").await);
     }
