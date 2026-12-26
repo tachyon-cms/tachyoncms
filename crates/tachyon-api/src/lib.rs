@@ -11,6 +11,7 @@ mod folders;
 mod globals;
 mod jobs;
 mod joins;
+mod limits;
 mod media_jobs;
 #[cfg(test)]
 mod multipart_fuzz;
@@ -49,6 +50,7 @@ pub use collections::check_upload;
 pub use documents::{Pause, pause_next_create, pause_next_update};
 pub use error::ApiError;
 pub use jobs::{JobsConfig, RunningJobs};
+pub use limits::{LimitsConfig, Rate, parse_rate};
 #[doc(hidden)]
 pub use media_jobs::{keep_requeuing_hashes, requeue_hashes};
 pub use preview::LivePreviewConfig;
@@ -154,6 +156,8 @@ pub struct Options {
     pub allow_id_on_create: bool,
     /// The admin app's files; `Default` is those built into this binary.
     pub admin: AdminFiles,
+    /// Rate and in-flight limits; `Default` is the production limits.
+    pub limits: LimitsConfig,
 }
 
 /// Why the API couldn't start.
