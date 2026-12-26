@@ -430,7 +430,9 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             auth::principal::resolve,
         ))
         // After `resolve`, so admin files and probes skip the session and its limits; before
-        // `layers`, so they still get the request ID and security headers.
+        // `layers`, so they still get the request ID and security headers. In the binary,
+        // `startup::Switch` answers the probes itself, so these serve tests and embedders
+        // that call `router_with` directly: a change to one copy belongs in the other.
         .merge(admin::routes(state.admin.clone()))
         .route_service("/healthz", probes.clone())
         .route_service("/readyz", probes);

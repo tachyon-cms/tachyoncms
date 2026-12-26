@@ -246,6 +246,8 @@ async fn serve(
         .with_graceful_shutdown(shutdown(health.clone(), delay))
         .into_future();
     tokio::pin!(server);
+    // Set once the job workers run, so a stop before `ready` still gives them their grace.
+    let mut workers_pool = None;
     let startup = async {
         // Serving, Postgres cancels a statement a little after its request has given up on it.
         let base = tachyon_db::serving_pool(tachyon_api::REQUEST_TIMEOUT + Duration::from_secs(5));
@@ -262,6 +264,7 @@ async fn serve(
             health: Some(health.clone()),
         };
         let app = tachyon_api::router_with(pool.clone(), options).await?;
+        workers_pool = Some(pool.clone());
         let count = tachyon_db::auth::wipe_deleted_logins(&pool).await?;
         if count > 0 {
             tracing::info!(count, "wiped the logins of users an older server deleted");
@@ -281,13 +284,21 @@ async fn serve(
             // migration it was in the middle of.
             served?;
             tracing::info!("stopped before startup finished");
+            if let Some(pool) = workers_pool {
+                close(pool, &running).await;
+            }
             return Ok(());
         }
     };
     server.await?;
-    // Gives the job workers a while to finish what they're running; they stop with the
-    // pool. Cutting one off is safe: its transaction rolls back, its lease runs out,
-    // and the run that takes it over is the only one that can complete it.
+    close(pool, &running).await;
+    Ok(())
+}
+
+/// Gives the job workers a while to finish what they're running; they stop with the
+/// pool. Cutting one off is safe: its transaction rolls back, its lease runs out, and the
+/// run that takes it over is the only one that can complete it.
+async fn close(pool: PgPool, running: &tachyon_api::RunningJobs) {
     if tokio::time::timeout(Duration::from_secs(30), pool.close())
         .await
         .is_err()
@@ -297,7 +308,6 @@ async fn serve(
             "stopped with jobs still running; they run again once their lease runs out"
         );
     }
-    Ok(())
 }
 
 fn read_schema(path: &Path) -> anyhow::Result<String> {
