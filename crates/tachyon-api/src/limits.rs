@@ -58,6 +58,10 @@ pub struct LimitsConfig {
     pub max_in_flight: usize,
     /// Of those, the most from callers who aren't signed in.
     pub anonymous_in_flight: usize,
+    /// The longest a rate check takes, waiting in line included, before it's `Busy`. Not
+    /// a config setting: the `tachyon` binary uses 1 s. `Default` is 10 s, so tests and
+    /// embedders on a loaded machine aren't refused for slowness.
+    pub check_bound: Duration,
 }
 
 impl Default for LimitsConfig {
@@ -73,6 +77,7 @@ impl Default for LimitsConfig {
             credential_failures: per_minute(30),
             max_in_flight: 512,
             anonymous_in_flight: 384,
+            check_bound: Duration::from_secs(10),
         }
     }
 }
@@ -128,7 +133,7 @@ pub(crate) enum Verdict {
     /// The counts are unreachable: the query failed, or the pool gave no connection
     /// (refused one, or its own acquire timeout ran out first).
     Unavailable,
-    /// No answer within `CHECK_BOUND`: queued behind another check of the same key, or
+    /// No answer within `LimitsConfig::check_bound`: queued behind another check of the same key, or
     /// this check's own query still running. Never failed open: a slow database is what a
     /// flood of writes makes, and failing open then would turn the limit off under load.
     Busy,
@@ -136,9 +141,6 @@ pub(crate) enum Verdict {
 
 /// The most refusals this server remembers.
 const DENIED_MAX: usize = 10_000;
-
-/// The longest `Limiter::check` takes, waiting in line included.
-const CHECK_BOUND: Duration = Duration::from_secs(1);
 
 /// How often a limiter warns that it can't reach the counts.
 const WARN_EVERY: Duration = Duration::from_secs(60);
@@ -196,8 +198,8 @@ impl Limiter {
             .fold(Duration::from_secs(120), Duration::max)
     }
 
-    /// Counts a hit for `client` under `rule`, or says why not, within `CHECK_BOUND` in
-    /// all. The bound running out is `Busy`, whether waiting in line or on the query;
+    /// Counts a hit for `client` under `rule`, or says why not, within
+    /// `LimitsConfig::check_bound` in all. The bound running out is `Busy`, whether waiting in line or on the query;
     /// only an error, the database's or the pool's, is `Unavailable`.
     pub(crate) async fn check(&self, pool: &PgPool, rule: Rule, client: &str) -> Verdict {
         let Some(rate) = self.rate(rule) else {
@@ -210,7 +212,7 @@ impl Limiter {
         // One deadline for the wait in line and the query together: behind a starved
         // pool, each waiter would otherwise wait out the pool's whole timeout in turn.
         // Cut short, the gate goes with the dropped future; a hit already sent may count.
-        let checked = tokio::time::timeout(CHECK_BOUND, async {
+        let checked = tokio::time::timeout(self.config.check_bound, async {
             let gate = self.gate(&key);
             let _held = gate.mutex.lock().await;
             // Whoever held the gate may have just been refused.
@@ -632,6 +634,8 @@ mod tests {
                 limit,
                 window: Duration::from_secs(3_600),
             }),
+            // The binary's bound, which the timing tests here are about.
+            check_bound: Duration::from_secs(1),
             ..LimitsConfig::default()
         })
     }
@@ -813,7 +817,10 @@ mod tests {
         let second = check(limits.clone(), held.clone());
         for (verdict, took) in [first.await.unwrap(), second.await.unwrap()] {
             assert_eq!(verdict, Verdict::Busy);
-            assert!(took < CHECK_BOUND + Duration::from_secs(2), "{took:?}");
+            assert!(
+                took < limits.config.check_bound + Duration::from_secs(2),
+                "{took:?}"
+            );
         }
         assert!(limits.gates.lock().unwrap().is_empty(), "a gate was left");
     }

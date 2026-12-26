@@ -976,6 +976,8 @@ impl Config {
             credential_failures: rate("credential_failures", &l.credential_failures)?,
             max_in_flight: l.max_in_flight,
             anonymous_in_flight: l.anonymous_in_flight,
+            // A slow count is refused after this; tests and embedders default to longer.
+            check_bound: std::time::Duration::from_secs(1),
         })
     }
 
@@ -1129,10 +1131,23 @@ mod tests {
     }
 
     #[test]
+    fn the_binary_checks_rates_within_a_second() {
+        let bound = |toml| load(toml).limits_config().unwrap().check_bound;
+        assert_eq!(bound(""), std::time::Duration::from_secs(1));
+        assert_eq!(
+            bound("[limits]\nanonymous_writes = \"5/hour\""),
+            std::time::Duration::from_secs(1)
+        );
+    }
+
+    #[test]
     fn limits_settings_are_checked() {
         assert_eq!(
             load("").limits_config().unwrap(),
-            tachyon_api::LimitsConfig::default()
+            tachyon_api::LimitsConfig {
+                check_bound: std::time::Duration::from_secs(1),
+                ..tachyon_api::LimitsConfig::default()
+            }
         );
         let l = load(
             "[limits]\nanonymous_writes = \"5/hour\"\ncredential_failures = \"off\"\n\

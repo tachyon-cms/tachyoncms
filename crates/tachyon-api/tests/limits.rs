@@ -37,6 +37,12 @@ fn limits(anonymous_writes: &str, credential_failures: &str) -> Options {
     }
 }
 
+/// `options` with the binary's 1 s check bound, for tests about what running out of it does.
+fn short_bound(mut options: Options) -> Options {
+    options.limits.check_bound = Duration::from_secs(1);
+    options
+}
+
 fn trusting(mut options: Options, nets: &[&str]) -> Options {
     options.auth.trusted_proxies = nets.iter().map(|n| n.parse().unwrap()).collect();
     options
@@ -518,7 +524,7 @@ async fn a_refused_requests_body_is_never_read(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn credential_failures_fail_closed_on_a_starved_pool(pool: PgPool) {
     let small = counted_pool(&pool, 2, Arc::default()).await;
-    let (app, _) = site(&small, limits("off", "30/min")).await;
+    let (app, _) = site(&small, short_bound(limits("off", "30/min"))).await;
     let held = starve(&small).await;
     let res = bearing(&app, "203.0.113.1", "Basic YTpi").await;
     assert_problem(&res, 503);
@@ -548,7 +554,7 @@ async fn anonymous_writes_fail_open_when_the_counts_dont_answer(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn slow_counts_refuse_rather_than_fail_open(pool: PgPool) {
-    let (app, _) = site(&pool, limits("20/min", "off")).await;
+    let (app, _) = site(&pool, short_bound(limits("20/min", "off"))).await;
     // The counts' statement waits on this lock past the check's bound.
     let mut lock = pool.acquire().await.unwrap();
     for sql in [
@@ -652,8 +658,8 @@ async fn a_trusted_chain_keys_on_the_first_untrusted_hop(pool: PgPool) {
 async fn burst_of_ten_thousand_creates_stays_under_the_limit(pool: PgPool) {
     let released = Arc::new(AtomicUsize::new(0));
     let small = counted_pool(&pool, 10, released.clone()).await;
-    // The production limits: 20 anonymous writes a minute.
-    let (app, admin) = site(&small, Options::default()).await;
+    // The production limits: 20 anonymous writes a minute, checked within the binary's 1 s.
+    let (app, admin) = site(&small, short_bound(Options::default())).await;
     let before = released.load(SeqCst);
     let signed_in = {
         let admin = admin.clone();
