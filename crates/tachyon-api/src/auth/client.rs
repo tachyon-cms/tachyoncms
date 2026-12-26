@@ -65,7 +65,7 @@ pub fn client_ip(
     trusted: &[IpNet],
     header: ClientIpHeader,
 ) -> IpAddr {
-    let is_trusted = |ip: &IpAddr| trusted.iter().any(|n| n.contains(ip));
+    let is_trusted = |ip: &IpAddr| is_trusted(ip, trusted);
     let peer = peer.to_canonical();
     if !is_trusted(&peer) {
         return peer;
@@ -102,6 +102,11 @@ pub fn client_ip(
         }
     }
     last
+}
+
+/// Whether `ip`, canonical, is one of the `trusted` proxies.
+fn is_trusted(ip: &IpAddr, trusted: &[IpNet]) -> bool {
+    trusted.iter().any(|n| n.contains(ip))
 }
 
 /// `1.2.3.4`, `1.2.3.4:80`, `::1`, `[::1]` or `[::1]:80`.
@@ -152,14 +157,17 @@ pub fn client_key(ip: IpAddr) -> String {
 pub(crate) struct Client {
     pub key: String,
     pub ip: IpAddr,
+    /// Whether the socket's peer is a trusted proxy, whose `client_ip_header` is read.
+    pub peer_trusted: bool,
 }
 
 impl Client {
     /// The client `parts` comes from, as `state`'s proxy settings read it.
     pub(crate) fn of(parts: &Parts, state: &AppState) -> Self {
         let config = &state.auth.config;
+        let peer = peer(parts);
         let ip = client_ip(
-            peer(parts),
+            peer,
             &parts.headers,
             &config.trusted_proxies,
             config.client_ip_header,
@@ -167,6 +175,7 @@ impl Client {
         Self {
             key: client_key(ip),
             ip,
+            peer_trusted: is_trusted(&peer.to_canonical(), &config.trusted_proxies),
         }
     }
 }

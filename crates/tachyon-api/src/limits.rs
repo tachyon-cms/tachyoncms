@@ -5,16 +5,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::extract::{MatchedPath, Request, State};
+use axum::http::Method;
 use axum::http::request::Parts;
-use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sqlx::PgPool;
 use tachyon_db::rates::{self, Hit};
 use tokio::time::Instant;
 
-use crate::auth::client::{self, Client};
+use crate::auth::client::Client;
 use crate::auth::principal::Principal;
+use crate::error::ProblemCode;
 use crate::{ApiError, AppState};
 
 /// At most `limit` hits in any `window`, counted as a sliding window.
@@ -355,12 +356,10 @@ impl Drop for Gate<'_> {
     }
 }
 
-/// Writes `anonymous_writes` never counts, by route [M3]: live preview is read-shaped and
-/// sent often from one front end; login has its lockout; logout and setup would be
-/// counted twice.
+/// Writes `anonymous_writes` never counts, by route [M3]: login has its lockout; logout
+/// and setup would be counted twice. Live preview needs none: a valid populate token isn't
+/// anonymous, and a bad one is a credential failure.
 pub(crate) const EXEMPT: &[(Method, &str)] = &[
-    (Method::POST, "/api/{collection}/{id}/preview"),
-    (Method::POST, "/api/globals/{slug}/preview"),
     (Method::POST, "/api/auth/login"),
     (Method::POST, "/api/auth/logout"),
     (Method::POST, "/api/setup"),
@@ -375,13 +374,11 @@ struct Counted {
 
 impl Counted {
     fn of(state: &AppState, parts: &Parts) -> Self {
-        let config = &state.auth.config;
-        let peer = client::peer(parts).to_canonical();
-        let untrusted_forwarder = !config.trusted_proxies.iter().any(|n| n.contains(&peer))
-            && parts.headers.contains_key(config.client_ip_header.name());
+        let client = Client::of(parts, state);
+        let header = state.auth.config.client_ip_header.name();
         Self {
-            key: Client::of(parts, state).key,
-            untrusted_forwarder,
+            untrusted_forwarder: !client.peer_trusted && parts.headers.contains_key(header),
+            key: client.key,
         }
     }
 
@@ -418,22 +415,26 @@ impl Counted {
 }
 
 /// Middleware, directly inside `principal::resolve`: counts anonymous writes before the
-/// body is read, and failed setups (a 409) on the way out, after asking the deny cache.
+/// body is read, and anonymous failed setups (`setup_done`) on the way out, after asking
+/// the deny cache.
 pub(crate) async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let route = req
         .extensions()
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_owned());
     let method = req.method();
-    let setup = *method == Method::POST && route.as_deref() == Some("/api/setup");
-    let write = matches!(
-        *method,
-        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    ) && req.uri().path().starts_with("/api/")
+    // Signed-in callers are never counted per address.
+    let anonymous = matches!(
+        req.extensions().get::<Principal>(),
+        None | Some(Principal::Anonymous)
+    );
+    let setup = anonymous && *method == Method::POST && route.as_deref() == Some("/api/setup");
+    let write = anonymous
         && matches!(
-            req.extensions().get::<Principal>(),
-            None | Some(Principal::Anonymous)
+            *method,
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
         )
+        && req.uri().path().starts_with("/api/")
         && !EXEMPT
             .iter()
             .any(|(m, p)| m == method && route.as_deref() == Some(*p));
@@ -458,7 +459,8 @@ pub(crate) async fn guard(State(state): State<AppState>, req: Request, next: Nex
         return counted.refused(&state, retry_after);
     }
     let response = next.run(req).await;
-    if response.status() != StatusCode::CONFLICT {
+    let code = response.extensions().get::<ProblemCode>().map(|c| c.0);
+    if code != Some("setup_done") {
         return response;
     }
     counted.failed(&state, response).await

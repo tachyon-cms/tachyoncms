@@ -57,7 +57,8 @@ async fn site(pool: &PgPool, options: Options) -> (Router, Router) {
                "access": {"create": {"or": [{"signedIn": true}, {"signedIn": false}]}},
                "fields": [{"name": "title", "type": "text"}]}),
         json!({"slug": "pages", "versions": {"drafts": true},
-               "admin": {"preview": {"url": "/p/{path}", "shareUrl": "/p/{path}"}},
+               "admin": {"preview": {"url": "/p/{path}", "shareUrl": "/p/{path}"},
+                         "livePreview": {"url": "/p/{path}"}},
                "fields": [{"name": "path", "type": "text"}]}),
     ] {
         let res = send(
@@ -386,16 +387,13 @@ async fn no_credential_passes_a_client_over_credential_failures(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn live_preview_login_logout_and_setup_are_not_anonymous_writes(pool: PgPool) {
+async fn only_login_logout_and_setup_are_exempt_from_anonymous_writes(pool: PgPool) {
     let (app, admin) = site(&pool, limits("1/hour", "off")).await;
     let res = send(&admin, "POST", "/api/messages", Some(WRITE)).await;
     let id = res.json["id"].as_str().unwrap().to_owned();
     let wrong = json!({"email": ADMIN, "password": "not the passphrase"}).to_string();
     let setup = json!({"email": "b@example.com", "name": "B", "password": PASSWORD}).to_string();
-    let preview = format!("/api/messages/{id}/preview");
-    let tries: [(&str, Option<&str>, u16); 5] = [
-        (&preview, None, 401),
-        ("/api/globals/home/preview", None, 401),
+    let tries: [(&str, Option<&str>, u16); 3] = [
         ("/api/auth/login", Some(&wrong), 401),
         ("/api/auth/logout", None, 401),
         ("/api/setup", Some(&setup), 409),
@@ -407,6 +405,57 @@ async fn live_preview_login_logout_and_setup_are_not_anonymous_writes(pool: PgPo
         }
     }
     assert_eq!(counts(&pool, "anonymous_writes").await, []);
+    // Preview is for signed-in callers; an anonymous POST there is counted like any write.
+    let preview = format!("/api/messages/{id}/preview");
+    let res = send_with(&app, from("203.0.113.1", "POST", &preview), None).await;
+    assert_problem(&res, 401);
+    let req = from("203.0.113.1", "POST", "/api/globals/home/preview");
+    assert_limited(&send_with(&app, req, None).await);
+    assert_eq!(
+        counts(&pool, "anonymous_writes").await,
+        [("203.0.113.1".into(), 1)]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_valid_populate_token_on_live_preview_is_never_an_anonymous_write(pool: PgPool) {
+    let (app, admin) = site(&pool, limits("1/hour", "off")).await;
+    let res = send(&admin, "POST", "/api/pages", Some(r#"{"path": "a"}"#)).await;
+    let page = res.json["id"].as_str().unwrap().to_owned();
+    let res = send(&admin, "POST", &format!("/api/pages/{page}/preview"), None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let token = res.json["livePreview"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for _ in 0..5 {
+        let req = from(
+            "203.0.113.1",
+            "POST",
+            &format!("/api/pages/{page}/live-preview"),
+        )
+        .header("authorization", format!("Bearer {token}"));
+        let res = send_with(&app, req, Some(r#"{"data": {"path": "b"}}"#)).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+    }
+    assert_eq!(counts(&pool, "anonymous_writes").await, []);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_signed_in_callers_failed_setups_are_never_refused(pool: PgPool) {
+    let (_, admin) = site(&pool, limits("off", "1/hour")).await;
+    let setup = json!({"email": "b@example.com", "name": "B", "password": PASSWORD}).to_string();
+    for _ in 0..5 {
+        let res = send_with(
+            &admin,
+            from("203.0.113.1", "POST", "/api/setup"),
+            Some(&setup),
+        )
+        .await;
+        assert_problem(&res, 409);
+        assert_eq!(res.json["code"], "setup_done", "{}", res.json);
+    }
+    assert_eq!(counts(&pool, "credential_failures").await, []);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -425,7 +474,9 @@ async fn failed_setups_are_counted(pool: PgPool) {
         assert_problem(&post(setup("not an email")).await, 422);
     }
     for _ in 0..2 {
-        assert_problem(&post(setup("b@example.com")).await, 409);
+        let res = post(setup("b@example.com")).await;
+        assert_problem(&res, 409);
+        assert_eq!(res.json["code"], "setup_done", "{}", res.json);
     }
     assert_limited(&post(setup("b@example.com")).await);
     // Refused from the cache, before the handler.
@@ -594,6 +645,8 @@ async fn burst_of_ten_thousand_creates_stays_under_the_limit(pool: PgPool) {
     eprintln!("slowest of the burst: {slowest:?}; {acquires} pool acquires");
     assert!(created <= 20, "{created} created");
     assert_eq!(created + refused, 10_000);
+    // A bound on the whole burst, not per request: a pool hook can't tie an acquire to the
+    // request that made it, and counts releases, which match acquires once all are back.
     // Each create and each check that reached Postgres takes a connection or a few; were
     // refusals to take one each, there'd be thousands.
     assert!(

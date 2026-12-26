@@ -26,6 +26,11 @@ pub(crate) const SCHEMA_CHANGED: &str =
 #[derive(Clone, Copy)]
 pub(crate) struct SchemaChangedIn(pub Uuid);
 
+/// On a coded error's response: its `code`, so a layer can tell refusals apart without
+/// reading the body.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProblemCode(pub(crate) &'static str);
+
 /// Every API error, rendered as RFC 9457 `application/problem+json`.
 #[derive(Debug)]
 pub enum ApiError {
@@ -378,6 +383,10 @@ impl IntoResponse for ApiError {
             _ => None,
         };
         let retry = self.retry_after();
+        let code = match &self {
+            Self::Coded { code, .. } => Some(ProblemCode(code)),
+            _ => None,
+        };
         let (status, body) = self.problem();
         let mut res = (
             status,
@@ -393,6 +402,9 @@ impl IntoResponse for ApiError {
                 .insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
         }
         if let Some(c) = changed {
+            res.extensions_mut().insert(c);
+        }
+        if let Some(c) = code {
             res.extensions_mut().insert(c);
         }
         res
