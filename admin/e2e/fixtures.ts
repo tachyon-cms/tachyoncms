@@ -48,9 +48,86 @@ export async function apiAs(email: string, password = PASSWORD, baseURL = BASE):
   return api;
 }
 
+/** Slugs of the collections the running test made on the shared install, or undefined between
+ * tests (a beforeAll's collection outlives one test, so it isn't counted). Each worker is a
+ * process of its own, so this is the worker's. */
+let made: string[] | undefined;
+
+const COLLECTIONS = `${BASE}/api/admin/collections`;
+
+/** Counts a made collection on the shared install toward the running test. */
+function noteMade(url: string, ok: boolean, data: () => unknown) {
+  if (!ok || new URL(url, BASE).href !== COLLECTIONS) return;
+  const slug = (data() as { slug?: unknown } | null)?.slug;
+  if (typeof slug === "string") made?.push(slug);
+}
+
+/** Drops what the test made. Left behind, a whole run leaves hundreds, and every sign-in
+ * reads every schema: late in a run under load, sign-in alone outlasted the 5 s expect. */
+async function dropMade() {
+  let left = made?.reverse() ?? [];
+  made = undefined;
+  if (!left.length) return;
+  const api = await apiAs(ADMIN.email);
+  // Last made first, again while any drop is refused for a link from one not dropped yet:
+  // a schema changed later can link to one made after it.
+  // shortcut: two that link to each other are both refused and left (a few a run, from
+  // review.spec), not unlinked first; unlink them here if that ever adds up.
+  while (left.length) {
+    const refused: string[] = [];
+    const why: string[] = [];
+    for (const slug of left) {
+      const res = await api.get(`/api/admin/collections/${slug}`);
+      if (res.status() === 404) continue; // the test dropped it itself
+      expect(res.status(), await res.text()).toBe(200);
+      const { schema, schemaVersion } = (await res.json()) as { schema: { kind?: string }; schemaVersion: number };
+      // Any collection's folders, folders on or not; a block's or a global's can't be named.
+      if ((schema.kind ?? "collection") === "collection") await dropFolders(api, slug);
+      const gone = await api.delete(`/api/admin/collections/${slug}?schemaVersion=${schemaVersion}&confirm=true`);
+      if (gone.ok()) continue;
+      refused.push(slug);
+      why.push(`${slug}: ${await gone.text()}`);
+    }
+    if (refused.length === left.length) {
+      expect(why.every((w) => w.includes('"code":"referenced"')), `dropping what the test made:\n${why.join("\n")}`).toBe(true);
+      break;
+    }
+    left = refused;
+  }
+  await api.dispose();
+}
+
+/** Deletes the folders only `slug` may hold, with their contents moved out: left, its drop
+ * would widen them to hold any collection, and they'd show in other tests' lists. */
+async function dropFolders(api: APIRequestContext, slug: string) {
+  for (;;) {
+    const res = await api.get(`/api/folders?where[collections][contains]=${slug}&limit=100&depth=0`);
+    expect(res.status(), await res.text()).toBe(200);
+    const { docs } = (await res.json()) as { docs: { id: string; collections: string[] }[] };
+    // One that another collection may hold too doesn't widen; it goes with the last of them.
+    const only = docs.filter((f) => f.collections.length === 1);
+    if (!only.length) return;
+    for (const { id } of only) {
+      const trashed = await api.delete(`/api/folders/${id}?moveContentsTo=root`);
+      expect(trashed.ok(), `trashing folder ${id}: ${await trashed.text()}`).toBe(true);
+      const gone = await api.delete(`/api/folders/trash/${id}`);
+      expect(gone.ok(), `deleting folder ${id}: ${await gone.text()}`).toBe(true);
+    }
+  }
+}
+
+/** Counts the collections the context's pages make (a builder's Create) toward the test. */
+function watchMade(context: BrowserContext) {
+  context.on("response", (r) => {
+    if (r.request().method() === "POST") noteMade(r.url(), r.ok(), () => r.request().postDataJSON());
+  });
+}
+
 type Fixtures = {
   /** Another browser context like the test's own, its CSP watched too; closed afterwards. */
   newContext: (opts?: BrowserContextOptions) => Promise<BrowserContext>;
+  /** Drops the collections the test made once it ends, after its pages have closed. */
+  dropsMade: void;
 };
 type WorkerFixtures = {
   /** The API as the seeded Admin. */
@@ -64,8 +141,22 @@ export const test = base.extend<Fixtures & { csp: string[] }, WorkerFixtures>({
     await use(seen);
     expect(seen, "CSP violations").toEqual([]);
   },
+  // Auto, so it's set up before any context and torn down after they've all closed.
+  dropsMade: [
+    // eslint-disable-next-line no-empty-pattern -- as above
+    async ({}, use) => {
+      made = [];
+      try {
+        await use();
+      } finally {
+        await dropMade();
+      }
+    },
+    { auto: true },
+  ],
   context: async ({ context, csp }, use) => {
     await watchCsp(context, csp);
+    watchMade(context);
     await use(context);
   },
   // A route handler still running when the test ends (a list that keeps polling, say) meets a
@@ -78,21 +169,28 @@ export const test = base.extend<Fixtures & { csp: string[] }, WorkerFixtures>({
     { browser, csp, contextOptions, baseURL, ignoreHTTPSErrors, viewport, userAgent, deviceScaleFactor, isMobile, hasTouch, locale },
     use,
   ) => {
-    const made: BrowserContext[] = [];
+    const opened: BrowserContext[] = [];
     // The project's `use` (its device, baseURL and https setting), as the test's own context has.
     const project = { baseURL, ignoreHTTPSErrors, viewport, userAgent, deviceScaleFactor, isMobile, hasTouch, locale };
     await use(async (opts) => {
       const context = await browser.newContext({ ...contextOptions, ...project, ...opts });
       await watchCsp(context, csp);
-      made.push(context);
+      watchMade(context);
+      opened.push(context);
       return context;
     });
-    for (const c of made) await c.close();
+    for (const c of opened) await c.close();
   },
   admin: [
     // eslint-disable-next-line no-empty-pattern -- as above
     async ({}, use) => {
       const api = await apiAs(ADMIN.email);
+      const post = api.post.bind(api);
+      api.post = async (url, options) => {
+        const res = await post(url, options);
+        noteMade(url, res.ok(), () => options?.data);
+        return res;
+      };
       await use(api);
       await api.dispose();
     },
