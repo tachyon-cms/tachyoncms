@@ -275,33 +275,60 @@ fn database_location(database_url: &str) -> String {
 }
 
 /// Waits for SIGTERM or Ctrl+C, then fails readiness and keeps serving for `delay`, so a
-/// load balancer stops sending requests before graceful shutdown stops taking them.
+/// load balancer stops sending requests before graceful shutdown stops taking them. A
+/// second signal ends the delay at once.
 async fn shutdown(health: std::sync::Arc<tachyon_api::health::Health>, delay: Duration) {
-    let ctrl_c = async {
+    let mut signals = StopSignals::new();
+    signals.next().await;
+    health.drain();
+    if delay.is_zero() {
+        return;
+    }
+    tracing::info!(
+        ?delay,
+        "draining: readiness fails; still serving until the delay ends"
+    );
+    tokio::select! {
+        () = tokio::time::sleep(delay) => {}
+        () = signals.next() => {
+            tracing::info!("a second stop signal: stopping now, without the rest of the delay");
+        }
+    }
+}
+
+/// SIGTERM and Ctrl+C, listened for once, so a second one sent straight after the first
+/// isn't lost between two waits.
+struct StopSignals {
+    #[cfg(unix)]
+    term: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    int: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                term: signal(SignalKind::terminate()).expect("install SIGTERM handler"),
+                int: signal(SignalKind::interrupt()).expect("install Ctrl+C handler"),
+            }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.int.recv() => {}
+        }
+        #[cfg(not(unix))]
         tokio::signal::ctrl_c()
             .await
             .expect("install Ctrl+C handler");
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("install SIGTERM handler")
-            .recv()
-            .await;
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        () = ctrl_c => {}
-        () = terminate => {}
-    }
-    health.drain();
-    if !delay.is_zero() {
-        tracing::info!(
-            ?delay,
-            "draining: readiness fails; still serving until the delay ends"
-        );
-        tokio::time::sleep(delay).await;
     }
 }
 

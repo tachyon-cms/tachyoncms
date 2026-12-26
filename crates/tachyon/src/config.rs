@@ -455,6 +455,9 @@ const MAX_POOL: u32 = 1000;
 /// can briefly take that one while it waits its turn, so requests wait for the change to end.
 const MIN_POOL: u32 = 3;
 
+/// The longest `server.shutdown_delay` may be.
+const MAX_SHUTDOWN_DELAY: Duration = Duration::from_secs(300);
+
 /// The longest any duration setting may be. Each is added to the time now, in Rust or in
 /// Postgres, where a value near the limit of its type would overflow; nothing needs more.
 const MAX_DURATION_DAYS: u64 = 3650;
@@ -655,7 +658,6 @@ impl Config {
             );
         }
         self.schema_inline_rows()?;
-        self.shutdown_delay()?;
         Ok(())
     }
 
@@ -670,7 +672,12 @@ impl Config {
         {
             return Ok(Duration::ZERO);
         }
-        duration("server.shutdown_delay", text)
+        let delay = duration("server.shutdown_delay", text)?;
+        // Longer is likely a typo (`10m` for `10s`) that would hold every stop that long.
+        if delay > MAX_SHUTDOWN_DELAY {
+            return Err(format!("server.shutdown_delay is {text}; the most is 5m"));
+        }
+        Ok(delay)
     }
 
     /// The sign-in settings the API runs with.
@@ -1001,6 +1008,7 @@ impl Config {
             }
             _ => {}
         }
+        config.shutdown_delay()?;
         Ok(config)
     }
 }
@@ -1227,11 +1235,30 @@ mod tests {
                 .unwrap(),
             Duration::from_secs(10)
         );
-        let bad = load("[server]\nshutdown_delay = \"soon\"");
         assert_eq!(
-            bad.check_serve().unwrap_err(),
-            "server.shutdown_delay: `soon` isn't a duration; use a number and s, m, h or d, like 15m or 7d"
+            load("[server]\nshutdown_delay = \"5m\"")
+                .shutdown_delay()
+                .unwrap(),
+            Duration::from_secs(300)
         );
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            for (value, error) in [
+                (
+                    "soon",
+                    "server.shutdown_delay: `soon` isn't a duration; use a number and s, m, h or d, like 15m or 7d",
+                ),
+                ("301s", "server.shutdown_delay is 301s; the most is 5m"),
+                ("10m", "server.shutdown_delay is 10m; the most is 5m"),
+            ] {
+                jail.create_file(
+                    "tachyon.toml",
+                    &format!("[server]\nshutdown_delay = \"{value}\""),
+                )?;
+                assert_eq!(Config::load(None).unwrap_err().to_string(), error);
+            }
+            Ok(())
+        });
         Jail::expect_with(|jail| {
             jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
             // The client's address and the server's delay share the `SERVER` name.

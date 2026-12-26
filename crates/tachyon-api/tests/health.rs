@@ -108,6 +108,39 @@ async fn health_answers_with_the_pool_exhausted(pool: PgPool) {
     }
 }
 
+/// The probes sit below every layer wrapped round the API routes: `principal::resolve`,
+/// and `anonymous_wait` and `retry_stale` inside it. With the pool held, a session token's
+/// lookup in `resolve` waits for a connection; the probes, given the same token, answer at
+/// once. Moved inside those layers, they'd wait too.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn probes_skip_the_layers_round_the_api(pool: PgPool) {
+    use std::time::Duration;
+    let one = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let app = tachyon_api::router(one.clone()).await.unwrap();
+    let _held = one.acquire().await.unwrap();
+    let token = Some("tcs_not-a-real-session");
+    let api = tokio::time::timeout(
+        Duration::from_millis(500),
+        call(&app, "GET", "/api/users?wait=true", token),
+    )
+    .await;
+    assert!(api.is_err(), "the API answered without its session lookup");
+    for uri in ["/healthz", "/readyz?wait=true"] {
+        let probe = tokio::time::timeout(Duration::from_secs(5), call(&app, "GET", uri, token));
+        let (status, _, body) = probe.await.expect("a probe waited on the session layer");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{uri}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn health_needs_no_session_and_carries_security_headers(pool: PgPool) {
     let app = tachyon_api::router(pool).await.unwrap();
