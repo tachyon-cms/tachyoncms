@@ -44,8 +44,8 @@ export interface SubscribeOptions<T extends Doc = Doc> {
   requestHandler?: RequestHandler;
   /**
    * Called when a change can't be merged: a refused request other than a 401 (which only
-   * means the token ended), a network or CORS failure, or a message naming no document.
-   * The page keeps its last answer.
+   * means the token ended) or a 429 or 503 (which mean wait and try again), a network or
+   * CORS failure, or a message naming no document. The page keeps its last answer.
    */
   onError?: (error: unknown) => void;
 }
@@ -65,9 +65,15 @@ export interface MergeDataOptions {
   requestHandler?: RequestHandler;
 }
 
-/** A live preview request the server refused. `status` 401 means the token has ended. */
+/**
+ * A live preview request the server refused. `status` 401 means the token has ended; 429 and
+ * 503 mean wait `retryAfter` seconds (from `Retry-After`, when the answer had a readable one).
+ */
 export class LivePreviewError extends Error {
-  constructor(readonly status: number) {
+  constructor(
+    readonly status: number,
+    readonly retryAfter?: number,
+  ) {
     super(`live preview request failed with ${status}`);
     this.name = "LivePreviewError";
   }
@@ -75,6 +81,26 @@ export class LivePreviewError extends Error {
 
 /** How long a burst of changes waits before one request goes out. */
 const DEBOUNCE_MS = 100;
+/** The wait after a 429 or 503 with no readable `Retry-After`. */
+const DEFAULT_WAIT_MS = 5_000;
+/** The longest wait after a 429 or 503: an editor typing shouldn't stare at a stale page. */
+const MAX_WAIT_MS = 60_000;
+
+/** `Retry-After` in seconds, either form; undefined when it's missing or unreadable. */
+function retryAfter(res: Response): number | undefined {
+  const value = res.headers.get("retry-after")?.trim();
+  if (!value) return undefined;
+  if (/^\d+$/.test(value)) return Number(value);
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? undefined : Math.max(0, Math.ceil((at - Date.now()) / 1000));
+}
+
+/** How long to wait after `e`, bounded; undefined unless it asks the client to slow down. */
+function backoffOf(e: unknown): number | undefined {
+  if (!(e instanceof LivePreviewError) || (e.status !== 429 && e.status !== 503)) return undefined;
+  if (e.retryAfter === undefined) return DEFAULT_WAIT_MS;
+  return Math.min(Math.max(e.retryAfter * 1000, 1_000), MAX_WAIT_MS);
+}
 
 /**
  * `serverURL` as a browser writes `event.origin`: scheme, host and port. Throws unless it's
@@ -209,7 +235,7 @@ export async function mergeData<T extends Doc = Doc>(o: MergeDataOptions): Promi
     redirect: "error",
     signal: o.signal,
   });
-  if (!res.ok) throw new LivePreviewError(res.status);
+  if (!res.ok) throw new LivePreviewError(res.status, retryAfter(res));
   return (await res.json()) as T;
 }
 
@@ -218,7 +244,8 @@ export type Subscription = () => void;
 
 /**
  * Listens for the admin at `serverURL` and calls `callback` with each change merged by the
- * server. A change that arrives before a token waits for one; a 401 waits for the next.
+ * server. A change that arrives before a token waits for one; a 401 waits for the next; a 429
+ * or 503 sends the latest change again once `Retry-After` has passed (at most a minute).
  * Once there's a token, changes are debounced, and a newer one aborts the request still in flight. The token is
  * kept in this closure only. Throws at once if `serverURL` isn't an `http:` or `https:`
  * origin, or `apiRoute` isn't a path.
@@ -232,6 +259,8 @@ export function subscribe<T extends Doc = Doc>(o: SubscribeOptions<T>): Subscrip
   let pending = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let inFlight: AbortController | undefined;
+  // No request goes out before this time (ms since the epoch): the server asked us to wait.
+  let notBefore = 0;
 
   const send = async () => {
     timer = undefined;
@@ -263,6 +292,13 @@ export function subscribe<T extends Doc = Doc>(o: SubscribeOptions<T>): Subscrip
         else schedule(0);
         return;
       }
+      const wait = backoffOf(e);
+      if (wait !== undefined) {
+        // Too many requests, or the server is busy: the latest change goes again after the wait.
+        notBefore = Date.now() + wait;
+        schedule(0);
+        return;
+      }
       // Any other failure leaves the last answer on the page until the next change.
       pending = false;
       o.onError?.(e);
@@ -273,7 +309,7 @@ export function subscribe<T extends Doc = Doc>(o: SubscribeOptions<T>): Subscrip
 
   const schedule = (ms: number) => {
     clearTimeout(timer);
-    timer = setTimeout(send, ms);
+    timer = setTimeout(send, Math.max(ms, notBefore - Date.now()));
   };
 
   const listener = (event: MessageEvent) => {

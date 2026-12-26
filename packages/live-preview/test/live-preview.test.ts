@@ -320,6 +320,69 @@ describe("subscribe", () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  it("waits out a 429's or 503's Retry-After, then sends the latest change, reporting nothing", async () => {
+    for (const status of [429, 503]) {
+      let refuse = true;
+      const t = setup((call) =>
+        refuse
+          ? Promise.resolve(new Response("{}", { status, headers: { "retry-after": "3" } }))
+          : echo(call),
+      );
+      const callback = vi.fn();
+      const onError = vi.fn();
+      subscribe({ callback, onError, serverURL: SERVER, requestHandler: t.requestHandler });
+      t.token("tcp_a_one");
+      t.change({ title: "one" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(t.calls).toHaveLength(1);
+      refuse = false;
+      // A newer change inside the wait goes nowhere until it's over.
+      t.change({ title: "two" });
+      await vi.advanceTimersByTimeAsync(2_900);
+      expect(t.calls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(t.calls).toHaveLength(2);
+      expect(JSON.parse(String(t.calls[1]!.init.body)).data).toEqual({ title: "two" });
+      expect(callback).toHaveBeenCalledExactlyOnceWith({ id: "p1", title: "two" });
+      expect(onError).not.toHaveBeenCalled();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("bounds the wait: a minute at most, five seconds without a readable Retry-After", async () => {
+    for (const [header, wait] of [["3600", 60_000], [null, 5_000], ["soon", 5_000]] as const) {
+      let refuse = true;
+      const headers: Record<string, string> = header === null ? {} : { "retry-after": header };
+      const t = setup((call) => (refuse ? Promise.resolve(new Response("{}", { status: 429, headers })) : echo(call)));
+      const callback = vi.fn();
+      const stop = subscribe({ callback, serverURL: SERVER, requestHandler: t.requestHandler });
+      t.token("tcp_a_one");
+      t.change({ title: "one" });
+      await vi.advanceTimersByTimeAsync(100);
+      refuse = false;
+      await vi.advanceTimersByTimeAsync(wait - 1);
+      expect(t.calls, String(header)).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(t.calls, String(header)).toHaveLength(2);
+      expect(callback).toHaveBeenCalledOnce();
+      unsubscribe(stop);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps trying a refused change while it waits, and stops on unsubscribe", async () => {
+    const t = setup(() => Promise.resolve(new Response("{}", { status: 429, headers: { "retry-after": "1" } })));
+    const stop = subscribe({ callback: () => {}, serverURL: SERVER, requestHandler: t.requestHandler });
+    t.token("tcp_a_one");
+    t.change({ title: "one" });
+    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(t.calls).toHaveLength(3);
+    unsubscribe(stop);
+    await vi.runAllTimersAsync();
+    expect(t.calls).toHaveLength(3);
+  });
+
   it("leaves the last answer after another error, and sends the next change", async () => {
     let status = 403;
     const t = setup((call) => (status === 200 ? echo(call) : json({}, status)));
@@ -465,6 +528,16 @@ describe("mergeData", () => {
     const err = await mergeData({ serverURL: SERVER, token: "t", global: "home", data: {}, requestHandler: t.requestHandler }).catch((e) => e);
     expect(err).toBeInstanceOf(LivePreviewError);
     expect(err.status).toBe(401);
+  });
+
+  it("throws Retry-After with the status, in seconds, either form", async () => {
+    const at = new Date(Date.now() + 30_000).toUTCString();
+    for (const [header, seconds] of [["7", 7], [at, 30], ["soon", undefined]] as const) {
+      const t = setup(() => Promise.resolve(new Response("{}", { status: 429, headers: { "retry-after": header } })));
+      const err = await mergeData({ serverURL: SERVER, token: "t", global: "home", data: {}, requestHandler: t.requestHandler }).catch((e) => e);
+      expect(err.status).toBe(429);
+      expect(err.retryAfter, header).toBe(seconds);
+    }
   });
 
   it("refuses a message naming no document", async () => {
