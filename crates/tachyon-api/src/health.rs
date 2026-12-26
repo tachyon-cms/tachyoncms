@@ -62,6 +62,15 @@ pub struct Health {
     evaluations: std::sync::atomic::AtomicUsize,
 }
 
+impl std::fmt::Debug for Health {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Health")
+            .field("started", &self.started)
+            .field("draining", &self.draining)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Health {
     /// Connects lazily, on the first readiness check.
     pub fn new(connect: PgConnectOptions) -> Arc<Health> {
@@ -88,7 +97,6 @@ impl Health {
     }
 
     /// The schema listener whose subscription `schemas` reports. The first one wins.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the server wires it up next"))]
     pub(crate) fn watch_listener(&self, l: Arc<ListenerState>) {
         let _ = self.listener.set(l);
     }
@@ -228,6 +236,7 @@ pub fn router(h: Arc<Health>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/readyz", get(ready))
+        .method_not_allowed_fallback(|| async { crate::ApiError::MethodNotAllowed })
         .with_state(h)
 }
 

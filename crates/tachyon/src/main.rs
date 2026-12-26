@@ -176,6 +176,8 @@ async fn main() -> anyhow::Result<()> {
             let running = jobs.running.clone();
             let auth = config.auth_config().map_err(anyhow::Error::msg)?;
             let public_url = auth.public_url.clone();
+            let delay = config.shutdown_delay().map_err(anyhow::Error::msg)?;
+            let health = tachyon_api::health::Health::new((*pool.connect_options()).clone());
             let options = tachyon_api::Options {
                 auth,
                 jobs,
@@ -185,6 +187,7 @@ async fn main() -> anyhow::Result<()> {
                 live_preview: config.live_preview_config().map_err(anyhow::Error::msg)?,
                 allow_id_on_create: config.allow_id_on_create,
                 admin: tachyon_api::AdminFiles::default(),
+                health: Some(health.clone()),
             };
             let app = tachyon_api::router_with(pool.clone(), options).await?;
             let listener = tokio::net::TcpListener::bind(config.listen).await?;
@@ -201,7 +204,7 @@ async fn main() -> anyhow::Result<()> {
             // The peer's address, which wrong passwords are counted against.
             let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
             axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown())
+                .with_graceful_shutdown(shutdown(health, delay))
                 .await?;
             // Gives the job workers a while to finish what they're running; they stop with the
             // pool. Cutting one off is safe: its transaction rolls back, its lease runs out,
@@ -271,7 +274,9 @@ fn database_location(database_url: &str) -> String {
     format!("{host}{port}{}", url.path().trim_end_matches('/'))
 }
 
-async fn shutdown() {
+/// Waits for SIGTERM or Ctrl+C, then fails readiness and keeps serving for `delay`, so a
+/// load balancer stops sending requests before graceful shutdown stops taking them.
+async fn shutdown(health: std::sync::Arc<tachyon_api::health::Health>, delay: Duration) {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
@@ -289,6 +294,14 @@ async fn shutdown() {
     tokio::select! {
         () = ctrl_c => {}
         () = terminate => {}
+    }
+    health.drain();
+    if !delay.is_zero() {
+        tracing::info!(
+            ?delay,
+            "draining: readiness fails; still serving until the delay ends"
+        );
+        tokio::time::sleep(delay).await;
     }
 }
 

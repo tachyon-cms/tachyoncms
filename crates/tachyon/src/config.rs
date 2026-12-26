@@ -50,6 +50,25 @@ pub struct Config {
     /// `[live_preview]` (or `TACHYON_LIVE_PREVIEW__*` in the environment).
     #[serde(default)]
     pub live_preview: LivePreviewConfig,
+    #[serde(default)]
+    pub server: ServerSettings,
+}
+
+/// `[server]` in the config file (or `TACHYON_SERVER__*` in the environment).
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerSettings {
+    /// How long a stopping server keeps serving after `/readyz` turns 503, so a load
+    /// balancer stops sending it requests first. `0s` stops at once.
+    pub shutdown_delay: String,
+}
+
+impl Default for ServerSettings {
+    fn default() -> Self {
+        Self {
+            shutdown_delay: "0s".into(),
+        }
+    }
 }
 
 /// `[auth]` in the config file (or `TACHYON_AUTH__*` in the environment).
@@ -636,7 +655,22 @@ impl Config {
             );
         }
         self.schema_inline_rows()?;
+        self.shutdown_delay()?;
         Ok(())
+    }
+
+    /// How long to keep serving after a stop signal, with `/readyz` failing.
+    pub fn shutdown_delay(&self) -> Result<Duration, String> {
+        let text = &self.server.shutdown_delay;
+        // `duration` refuses zero, which here is the default: stop at once.
+        if text
+            .trim()
+            .strip_suffix(['s', 'm', 'h', 'd'])
+            .is_some_and(|n| n.parse() == Ok(0u64))
+        {
+            return Ok(Duration::ZERO);
+        }
+        duration("server.shutdown_delay", text)
     }
 
     /// The sign-in settings the API runs with.
@@ -943,8 +977,11 @@ impl Config {
             // TACHYON_AUTH__BREACH_CHECK=false sets [auth] breach_check.
             .merge(
                 Env::prefixed("TACHYON_")
-                    // Read by the storage itself, never kept with the settings.
-                    .filter(|k| !is_credential_var(k.as_str()))
+                    // Read by the storage itself, never kept with the settings. Bare
+                    // TACHYON_SERVER is the client commands' address, not `[server]`.
+                    .filter(|k| {
+                        !is_credential_var(k.as_str()) && !k.as_str().eq_ignore_ascii_case("server")
+                    })
                     .split("__"),
             )
             .extract()
@@ -1175,6 +1212,42 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_delay_defaults_to_zero_and_reads_durations() {
+        use std::time::Duration;
+        assert_eq!(load("").shutdown_delay().unwrap(), Duration::ZERO);
+        assert_eq!(
+            load("[server]\nshutdown_delay = \"0s\"")
+                .shutdown_delay()
+                .unwrap(),
+            Duration::ZERO
+        );
+        assert_eq!(
+            load("[server]\nshutdown_delay = \"10s\"")
+                .shutdown_delay()
+                .unwrap(),
+            Duration::from_secs(10)
+        );
+        let bad = load("[server]\nshutdown_delay = \"soon\"");
+        assert_eq!(
+            bad.check_serve().unwrap_err(),
+            "server.shutdown_delay: `soon` isn't a duration; use a number and s, m, h or d, like 15m or 7d"
+        );
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            // The client's address and the server's delay share the `SERVER` name.
+            jail.set_env("TACHYON_SERVER", "https://cms.example.com");
+            jail.set_env("TACHYON_SERVER__SHUTDOWN_DELAY", "7s");
+            assert_eq!(
+                Config::load(None)?.shutdown_delay().unwrap(),
+                Duration::from_secs(7)
+            );
+            jail.create_file("tachyon.toml", "[server]\nshutdown_dela = \"5s\"")?;
+            assert!(Config::load(None).is_err());
+            Ok(())
+        });
+    }
+
+    #[test]
     fn a_duration_too_long_to_hold_is_refused_not_wrapped() {
         // Ten years is the most, in any unit; past it, adding one to the time is refused.
         let ten_years = std::time::Duration::from_secs(3650 * 86_400);
@@ -1362,7 +1435,7 @@ mod tests {
             let err = Config::load(None).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, storage, live_preview"
+                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, storage, live_preview, server"
             );
             // A variable that isn't a setting, such as one for another tool, is left alone.
             jail.create_file(

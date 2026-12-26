@@ -65,9 +65,14 @@ impl Drop for Server {
     }
 }
 
-/// `tachyon serve` on `port` against the test database `pool` names, logging at `trace`
-/// to `log`, and whether it came up listening.
-fn serve(pool: &sqlx::PgPool, port: u16, log: &std::path::Path) -> (Server, bool) {
+/// `tachyon serve` on `port` against the test database `pool` names, with `envs` too,
+/// logging at `trace` to `log`, and whether it came up listening.
+fn serve(
+    pool: &sqlx::PgPool,
+    port: u16,
+    log: &std::path::Path,
+    envs: &[(&str, &str)],
+) -> (Server, bool) {
     let db = pool.connect_options().get_database().unwrap().to_owned();
     let mut url = url::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
     url.set_path(&db);
@@ -88,6 +93,7 @@ fn serve(pool: &sqlx::PgPool, port: u16, log: &std::path::Path) -> (Server, bool
             .env("TACHYON_AUTH__BREACH_CHECK", "false")
             .env("RUST_LOG", "trace")
             .env("TACHYON_LIVE_PREVIEW__SITE_URL", "https://site.example")
+            .envs(envs.iter().copied())
             .stderr(std::fs::File::create(log).unwrap())
             .spawn()
             .unwrap(),
@@ -124,7 +130,7 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
     let port = free_port();
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("stderr.log");
-    let (server, up) = serve(&pool, port, &log);
+    let (server, up) = serve(&pool, port, &log, &[]);
     let mut session_token = String::new();
     let mut shared = None;
     let sessions = up.then(|| {
@@ -227,13 +233,73 @@ async fn a_stored_token_in_a_preview_url_is_warned_of_at_startup(pool: sqlx::PgP
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("stderr.log");
-    let (server, up) = serve(&pool, free_port(), &log);
+    let (server, up) = serve(&pool, free_port(), &log, &[]);
     drop(server);
     let stderr = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(up, "the server never started listening:\n{stderr}");
     let warning = "`posts`: admin.preview.url has {token}, which no longer fills; \
                    Preview hands its token by postMessage";
     assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+}
+
+fn get(port: u16, path: &str) -> String {
+    http(
+        port,
+        &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+    )
+}
+
+/// On SIGTERM the server fails readiness at once and keeps serving for `shutdown_delay`, so
+/// a load balancer stops sending it requests before it stops answering them.
+#[cfg(unix)]
+#[sqlx::test(migrations = false)]
+async fn sigterm_turns_readyz_draining_before_the_server_stops(pool: sqlx::PgPool) {
+    use std::time::{Duration, Instant};
+    let port = free_port();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stderr.log");
+    let (mut server, up) = serve(
+        &pool,
+        port,
+        &log,
+        &[("TACHYON_SERVER__SHUTDOWN_DELAY", "3s")],
+    );
+    let stderr = || std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(up, "the server never started listening:\n{}", stderr());
+    let ready = get(port, "/readyz");
+    assert!(ready.starts_with("HTTP/1.1 200"), "{ready}\n{}", stderr());
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &server.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    // Draining isn't cached, so the first answer after the signal lands says so.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        last = get(port, "/readyz");
+        if last.starts_with("HTTP/1.1 503") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(last.starts_with("HTTP/1.1 503"), "{last}\n{}", stderr());
+    assert!(last.contains(r#""draining":"draining""#), "{last}");
+    // Still answering liveness while it drains.
+    let live = get(port, "/healthz");
+    assert!(live.starts_with("HTTP/1.1 200"), "{live}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = server.0.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let status = status.unwrap_or_else(|| panic!("the server never stopped:\n{}", stderr()));
+    assert!(status.success(), "{status}\n{}", stderr());
 }
 
 /// `tachyon <args>` against the test database `pool` names, run in `dir`, with no
