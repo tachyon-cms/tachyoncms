@@ -51,6 +51,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 scripts/check_migrations_test.py
+      - run: python3 scripts/ci_streak_test.py
       - run: python3 scripts/check_migrations.py
 
   # vendor/avif-decode is the published crate plus vendor/avif-decode.patch, and nothing else.

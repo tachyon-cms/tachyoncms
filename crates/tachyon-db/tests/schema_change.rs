@@ -917,12 +917,31 @@ async fn a_change_whose_caller_gives_up_still_ends_cleanly(pool: PgPool) {
     .await
     .unwrap();
     let unique = posts(json!([{"name": "title", "type": "text", "unique": true}]));
-    let gave_up = tokio::time::timeout(
-        Duration::from_millis(300),
-        apply(&pool, "posts", &unique, &Renames::new(), true, None),
-    )
-    .await;
-    assert!(gave_up.is_err(), "the change should still be building");
+    // Given up once its build waits on the writer, not after a set time: a change given
+    // up before it takes its locks looks to `settled` like one already over.
+    let building = async {
+        for _ in 0..600 {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+                   AND wait_event_type = 'Lock' AND query LIKE 'CREATE UNIQUE INDEX CONCURRENTLY%')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the change's build never waited on the writer");
+    };
+    let none = Renames::new();
+    tokio::select! {
+        _ = apply(&pool, "posts", &unique, &none, true, None) => {
+            panic!("the change should still be building")
+        }
+        () = building => {}
+    }
     writer.commit().await.unwrap();
     assert!(
         settled(&pool).await,

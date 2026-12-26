@@ -103,7 +103,13 @@ pub async fn signed_in(app: Router, email: &str) -> Router {
 
 /// The API, set up, signed in as its first Admin.
 pub async fn admin_app(pool: PgPool) -> Router {
-    let app = tachyon_api::router(pool).await.unwrap();
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    // The router's startup build, finished. One still running when a test holds a
+    // transaction open waits it out on a pooled connection, and the next router's build
+    // holds another polling for its turn, until the pool under test runs dry.
+    tachyon_db::indexes::ensure_time_indexes(&pool)
+        .await
+        .unwrap();
     let body = serde_json::json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
