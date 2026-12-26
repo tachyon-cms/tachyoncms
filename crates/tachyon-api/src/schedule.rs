@@ -322,17 +322,27 @@ async fn delete_schedule(
 }
 
 /// Why a run failed, from an API error: only a fault of ours, or of the database, is worth
-/// running again.
+/// running again. Anything else ends the job with what the route would have answered, its
+/// status and problem, as a failed collection job keeps it.
 fn why(e: ApiError) -> JobError {
     let code = match &e {
         ApiError::NotFound => Code::DocumentDeleted,
         e => Code::of(e),
     };
-    let error = match e {
-        ApiError::Internal(cause) => return JobError::retry(Code::Fault, cause),
-        // The code is for clients; a job keeps the words.
-        ApiError::Coded { inner, .. } => return why(*inner),
-        ApiError::Validation(errors) => crate::error::capped(errors)
+    let error = words(&e);
+    match code {
+        Code::Fault => JobError::retry(code, error),
+        code => JobError::failed(code, error, crate::jobs::failed_answer(e)),
+    }
+}
+
+/// What a failed run is logged as: `e`'s words, for operators.
+fn words(e: &ApiError) -> String {
+    match e {
+        // The code is for clients; the log keeps the words.
+        ApiError::Coded { inner, .. } => words(inner),
+        ApiError::Internal(cause) => cause.clone(),
+        ApiError::Validation(errors) => crate::error::capped(errors.clone())
             .iter()
             .map(|e| format!("{}: {}", e.path, e.message))
             .collect::<Vec<_>>()
@@ -343,10 +353,9 @@ fn why(e: ApiError) -> JobError {
         ApiError::Forbidden(d)
         | ApiError::Unauthorized(d)
         | ApiError::BadRequest(d)
-        | ApiError::Conflict(d) => d,
+        | ApiError::Conflict(d) => d.clone(),
         other => format!("{other:?}"),
-    };
-    JobError::permanent(code, error)
+    }
 }
 
 /// `why`, for a database error: a schema change or a database fault runs again.
@@ -374,9 +383,14 @@ fn refused(e: ApiError) -> JobError {
         e => e,
     };
     match why(e) {
-        JobError::Permanent { code, error } => JobError::permanent(
+        JobError::Failed {
+            code,
+            error,
+            result,
+        } => JobError::failed(
             code,
             format!("whoever scheduled it can't publish it now: {error}"),
+            result,
         ),
         retry => retry,
     }
@@ -499,12 +513,7 @@ pub(crate) async fn run(state: &AppState, job: &Job) -> Result<(), JobError> {
         if let Some(p) = &publish {
             published_links(tx, state, &access, &c, p)
                 .await
-                .map_err(|e| match e {
-                    ApiError::Conflict(d) if d == crate::error::TRY_AGAIN => {
-                        JobError::retry(Code::Fault, d)
-                    }
-                    e => why(e),
-                })?;
+                .map_err(why)?;
         }
         match &publish {
             Some(p) => documents::publish_in(tx, &c, id, Some(p), Some(user))
@@ -600,6 +609,37 @@ pub async fn delete_global(
 mod tests {
     use super::*;
 
+    /// The code and kept result of a run that ended for good.
+    fn failed(e: JobError) -> (Code, String, Value) {
+        match e {
+            JobError::Failed {
+                code,
+                error,
+                result,
+            } => (code, error, result),
+            e => panic!("not failed: {e:?}"),
+        }
+    }
+
+    #[test]
+    fn a_validation_refusal_keeps_its_problem() {
+        let e = ApiError::Validation(vec![FieldError {
+            path: "slug".into(),
+            message: "is required".into(),
+        }]);
+        let (code, error, result) = failed(why(e));
+        assert_eq!(code, Code::Invalid);
+        assert_eq!(error, "slug: is required");
+        assert_eq!(result["status"], 422);
+        assert_eq!(result["problem"]["status"], 422);
+        assert_eq!(
+            result["problem"]["errors"],
+            json!([{"path": "slug", "message": "is required"}])
+        );
+        // There was no request.
+        assert!(result["problem"].get("requestId").is_none(), "{result}");
+    }
+
     #[test]
     fn a_long_list_of_errors_is_kept_capped() {
         let errors = (0..5_000)
@@ -608,12 +648,26 @@ mod tests {
                 message: "doesn't match any document in the related collection".into(),
             })
             .collect();
-        let JobError::Permanent { error: why, .. } = why(ApiError::Validation(errors)) else {
-            panic!("a refused publish isn't run again");
-        };
+        let (_, why, result) = failed(why(ApiError::Validation(errors)));
         let max = tachyon_core::validate::MAX_ERRORS;
         assert_eq!(why.matches("; ").count(), max);
         assert!(why.ends_with(": and more errors, not listed"), "{why}");
+        assert_eq!(
+            result["problem"]["errors"].as_array().unwrap().len(),
+            max + 1
+        );
+    }
+
+    #[test]
+    fn a_rights_refusal_is_refused() {
+        let (code, error, result) = failed(refused(ApiError::NotFound));
+        assert_eq!(code, Code::Refused);
+        assert!(error.contains("can no longer read it"), "{error}");
+        assert_eq!(result["status"], 403);
+        assert_eq!(result["problem"]["status"], 403);
+        let (code, _, result) = failed(refused(ApiError::Forbidden("no".into())));
+        assert_eq!(code, Code::Refused);
+        assert_eq!(result["problem"]["detail"], "no");
     }
 
     #[test]
@@ -624,14 +678,22 @@ mod tests {
         ] {
             assert!(matches!(db(e), JobError::Retry { .. }));
         }
-        assert!(matches!(
-            db(DbError::Refused("`x` isn't published".into())),
-            JobError::Permanent { error: d, .. } if d == "`x` isn't published"
-        ));
-        assert!(matches!(
-            refused(ApiError::NotFound),
-            JobError::Permanent { error: d, .. } if d.contains("can no longer read it")
-        ));
+        for e in [
+            ApiError::Internal("boom".into()),
+            ApiError::Conflict(crate::error::TRY_AGAIN.into()),
+        ] {
+            assert!(matches!(
+                why(e),
+                JobError::Retry {
+                    code: Code::Fault,
+                    ..
+                }
+            ));
+        }
+        let (code, error, result) = failed(db(DbError::Refused("`x` isn't published".into())));
+        assert_eq!(code, Code::Refused);
+        assert_eq!(error, "`x` isn't published");
+        assert_eq!(result["status"], 409);
     }
 
     #[test]
@@ -639,10 +701,12 @@ mod tests {
         let e = DbError::Stale {
             label: "Post".into(),
         };
-        assert!(matches!(
-            db(e),
-            JobError::Permanent { error: d, .. } if d == "Post changed since you opened it. Reload it and try again."
-        ));
+        let (_, error, result) = failed(db(e));
+        assert_eq!(
+            error,
+            "Post changed since you opened it. Reload it and try again."
+        );
+        assert_eq!(result["problem"]["code"], "stale");
         assert!(matches!(
             why(ApiError::Internal("boom".into()).coded("x")),
             JobError::Retry { error: d, .. } if d == "boom"
@@ -650,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn a_unique_clash_at_publish_names_its_field_and_stops() {
+    fn a_unique_clash_names_its_field() {
         use tachyon_core::query::{ValueKind, value_kind};
         use tachyon_db::indexes::{IndexKind, index_name};
 
@@ -670,10 +734,21 @@ mod tests {
         let kind = value_kind(&c.schema.data()[0].kind).unwrap();
         assert_eq!(kind, ValueKind::Text);
         let constraint = index_name(c.id, "slug", IndexKind::Unique, kind);
-        assert!(matches!(
-            published(&c, DbError::UniqueViolation(constraint)),
-            JobError::Permanent { error: d, .. } if d == "slug: must be unique; another document already uses this value"
-        ));
+        let (code, error, result) = failed(published(&c, DbError::UniqueViolation(constraint)));
+        assert_eq!(code, Code::Invalid);
+        assert_eq!(
+            error,
+            "slug: must be unique; another document already uses this value"
+        );
+        let errors = &result["problem"]["errors"];
+        assert_eq!(errors[0]["path"], "slug");
+        assert!(
+            errors[0]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("must be unique"),
+            "{result}"
+        );
         assert!(matches!(
             published(&c, DbError::Sqlx(sqlx::Error::PoolTimedOut)),
             JobError::Retry { .. }

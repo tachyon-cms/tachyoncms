@@ -920,6 +920,54 @@ async fn a_snapshot_checks_links_and_unique_values_when_it_runs(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_failed_publish_stores_no_submitted_value(pool: PgPool) {
+    const CANARY: &str = "canary-7f3a";
+    let admin = blog(&pool).await;
+    let _worker = worker(&pool).await;
+    let twin = ok(
+        &admin,
+        "POST",
+        "/api/posts",
+        Some(json!({"title": "Twin", "slug": CANARY})),
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(
+        &admin,
+        "PUT",
+        &format!("/api/posts/{twin}/schedule"),
+        Some(json!({"publishAt": at(1)})),
+    )
+    .await;
+    let first = ok(
+        &admin,
+        "POST",
+        "/api/posts",
+        Some(json!({"title": "First", "slug": CANARY})),
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(&admin, "POST", &format!("/api/posts/{first}/publish"), None).await;
+    run_due(&pool).await;
+    let (state, code, result): (String, Option<String>, Option<Value>) =
+        sqlx::query_as("SELECT state, error_code, result FROM jobs WHERE document_id = $1")
+            .bind(twin.parse::<Uuid>().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "failed");
+    assert_eq!(code.as_deref(), Some("invalid"));
+    let result = result.expect("a failed publish keeps its problem");
+    assert_eq!(result["status"], 422, "{result}");
+    assert_eq!(result["problem"]["errors"][0]["path"], "slug", "{result}");
+    assert!(!result.to_string().contains(CANARY), "{result}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_clash_enqueue_cant_retry_past_is_a_409(pool: PgPool) {
     let admin = blog(&pool).await;
     let id = post(&admin, "Busy").await;

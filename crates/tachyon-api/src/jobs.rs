@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tachyon_db::jobs::{self, Job};
 use uuid::Uuid;
 
@@ -196,6 +196,16 @@ impl JobError {
             error: error.into(),
         }
     }
+}
+
+/// What a failed job keeps as its result: the status and problem the route would have
+/// answered with `e`, without a request ID, there being no request.
+pub(crate) fn failed_answer(e: ApiError) -> Value {
+    let (status, mut problem) = e.problem();
+    if let Some(p) = problem.as_object_mut() {
+        p.remove("requestId");
+    }
+    json!({ "status": status.as_u16(), "problem": problem })
 }
 
 /// A database error is worth another try, as `media_jobs::retry` has it.

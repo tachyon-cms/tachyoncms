@@ -1089,15 +1089,7 @@ fn failed_as(job: &Job, code: Code, e: ApiError, retry: bool) -> JobError {
     if retry && job.attempts < job.max_attempts {
         return JobError::retry(code, error);
     }
-    let (status, mut problem) = e.problem();
-    if let Some(p) = problem.as_object_mut() {
-        p.remove("requestId");
-    }
-    JobError::failed(
-        code,
-        error,
-        json!({ "status": status.as_u16(), "problem": problem }),
-    )
+    JobError::failed(code, error, crate::jobs::failed_answer(e))
 }
 
 /// Runs a queued schema change or preview as whoever queued it is now, making every check
