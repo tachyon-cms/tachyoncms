@@ -25,7 +25,7 @@ use axum::extract::{ConnectInfo, Request};
 use axum::serve::Listener;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
@@ -37,9 +37,25 @@ use tower::{Layer, ServiceExt};
 /// connections to finish, as `axum::serve` with `ConnectInfo<SocketAddr>` and graceful
 /// shutdown does. Cuts off a client that takes none of an answer for `send_timeout`.
 pub async fn serve(
+    listener: TcpListener,
+    app: Router,
+    send_timeout: Duration,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+    serve_with(listener, app, send_timeout, HEAD_TIMEOUT, shutdown).await
+}
+
+/// How long a connection may take to send a request's head, and how long it may sit idle
+/// between requests. Without it a client trickling a head holds a socket for good, and one
+/// with half a head sent holds up graceful shutdown for good.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `serve`, with the head timeout as given.
+async fn serve_with(
     mut listener: TcpListener,
     app: Router,
     send_timeout: Duration,
+    head_timeout: Duration,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     // axum's own shutdown: dropping `signal_rx` tells every connection to finish, and each
@@ -68,6 +84,8 @@ pub async fn serve(
         let close_rx = close_rx.clone();
         tokio::spawn(async move {
             let conn = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(head_timeout)
                 .serve_connection(io, service)
                 .with_upgrades();
             let mut conn = std::pin::pin!(conn);
@@ -283,6 +301,76 @@ mod tests {
             .expect("serve never returned")
             .unwrap()
             .unwrap();
+    }
+
+    /// A server with a 300 ms head timeout, stopped by the returned sender.
+    async fn heads_server() -> (
+        SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<io::Result<()>>,
+    ) {
+        let app = Router::new().route("/", get(|| async { "ok" }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let served = tokio::spawn(serve_with(
+            listener,
+            app,
+            Duration::from_secs(5),
+            Duration::from_millis(300),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        (addr, stop, served)
+    }
+
+    /// Connects and sends half a request head, then nothing.
+    fn half_a_head(addr: SocketAddr) -> std::net::TcpStream {
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nho").unwrap();
+        s
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stops_mid_head_is_closed_after_the_head_timeout() {
+        let (addr, _stop, _served) = heads_server().await;
+        let closed = tokio::task::spawn_blocking(move || {
+            let mut s = half_a_head(addr);
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let start = std::time::Instant::now();
+            let mut got = Vec::new();
+            // Closed: EOF, or a reset; a read timeout means it was never closed.
+            let gone = match s.read_to_end(&mut got) {
+                Ok(_) => true,
+                Err(e) => !matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ),
+            };
+            (gone, start.elapsed())
+        })
+        .await
+        .unwrap();
+        assert!(closed.0, "never closed");
+        assert!(closed.1 < Duration::from_secs(10), "{:?}", closed.1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_finishes_with_half_a_head_open() {
+        let (addr, stop, served) = heads_server().await;
+        let client = tokio::task::spawn_blocking(move || half_a_head(addr))
+            .await
+            .unwrap();
+        // Let the server read the bytes, so the connection isn't idle when shutdown starts.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), served)
+            .await
+            .expect("shutdown waited on half a head")
+            .unwrap()
+            .unwrap();
+        drop(client);
     }
 
     #[tokio::test]
