@@ -31,7 +31,7 @@ use uuid::Uuid;
 use crate::access::{Access, Reach};
 use crate::auth::principal::Principal;
 use crate::documents::{Pause, json_body, pause_next, paused, unique_error};
-use crate::jobs::JobError;
+use crate::jobs::{Code, JobError};
 use crate::params::no_params;
 use crate::populate::{link_targets, prepare, published_links};
 use crate::versions::{Doc, DocPath, GlobalPath, in_collection, of_global};
@@ -324,8 +324,12 @@ async fn delete_schedule(
 /// Why a run failed, from an API error: only a fault of ours, or of the database, is worth
 /// running again.
 fn why(e: ApiError) -> JobError {
-    JobError::Permanent(match e {
-        ApiError::Internal(cause) => return JobError::Retry(cause),
+    let code = match &e {
+        ApiError::NotFound => Code::DocumentDeleted,
+        e => Code::of(e),
+    };
+    let error = match e {
+        ApiError::Internal(cause) => return JobError::retry(Code::Fault, cause),
         // The code is for clients; a job keeps the words.
         ApiError::Coded { inner, .. } => return why(*inner),
         ApiError::Validation(errors) => crate::error::capped(errors)
@@ -341,13 +345,15 @@ fn why(e: ApiError) -> JobError {
         | ApiError::BadRequest(d)
         | ApiError::Conflict(d) => d,
         other => format!("{other:?}"),
-    })
+    };
+    JobError::permanent(code, error)
 }
 
 /// `why`, for a database error: a schema change or a database fault runs again.
 fn db(e: DbError) -> JobError {
     match e {
-        DbError::SchemaChanged(_) | DbError::Sqlx(_) => JobError::Retry(e.to_string()),
+        DbError::SchemaChanged(_) => JobError::retry(Code::SchemaChanged, e.to_string()),
+        DbError::Sqlx(_) => JobError::retry(Code::Fault, e.to_string()),
         e => why(e.into()),
     }
 }
@@ -368,9 +374,10 @@ fn refused(e: ApiError) -> JobError {
         e => e,
     };
     match why(e) {
-        JobError::Permanent(d) => {
-            JobError::Permanent(format!("whoever scheduled it can't publish it now: {d}"))
-        }
+        JobError::Permanent { code, error } => JobError::permanent(
+            code,
+            format!("whoever scheduled it can't publish it now: {error}"),
+        ),
         retry => retry,
     }
 }
@@ -388,11 +395,14 @@ async fn snapshot(
         .get("version")
         .and_then(Value::as_str)
         .and_then(|v| v.parse().ok())
-        .ok_or_else(|| JobError::Permanent("the job names no version".into()))?;
+        .ok_or_else(|| JobError::permanent(Code::Fault, "the job names no version"))?;
     let v = match versions::get(&state.pool, id, version).await {
         Ok(v) => v,
         Err(DbError::NotFound) => {
-            return Err(JobError::Permanent("the scheduled version is gone".into()));
+            return Err(JobError::permanent(
+                Code::DocumentDeleted,
+                "the scheduled version is gone",
+            ));
         }
         Err(e) => return Err(db(e)),
     };
@@ -413,28 +423,33 @@ async fn snapshot(
 /// Runs a `publish` or `unpublish` job, as whoever scheduled it is now, in one transaction
 /// with `complete_in`.
 pub(crate) async fn run(state: &AppState, job: &Job) -> Result<(), JobError> {
-    let gone = || JobError::Permanent("document deleted".into());
+    let gone = || JobError::permanent(Code::DocumentDeleted, "document deleted");
     let (Some(id), Some(collection)) = (job.document_id, job.collection_id) else {
-        return Err(JobError::Permanent("the job names no document".into()));
+        return Err(JobError::permanent(
+            Code::Fault,
+            "the job names no document",
+        ));
     };
     // Deleting a collection deletes its jobs, so this one's is still loading.
-    let c = state
-        .schemas
-        .get_by_id(collection)
-        .ok_or_else(|| JobError::Retry("its collection isn't loaded on this server yet".into()))?;
+    let c = state.schemas.get_by_id(collection).ok_or_else(|| {
+        JobError::retry(
+            Code::SchemaChanged,
+            "its collection isn't loaded on this server yet",
+        )
+    })?;
     let user = job
         .created_by
-        .ok_or_else(|| JobError::Permanent("nobody scheduled it".into()))?;
+        .ok_or_else(|| JobError::permanent(Code::NotScheduledByAnyone, "nobody scheduled it"))?;
     let principal = Principal::for_job(state, user, job.key_id)
         .await
         .map_err(why)?
         .ok_or_else(|| {
-            JobError::Permanent(
+            JobError::permanent(
+                Code::SchedulerRemoved,
                 match job.key_id {
                     Some(_) => "the API key that scheduled it was revoked or has expired, or its owner was removed",
                     None => "the user who scheduled it was removed",
-                }
-                .into(),
+                },
             )
         })?;
     let access = Access::new(state, principal, Reach::From(&c))
@@ -470,8 +485,9 @@ pub(crate) async fn run(state: &AppState, job: &Job) -> Result<(), JobError> {
         .await
         .map_err(|e| match e {
             DbError::NotFound => gone(),
-            DbError::Forbidden => JobError::Permanent(
-                "whoever scheduled it can't publish it now: an access rule refuses it".into(),
+            DbError::Forbidden => JobError::permanent(
+                Code::Refused,
+                "whoever scheduled it can't publish it now: an access rule refuses it",
             ),
             e => db(e),
         })?;
@@ -484,7 +500,9 @@ pub(crate) async fn run(state: &AppState, job: &Job) -> Result<(), JobError> {
             published_links(tx, state, &access, &c, p)
                 .await
                 .map_err(|e| match e {
-                    ApiError::Conflict(d) if d == crate::error::TRY_AGAIN => JobError::Retry(d),
+                    ApiError::Conflict(d) if d == crate::error::TRY_AGAIN => {
+                        JobError::retry(Code::Fault, d)
+                    }
                     e => why(e),
                 })?;
         }
@@ -590,7 +608,7 @@ mod tests {
                 message: "doesn't match any document in the related collection".into(),
             })
             .collect();
-        let JobError::Permanent(why) = why(ApiError::Validation(errors)) else {
+        let JobError::Permanent { error: why, .. } = why(ApiError::Validation(errors)) else {
             panic!("a refused publish isn't run again");
         };
         let max = tachyon_core::validate::MAX_ERRORS;
@@ -604,15 +622,15 @@ mod tests {
             DbError::SchemaChanged(Uuid::nil()),
             DbError::Sqlx(sqlx::Error::PoolTimedOut),
         ] {
-            assert!(matches!(db(e), JobError::Retry(_)));
+            assert!(matches!(db(e), JobError::Retry { .. }));
         }
         assert!(matches!(
             db(DbError::Refused("`x` isn't published".into())),
-            JobError::Permanent(d) if d == "`x` isn't published"
+            JobError::Permanent { error: d, .. } if d == "`x` isn't published"
         ));
         assert!(matches!(
             refused(ApiError::NotFound),
-            JobError::Permanent(d) if d.contains("can no longer read it")
+            JobError::Permanent { error: d, .. } if d.contains("can no longer read it")
         ));
     }
 
@@ -623,11 +641,11 @@ mod tests {
         };
         assert!(matches!(
             db(e),
-            JobError::Permanent(d) if d == "Post changed since you opened it. Reload it and try again."
+            JobError::Permanent { error: d, .. } if d == "Post changed since you opened it. Reload it and try again."
         ));
         assert!(matches!(
             why(ApiError::Internal("boom".into()).coded("x")),
-            JobError::Retry(d) if d == "boom"
+            JobError::Retry { error: d, .. } if d == "boom"
         ));
     }
 
@@ -654,15 +672,15 @@ mod tests {
         let constraint = index_name(c.id, "slug", IndexKind::Unique, kind);
         assert!(matches!(
             published(&c, DbError::UniqueViolation(constraint)),
-            JobError::Permanent(d) if d == "slug: must be unique; another document already uses this value"
+            JobError::Permanent { error: d, .. } if d == "slug: must be unique; another document already uses this value"
         ));
         assert!(matches!(
             published(&c, DbError::Sqlx(sqlx::Error::PoolTimedOut)),
-            JobError::Retry(_)
+            JobError::Retry { .. }
         ));
         assert!(matches!(
             published(&c, DbError::SchemaChanged(Uuid::nil())),
-            JobError::Retry(_)
+            JobError::Retry { .. }
         ));
     }
 }

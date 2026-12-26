@@ -1364,7 +1364,7 @@ async fn a_deferred_job_keeps_its_attempts_up_to_a_cap(pool: PgPool) {
         let claimed = jobs::claim(&pool, lease).await.unwrap().unwrap();
         assert_eq!(claimed.attempts, 1, "deferral {n} spent nothing");
         assert!(
-            jobs::defer(&pool, &claimed, std::time::Duration::ZERO, "busy")
+            jobs::defer(&pool, &claimed, std::time::Duration::ZERO, "busy", "fault")
                 .await
                 .unwrap()
         );
@@ -1376,7 +1376,7 @@ async fn a_deferred_job_keeps_its_attempts_up_to_a_cap(pool: PgPool) {
         .unwrap();
     let claimed = jobs::claim(&pool, lease).await.unwrap().unwrap();
     assert!(
-        !jobs::defer(&pool, &claimed, std::time::Duration::ZERO, "busy")
+        !jobs::defer(&pool, &claimed, std::time::Duration::ZERO, "busy", "fault")
             .await
             .unwrap(),
         "past the cap it must spend an attempt"

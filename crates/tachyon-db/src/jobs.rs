@@ -271,7 +271,8 @@ pub async fn replace_queued(conn: &mut PgConnection, job: &NewJob<'_>) -> Result
 }
 
 /// Leases one job for `lease`: a queued one that's due, or a running one whose lease ran
-/// out. Rows another worker holds are skipped, not waited for. A job that lost its lease
+/// out, which is recorded as `lease_lost`. Rows another worker holds are skipped, not
+/// waited for. A job that lost its lease
 /// on its last attempt fails here instead, so one that kills its worker every time stops
 /// being retried; one whose run still holds its row is left to that run.
 /// Finished jobs older than `KEEP_FINISHED_DAYS` are deleted here too, a batch at a time,
@@ -279,7 +280,7 @@ pub async fn replace_queued(conn: &mut PgConnection, job: &NewJob<'_>) -> Result
 pub async fn claim(pool: &PgPool, lease: Duration) -> Result<Option<Job>, DbError> {
     sqlx::query!(
         r#"UPDATE jobs SET state = 'failed', locked_until = NULL, finished_at = clock_timestamp(),
-               last_error = 'its lease ran out on the last attempt'
+               last_error = 'its lease ran out on the last attempt', error_code = 'lease_lost'
            WHERE id IN (
                SELECT id FROM jobs
                WHERE tenant_id = $1 AND state = 'running' AND locked_until < now()
@@ -316,7 +317,8 @@ pub async fn claim(pool: &PgPool, lease: Duration) -> Result<Option<Job>, DbErro
     let job = sqlx::query_as!(
         Job,
         r#"UPDATE jobs SET state = 'running', attempts = attempts + 1,
-               locked_until = now() + make_interval(secs => $2)
+               locked_until = now() + make_interval(secs => $2),
+               error_code = CASE WHEN state = 'running' THEN 'lease_lost' ELSE error_code END
            WHERE id = (
                SELECT id FROM jobs
                WHERE tenant_id = $1
@@ -387,12 +389,19 @@ pub async fn complete_with(
     Ok(done.rows_affected() == 1)
 }
 
-/// Records that `job`'s run failed with `error`. With `retry`, and attempts left, it's
+/// Records that `job`'s run failed with `error`, and `code` (one of the API's closed list,
+/// the one part anyone may be shown). With `retry`, and attempts left, it's
 /// queued again after 10 s × attempts², an hour at most, so a job that never runs out of
 /// attempts still tries hourly after a long outage; otherwise it fails for good. Does nothing when this
 /// run no longer holds the job.
-pub async fn fail(pool: &PgPool, job: &Job, error: &str, retry: bool) -> Result<(), DbError> {
-    fail_with(pool, job, error, retry, None).await
+pub async fn fail(
+    pool: &PgPool,
+    job: &Job,
+    error: &str,
+    code: &str,
+    retry: bool,
+) -> Result<(), DbError> {
+    fail_with(pool, job, error, code, retry, None).await
 }
 
 /// `fail`, keeping `result` for whoever waits on the job once it fails for good.
@@ -400,6 +409,7 @@ pub async fn fail_with(
     pool: &PgPool,
     job: &Job,
     error: &str,
+    code: &str,
     retry: bool,
     result: Option<&Value>,
 ) -> Result<(), DbError> {
@@ -412,6 +422,7 @@ pub async fn fail_with(
                finished_at = CASE WHEN $4 AND attempts < max_attempts THEN NULL ELSE clock_timestamp() END,
                locked_until = NULL,
                last_error = $3,
+               error_code = $6,
                result = CASE WHEN $4 AND attempts < max_attempts THEN NULL ELSE $5::jsonb END
            WHERE id = $1 AND attempts = $2 AND state = 'running'"#,
         job.id,
@@ -419,6 +430,7 @@ pub async fn fail_with(
         error,
         retry,
         result.map(Json) as _,
+        code,
     )
     .execute(pool)
     .await?;
@@ -429,13 +441,20 @@ pub async fn fail_with(
 pub const MAX_DEFERRALS: i32 = 20;
 
 /// Queues `job` again, due after `after`, without spending the attempt this run took:
-/// it was held off by other work (a schema change, a user's write), not failing. Counted in
+/// it was held off by other work (a schema change, a user's write), not failing; `why` and
+/// `code` are recorded as `fail` records them. Counted in
 /// the payload's `deferred`; false, and nothing done, once that reaches `MAX_DEFERRALS`
 /// or when this run no longer holds the job.
-pub async fn defer(pool: &PgPool, job: &Job, after: Duration, why: &str) -> Result<bool, DbError> {
+pub async fn defer(
+    pool: &PgPool,
+    job: &Job,
+    after: Duration,
+    why: &str,
+    code: &str,
+) -> Result<bool, DbError> {
     let done = sqlx::query!(
         r#"UPDATE jobs SET state = 'queued', attempts = attempts - 1, locked_until = NULL,
-               run_at = now() + make_interval(secs => $3), last_error = $4,
+               run_at = now() + make_interval(secs => $3), last_error = $4, error_code = $6,
                payload = jsonb_set(payload, '{deferred}',
                    to_jsonb(coalesce((payload->>'deferred')::int, 0) + 1))
            WHERE id = $1 AND attempts = $2 AND state = 'running'
@@ -445,6 +464,7 @@ pub async fn defer(pool: &PgPool, job: &Job, after: Duration, why: &str) -> Resu
         after.as_secs_f64(),
         why,
         MAX_DEFERRALS,
+        code,
     )
     .execute(pool)
     .await?;

@@ -1374,7 +1374,7 @@ async fn a_publish_queued_again_to_retry_stays_scheduled(pool: PgPool) {
         .unwrap();
     assert_eq!(claimed.kind, "publish");
     assert_eq!(state(&admin, &id).await, "scheduled");
-    tachyon_db::jobs::fail(&pool, &claimed, "the database blinked", true)
+    tachyon_db::jobs::fail(&pool, &claimed, "the database blinked", "fault", true)
         .await
         .unwrap();
     let ran = jobs(&pool, &id).await;
