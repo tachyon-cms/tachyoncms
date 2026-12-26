@@ -1,7 +1,6 @@
 //! Rate limits: how they're written in the config, and how long a refused client waits.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -126,12 +125,12 @@ pub(crate) enum Verdict {
     Refused {
         retry_after: u64,
     },
-    /// This check's own query failed, or this check found the key's gate free and its
-    /// query timed out or got no connection: the counts couldn't be reached.
+    /// The counts are unreachable: the query failed, or the pool gave no connection
+    /// (refused one, or its own acquire timeout ran out first).
     Unavailable,
-    /// This check queued behind another check of the same key, and the bound ran out
-    /// before it had an answer. Never failed open: a burst from one key waits on one slow
-    /// check, and letting its waiters through would let the whole burst through.
+    /// No answer within `CHECK_BOUND`: queued behind another check of the same key, or
+    /// this check's own query still running. Never failed open: a slow database is what a
+    /// flood of writes makes, and failing open then would turn the limit off under load.
     Busy,
 }
 
@@ -198,9 +197,8 @@ impl Limiter {
     }
 
     /// Counts a hit for `client` under `rule`, or says why not, within `CHECK_BOUND` in
-    /// all. When the bound runs out, a check that had to queue for the key's gate is
-    /// `Busy`, even if it got the gate late; only one that found the gate free is
-    /// `Unavailable`. So a stuck check fails one request open, never the queue behind it.
+    /// all. The bound running out is `Busy`, whether waiting in line or on the query;
+    /// only an error, the database's or the pool's, is `Unavailable`.
     pub(crate) async fn check(&self, pool: &PgPool, rule: Rule, client: &str) -> Verdict {
         let Some(rate) = self.rate(rule) else {
             return Verdict::Allowed;
@@ -212,16 +210,9 @@ impl Limiter {
         // One deadline for the wait in line and the query together: behind a starved
         // pool, each waiter would otherwise wait out the pool's whole timeout in turn.
         // Cut short, the gate goes with the dropped future; a hit already sent may count.
-        let queued = AtomicBool::new(false);
         let checked = tokio::time::timeout(CHECK_BOUND, async {
             let gate = self.gate(&key);
-            let _held = match gate.mutex.try_lock() {
-                Ok(held) => held,
-                Err(_) => {
-                    queued.store(true, Ordering::Relaxed);
-                    gate.mutex.lock().await
-                }
-            };
+            let _held = gate.mutex.lock().await;
             // Whoever held the gate may have just been refused.
             if let Some(refused) = self.refused(&key) {
                 return Ok::<_, tachyon_db::DbError>(refused);
@@ -244,9 +235,8 @@ impl Limiter {
         .await;
         let error = match checked {
             Ok(Ok(verdict)) => return verdict,
-            Ok(Err(error)) => error.to_string(),
-            Err(_) if queued.load(Ordering::Relaxed) => return Verdict::Busy,
-            Err(_) => format!("no answer within {CHECK_BOUND:?}"),
+            Ok(Err(error)) => error,
+            Err(_) => return Verdict::Busy,
         };
         let now = Instant::now();
         let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
@@ -462,8 +452,8 @@ pub(crate) async fn guard(State(state): State<AppState>, req: Request, next: Nex
     let counted = Counted::of(&state, &parts);
     let req = Request::from_parts(parts, body);
     if write {
-        // Fails open only when this request's own check couldn't count: `check` warns, at
-        // most once a minute [M4]. Queued behind a slow check of its key, it's refused.
+        // Fails open only when the counts are unreachable: `check` warns, at most once a
+        // minute [M4]. No answer in time, queued or mid-query, is refused.
         return match state
             .limits
             .check(&state.pool, Rule::AnonymousWrites, &counted.key)
@@ -821,17 +811,15 @@ mod tests {
         until(|| limits.hits_now.load(SeqCst) == 1).await;
         // Queued behind the first, which is stuck on the pool.
         let second = check(limits.clone(), held.clone());
-        let (first, second) = (first.await.unwrap(), second.await.unwrap());
-        assert_eq!(first.0, Verdict::Unavailable);
-        assert_eq!(second.0, Verdict::Busy);
-        for (_, took) in [first, second] {
+        for (verdict, took) in [first.await.unwrap(), second.await.unwrap()] {
+            assert_eq!(verdict, Verdict::Busy);
             assert!(took < CHECK_BOUND + Duration::from_secs(2), "{took:?}");
         }
         assert!(limits.gates.lock().unwrap().is_empty(), "a gate was left");
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-    async fn waiters_behind_a_stuck_holder_are_busy_and_it_is_unavailable(pool: PgPool) {
+    async fn a_stuck_holder_and_its_waiters_are_all_busy(pool: PgPool) {
         use std::sync::atomic::Ordering::SeqCst;
         // The holder's query waits a minute for a connection, past the bound.
         let held = small_pool(&pool, 1, Duration::from_secs(60)).await;
@@ -845,7 +833,8 @@ mod tests {
         let waiters: Vec<_> = (0..5)
             .map(|_| check(limits.clone(), held.clone()))
             .collect();
-        assert_eq!(holder.await.unwrap(), Verdict::Unavailable);
+        // A hang isn't an outage: the holder too is refused, never let through.
+        assert_eq!(holder.await.unwrap(), Verdict::Busy);
         // Each gets the gate in turn once the one before gives up, still too late.
         for waiter in waiters {
             assert_eq!(waiter.await.unwrap(), Verdict::Busy);

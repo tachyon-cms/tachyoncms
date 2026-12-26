@@ -192,15 +192,30 @@ async fn the_write_over_the_limit_is_429_with_retry_after(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn retry_after_holds_after_refused_tries(pool: PgPool) {
-    let (app, _) = site(&pool, limits("3/min", "off")).await;
-    for _ in 0..3 {
-        assert_eq!(write(&app, "203.0.113.1").await.status, 201);
-    }
-    let first = assert_limited(&write(&app, "203.0.113.1").await);
+    // An hour, so the refusal's wait is minutes and every try below is from the cache. A
+    // check with no answer within its bound on a loaded runner is a 429 with
+    // `Retry-After: 1` and no cached refusal, so keep writing until the first real one.
+    let (app, _) = site(&pool, limits("3/hour", "off")).await;
+    let mut created = 0;
+    let first = loop {
+        let res = write(&app, "203.0.113.1").await;
+        if res.status == 201 {
+            created += 1;
+            continue;
+        }
+        let secs = assert_limited(&res);
+        if secs > 1 {
+            break secs;
+        }
+        assert!(created < 3, "busy after {created} created");
+    };
+    assert!(created <= 3, "{created} created");
     for _ in 0..20 {
         let again = assert_limited(&write(&app, "203.0.113.1").await);
         assert!(again <= first, "{again} after {first}");
     }
+    // The count is at the limit and the refused tries never raised it. A hit a busy check
+    // sent may land after its 429, so this counts hits, not 201s.
     assert_eq!(
         counts(&pool, "anonymous_writes").await,
         [("203.0.113.1".into(), 3)]
@@ -515,9 +530,26 @@ async fn credential_failures_fail_closed_on_a_starved_pool(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn anonymous_writes_fail_open_when_the_counts_dont_answer(pool: PgPool) {
     let (app, _) = site(&pool, limits("20/min", "off")).await;
-    // The counts' statement waits on this lock past the check's bound, as it would on a
-    // pool with no connection to give; the write itself doesn't touch the table. (A log
-    // line as the signal to free a starved pool isn't reliable across test threads.)
+    // The counts' statement errors, as on a database that refuses it; the write itself
+    // doesn't touch the table. One pool serves both, so this breaks only the counts. (A
+    // hang is not this: it's refused, `slow_counts_refuse_rather_than_fail_open`.)
+    sqlx::query("ALTER TABLE rate_counts RENAME TO rate_counts_gone")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = write(&app, "203.0.113.1").await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    sqlx::query("ALTER TABLE rate_counts_gone RENAME TO rate_counts")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(counts(&pool, "anonymous_writes").await, []);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn slow_counts_refuse_rather_than_fail_open(pool: PgPool) {
+    let (app, _) = site(&pool, limits("20/min", "off")).await;
+    // The counts' statement waits on this lock past the check's bound.
     let mut lock = pool.acquire().await.unwrap();
     for sql in [
         "BEGIN",
@@ -526,11 +558,17 @@ async fn anonymous_writes_fail_open_when_the_counts_dont_answer(pool: PgPool) {
         sqlx::query(sql).execute(&mut *lock).await.unwrap();
     }
     let res = write(&app, "203.0.113.1").await;
-    assert_eq!(res.status, 201, "{}", res.json);
-    // Read while the lock holds: the timed-out hit is still queued in Postgres and lands once
-    // the lock goes. A plain SELECT isn't blocked by this lock mode.
-    assert_eq!(counts(&pool, "anonymous_writes").await, []);
+    let secs = assert_limited(&res);
+    assert_eq!(secs, 1);
     sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM documents d JOIN collections c ON c.id = d.collection_id
+         WHERE c.slug = 'messages'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 0, "the refused write was stored");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
