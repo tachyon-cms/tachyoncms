@@ -377,7 +377,8 @@ pub async fn get<'e>(
         Document,
         // `status_expr` in query.rs: a draft with a publish pending is `scheduled`.
         r#"SELECT id, CASE WHEN status = 'draft' AND id IN (SELECT document_id FROM jobs
-                      WHERE kind = 'publish' AND state IN ('queued', 'running'))
+                      WHERE tenant_id = $1 AND kind = 'publish'
+                        AND state IN ('queued', 'running'))
                   THEN 'scheduled' ELSE status END AS "status!", created_at,
                   CASE WHEN $4 THEN updated_at ELSE published_updated_at END AS "updated_at!",
                   CASE WHEN draft IS NOT NULL THEN published_at END AS published_at, deleted_at,
@@ -583,7 +584,8 @@ pub async fn update_any_in<E: From<DbError>>(
                updated_at = now(), updated_by = COALESCE($5, updated_by)
            WHERE tenant_id = $1 AND collection_id = $2 AND id = $3
            RETURNING id, CASE WHEN status = 'draft' AND id IN (SELECT document_id FROM jobs
-                      WHERE kind = 'publish' AND state IN ('queued', 'running'))
+                      WHERE tenant_id = $1 AND kind = 'publish'
+                        AND state IN ('queued', 'running'))
                   THEN 'scheduled' ELSE status END AS "status!",
                      created_at, updated_at,
                      CASE WHEN draft IS NOT NULL THEN published_at END AS published_at, deleted_at,
