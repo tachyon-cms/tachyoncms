@@ -77,32 +77,46 @@ async fn window_starts_come_from_date_bin(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_previous_window_weighs_in(pool: PgPool) {
-    // So many hits last minute that the slide keeps this one over unless it lands in the
-    // last few microseconds of the window; the assertion uses the elapsed it reports.
-    sqlx::query(
-        "INSERT INTO rate_counts VALUES
-             ('w', 'c', date_bin('1 minute', now(), 'epoch') - interval '1 minute', 1000000)",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    let h = rates::hit(&pool, "w", "c", MINUTE, 3).await.unwrap();
-    assert!((0.0..1.0).contains(&h.elapsed), "{h:?}");
-    let weighed = f64::from(h.previous) * (1.0 - h.elapsed) + 1.0;
-    if h.previous == 1_000_000 {
-        assert_eq!(h.allowed, weighed <= 3.0, "{h:?}");
-        if !h.allowed {
-            assert_eq!(h.current, 0);
-            // Refused before any row for this window existed: none was made.
-            assert_eq!(stored(&pool, "w").await, [1_000_000]);
+    type At = sqlx::types::time::OffsetDateTime;
+    let bin = "SELECT date_bin('1 minute', now(), 'epoch')";
+    // So many hits last minute that even a microsecond before this window ends they
+    // weigh more than the limit: Postgres's clock has microseconds, so 1 − elapsed is at
+    // least 1/60,000,000 and the slide leaves over 35 of them.
+    let seeded = i32::MAX;
+    for attempt in 0..2 {
+        sqlx::query("DELETE FROM rate_counts")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before: At = sqlx::query_scalar(bin).fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO rate_counts VALUES ('w', 'c', $1 - interval '1 minute', $2)")
+            .bind(before)
+            .bind(seeded)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let h = rates::hit(&pool, "w", "c", MINUTE, 3).await.unwrap();
+        let after: At = sqlx::query_scalar(bin).fetch_one(&pool).await.unwrap();
+        if before != after {
+            // A minute ended mid-attempt; two can't end in one test run.
+            assert_eq!(attempt, 0, "two minute boundaries in one test");
+            continue;
         }
+        assert!((0.0..1.0).contains(&h.elapsed), "{h:?}");
+        assert_eq!(h.previous, seeded, "{h:?}");
+        assert!(!h.allowed, "{h:?}");
+        assert_eq!(h.current, 0);
+        // Refused before any row for this window existed: none was made.
+        assert_eq!(stored(&pool, "w").await, [seeded]);
+        break;
     }
     // The window before last doesn't count.
     sqlx::query("UPDATE rate_counts SET window_start = window_start - interval '1 minute'")
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM rate_counts WHERE hits < 1000000")
+    sqlx::query("DELETE FROM rate_counts WHERE hits < $1")
+        .bind(seeded)
         .execute(&pool)
         .await
         .unwrap();

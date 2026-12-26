@@ -22,8 +22,12 @@ pub struct Hit {
 const SWEEP_BATCH: i64 = 1_000;
 
 /// Counts a hit for `client` under `rule` unless that would take the sliding count over
-/// `limit`; a refused hit changes nothing. One statement on `pool`, never inside another
-/// transaction: the row lock it takes lasts only as long as the statement.
+/// `limit`; a refused hit changes nothing. The hit is one statement on `pool`, never in another
+/// transaction: the row lock it takes lasts only as long as the statement. Within a
+/// window, racing hits never count past the limit. At a window boundary they can: a hit
+/// still landing in the old window after a hit in the new one read it isn't weighed, so
+/// servers racing on one key may overshoot by the hits in flight. That is accepted;
+/// closing it would mean locking the previous window's row.
 pub async fn hit(
     pool: &PgPool,
     rule: &str,
@@ -55,7 +59,7 @@ pub async fn hit(
                WHERE (SELECT p.previous * (1 - p.elapsed) FROM p) + r.hits + 1 <= $4
                RETURNING hits)
            SELECT up.hits IS NOT NULL AS allowed, coalesce(up.hits, p.current) AS current,
-                  p.previous, p.elapsed
+                  p.previous, p.elapsed, p.start
            FROM p LEFT JOIN up ON true"#,
     )
     .bind(rule)
@@ -64,16 +68,33 @@ pub async fn hit(
     .bind(limit)
     .fetch_one(pool)
     .await?;
+    let allowed: bool = row.try_get("allowed")?;
+    let mut current: i32 = row.try_get("current")?;
+    if !allowed {
+        // The statement's snapshot can predate a racer's hit that refused this one; the
+        // racer has committed by now, so read the count it left, for an honest wait.
+        let start: time::OffsetDateTime = row.try_get("start")?;
+        let now: Option<i32> = sqlx::query_scalar(
+            "SELECT hits FROM rate_counts WHERE rule = $1 AND client = $2 AND window_start = $3",
+        )
+        .bind(rule)
+        .bind(client)
+        .bind(start)
+        .fetch_optional(pool)
+        .await?;
+        current = current.max(now.unwrap_or(0));
+    }
     Ok(Hit {
-        allowed: row.try_get("allowed")?,
-        current: row.try_get("current")?,
+        allowed,
+        current,
         previous: row.try_get("previous")?,
         elapsed: row.try_get("elapsed")?,
     })
 }
 
 /// Deletes counts whose window started more than `older_than` ago, `SWEEP_BATCH` at a
-/// time until none are left. Returns how many went.
+/// time until none are left. Returns how many went. Pass at least twice the longest
+/// window: `hit` weighs the window before the current one, so that row must stay.
 pub async fn sweep(pool: &PgPool, older_than: Duration) -> Result<u64, DbError> {
     let mut gone = 0;
     loop {

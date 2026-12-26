@@ -13,19 +13,22 @@ pub struct Rate {
 
 /// `N/min` or `N/hour` with `N` at least 1, or `off` for no limit.
 pub fn parse_rate(s: &str) -> Result<Option<Rate>, String> {
-    let s = s.trim();
     if s == "off" {
         return Ok(None);
     }
     let refused = || format!("`{s}` isn't a rate; use N/min or N/hour with N at least 1, or off");
     let (n, unit) = s.split_once('/').ok_or_else(refused)?;
-    let window = match unit.trim() {
+    let window = match unit {
         "min" => Duration::from_secs(60),
         "hour" => Duration::from_secs(3_600),
         _ => return Err(refused()),
     };
-    match n.trim().parse::<u32>() {
-        Ok(limit) if limit >= 1 => Ok(Some(Rate { limit, window })),
+    // Digits only: `parse` would take a leading `+`. Counts are Postgres `int`s.
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(refused());
+    }
+    match n.parse::<u32>() {
+        Ok(limit) if limit >= 1 && i32::try_from(limit).is_ok() => Ok(Some(Rate { limit, window })),
         _ => Err(refused()),
     }
 }
@@ -62,7 +65,8 @@ impl Default for LimitsConfig {
 
 /// Whole seconds until the next hit would be allowed: until the sliding count
 /// `previous × (1 − elapsed) + current` is at most `limit − 1`. At least 1, never more
-/// than the window, so a client never waits longer than one.
+/// than the window: a longer wait (any refusal at limit 1, say) is reported as the
+/// window, so the client may be refused once more when it comes back.
 #[allow(
     dead_code,
     reason = "the limiter that sends Retry-After comes in a later step"
@@ -116,6 +120,10 @@ mod tests {
             })
         );
         assert_eq!(parse_rate("off").unwrap(), None);
+        assert_eq!(
+            parse_rate("2147483647/min").unwrap().unwrap().limit,
+            2_147_483_647
+        );
         for bad in [
             "0/min",
             "-1/min",
