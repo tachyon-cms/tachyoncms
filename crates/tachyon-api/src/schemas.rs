@@ -339,15 +339,35 @@ impl Schemas {
     }
 }
 
+/// Whether the schema listener is subscribed, for the readiness check.
+pub struct ListenerState {
+    /// When the listener last lost (or had not yet made) its subscription; `None` while
+    /// subscribed.
+    pub(crate) down_since: std::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl ListenerState {
+    fn down(&self) {
+        let mut down = self.down_since.lock().unwrap_or_else(|e| e.into_inner());
+        down.get_or_insert_with(tokio::time::Instant::now);
+    }
+}
+
 /// Keeps `schemas` current until the pool closes. Reconnects after errors. Listens on a
 /// connection of its own, so requests keep every pooled connection.
-pub fn spawn_listener(pool: PgPool, schemas: Arc<Schemas>) {
+pub fn spawn_listener(pool: PgPool, schemas: Arc<Schemas>) -> Arc<ListenerState> {
+    let state = Arc::new(ListenerState {
+        down_since: std::sync::Mutex::new(Some(tokio::time::Instant::now())),
+    });
+    let watched = state.clone();
     tokio::spawn(async move {
         let own = PgPoolOptions::new()
             .max_connections(1)
             .connect_lazy_with((*pool.connect_options()).clone());
         while !pool.is_closed() {
-            if let Err(error) = listen(&pool, &own, &schemas).await {
+            let listened = listen(&pool, &own, &schemas, &watched).await;
+            watched.down();
+            if let Err(error) = listened {
                 if pool.is_closed() {
                     break;
                 }
@@ -357,11 +377,18 @@ pub fn spawn_listener(pool: PgPool, schemas: Arc<Schemas>) {
         }
         own.close().await;
     });
+    state
 }
 
-async fn listen(pool: &PgPool, own: &PgPool, schemas: &Schemas) -> Result<(), DbError> {
+async fn listen(
+    pool: &PgPool,
+    own: &PgPool,
+    schemas: &Schemas,
+    state: &ListenerState,
+) -> Result<(), DbError> {
     let mut listener = PgListener::connect_with(own).await?;
     listener.listen(CHANNEL).await?;
+    *state.down_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // Catch anything that changed while we were (re)connecting.
     schemas.reload(pool).await?;
     loop {
@@ -518,8 +545,17 @@ mod tests {
             .await
             .unwrap();
         let schemas = Arc::new(Schemas::load(&small).await.unwrap());
-        spawn_listener(small.clone(), schemas.clone());
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let state = spawn_listener(small.clone(), schemas.clone());
+        for _ in 0..100 {
+            if state.down_since.lock().unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            state.down_since.lock().unwrap().is_none(),
+            "the listener never subscribed"
+        );
 
         let (a, b) = tokio::join!(small.acquire(), small.acquire());
         assert!(

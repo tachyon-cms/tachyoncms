@@ -9,6 +9,7 @@ mod error;
 mod files;
 mod folders;
 mod globals;
+pub mod health;
 mod jobs;
 mod joins;
 mod media_jobs;
