@@ -531,3 +531,100 @@ async fn a_failed_migration_after_listening_exits_non_zero(pool: sqlx::PgPool) {
         stderr()
     );
 }
+
+/// `tachyon health args` with no inherited `TACHYON_*` settings, run in `dir`.
+fn health(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tachyon"));
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("TACHYON_") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.arg("health")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+#[sqlx::test(migrations = false)]
+async fn tachyon_health_exits_zero_when_ready_and_one_when_not(pool: sqlx::PgPool) {
+    let port = free_port();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stderr.log");
+    let (_server, up) = serve(&pool, port, &log, &[]);
+    assert!(
+        up,
+        "the server never started:\n{}",
+        std::fs::read_to_string(&log).unwrap_or_default()
+    );
+    let live_url = format!("http://127.0.0.1:{port}");
+    let out = health(dir.path(), &["--url", &live_url]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ready");
+    let out = health(dir.path(), &["--url", &live_url, "--live"]);
+    assert!(out.status.success(), "{out:?}");
+    // No --url: the address comes from TACHYON_LISTEN.
+    let out = health_at(dir.path(), port, &[]);
+    assert!(out.status.success(), "{out:?}");
+    let closed = format!("http://127.0.0.1:{}", free_port());
+    let out = health(dir.path(), &["--url", &closed]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn tachyon_health_names_what_is_not_ready(pool: sqlx::PgPool) {
+    let lock = lock_migrations(&pool).await;
+    let port = free_port();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stderr.log");
+    let _server = spawn(&pool, port, &log, &[]);
+    let starting = poll(port, "/readyz", |res| res.starts_with("HTTP/1.1 503"));
+    assert!(
+        starting,
+        "never answered 503:\n{}",
+        std::fs::read_to_string(&log).unwrap_or_default()
+    );
+    let out = health_at(dir.path(), port, &[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.starts_with("not ready: ") && said.contains("starting"),
+        "{said}"
+    );
+    let out = health_at(dir.path(), port, &["--live"]);
+    assert!(out.status.success(), "{out:?}");
+    lock.commit().await.unwrap();
+}
+
+#[test]
+fn tachyon_health_reports_a_missing_config_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = health(dir.path(), &["--config", "missing.toml"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing.toml"));
+}
+
+#[test]
+fn tachyon_health_never_reads_the_database_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = health_at(dir.path(), free_port(), &[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("database_url"));
+}
+
+/// `health` with no --url, finding the server through `TACHYON_LISTEN`.
+fn health_at(dir: &std::path::Path, port: u16, args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tachyon"));
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("TACHYON_") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.arg("health")
+        .args(args)
+        .env("TACHYON_LISTEN", format!("127.0.0.1:{port}"))
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
