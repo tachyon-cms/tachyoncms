@@ -388,9 +388,10 @@ async fn listen(
 ) -> Result<(), DbError> {
     let mut listener = PgListener::connect_with(own).await?;
     listener.listen(CHANNEL).await?;
-    *state.down_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // Catch anything that changed while we were (re)connecting.
     schemas.reload(pool).await?;
+    // Up only once subscribed and current: a listener that can't reload counts as down.
+    *state.down_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
     loop {
         // `None` means the connection dropped. Start over with a fresh listener, which
         // re-subscribes and reloads, so nothing announced while we were away is missed.

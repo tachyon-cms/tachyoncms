@@ -27,6 +27,8 @@ use crate::schemas::ListenerState;
 const CACHE_FOR: Duration = Duration::from_secs(1);
 /// How long one database round trip, or a connect, may take.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long the whole database check, reopen included, may take.
+const DATABASE_BOUND: Duration = Duration::from_secs(2);
 /// How long the schema listener may be down before the server stops being ready.
 const LISTENER_GRACE: Duration = Duration::from_secs(10);
 
@@ -116,10 +118,11 @@ impl Health {
         self.evaluations.fetch_add(1, Ordering::Relaxed);
         let mut conn = self.conn.lock().await;
         let database = self.database(&mut conn).await;
-        let migrations = match conn.as_mut() {
-            Some(c) if database == Check::Ok => migrations(c).await,
+        let migrations = if database == Check::Ok {
+            migrations(&mut conn).await
+        } else {
             // Unreachable: `database` carries the failure, and the last verdict stands.
-            _ => cached.map_or(Check::Ok, |c| c.migrations),
+            cached.map_or(Check::Ok, |c| c.migrations)
         };
         let fresh = Evaluated {
             at: Instant::now(),
@@ -130,23 +133,36 @@ impl Health {
         fresh
     }
 
-    /// `SELECT 1` on the held connection; on any error, reopens it and tries once more.
+    /// `SELECT 1` on the held connection; on any error, reopens it and tries once more,
+    /// all within `DATABASE_BOUND`.
     async fn database(&self, conn: &mut Option<PgConnection>) -> Check {
-        for _ in 0..2 {
-            if conn.is_none() {
-                *conn = timeout(QUERY_TIMEOUT, PgConnection::connect_with(&self.connect))
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
-            }
-            if let Some(c) = conn.as_mut()
-                && matches!(timeout(QUERY_TIMEOUT, select_1(c)).await, Ok(Ok(())))
-            {
-                return Check::Ok;
+        let attempts = async {
+            if self.attempt(conn).await.is_ok() {
+                return Ok(());
             }
             *conn = None;
+            self.attempt(conn).await
+        };
+        let result = match timeout(DATABASE_BOUND, attempts).await {
+            Ok(result) => result,
+            Err(elapsed) => Err(elapsed.into()),
+        };
+        match result {
+            Ok(()) => Check::Ok,
+            Err(error) => {
+                *conn = None;
+                tracing::warn!(%error, "readiness: the database check failed");
+                Check::Failed
+            }
         }
-        Check::Failed
+    }
+
+    async fn attempt(&self, conn: &mut Option<PgConnection>) -> Result<(), BoxError> {
+        let c = match conn {
+            Some(c) => c,
+            None => conn.insert(within(PgConnection::connect_with(&self.connect)).await?),
+        };
+        within(select_1(c)).await
     }
 
     fn schemas(&self) -> Check {
@@ -160,25 +176,50 @@ impl Health {
     }
 }
 
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// `f` under `QUERY_TIMEOUT`.
+async fn within<T>(f: impl Future<Output = Result<T, sqlx::Error>>) -> Result<T, BoxError> {
+    Ok(timeout(QUERY_TIMEOUT, f).await??)
+}
+
 async fn select_1(c: impl PgExecutor<'_>) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1").execute(c).await.map(drop)
 }
 
-/// The database is at exactly this binary's newest migration, and none failed.
-async fn migrations(c: &mut PgConnection) -> Check {
+/// The database is at exactly this binary's newest migration, and none failed. Drops the
+/// connection when the query fails, so the next check starts on a fresh one.
+async fn migrations(conn: &mut Option<PgConnection>) -> Check {
+    let Some(c) = conn.as_mut() else {
+        return Check::Failed;
+    };
     let newest = tachyon_db::MIGRATOR.iter().map(|m| m.version).max();
     let row = sqlx::query_as::<_, (Option<i64>, Option<bool>, Option<i64>)>(
         "SELECT max(version) FILTER (WHERE success), bool_or(NOT success), max(version) \
          FROM _sqlx_migrations",
     )
     .fetch_one(c);
-    match timeout(QUERY_TIMEOUT, row).await {
-        Ok(Ok((applied, failed, latest)))
+    match within(row).await {
+        Ok((applied, failed, latest))
             if applied == newest && failed != Some(true) && latest <= newest =>
         {
             Check::Ok
         }
-        _ => Check::Failed,
+        Ok((applied, failed, latest)) => {
+            tracing::warn!(
+                ?applied,
+                ?failed,
+                ?latest,
+                ?newest,
+                "readiness: the migrations check failed: the database isn't at this binary's migrations"
+            );
+            Check::Failed
+        }
+        Err(error) => {
+            *conn = None;
+            tracing::warn!(%error, "readiness: the migrations check failed");
+            Check::Failed
+        }
     }
 }
 
@@ -216,7 +257,8 @@ async fn ready(State(h): State<Arc<Health>>) -> Response {
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::Request;
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, Request};
     use http_body_util::BodyExt;
     use sqlx::PgPool;
     use tower::ServiceExt;
@@ -249,7 +291,19 @@ mod tests {
     async fn all_checks_pass_once_started(pool: PgPool) {
         let h = Health::new((*pool.connect_options()).clone());
         let schemas = Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap());
-        h.watch_listener(crate::schemas::spawn_listener(pool.clone(), schemas));
+        let listener = crate::schemas::spawn_listener(pool.clone(), schemas);
+        h.watch_listener(listener.clone());
+        // Subscribed for real, not passing on the startup grace.
+        for _ in 0..100 {
+            if listener.down_since.lock().unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            listener.down_since.lock().unwrap().is_none(),
+            "the listener never subscribed"
+        );
         assert_eq!(h.readiness().await["starting"], Check::Starting);
         expire(&h).await;
         h.finish_starting();
@@ -274,8 +328,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        let mut alive = true;
         for _ in 0..100 {
-            let alive: bool =
+            alive =
                 sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid = $1)")
                     .bind(before)
                     .fetch_one(&pool)
@@ -284,8 +339,9 @@ mod tests {
             if !alive {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert!(!alive, "the old backend never went away");
         expire(&h).await;
         assert_eq!(h.readiness().await, all_ok());
         assert_ne!(pid(&h).await, before, "the old connection was kept");
@@ -345,6 +401,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_hung_database_fails_within_the_bound() {
+        // Accepts connections (the kernel completes them) and never answers.
+        let hung = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = hung.local_addr().unwrap().port();
+        let h = Health::new(PgConnectOptions::new().host("127.0.0.1").port(port));
+        h.watch_listener(connected());
+        h.finish_starting();
+        tokio::time::pause();
+        let start = Instant::now();
+        let checks = h.readiness().await;
+        // Each attempt's connect times out at 1 s; nothing runs past the 2 s bound.
+        let took = start.elapsed();
+        assert!(
+            took < DATABASE_BOUND + Duration::from_millis(100),
+            "{took:?}"
+        );
+        assert_eq!(checks["database"], Check::Failed);
+        assert!(h.conn.lock().await.is_none());
+        drop(hung);
+    }
+
+    #[tokio::test]
     async fn a_listener_down_under_ten_seconds_still_passes() {
         tokio::time::pause();
         let h = Health::new(PgConnectOptions::new());
@@ -382,35 +460,64 @@ mod tests {
         assert_eq!(h.evaluations.load(Ordering::Relaxed), 2);
     }
 
-    async fn get_ready(h: Arc<Health>) -> (StatusCode, Option<String>, serde_json::Value) {
-        let req = Request::get("/readyz").body(Body::empty()).unwrap();
-        let res = router(h).oneshot(req).await.unwrap();
-        let status = res.status();
-        let retry = res
-            .headers()
-            .get(header::RETRY_AFTER)
-            .map(|v| v.to_str().unwrap().to_owned());
-        let body = res.into_body().collect().await.unwrap().to_bytes();
-        (status, retry, serde_json::from_slice(&body).unwrap())
+    async fn call(h: &Arc<Health>, method: &str, uri: &str) -> (StatusCode, HeaderMap, Bytes) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let res = router(h.clone()).oneshot(req).await.unwrap();
+        let (parts, body) = res.into_parts();
+        (
+            parts.status,
+            parts.headers,
+            body.collect().await.unwrap().to_bytes(),
+        )
+    }
+
+    fn json_of(body: &Bytes) -> serde_json::Value {
+        serde_json::from_slice(body).unwrap()
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn readyz_says_why_from_fixed_names_only(pool: PgPool) {
         let h = health(&pool);
+        let (status, _, body) = call(&h, "GET", "/healthz").await;
         assert_eq!(
-            get_ready(h.clone()).await,
-            (StatusCode::OK, None, json!({"status": "ready"}))
+            (status, json_of(&body)),
+            (StatusCode::OK, json!({"status": "ok"}))
         );
-        h.drain();
-        let (status, retry, body) = get_ready(h).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(retry.as_deref(), Some("5"));
+        let (status, headers, body) = call(&h, "GET", "/readyz").await;
         assert_eq!(
-            body,
+            (status, json_of(&body)),
+            (StatusCode::OK, json!({"status": "ready"}))
+        );
+        assert!(headers.get(header::RETRY_AFTER).is_none());
+        for uri in ["/healthz", "/readyz"] {
+            let (status, _, body) = call(&h, "HEAD", uri).await;
+            assert_eq!(
+                (status, body.is_empty()),
+                (StatusCode::OK, true),
+                "HEAD {uri}"
+            );
+        }
+
+        h.drain();
+        let (status, headers, body) = call(&h, "GET", "/readyz").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
+        assert_eq!(headers[header::RETRY_AFTER], "5");
+        assert_eq!(
+            json_of(&body),
             json!({"type": "about:blank", "title": "Not ready", "status": 503, "checks": {
                 "database": "ok", "migrations": "ok", "schemas": "ok",
                 "starting": "ok", "draining": "draining",
             }})
+        );
+        let (status, _, body) = call(&h, "HEAD", "/readyz").await;
+        assert_eq!(
+            (status, body.is_empty()),
+            (StatusCode::SERVICE_UNAVAILABLE, true)
         );
     }
 }
