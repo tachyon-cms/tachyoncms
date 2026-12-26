@@ -203,16 +203,25 @@
    * the page stays where the settings are; else the page moves as little as it can. */
   function bring() {
     const el = view?.querySelector(".frame.selected");
-    if (!el || !view) return;
-    if (view.scrollHeight <= view.clientHeight) return el.scrollIntoView({ block: "nearest" });
-    const top = el.getBoundingClientRect().top - view.getBoundingClientRect().top + view.scrollTop - 16;
-    const still = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    view.scrollTo({ top, behavior: still ? "instant" : "smooth" });
+    if (!el || !view) return false;
+    if (view.scrollHeight <= view.clientHeight) el.scrollIntoView({ block: "nearest" });
+    else {
+      const top = el.getBoundingClientRect().top - view.getBoundingClientRect().top + view.scrollTop - 16;
+      const still = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      view.scrollTo({ top, behavior: still ? "instant" : "smooth" });
+    }
+    return true;
   }
-  // A row picked in the list.
+  // A row picked in the list, once its frame is drawn (a field just added has none until the
+  // next redraw). Not again at each redraw: the page would move under the person's pointer.
+  let brought: Field | null = null;
   $effect(() => {
-    if (!selected || !shown) return;
-    void tick().then(bring);
+    if (!selected) brought = null;
+    if (!selected || !shown || selected === brought) return;
+    const picked = selected;
+    void tick().then(() => {
+      if (picked === selected && bring()) brought = picked;
+    });
   });
   // Shown again, as its tab opens: the selection comes into sight then.
   $effect(() => {
