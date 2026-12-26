@@ -464,6 +464,8 @@ A deleted document has always been kept, out of every read. Now you can see it a
 
 All of it takes the `delete` right, so an Author sees, restores and empties only what they created. A collection you can't read at all is a 403. Globals have no trash, and `users` isn't in it yet.
 
+Left alone, the trash keeps everything until someone empties it. Set `empty_after_days` under `[trash]` in `tachyon.toml` (`TACHYON_TRASH__EMPTY_AFTER_DAYS`, up to 36500) and the hourly sweep deletes for good whatever has sat there longer than that. Nothing goes at startup, but the first sweep after you turn it on takes everything already past the limit. A document that something still links to stays, and the log says so each hour.
+
 #### Who may do what
 
 Drafts come with three more rights:

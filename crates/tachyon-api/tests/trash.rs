@@ -784,6 +784,45 @@ async fn a_linked_document_is_kept(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_linked_document_holds_up_no_batch(pool: PgPool) {
+    let admin = blog(&pool).await;
+    for n in 0..120 {
+        create(&admin, "posts", json!({"title": format!("Post {n}")})).await;
+    }
+    // The first in id order, so it's in the first batch and every later one would reach it.
+    let held: Uuid = sqlx::query_scalar(
+        "SELECT min(id::text)::uuid FROM documents
+         WHERE collection_id = (SELECT id FROM collections WHERE slug = 'posts')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let held = held.to_string();
+    let linker = create(&admin, "posts", json!({"title": "Linker", "related": held})).await;
+    sqlx::query(
+        "UPDATE documents SET deleted_at = now() - interval '31 days'
+         WHERE collection_id = (SELECT id FROM collections WHERE slug = 'posts') AND id <> $1",
+    )
+    .bind(linker.parse::<Uuid>().unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let running = sweeper(&pool, 30).await;
+    sweep_now(&pool, &running).await;
+    let left: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM documents
+         WHERE collection_id = (SELECT id FROM collections WHERE slug = 'posts') ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut expected: Vec<Uuid> = [&held, &linker].map(|id| id.parse().unwrap()).to_vec();
+    expected.sort_unstable();
+    assert_eq!(left, expected, "only the linked one and its linker stay");
+    assert_eq!(auto_purged(&pool, "posts").await, [20, 99]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn purged_files_go_through_cleanup_jobs(pool: PgPool) {
     let admin = admin_app(pool.clone()).await;
     let schema = json!({"slug": "media", "upload": true, "fields": []});

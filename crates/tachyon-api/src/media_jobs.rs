@@ -1363,17 +1363,9 @@ pub(crate) async fn run_cleanup_sweep(state: &AppState, job: &Job) -> Result<(),
     if state.trash_empty_after_days > 0 {
         // As the config caps it: a longer limit would reach past the dates Postgres keeps.
         let days = state.trash_empty_after_days.min(crate::TRASH_MAX_DAYS) as i32;
-        match crate::trash::auto_purge(state, days).await {
-            Ok(0) => {}
-            Ok(documents) => {
-                tracing::info!(documents, "purged documents past the trash's limit");
-            }
-            Err(error) => {
-                tracing::error!(
-                    ?error,
-                    "couldn't empty the trash; the next sweep tries in an hour"
-                );
-            }
+        let documents = crate::trash::auto_purge(state, days).await;
+        if documents > 0 {
+            tracing::info!(documents, "purged documents past the trash's limit");
         }
     }
     // Walks in a transaction of their own, so one that can't be queued again never takes

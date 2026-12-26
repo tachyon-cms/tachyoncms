@@ -344,10 +344,10 @@ const AUTO_PURGE_BATCH: i64 = 100;
 
 /// Purges, for good, every trashed document that went to the trash more than `days` days
 /// ago, whoever deleted it, as the Trash's own purge does, in batches of
-/// `AUTO_PURGE_BATCH`, each with one audit row. A document something still refers to is
-/// kept and logged, and the rest go on. A collection that fails is logged and passed over
-/// until the next sweep. Returns how many went. `users` has no trash.
-pub(crate) async fn auto_purge(state: &AppState, days: i32) -> Result<u64, ApiError> {
+/// `AUTO_PURGE_BATCH`, each with one audit row. A document another links to is kept and
+/// logged, and the rest go on. A collection that fails is logged and passed over until the
+/// next sweep. Returns how many went. `users` has no trash.
+pub(crate) async fn auto_purge(state: &AppState, days: i32) -> u64 {
     let mut total = 0;
     for c in state.schemas.all() {
         if c.schema.slug == tachyon_db::auth::USERS {
@@ -355,12 +355,16 @@ pub(crate) async fn auto_purge(state: &AppState, days: i32) -> Result<u64, ApiEr
         }
         match auto_purge_collection(state, &c, days).await {
             Ok(n) => total += n,
+            Err(DbError::Sqlx(sqlx::Error::Database(db))) if db.is_foreign_key_violation() => {
+                let constraint = db.constraint().unwrap_or_default();
+                tracing::warn!(error = %db, constraint, collection = %c.schema.slug, "couldn't empty the trash of a collection: a row still refers to a document in it; the next sweep tries in an hour");
+            }
             Err(error) => {
                 tracing::error!(%error, collection = %c.schema.slug, "couldn't empty the trash of a collection; the next sweep tries in an hour");
             }
         }
     }
-    Ok(total)
+    total
 }
 
 async fn auto_purge_collection(
@@ -368,18 +372,15 @@ async fn auto_purge_collection(
     c: &Collection,
     days: i32,
 ) -> Result<u64, DbError> {
-    // Kept documents are locked again by each batch but passed over, and the batch reaches
-    // that much further, so they never hold up the rest.
+    // Passed over by every later batch, so they never hold up the rest.
     let mut kept = HashSet::new();
     let mut total = 0;
     loop {
         let batch = in_tx::<_, DbError>(&state.pool, async |tx: &mut PgConnection| {
-            let limit = AUTO_PURGE_BATCH + kept.len() as i64;
-            let ids: Vec<Uuid> = query::lock_old_trash_in(tx, c.id, c.schema_version, days, limit)
-                .await?
-                .into_iter()
-                .filter(|id| !kept.contains(id))
-                .collect();
+            let skip: Vec<Uuid> = kept.iter().copied().collect();
+            let ids =
+                query::lock_old_trash_in(tx, c.id, c.schema_version, days, AUTO_PURGE_BATCH, &skip)
+                    .await?;
             if ids.is_empty() {
                 return Ok(End::Commit(None));
             }
@@ -405,7 +406,7 @@ async fn auto_purge_collection(
 }
 
 /// Purges trashed documents `ids` of `c`, locked by the caller: all at once, or, when
-/// something still refers to one, one at a time, adding each refused one to `kept`.
+/// another document links to one, one at a time, adding each refused one to `kept`.
 async fn purge_each_kept(
     tx: &mut PgConnection,
     c: &Collection,
@@ -421,7 +422,7 @@ async fn purge_each_kept(
         match purge_saved(tx, c.id, &[id]).await {
             Ok(n) => count += n,
             Err(e) if referred_to(&e) => {
-                tracing::warn!(error = %e, collection = %c.schema.slug, document = %id, "kept a document past the trash's limit: something still refers to it");
+                tracing::warn!(error = %e, collection = %c.schema.slug, document = %id, "kept a document past the trash's limit: another document still links to it");
                 kept.insert(id);
             }
             Err(e) => return Err(e),
@@ -450,9 +451,11 @@ async fn purge_saved(
     }
 }
 
-/// Whether a purge was refused because a row elsewhere still points at the document.
+/// Whether a purge was refused because another document still links to it. Any other
+/// foreign key is a fault, which fails the batch.
 fn referred_to(e: &DbError) -> bool {
-    matches!(e, DbError::Sqlx(sqlx::Error::Database(db)) if db.is_foreign_key_violation())
+    matches!(e, DbError::Sqlx(sqlx::Error::Database(db))
+        if db.constraint() == Some("relations_to_doc_fkey"))
 }
 
 /// Holds the next purge of document `id` open after its delete, before it commits, as
