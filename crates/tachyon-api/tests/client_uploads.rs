@@ -1998,7 +1998,8 @@ async fn azure_instructions_carry_blob_type(pool: PgPool) {
     c.client_uploads = true;
     // An account key signs offline: any base64 will do here.
     let azure = Storage::open_with("azure", &c, |k| {
-        (k == "TACHYON_STORAGE__AZURE__ACCESS_KEY").then(|| "dGFjaHlvbi10ZXN0LWtleQ==".to_owned())
+        Ok((k == "TACHYON_STORAGE__AZURE__ACCESS_KEY")
+            .then(|| "dGFjaHlvbi10ZXN0LWtleQ==".to_owned()))
     })
     .unwrap();
     let mut o = options(&d, 0);

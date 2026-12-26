@@ -53,6 +53,17 @@ async fn pull(port: u16, key: &str, dir: &Path, extra: &[&str]) -> Run {
 
 /// `tachyon content <command> <dir> <extra>` against the server on `port` with `key`.
 async fn content(command: &str, port: u16, key: &str, dir: &Path, extra: &[&str]) -> Run {
+    content_with(command, port, ("TACHYON_API_KEY", key), dir, extra).await
+}
+
+/// `content`, with the key given as `key_var`, such as `TACHYON_API_KEY_FILE` and a path.
+async fn content_with(
+    command: &str,
+    port: u16,
+    key_var: (&str, &str),
+    dir: &Path,
+    extra: &[&str],
+) -> Run {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tachyon"));
     for (k, _) in std::env::vars_os() {
         let name = k.to_string_lossy().to_ascii_uppercase();
@@ -64,7 +75,7 @@ async fn content(command: &str, port: u16, key: &str, dir: &Path, extra: &[&str]
         .arg(dir)
         .args(extra)
         .env("TACHYON_SERVER", format!("http://127.0.0.1:{port}"))
-        .env("TACHYON_API_KEY", key);
+        .env(key_var.0, key_var.1);
     let out: Output = tokio::task::spawn_blocking(move || cmd.output().unwrap())
         .await
         .unwrap();
@@ -222,6 +233,40 @@ fn sample(dir: &Path) {
 
 /// `+ create` lines keep one column for their files, however long a slug: the longest
 /// name the run creates sets it, and short runs keep the usual width.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_api_key_comes_from_a_file(pool: PgPool) {
+    let (port, admin, key) = site(pool).await;
+    let secrets = tempfile::tempdir().unwrap();
+    let path = secrets.path().join("api-key");
+    std::fs::write(&path, format!("{key}\n")).unwrap();
+    let path = path.to_str().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = content_with(
+        "pull",
+        port,
+        ("TACHYON_API_KEY_FILE", path),
+        dir.path(),
+        &[],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    // A file that can't be read stops the run, naming it but not the key.
+    let missing = secrets.path().join("missing");
+    let missing = missing.to_str().unwrap();
+    let run = content_with(
+        "pull",
+        port,
+        ("TACHYON_API_KEY_FILE", missing),
+        dir.path(),
+        &[],
+    )
+    .await;
+    assert_eq!(run.code, Some(2), "{run:?}");
+    assert!(run.stderr.contains("TACHYON_API_KEY_FILE"), "{run:?}");
+    assert!(!run.stderr.contains(&key), "{run:?}");
+    admin.close().await;
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn create_lines_stay_aligned_past_a_long_slug(pool: PgPool) {
     let (port, admin, key) = site(pool.clone()).await;
