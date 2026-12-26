@@ -48,10 +48,15 @@ const echo = ({ init }: Call) => json({ id: "p1", ...JSON.parse(String(init.body
 
 const tokenOf = (c: Call) => (c.init.headers as Record<string, string>).authorization;
 
-beforeEach(() => vi.useFakeTimers());
+beforeEach(() => {
+  vi.useFakeTimers();
+  // No jitter on a backoff, unless a test asks for it.
+  vi.spyOn(Math, "random").mockReturnValue(0);
+});
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("origin checks", () => {
@@ -368,6 +373,23 @@ describe("subscribe", () => {
       unsubscribe(stop);
       vi.unstubAllGlobals();
     }
+  });
+
+  it("adds up to half a second of jitter to the wait", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.999);
+    let refuse = true;
+    const t = setup((call) =>
+      refuse ? Promise.resolve(new Response("{}", { status: 503, headers: { "retry-after": "1" } })) : echo(call),
+    );
+    subscribe({ callback: () => {}, serverURL: SERVER, requestHandler: t.requestHandler });
+    t.token("tcp_a_one");
+    t.change({ title: "one" });
+    await vi.advanceTimersByTimeAsync(100);
+    refuse = false;
+    await vi.advanceTimersByTimeAsync(1_490);
+    expect(t.calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(t.calls).toHaveLength(2);
   });
 
   it("keeps trying a refused change while it waits, and stops on unsubscribe", async () => {

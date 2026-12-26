@@ -294,8 +294,9 @@ export function subscribe<T extends Doc = Doc>(o: SubscribeOptions<T>): Subscrip
       }
       const wait = backoffOf(e);
       if (wait !== undefined) {
-        // Too many requests, or the server is busy: the latest change goes again after the wait.
-        notBefore = Date.now() + wait;
+        // Too many requests, or the server is busy: the latest change goes again after the wait,
+        // plus up to half a second more so editors refused together don't all return together.
+        notBefore = Date.now() + wait + Math.random() * Math.min(wait, 1_000) * 0.5;
         schedule(0);
         return;
       }
