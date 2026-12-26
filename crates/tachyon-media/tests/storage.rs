@@ -333,7 +333,7 @@ fn open(name: &str, c: &StorageConfig, vars: &[(&str, &str)]) -> Result<Storage,
         })
         .collect();
     Storage::open_with(name, c, |var| {
-        vars.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone())
+        Ok(vars.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone()))
     })
 }
 

@@ -236,10 +236,103 @@ fn settable_only(e: figment::Error) -> figment::Error {
         .expect("an error is at least itself")
 }
 
-/// Environment variables that are storage credentials, which the settings never read.
+/// Environment variables that are storage credentials, or name a file holding one, which the
+/// settings never read.
 fn is_credential_var(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
+    let key = key.strip_suffix("_file").unwrap_or(&key);
     key.starts_with("storage__") && CREDENTIALS.iter().any(|c| key.ends_with(&format!("__{c}")))
+}
+
+/// What `FileEnv` calls itself in errors.
+const FILE_ENV: &str = "`TACHYON_*_FILE` secret file(s)";
+
+/// Each `TACHYON_*_FILE` naming a file whose contents are the setting `TACHYON_*` would give,
+/// for a secret that shouldn't sit in the environment.
+struct FileEnv;
+
+impl figment::Provider for FileEnv {
+    fn metadata(&self) -> figment::Metadata {
+        figment::Metadata::named(FILE_ENV)
+    }
+
+    fn data(
+        &self,
+    ) -> Result<figment::value::Map<figment::Profile, figment::value::Dict>, figment::Error> {
+        use figment::value::{Dict, Value};
+        // `live_preview.site_url` is `site_url` in a `live_preview` dict, made if missing.
+        fn insert(dict: &mut Dict, path: &[&str], value: Value) {
+            match path {
+                [] => {}
+                [last] => drop(dict.insert((*last).into(), value)),
+                [first, rest @ ..] => {
+                    let entry = dict
+                        .entry((*first).into())
+                        .or_insert_with(|| Dict::new().into());
+                    if !matches!(entry, Value::Dict(..)) {
+                        *entry = Dict::new().into();
+                    }
+                    if let Value::Dict(_, inner) = entry {
+                        insert(inner, rest, value);
+                    }
+                }
+            }
+        }
+        let known = field_names::<Config>();
+        let mut dict = Dict::new();
+        for (var, _) in std::env::vars_os() {
+            let Some(name) = var
+                .to_str()
+                .and_then(|v| v.strip_suffix("_FILE"))
+                .filter(|n| n.starts_with("TACHYON_"))
+            else {
+                continue;
+            };
+            let key = name["TACHYON_".len()..]
+                .to_ascii_lowercase()
+                .replace("__", ".");
+            // A credential's is the storage's to read; a variable that names no setting is
+            // another program's, such as the CLI's `TACHYON_API_KEY_FILE`.
+            if is_credential_var(&name["TACHYON_".len()..])
+                || key.split('.').any(str::is_empty)
+                || !known.contains(&key.split('.').next().unwrap_or_default())
+            {
+                continue;
+            }
+            if let Some(value) = tachyon_core::env::env_value(name)? {
+                // Parsed as `Env` parses a variable, so the file works as the variable would.
+                let value: Value = value.parse().expect("infallible");
+                insert(&mut dict, &key.split('.').collect::<Vec<_>>(), value);
+            }
+        }
+        Ok(figment::Profile::Default.collect(dict))
+    }
+}
+
+/// `e` with any value from a secret file left out, so a mistyped one isn't printed.
+fn redact_secret_files(e: figment::Error) -> figment::Error {
+    use figment::error::{Actual, Kind};
+    let errors: Vec<figment::Error> = e
+        .into_iter()
+        .map(|mut e| {
+            if e.metadata.as_ref().is_some_and(|m| m.name == FILE_ENV) {
+                let hidden = || Actual::Other("the contents of a secret file".into());
+                match &mut e.kind {
+                    Kind::InvalidType(actual, _)
+                    | Kind::InvalidValue(actual, _)
+                    | Kind::Unsupported(actual) => *actual = hidden(),
+                    _ => {}
+                }
+            }
+            e
+        })
+        .collect();
+    // Iterated newest first; chained back oldest first.
+    errors
+        .into_iter()
+        .rev()
+        .reduce(|older, newer| older.chain(newer))
+        .expect("an error is at least itself")
 }
 
 /// `25MB`, `25MiB`, `512KB`, `1GB` or plain bytes. `MB` is 1,000,000 bytes, `MiB` 1,048,576.
@@ -927,7 +1020,8 @@ impl Config {
         Ok(lp)
     }
 
-    /// Defaults, then the TOML file, then `TACHYON_*` environment variables. With no
+    /// Defaults, then the TOML file, then `TACHYON_*` environment variables, each of which
+    /// can instead be `TACHYON_*_FILE` naming a file that holds it. With no
     /// `--config`, `tachyon.toml` is read if it exists; a file named with `--config` must exist.
     // figment's own error type; this runs once at startup.
     #[allow(clippy::result_large_err)]
@@ -943,12 +1037,17 @@ impl Config {
             // TACHYON_AUTH__BREACH_CHECK=false sets [auth] breach_check.
             .merge(
                 Env::prefixed("TACHYON_")
-                    // Read by the storage itself, never kept with the settings.
-                    .filter(|k| !is_credential_var(k.as_str()))
+                    // Read by the storage itself, never kept with the settings; a `_FILE`
+                    // is `FileEnv`'s.
+                    .filter(|k| {
+                        !is_credential_var(k.as_str())
+                            && !k.as_str().to_ascii_lowercase().ends_with("_file")
+                    })
                     .split("__"),
             )
+            .merge(FileEnv)
             .extract()
-            .map_err(settable_only)?;
+            .map_err(|e| settable_only(redact_secret_files(e)))?;
         if config.database_url.trim().is_empty() {
             return Err("database_url is empty".to_owned().into());
         }
@@ -2056,6 +2155,130 @@ mod tests {
             );
             assert!(!err.contains("in-the-file"), "the secret isn't echoed");
         }
+    }
+
+    /// Writes `contents` to `name` in the jail and returns its full path.
+    fn secret(jail: &mut Jail, name: &str, contents: &str) -> String {
+        jail.create_file(name, contents).unwrap();
+        jail.directory().join(name).to_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn the_database_url_comes_from_a_file() {
+        Jail::expect_with(|jail| {
+            let path = secret(jail, "db", "postgres://from-file\n");
+            jail.set_env("TACHYON_DATABASE_URL_FILE", &path);
+            assert_eq!(Config::load(None)?.database_url, "postgres://from-file");
+            // A value of the wrong type is refused without being printed.
+            let path = secret(jail, "pool", "hunter2");
+            jail.set_env("TACHYON_DATABASE_POOL_FILE", &path);
+            let err = Config::load(None).unwrap_err().to_string();
+            assert!(err.contains("database_pool"), "{err}");
+            assert!(!err.contains("hunter2"), "the file isn't echoed: {err}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_nested_key_comes_from_a_file() {
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            let path = secret(jail, "site", "https://www.example.com");
+            jail.set_env("TACHYON_LIVE_PREVIEW__SITE_URL_FILE", &path);
+            let config = Config::load(None)?;
+            assert_eq!(
+                config.live_preview.site_url.as_deref(),
+                Some("https://www.example.com")
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn both_forms_set_stop_loading() {
+        Jail::expect_with(|jail| {
+            let path = secret(jail, "db", "postgres://from-file");
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            jail.set_env("TACHYON_DATABASE_URL_FILE", &path);
+            let err = Config::load(None).unwrap_err().to_string();
+            assert!(
+                err.contains("set TACHYON_DATABASE_URL or TACHYON_DATABASE_URL_FILE, not both"),
+                "{err}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_unreadable_secret_file_stops_loading() {
+        Jail::expect_with(|jail| {
+            let missing = jail
+                .directory()
+                .join("missing")
+                .to_str()
+                .unwrap()
+                .to_owned();
+            jail.set_env("TACHYON_DATABASE_URL_FILE", &missing);
+            let err = Config::load(None).unwrap_err().to_string();
+            assert!(err.contains("TACHYON_DATABASE_URL_FILE"), "{err}");
+            assert!(err.contains(&missing), "{err}");
+            // Not UTF-8, so unreadable as text: the error names the file, not what's in it.
+            let path = jail.directory().join("binary");
+            std::fs::write(&path, b"hunter2\xff").unwrap();
+            let path = path.to_str().unwrap().to_owned();
+            jail.set_env("TACHYON_DATABASE_URL_FILE", &path);
+            let err = Config::load(None).unwrap_err().to_string();
+            assert!(err.contains(&path), "{err}");
+            assert!(!err.contains("hunter2"), "{err}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn no_config_key_ends_in_file() {
+        use super::field_names;
+        use super::{AuthSettings, JobsSettings, SignedOptions, StorageSettings, UploadsSettings};
+        // `TACHYON_X_FILE` names the file for `x`, so a key `x_file` couldn't be set.
+        for names in [
+            field_names::<Config>(),
+            field_names::<AuthSettings>(),
+            field_names::<JobsSettings>(),
+            field_names::<UploadsSettings>(),
+            field_names::<StorageSettings>(),
+            field_names::<SignedOptions>(),
+            field_names::<tachyon_api::LivePreviewConfig>(),
+        ] {
+            assert!(!names.is_empty());
+            for name in names {
+                assert!(!name.ends_with("_file"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_storage_credential_file_stays_out_of_the_settings() {
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            // Unreadable: the settings would stop on it if they read it.
+            jail.set_env(
+                "TACHYON_STORAGE__R2__SECRET_ACCESS_KEY_FILE",
+                "/nowhere/secret-file",
+            );
+            jail.set_env(
+                "TACHYON_STORAGE__R2__ACCESS_KEY_ID_FILE",
+                "/nowhere/id-file",
+            );
+            jail.create_file(
+                "tachyon.toml",
+                "[storage.r2]\nadapter = \"s3\"\nbucket = \"m\"\n",
+            )?;
+            let config = Config::load(None)?;
+            assert!(
+                !format!("{config:?}").contains("/nowhere"),
+                "credential files aren't settings"
+            );
+            Ok(())
+        });
     }
 
     #[test]

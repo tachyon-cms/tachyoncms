@@ -2110,8 +2110,10 @@ async fn upload_limits_name_a_remote_storage_without_leaking_it(pool: PgPool) {
     // Throwaway keys: nothing here reaches the network.
     let keys = |var: &str| {
         let var = var.to_ascii_lowercase();
-        (var.ends_with("access_key_id") || var.ends_with("secret_access_key"))
-            .then(|| "dummy-key-value".to_owned())
+        Ok(
+            (var.ends_with("access_key_id") || var.ends_with("secret_access_key"))
+                .then(|| "dummy-key-value".to_owned()),
+        )
     };
     let storages = Storages(std::collections::HashMap::from([
         (

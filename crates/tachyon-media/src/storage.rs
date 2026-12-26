@@ -152,25 +152,28 @@ impl Storage {
     /// - Azure: `ACCESS_KEY` (the account key) or `SAS_TOKEN`;
     /// - Google: `SERVICE_ACCOUNT_PATH`, a key file.
     ///
+    /// Each can instead name a file holding it, with `_FILE` on the end.
+    ///
     /// Without them the machine's own are used (an instance role, a managed identity). A
     /// store with an `endpoint` (R2, MinIO, an emulator) has none, so there they're required.
     /// Signing (`client_uploads`, `signed_downloads`) needs credentials that sign here, with
     /// no request to the cloud: S3 keys or a role, an Azure account key, a Google key file.
     pub fn open(name: &str, c: &StorageConfig) -> Result<Storage, String> {
-        Self::open_with(name, c, |var| std::env::var(var).ok())
+        Self::open_with(name, c, tachyon_core::env::env_value)
     }
 
     /// `open`, with `var` reading each environment variable it needs (a credential such as
     /// `TACHYON_STORAGE__AZ__ACCESS_KEY`, or an Azure identity's `AZURE_CLIENT_ID`) in place
-    /// of the process's environment: how a test opens a bucket without touching it. No
-    /// setting reaches it.
+    /// of the process's environment, as `env_value` does: how a test opens a bucket without
+    /// touching it. No setting reaches it.
     #[doc(hidden)]
     pub fn open_with(
         name: &str,
         c: &StorageConfig,
-        var: impl Fn(&str) -> Option<String>,
+        var: impl Fn(&str) -> Result<Option<String>, String>,
     ) -> Result<Storage, String> {
-        let cred = |key: &str| var(&credential_var(name, key));
+        let cred =
+            |key: &str| var(&credential_var(name, key)).map_err(|e| format!("storage.{name}: {e}"));
         if let Some(prefix) = &c.prefix {
             check_prefix(prefix).map_err(|e| format!("storage.{name}.prefix: {e}"))?;
             // Another storage on the bucket would sweep this one's files as strays.
@@ -214,7 +217,7 @@ impl Storage {
                 if let Some(region) = region {
                     b = b.with_region(region);
                 }
-                let (id, secret) = (cred("access_key_id"), cred("secret_access_key"));
+                let (id, secret) = (cred("access_key_id")?, cred("secret_access_key")?);
                 // Only AWS itself has an instance role to fall back on; elsewhere a missing
                 // key would surface as a metadata-service timeout on every request.
                 if endpoint.is_some() && (id.is_none() || secret.is_none()) {
@@ -230,7 +233,7 @@ impl Storage {
                 if let Some(secret) = secret {
                     b = b.with_secret_access_key(secret);
                 }
-                if let Some(token) = cred("session_token") {
+                if let Some(token) = cred("session_token")? {
                     b = b.with_token(token);
                 }
                 let s3 = Arc::new(b.build().map_err(|e| format!("storage.{name}: {e}"))?);
@@ -276,7 +279,7 @@ impl Storage {
                     credential_var(name, "access_key"),
                     credential_var(name, "sas_token"),
                 );
-                let (key, sas) = (cred("access_key"), cred("sas_token"));
+                let (key, sas) = (cred("access_key")?, cred("sas_token")?);
                 if key.is_some() || sas.is_some() {
                     keyed(name, c)?;
                 }
@@ -304,7 +307,7 @@ impl Storage {
                     // Without a key the machine's own identity is used, which signs only through
                     // a request to Azure: allowed when asked for, and tried at startup.
                     (None, None) => {
-                        b = azure_identity(b, &var);
+                        b = azure_identity(b, &var).map_err(|e| format!("storage.{name}: {e}"))?;
                         match c.sign_with_identity {
                             true => Ok(()),
                             false => Err(format!(
@@ -346,7 +349,7 @@ impl Storage {
                     );
                 }
                 let path_var = credential_var(name, "service_account_path");
-                let signs = match cred("service_account_path") {
+                let signs = match cred("service_account_path")? {
                     Some(path) => {
                         keyed(name, c)?;
                         let key = gcs_key_file(&path)
@@ -942,8 +945,8 @@ fn trimmed(url: &Url) -> String {
 /// credential or move the links' host.
 fn azure_identity(
     mut b: MicrosoftAzureBuilder,
-    var: &impl Fn(&str) -> Option<String>,
-) -> MicrosoftAzureBuilder {
+    var: &impl Fn(&str) -> Result<Option<String>, String>,
+) -> Result<MicrosoftAzureBuilder, String> {
     for name in [
         "AZURE_CLIENT_ID",
         "AZURE_TENANT_ID",
@@ -953,14 +956,14 @@ fn azure_identity(
         "AZURE_MSI_RESOURCE_ID",
         "AZURE_MSI_ENDPOINT",
     ] {
-        if let (Some(value), Ok(key)) = (var(name), name.to_ascii_lowercase().parse()) {
+        if let (Some(value), Ok(key)) = (var(name)?, name.to_ascii_lowercase().parse()) {
             b = b.with_config(key, value);
         }
     }
-    if let Some(endpoint) = var("IDENTITY_ENDPOINT") {
+    if let Some(endpoint) = var("IDENTITY_ENDPOINT")? {
         b = b.with_msi_endpoint(endpoint);
     }
-    b
+    Ok(b)
 }
 
 /// What of a service account key file the storage checks itself.
@@ -1167,6 +1170,61 @@ mod tests {
     }
 
     #[test]
+    fn a_storage_credential_comes_from_a_file() {
+        let c = StorageConfig {
+            adapter: Adapter::S3 {
+                bucket: "media".into(),
+                endpoint: Some("http://127.0.0.1:9000".into()),
+                region: Some("us-east-1".into()),
+            },
+            ..StorageConfig::local("unused")
+        };
+        // Every credential `open_with` was handed, by variable.
+        let handed = std::cell::RefCell::new(Vec::new());
+        let open = |env: &[(&str, &str)]| {
+            Storage::open_with("r2", &c, |name| {
+                let got = tachyon_core::env::env_value_with(
+                    name,
+                    |k| {
+                        env.iter()
+                            .find(|(n, _)| *n == k)
+                            .map(|(_, v)| (*v).to_owned())
+                            .ok_or(std::env::VarError::NotPresent)
+                    },
+                    |p| {
+                        assert_eq!(p, std::path::Path::new("/run/secrets/r2"));
+                        Ok("hunter2\n".to_owned())
+                    },
+                );
+                handed.borrow_mut().push((name.to_owned(), got.clone()));
+                got
+            })
+        };
+        let id = ("TACHYON_STORAGE__R2__ACCESS_KEY_ID", "AKIA");
+        let file = (
+            "TACHYON_STORAGE__R2__SECRET_ACCESS_KEY_FILE",
+            "/run/secrets/r2",
+        );
+        assert!(open(&[id, file]).is_ok(), "the secret came from the file");
+        assert!(
+            handed.borrow().contains(&(
+                "TACHYON_STORAGE__R2__SECRET_ACCESS_KEY".to_owned(),
+                Ok(Some("hunter2".to_owned()))
+            )),
+            "the file's contents, less the newline, were the secret: {:?}",
+            handed.borrow().iter().map(|(n, _)| n).collect::<Vec<_>>()
+        );
+        let err = open(&[id]).err().unwrap();
+        assert!(err.contains("needs its keys"));
+        let both = ("TACHYON_STORAGE__R2__SECRET_ACCESS_KEY", "hunter2");
+        let err = open(&[id, file, both]).err().unwrap();
+        assert_eq!(
+            err,
+            "storage.r2: set TACHYON_STORAGE__R2__SECRET_ACCESS_KEY or TACHYON_STORAGE__R2__SECRET_ACCESS_KEY_FILE, not both"
+        );
+    }
+
+    #[test]
     fn an_azure_identity_takes_only_identity_variables() {
         let env = [
             ("AZURE_CLIENT_ID", "client"),
@@ -1180,11 +1238,12 @@ mod tests {
             ("AZURE_STORAGE_ENDPOINT", "https://evil.example"),
         ];
         let var = |name: &str| {
-            env.iter()
+            Ok(env
+                .iter()
                 .find(|(k, _)| *k == name)
-                .map(|(_, v)| (*v).to_owned())
+                .map(|(_, v)| (*v).to_owned()))
         };
-        let b = azure_identity(MicrosoftAzureBuilder::new(), &var);
+        let b = azure_identity(MicrosoftAzureBuilder::new(), &var).unwrap();
         let got = |key: AzureConfigKey| b.get_config_value(&key);
         // Workload identity, as AKS sets it, resolves from these three.
         assert_eq!(got(AzureConfigKey::ClientId).as_deref(), Some("client"));
