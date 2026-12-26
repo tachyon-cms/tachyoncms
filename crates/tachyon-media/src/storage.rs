@@ -1179,9 +1179,11 @@ mod tests {
             },
             ..StorageConfig::local("unused")
         };
+        // Every credential `open_with` was handed, by variable.
+        let handed = std::cell::RefCell::new(Vec::new());
         let open = |env: &[(&str, &str)]| {
             Storage::open_with("r2", &c, |name| {
-                tachyon_core::env::env_value_with(
+                let got = tachyon_core::env::env_value_with(
                     name,
                     |k| {
                         env.iter()
@@ -1193,7 +1195,9 @@ mod tests {
                         assert_eq!(p, std::path::Path::new("/run/secrets/r2"));
                         Ok("hunter2\n".to_owned())
                     },
-                )
+                );
+                handed.borrow_mut().push((name.to_owned(), got.clone()));
+                got
             })
         };
         let id = ("TACHYON_STORAGE__R2__ACCESS_KEY_ID", "AKIA");
@@ -1202,6 +1206,14 @@ mod tests {
             "/run/secrets/r2",
         );
         assert!(open(&[id, file]).is_ok(), "the secret came from the file");
+        assert!(
+            handed.borrow().contains(&(
+                "TACHYON_STORAGE__R2__SECRET_ACCESS_KEY".to_owned(),
+                Ok(Some("hunter2".to_owned()))
+            )),
+            "the file's contents, less the newline, were the secret: {:?}",
+            handed.borrow().iter().map(|(n, _)| n).collect::<Vec<_>>()
+        );
         let err = open(&[id]).err().unwrap();
         assert!(err.contains("needs its keys"), "{err}");
         let both = ("TACHYON_STORAGE__R2__SECRET_ACCESS_KEY", "hunter2");
