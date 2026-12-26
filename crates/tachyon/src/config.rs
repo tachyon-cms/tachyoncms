@@ -113,9 +113,9 @@ pub struct LimitsSettings {
     pub anonymous_writes: String,
     /// Failed sign-ins and bad keys per client: `N/min`, `N/hour` or `off`.
     pub credential_failures: String,
-    /// Requests this server handles at once.
+    /// Requests this server handles at once; 0 for no cap.
     pub max_in_flight: usize,
-    /// Of those, the most from callers who aren't signed in.
+    /// Of those, the most from callers who aren't signed in; 0 for no cap.
     pub anonymous_in_flight: usize,
 }
 
@@ -955,19 +955,16 @@ impl Config {
         Ok(lp)
     }
 
-    /// `[limits]`, checked: each rate parses, and the in-flight limits are at least 1 with
-    /// the anonymous one no more than the total.
+    /// `[limits]`, checked: each rate parses, and the anonymous in-flight limit is no more
+    /// than the total when both are on (0 is off).
     pub fn limits_config(&self) -> Result<LimitsConfig, String> {
         let l = &self.limits;
         let rate = |key: &str, s: &str| {
             tachyon_api::parse_rate(s).map_err(|m| format!("limits.{key}: {m}"))
         };
-        if l.max_in_flight == 0 {
-            return Err("limits.max_in_flight must be at least 1".into());
-        }
-        if l.anonymous_in_flight == 0 || l.anonymous_in_flight > l.max_in_flight {
+        if l.max_in_flight > 0 && l.anonymous_in_flight > l.max_in_flight {
             return Err(format!(
-                "limits.anonymous_in_flight is {}; it must be from 1 to max_in_flight ({})",
+                "limits.anonymous_in_flight is {}; it must be at most max_in_flight ({}), or 0 for off",
                 l.anonymous_in_flight, l.max_in_flight
             ));
         }
@@ -1164,16 +1161,21 @@ mod tests {
                 "limits.anonymous_writes: `10/sec` isn't a rate; use N/min or N/hour with N at least 1, or off",
             ),
             (
-                "max_in_flight = 0",
-                "limits.max_in_flight must be at least 1",
-            ),
-            (
                 "anonymous_in_flight = 600",
-                "limits.anonymous_in_flight is 600; it must be from 1 to max_in_flight (512)",
+                "limits.anonymous_in_flight is 600; it must be at most max_in_flight (512), or 0 for off",
             ),
         ] {
             let config = load(&format!("[limits]\n{toml}"));
             assert_eq!(config.limits_config().unwrap_err(), message, "{toml}");
+        }
+        // 0 turns a cap off; with the total off, the anonymous cap has no ceiling.
+        for (toml, caps) in [
+            ("max_in_flight = 0\nanonymous_in_flight = 0", (0, 0)),
+            ("max_in_flight = 0\nanonymous_in_flight = 600", (0, 600)),
+            ("anonymous_in_flight = 0", (512, 0)),
+        ] {
+            let l = load(&format!("[limits]\n{toml}")).limits_config().unwrap();
+            assert_eq!((l.max_in_flight, l.anonymous_in_flight), caps, "{toml}");
         }
     }
 
