@@ -37,6 +37,17 @@ class Streak(unittest.TestCase):
     def test_in_progress_runs_are_skipped(self):
         self.assertEqual(run(OK, (None, 1), OK), ("streak: 2", 1))
 
+    def test_an_empty_list_is_zero(self):
+        self.assertEqual(run(), ("streak: 0", 1))
+
+    def test_ten_greens_and_nothing_else_is_ten(self):
+        self.assertEqual(run(*[OK] * 10), ("streak: 10", 1))
+
+    def test_json_without_a_file_prints_usage(self):
+        r = subprocess.run(["bash", str(SCRIPT), "--json"], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("usage: ci-streak.sh [--json FILE]", r.stderr)
+
     def test_fifty_exits_zero(self):
         self.assertEqual(run(*[OK] * 50), ("streak: 50", 0))
 

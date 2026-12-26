@@ -5,12 +5,14 @@
 set -euo pipefail
 
 if [ "${1:-}" = "--json" ]; then
+  [ $# -eq 2 ] || { echo "usage: ci-streak.sh [--json FILE]" >&2; exit 2; }
   src=$(cat "$2")
 else
-  src=$(gh api 'repos/tachyon-cms/tachyoncms/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100' --paginate)
+  # shortcut: counts at most 100 runs, enough for the 50 gate; page further if the gate rises
+  src=$(gh api 'repos/tachyon-cms/tachyoncms/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100')
 fi
 
-# --paginate emits one JSON object per page, so slurp them into one list.
+# A saved file may hold several pages back to back, so slurp them into one list.
 n=$(printf '%s' "$src" | jq -s '
   [.[].workflow_runs[] | select(.conclusion != "cancelled" and .conclusion != null)]
   | (map(.conclusion == "success" and .run_attempt == 1) | index(false)) // length')
