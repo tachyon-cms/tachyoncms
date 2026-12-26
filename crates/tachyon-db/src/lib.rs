@@ -21,11 +21,11 @@ use uuid::Uuid;
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
 
 /// Whether the migrations applied to `pool`'s database are exactly the ones this binary
-/// carries, so a command that doesn't migrate may run against it. Only successful ones
-/// count; a database never migrated doesn't match.
+/// carries, each with the same checksum, so a command that doesn't migrate may run against
+/// it. Only successful ones count; a database never migrated doesn't match.
 pub async fn migrations_match(pool: &PgPool) -> Result<bool, DbError> {
-    let applied: Vec<i64> = match sqlx::query_scalar(
-        "SELECT version FROM _sqlx_migrations WHERE success ORDER BY version",
+    let applied: Vec<(i64, Vec<u8>)> = match sqlx::query_as(
+        "SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version",
     )
     .fetch_all(pool)
     .await
@@ -35,10 +35,10 @@ pub async fn migrations_match(pool: &PgPool) -> Result<bool, DbError> {
         Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    let mut ours: Vec<i64> = MIGRATOR
+    let mut ours: Vec<(i64, Vec<u8>)> = MIGRATOR
         .iter()
         .filter(|m| m.migration_type.is_up_migration())
-        .map(|m| m.version)
+        .map(|m| (m.version, m.checksum.to_vec()))
         .collect();
     ours.sort_unstable();
     Ok(applied == ours)

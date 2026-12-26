@@ -57,11 +57,14 @@ fn lock_text(lock: &LockState) -> Option<String> {
 }
 
 pub async fn list(pool: &PgPool, role: Option<&str>, as_json: bool) -> anyhow::Result<()> {
-    let mut rows = Vec::new();
-    for a in auth::list_accounts(pool, role).await? {
-        let lock = lock_text(&auth::lockout_state(pool, a.user_id).await?);
-        rows.push((a, lock));
-    }
+    let rows: Vec<_> = auth::list_accounts(pool, role)
+        .await?
+        .into_iter()
+        .map(|a| {
+            let lock = lock_text(&a.lock);
+            (a, lock)
+        })
+        .collect();
     if as_json {
         let list: Vec<Value> = rows
             .iter()
@@ -87,10 +90,10 @@ pub async fn set_password(pool: &PgPool, auth: &AuthState, email: &str) -> anyho
         .map_err(anyhow::Error::msg)?;
     drop(password);
     let id = account.user_id;
-    let (sessions, cleared, keys) = in_tx::<_, anyhow::Error>(pool, async |tx| {
+    let (sessions, was_locked, keys) = in_tx::<_, anyhow::Error>(pool, async |tx| {
         auth::lock_live_user(tx, id).await?;
         auth::set_password(&mut *tx, id, &hash).await?;
-        let cleared = auth::clear_account_failures(&mut *tx, id).await?;
+        let was_locked = auth::clear_account_failures(&mut *tx, id).await?;
         let sessions = auth::revoke_all_sessions(&mut *tx, id).await?;
         let keys = auth::live_key_count(&mut *tx, id).await?;
         let entry = Entry {
@@ -101,12 +104,12 @@ pub async fn set_password(pool: &PgPool, auth: &AuthState, email: &str) -> anyho
             detail: Value::Object(host_detail()),
         };
         audit::write(tx, &entry).await?;
-        Ok(End::Commit((sessions, cleared, keys)))
+        Ok(End::Commit((sessions, was_locked, keys)))
     })
     .await?;
     let ended = plural(i64::try_from(sessions)?, "session", "sessions");
     let mut said = format!("Password set for {}. Ended {ended}.", account.email);
-    if cleared > 0 {
+    if was_locked {
         said.push_str(" Cleared the lockout.");
     }
     println!("{said}");
@@ -163,17 +166,26 @@ async fn read_password() -> anyhow::Result<String> {
         stdin.lock().read_line(&mut line)?;
         return Ok(strip_newline(line));
     }
-    let _echo = NoEcho::start()?;
-    // Ctrl+C would otherwise end the process with echo still off: it's caught, the terminal
-    // put back (by `_echo`'s drop), and the command ends as Ctrl+C would.
-    tokio::select! {
-        read = tokio::task::spawn_blocking(prompt_twice) => read?,
-        _ = tokio::signal::ctrl_c() => {
-            drop(_echo);
+    // Ctrl+C is caught from before echo goes off until the command ends, so it can never
+    // leave the terminal silent: at the prompt, the terminal is put back (by `echo`'s drop)
+    // first. Later, during the hash or the transaction, it ends the process as it would
+    // have anyway; the transaction, uncommitted, rolls back with the connection.
+    let mut ctrl_c = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let echo = NoEcho::start()?;
+    let read = tokio::select! {
+        read = tokio::task::spawn_blocking(prompt_twice) => read,
+        _ = ctrl_c.recv() => {
+            drop(echo);
             eprintln!();
             std::process::exit(130);
         }
-    }
+    };
+    drop(echo);
+    tokio::spawn(async move {
+        ctrl_c.recv().await;
+        std::process::exit(130);
+    });
+    read?
 }
 
 fn prompt_twice() -> anyhow::Result<String> {

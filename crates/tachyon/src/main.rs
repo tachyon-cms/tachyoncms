@@ -251,6 +251,26 @@ async fn main() -> anyhow::Result<()> {
         Command::Migrate => {}
         Command::Users { command } => match command {
             UsersCommand::List { role, json } => {
+                // A typo mustn't read as "nobody has this role". Custom roles live in the
+                // database, so the check waits for it.
+                if let Some(role) = &role {
+                    let known: Vec<String> = tachyon_db::auth::roles_list(&pool)
+                        .await?
+                        .into_iter()
+                        .map(|r| r.slug)
+                        .collect();
+                    if !known.contains(role) {
+                        Cli::command()
+                            .error(
+                                clap::error::ErrorKind::InvalidValue,
+                                format!(
+                                    "invalid value '{role}' for '--role <ROLE>'; the roles are {}",
+                                    known.join(", ")
+                                ),
+                            )
+                            .exit();
+                    }
+                }
                 users_cmd::list(&pool, role.as_deref(), json).await?;
             }
             UsersCommand::SetPassword { email } => {

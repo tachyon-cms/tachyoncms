@@ -19,9 +19,9 @@ struct Run {
     stderr: String,
 }
 
-/// `tachyon users <args>` on `pool`'s database with `stdin` piped in (so never a terminal),
-/// no inherited TACHYON_* settings, and `env` on top of the test's own.
-async fn tachyon(pool: &PgPool, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Run {
+/// `tachyon users <args>` on `pool`'s database, in an empty directory (kept until the
+/// command ends), with no inherited TACHYON_* settings and stdout and stderr piped.
+fn command(pool: &PgPool, args: &[&str]) -> (Command, tempfile::TempDir) {
     let db = pool.connect_options().get_database().unwrap().to_owned();
     let mut url = url::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
     url.set_path(&db);
@@ -37,10 +37,15 @@ async fn tachyon(pool: &PgPool, args: &[&str], stdin: &str, env: &[(&str, &str)]
         .current_dir(dir.path())
         .env("TACHYON_DATABASE_URL", url.as_str())
         .env("TACHYON_AUTH__BREACH_CHECK", "false")
-        .envs(env.iter().copied())
-        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    (cmd, dir)
+}
+
+/// [`command`] with `stdin` piped in (so never a terminal) and `env` on top.
+async fn tachyon(pool: &PgPool, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Run {
+    let (mut cmd, _dir) = command(pool, args);
+    cmd.envs(env.iter().copied()).stdin(Stdio::piped());
     let stdin = stdin.to_owned();
     // Off the test's runtime, which serves the API and the breach stub meanwhile.
     let out = tokio::task::spawn_blocking(move || {
@@ -113,6 +118,10 @@ fn password_in() -> String {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn set_password_changes_it_and_the_old_one_fails(pool: PgPool) {
     let (_, admin) = support::serve(pool.clone()).await;
+    // Failures counted but nothing locked: the command clears them, and doesn't claim a
+    // lockout.
+    let id = user_id(&pool, "admin@example.com").await;
+    failures(&pool, id, "192.0.2.9", false).await;
     let run = tachyon(
         &pool,
         &["set-password", "admin@example.com"],
@@ -121,6 +130,13 @@ async fn set_password_changes_it_and_the_old_one_fails(pool: PgPool) {
     )
     .await;
     assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(!run.stdout.contains("lockout"), "{}", run.stdout);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM login_failures WHERE user_id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
     assert_eq!(login(&admin, "admin@example.com", NEW).await, 200);
     assert_eq!(login(&admin, "admin@example.com", PASSWORD).await, 401);
     admin.close().await;
@@ -444,5 +460,128 @@ async fn set_password_reports_live_keys(pool: PgPool) {
         "{}",
         run.stdout
     );
+    admin.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_changed_migration_is_refused(pool: PgPool) {
+    sqlx::query(
+        "UPDATE _sqlx_migrations SET checksum = decode('00', 'hex')
+         WHERE version = (SELECT max(version) FROM _sqlx_migrations)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let run = tachyon(&pool, &["list"], "", &[]).await;
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("the database's migrations don't match this binary"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_unknown_role_names_the_roles(pool: PgPool) {
+    let run = tachyon(&pool, &["list", "--role", "admn"], "", &[]).await;
+    assert_eq!(run.code, 2, "{}", run.stderr);
+    assert!(
+        run.stderr.contains("'admn'") && run.stderr.contains("admin, author, editor, viewer"),
+        "{}",
+        run.stderr
+    );
+}
+
+/// What `set-password` did on a terminal: its exit code, what the terminal echoed, what it
+/// said on stderr, and whether echo was on again after it ended.
+struct OnTerminal {
+    code: i32,
+    echoed: String,
+    stderr: String,
+    echo_after: bool,
+}
+
+/// `cmd` with a pseudo-terminal as stdin. At the first prompt it sends SIGINT when
+/// `interrupt`, else types `lines`.
+fn on_terminal(mut cmd: Command, interrupt: bool, lines: &str) -> OnTerminal {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use rustix::termios::{LocalModes, tcgetattr};
+    use std::io::Read;
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let name = ptsname(&master, Vec::new()).unwrap();
+    let terminal = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(name.to_str().unwrap())
+        .unwrap();
+    // Kept open here, so its settings can be read after the command ends.
+    let kept = terminal.try_clone().unwrap();
+    let mut child = cmd.stdin(Stdio::from(terminal)).spawn().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut said = Vec::new();
+    while !said.ends_with(b"New password: ") {
+        let mut byte = [0];
+        let n = stderr.read(&mut byte).unwrap();
+        assert_eq!(n, 1, "{}", String::from_utf8_lossy(&said));
+        said.push(byte[0]);
+    }
+    // Echo is off by now: the prompt comes after it's turned off.
+    let mut master = std::fs::File::from(master);
+    if interrupt {
+        let pid = rustix::process::Pid::from_child(&child);
+        rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+    } else {
+        master.write_all(lines.as_bytes()).unwrap();
+    }
+    stderr.read_to_end(&mut said).unwrap();
+    let status = child.wait().unwrap();
+    // Whatever the terminal echoed is waiting on the master; nothing more is coming.
+    rustix::fs::fcntl_setfl(&master, rustix::fs::OFlags::NONBLOCK).unwrap();
+    let mut echoed = Vec::new();
+    let _ = master.read_to_end(&mut echoed);
+    OnTerminal {
+        code: status.code().unwrap_or(-1),
+        echoed: String::from_utf8_lossy(&echoed).into_owned(),
+        stderr: String::from_utf8_lossy(&said).into_owned(),
+        echo_after: tcgetattr(&kept)
+            .unwrap()
+            .local_modes
+            .contains(LocalModes::ECHO),
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_terminal_hides_the_password_and_asks_again_on_a_mismatch(pool: PgPool) {
+    let (_, admin) = support::serve(pool.clone()).await;
+    let (cmd, _dir) = command(&pool, &["set-password", "admin@example.com"]);
+    let lines = format!("one passphrase typed\nanother one typed\n{NEW}\n{NEW}\n");
+    let run = tokio::task::spawn_blocking(move || on_terminal(cmd, false, &lines))
+        .await
+        .unwrap();
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(
+        run.stderr.contains("Those don't match. Try again."),
+        "{}",
+        run.stderr
+    );
+    assert!(run.echoed.trim().is_empty(), "echoed {:?}", run.echoed);
+    assert!(run.echo_after);
+    assert_eq!(login(&admin, "admin@example.com", NEW).await, 200);
+    admin.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn ctrl_c_at_the_prompt_leaves_echo_on(pool: PgPool) {
+    let (_, admin) = support::serve(pool.clone()).await;
+    let (cmd, _dir) = command(&pool, &["set-password", "admin@example.com"]);
+    let run = tokio::task::spawn_blocking(move || on_terminal(cmd, true, ""))
+        .await
+        .unwrap();
+    assert_eq!(run.code, 130, "{}", run.stderr);
+    assert!(run.echo_after);
+    assert_eq!(login(&admin, "admin@example.com", PASSWORD).await, 200);
     admin.close().await;
 }

@@ -37,6 +37,8 @@ time.workspace = true
 figment = { workspace = true, features = ["test"] }
 hex.workspace = true
 image.workspace = true
+# A pseudo-terminal for the password prompt's tests.
+rustix = { workspace = true, features = ["pty", "process", "termios"] }
 sha1.workspace = true
 tempfile.workspace = true
 
