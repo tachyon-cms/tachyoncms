@@ -319,6 +319,7 @@ async fn serve_noted(
         jobs: JobsConfig {
             workers: 1,
             running: running.clone(),
+            ..Default::default()
         },
         uploads: UploadsConfig {
             storages: Arc::new(Storages(

@@ -12,6 +12,7 @@ use tachyon_api::auth::AuthConfig;
 use tachyon_api::auth::client::{ClientIpHeader, IpNet};
 use tachyon_api::{JobsConfig, LivePreviewConfig, UploadLimits, UploadsConfig};
 use tachyon_db::files::PENDING_GRACE;
+use tachyon_db::jobs::Retention;
 use tachyon_media::storage::{Adapter, SignedDownloads, StorageConfig, Storages, credential_var};
 
 #[derive(Debug, Deserialize)]
@@ -92,6 +93,10 @@ pub struct JobsSettings {
     /// Rows a schema change scans inside its request; a bigger one runs as a job. A very large
     /// value keeps every change inline, so big changes hold the request open.
     pub schema_inline_rows: i64,
+    /// Days a done or cancelled job is kept before it's swept away, 1 to 3650.
+    pub keep_finished_days: i32,
+    /// Days a failed job is kept, 1 to 3650; longer, as it's the trace of what went wrong.
+    pub keep_failed_days: i32,
 }
 
 impl Default for JobsSettings {
@@ -99,6 +104,8 @@ impl Default for JobsSettings {
         Self {
             workers: 2,
             schema_inline_rows: 2000,
+            keep_finished_days: 30,
+            keep_failed_days: 90,
         }
     }
 }
@@ -636,6 +643,7 @@ impl Config {
             );
         }
         self.schema_inline_rows()?;
+        self.job_retention()?;
         Ok(())
     }
 
@@ -699,6 +707,20 @@ impl Config {
         }
     }
 
+    /// How long finished jobs are kept, each 1 to 3650 days.
+    pub fn job_retention(&self) -> Result<Retention, String> {
+        let day = |key: &str, n: i32| match n {
+            1..=3650 => Ok(n),
+            _ => Err(format!(
+                "jobs.{key} is {n}; it has to be between 1 and 3650 days"
+            )),
+        };
+        Ok(Retention {
+            finished_days: day("keep_finished_days", self.jobs.keep_finished_days)?,
+            failed_days: day("keep_failed_days", self.jobs.keep_failed_days)?,
+        })
+    }
+
     /// The job workers the API runs with, given the database pool's size. A worker running a
     /// schema change holds three connections (its heartbeat, the session building its unique
     /// indexes, and the change), so the workers must leave at least one for requests.
@@ -718,6 +740,7 @@ impl Config {
         }
         Ok(JobsConfig {
             workers,
+            keep: self.job_retention()?,
             ..JobsConfig::default()
         })
     }
@@ -1401,6 +1424,28 @@ mod tests {
                 ))
             );
         }
+    }
+
+    #[test]
+    fn retention_of_zero_days_is_refused() {
+        for key in ["keep_finished_days", "keep_failed_days"] {
+            for n in [0, -1, 3651] {
+                assert_eq!(
+                    load(&format!("[jobs]\n{key} = {n}")).job_retention(),
+                    Err(format!(
+                        "jobs.{key} is {n}; it has to be between 1 and 3650 days"
+                    ))
+                );
+            }
+        }
+        let kept = load("[jobs]\nkeep_finished_days = 1\nkeep_failed_days = 3650")
+            .job_retention()
+            .unwrap();
+        assert_eq!((kept.finished_days, kept.failed_days), (1, 3650));
+        assert_eq!(
+            load("").job_retention(),
+            Ok(tachyon_db::jobs::Retention::default())
+        );
     }
 
     #[test]

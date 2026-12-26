@@ -28,9 +28,25 @@ use uuid::Uuid;
 
 use crate::{DEFAULT_TENANT, DbError, map_unique, roll_back};
 
-/// How long a finished job (done, cancelled or failed) is kept, so its outcome can be looked
-/// into, before `claim` sweeps it away (Ruling F-3). A finished job holds no version.
-pub const KEEP_FINISHED_DAYS: i32 = 30;
+/// How long finished jobs are kept, so their outcome can be looked into, before `claim`
+/// sweeps them away (Ruling F-3). A finished job holds no version. A failed one is the only
+/// trace of what went wrong, so it stays longer than a done or cancelled one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    /// Days a done or cancelled job is kept.
+    pub finished_days: i32,
+    /// Days a failed job is kept.
+    pub failed_days: i32,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            finished_days: 30,
+            failed_days: 90,
+        }
+    }
+}
 
 /// How many runs a job gets unless it says otherwise; the `jobs.max_attempts` column's
 /// default too, which a test holds to this.
@@ -288,9 +304,13 @@ pub async fn replace_queued(conn: &mut PgConnection, job: &NewJob<'_>) -> Result
 /// waited for. A job that lost its lease
 /// on its last attempt fails here instead, so one that kills its worker every time stops
 /// being retried; one whose run still holds its row is left to that run.
-/// Finished jobs older than `KEEP_FINISHED_DAYS` are deleted here too, a batch at a time,
-/// except failed file cleanups whose objects are still in storage.
-pub async fn claim(pool: &PgPool, lease: Duration) -> Result<Option<Job>, DbError> {
+/// Finished jobs older than `keep` are deleted here too, a batch at a time, except failed
+/// file cleanups whose objects are still in storage.
+pub async fn claim(
+    pool: &PgPool,
+    lease: Duration,
+    keep: &Retention,
+) -> Result<Option<Job>, DbError> {
     sqlx::query!(
         r#"UPDATE jobs SET state = 'failed', locked_until = NULL, finished_at = clock_timestamp(),
                last_error = 'its lease ran out on the last attempt', error_code = 'lease_lost'
@@ -307,8 +327,10 @@ pub async fn claim(pool: &PgPool, lease: Duration) -> Result<Option<Job>, DbErro
         r#"DELETE FROM jobs
            WHERE id IN (
                SELECT id FROM jobs
-               WHERE tenant_id = $1 AND state IN ('done', 'cancelled', 'failed')
-                 AND finished_at < now() - make_interval(days => $2)
+               WHERE tenant_id = $1
+                 AND finished_at < now() - make_interval(
+                         days => CASE state WHEN 'failed' THEN $3::int WHEN 'done' THEN $2::int
+                                            WHEN 'cancelled' THEN $2::int END)
                  -- A failed cleanup is the only record of objects left in storage, so it's
                  -- kept until the sweep gets it done: a file's while the file isn't live
                  -- again, stale sizes' while it ran out of attempts (a refused payload never
@@ -323,7 +345,8 @@ pub async fn claim(pool: &PgPool, lease: Duration) -> Result<Option<Job>, DbErro
                LIMIT 100
                FOR UPDATE SKIP LOCKED)"#,
         DEFAULT_TENANT,
-        KEEP_FINISHED_DAYS,
+        keep.finished_days,
+        keep.failed_days,
     )
     .execute(pool)
     .await?;

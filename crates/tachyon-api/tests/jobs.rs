@@ -604,11 +604,19 @@ async fn a_killed_job_shows_lease_lost_and_two_attempts(pool: PgPool) {
         .unwrap();
     // Each run's worker dies at once: its lease is gone as it's taken.
     for attempt in 1..=2 {
-        let claimed = jobs::claim(&pool, Duration::ZERO).await.unwrap().unwrap();
+        let claimed = jobs::claim(&pool, Duration::ZERO, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((claimed.id, claimed.attempts), (id, attempt));
     }
     // The next claim finds it out of attempts, and fails it.
-    assert!(jobs::claim(&pool, Duration::ZERO).await.unwrap().is_none());
+    assert!(
+        jobs::claim(&pool, Duration::ZERO, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let row = row_of(&admin, id).await;
     assert_eq!(row["state"], "failed", "{row}");
@@ -1046,7 +1054,10 @@ async fn a_stale_run_cannot_complete_a_retried_job(pool: PgPool) {
         .await
         .unwrap();
     let lease = Duration::from_secs(60);
-    let old = jobs::claim(&pool, lease).await.unwrap().unwrap();
+    let old = jobs::claim(&pool, lease, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((old.id, old.attempts), (id, 5));
     jobs::fail(&pool, &old, "boom", "fault", false)
         .await
@@ -1054,7 +1065,10 @@ async fn a_stale_run_cannot_complete_a_retried_job(pool: PgPool) {
 
     let res = retry(&admin, id).await;
     assert_eq!(res.status, 200, "{}", res.json);
-    let new = jobs::claim(&pool, lease).await.unwrap().unwrap();
+    let new = jobs::claim(&pool, lease, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((new.id, new.attempts), (id, 6));
     let mut conn = pool.acquire().await.unwrap();
     assert!(!jobs::complete_in(&mut conn, &old).await.unwrap());

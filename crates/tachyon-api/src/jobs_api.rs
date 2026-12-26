@@ -639,7 +639,10 @@ mod tests {
             max_attempts: Some(1),
         };
         let id = jobs::enqueue(&mut conn, &job).await.unwrap();
-        let claimed = jobs::claim(pool, LEASE).await.unwrap().unwrap();
+        let claimed = jobs::claim(pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(claimed.id, id);
         crate::jobs::run(&state, &RunningJobs::default(), claimed).await;
         (state, id)
