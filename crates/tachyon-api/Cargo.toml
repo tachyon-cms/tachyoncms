@@ -45,6 +45,7 @@ http-body-util.workspace = true
 image.workspace = true
 img-parts.workspace = true
 rustix.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 
 [lints]
