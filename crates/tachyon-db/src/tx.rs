@@ -9,7 +9,7 @@
 //! limit, a client gone) or a panic still drops the transaction, which only queues its
 //! rollback. Only `schema_change::run`'s write, on a task of its own, can't be cut short.
 
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 
 use crate::{DbError, PgPool};
 
@@ -22,8 +22,9 @@ pub enum End<T> {
 /// Runs `work` in a transaction on `pool` and ends it before returning: committed or rolled
 /// back as `work` says, rolled back when it fails. A failed commit is the error. A failed
 /// rollback is only logged: the outcome is already decided, and the pool closes a connection
-/// that can't roll back, which ends the transaction anyway. Cancelled, or should `work`
-/// panic, the transaction is dropped as before (see the module's note).
+/// that can't roll back, which ends the transaction anyway. A failed commit's locks are gone
+/// by the time it's returned. Cancelled, or should `work` panic, the transaction is dropped
+/// as before (see the module's note).
 pub async fn in_tx<T, E>(
     pool: &PgPool,
     work: impl AsyncFnOnce(&mut PgConnection) -> Result<End<T>, E>,
@@ -31,16 +32,25 @@ pub async fn in_tx<T, E>(
 where
     E: From<DbError>,
 {
+    // Held here, not in the transaction, so a failed commit can still be waited out on it.
+    let mut conn = pool.acquire().await.map_err(DbError::from)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "the one place a pool's transaction begins"
     )]
-    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    let mut tx = conn.begin().await.map_err(DbError::from)?;
     match work(&mut tx).await {
-        Ok(End::Commit(t)) => {
-            tx.commit().await.map_err(DbError::from)?;
-            Ok(t)
-        }
+        Ok(End::Commit(t)) => match tx.commit().await {
+            Ok(()) => Ok(t),
+            Err(e) => {
+                // The server sends a failed COMMIT's error before it ends the transaction and
+                // lets its locks go; the reply to the next round trip comes after both.
+                if let Err(error) = conn.ping().await {
+                    tracing::warn!(%error, "couldn't wait out a failed commit");
+                }
+                Err(DbError::from(e).into())
+            }
+        },
         Ok(End::Rollback(t)) => Ok(roll_back(tx, t).await),
         Err(e) => Err(roll_back(tx, e).await),
     }
