@@ -187,6 +187,7 @@ async fn main() -> anyhow::Result<()> {
                 admin: tachyon_api::AdminFiles::default(),
                 limits: config.limits_config().map_err(anyhow::Error::msg)?,
             };
+            let send_timeout = options.limits.send_timeout;
             let app = tachyon_api::router_with(pool.clone(), options).await?;
             let listener = tokio::net::TcpListener::bind(config.listen).await?;
             let count = tachyon_db::auth::wipe_deleted_logins(&pool).await?;
@@ -199,11 +200,8 @@ async fn main() -> anyhow::Result<()> {
             {
                 tracing::warn!("{warning}");
             }
-            // The peer's address, which wrong passwords are counted against.
-            let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-            axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown())
-                .await?;
+            // With the peer's address, which wrong passwords are counted against.
+            tachyon_api::serve(listener, app, send_timeout, shutdown()).await?;
             // Gives the job workers a while to finish what they're running; they stop with the
             // pool. Cutting one off is safe: its transaction rolls back, its lease runs out,
             // and the run that takes it over is the only one that can complete it.

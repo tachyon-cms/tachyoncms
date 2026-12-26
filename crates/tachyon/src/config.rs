@@ -117,6 +117,8 @@ pub struct LimitsSettings {
     pub max_in_flight: usize,
     /// Of those, the most from callers who aren't signed in; 0 for no cap.
     pub anonymous_in_flight: usize,
+    /// How long a client may take none of an answer before it's cut off: `30s`, `2m`.
+    pub send_timeout: String,
 }
 
 impl Default for LimitsSettings {
@@ -126,6 +128,7 @@ impl Default for LimitsSettings {
             credential_failures: "30/min".into(),
             max_in_flight: 512,
             anonymous_in_flight: 384,
+            send_timeout: "60s".into(),
         }
     }
 }
@@ -955,8 +958,8 @@ impl Config {
         Ok(lp)
     }
 
-    /// `[limits]`, checked: each rate parses, and the anonymous in-flight limit is no more
-    /// than the total when both are on (0 is off).
+    /// `[limits]`, checked: each rate parses, the anonymous in-flight limit is no more than
+    /// the total when both are on (0 is off), and `send_timeout` is 5 s to 1 h.
     pub fn limits_config(&self) -> Result<LimitsConfig, String> {
         let l = &self.limits;
         let rate = |key: &str, s: &str| {
@@ -968,11 +971,20 @@ impl Config {
                 l.anonymous_in_flight, l.max_in_flight
             ));
         }
+        let send_timeout = duration("limits.send_timeout", &l.send_timeout)?;
+        // Shorter cuts off a phone on a bad line; longer lets a stalled reader keep its slot.
+        if !(5..=3600).contains(&send_timeout.as_secs()) {
+            return Err(format!(
+                "limits.send_timeout is {}; it must be between 5s and 1h",
+                l.send_timeout
+            ));
+        }
         Ok(LimitsConfig {
             anonymous_writes: rate("anonymous_writes", &l.anonymous_writes)?,
             credential_failures: rate("credential_failures", &l.credential_failures)?,
             max_in_flight: l.max_in_flight,
             anonymous_in_flight: l.anonymous_in_flight,
+            send_timeout,
             // A slow count is refused after this; tests and embedders default to longer.
             check_bound: std::time::Duration::from_secs(1),
         })
@@ -1148,10 +1160,11 @@ mod tests {
         );
         let l = load(
             "[limits]\nanonymous_writes = \"5/hour\"\ncredential_failures = \"off\"\n\
-             max_in_flight = 10\nanonymous_in_flight = 10",
+             max_in_flight = 10\nanonymous_in_flight = 10\nsend_timeout = \"2m\"",
         )
         .limits_config()
         .unwrap();
+        assert_eq!(l.send_timeout, std::time::Duration::from_secs(120));
         assert_eq!(l.anonymous_writes.unwrap().limit, 5);
         assert_eq!(l.credential_failures, None);
         assert_eq!((l.max_in_flight, l.anonymous_in_flight), (10, 10));
@@ -1163,6 +1176,18 @@ mod tests {
             (
                 "anonymous_in_flight = 600",
                 "limits.anonymous_in_flight is 600; it must be at most max_in_flight (512), or 0 for off",
+            ),
+            (
+                "send_timeout = \"4s\"",
+                "limits.send_timeout is 4s; it must be between 5s and 1h",
+            ),
+            (
+                "send_timeout = \"61m\"",
+                "limits.send_timeout is 61m; it must be between 5s and 1h",
+            ),
+            (
+                "send_timeout = \"off\"",
+                "limits.send_timeout: `off` isn't a duration; use a number and s, m, h or d, like 15m or 7d",
             ),
         ] {
             let config = load(&format!("[limits]\n{toml}"));

@@ -21,6 +21,7 @@ mod preview;
 mod request_id;
 mod schedule;
 mod schemas;
+mod serve;
 mod share;
 mod trash;
 mod uploads;
@@ -57,6 +58,7 @@ pub use preview::LivePreviewConfig;
 #[doc(hidden)]
 pub use schedule::pause_next_scheduled;
 use schemas::Schemas;
+pub use serve::serve;
 #[doc(hidden)]
 pub use trash::pause_next_purge;
 pub use uploads::decodes_peak;
