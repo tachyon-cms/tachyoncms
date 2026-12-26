@@ -378,7 +378,7 @@ pub async fn complete_with(
 ) -> Result<bool, DbError> {
     let done = sqlx::query!(
         r#"UPDATE jobs SET state = 'done', locked_until = NULL, finished_at = clock_timestamp(),
-               result = $3
+               result = $3, error_code = NULL
            WHERE id = $1 AND attempts = $2 AND state = 'running'"#,
         job.id,
         job.attempts,

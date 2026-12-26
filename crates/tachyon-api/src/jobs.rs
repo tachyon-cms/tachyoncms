@@ -89,6 +89,8 @@ pub(crate) enum Code {
     Fault,
     UnknownKind,
     Storage,
+    /// Held off by other work for now, such as a write holding the file.
+    Busy,
 }
 
 impl Code {
@@ -106,6 +108,7 @@ impl Code {
             Self::Fault => "fault",
             Self::UnknownKind => "unknown_kind",
             Self::Storage => "storage",
+            Self::Busy => "busy",
         }
     }
 
@@ -115,6 +118,7 @@ impl Code {
         match e {
             ApiError::Coded { inner: e, .. } | ApiError::InBatch { error: e, .. } => Self::of(e),
             ApiError::SchemaChanged(_) => Self::SchemaChanged,
+            ApiError::Busy { .. } | ApiError::TooManyRequests { .. } => Self::Busy,
             ApiError::Conflict(d) if d == crate::error::TRY_AGAIN => Self::Fault,
             ApiError::MethodNotAllowed
             | ApiError::BadRequest(_)
@@ -132,11 +136,7 @@ impl Code {
             | ApiError::Conflict(_)
             | ApiError::Stale
             | ApiError::Unchanged => Self::Refused,
-            ApiError::Timeout
-            | ApiError::Unavailable(_)
-            | ApiError::Busy { .. }
-            | ApiError::TooManyRequests { .. }
-            | ApiError::Internal(_) => Self::Fault,
+            ApiError::Timeout | ApiError::Unavailable(_) | ApiError::Internal(_) => Self::Fault,
         }
     }
 }
@@ -370,7 +370,7 @@ async fn dispatch(state: &AppState, job: &Job) -> Result<(), JobError> {
         #[cfg(test)]
         "test-hang" => std::future::pending().await,
         #[cfg(test)]
-        "test-defer" => Err(JobError::defer(Code::Fault, "held off")),
+        "test-defer" => Err(JobError::defer(Code::Busy, "held off")),
         _ => Err(JobError::permanent(Code::UnknownKind, "unknown job kind")),
     }
 }
@@ -514,7 +514,7 @@ mod tests {
         run(&state, &RunningJobs::default(), job).await;
         assert_eq!(
             coded(&pool, id).await,
-            ("queued".to_owned(), 0, Some("fault".to_owned())),
+            ("queued".to_owned(), 0, Some("busy".to_owned())),
             "deferred with the handler's code, spending nothing"
         );
         sqlx::query(

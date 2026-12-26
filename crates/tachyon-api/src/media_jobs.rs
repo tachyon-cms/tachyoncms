@@ -798,7 +798,7 @@ impl Write<'_> {
                 // restore holding it may lock these rows next.
                 if !files::try_numbering_lock_in(tx, id).await.map_err(retry)? {
                     return Err(JobError::defer(
-                        Code::Fault,
+                        Code::Busy,
                         "a restore was numbering its files as a size was written",
                     ));
                 }
@@ -843,7 +843,7 @@ impl Write<'_> {
                         // this job waits for it, then queues its own.
                         if !jobs::replace_queued(tx, &verify).await.map_err(retry)? {
                             return Err(JobError::defer(
-                                Code::Fault,
+                                Code::Busy,
                                 "the file's verify run was running as its last size was written",
                             ));
                         }
@@ -978,11 +978,11 @@ async fn locked(
     match files::lock_for_size_in(tx, c.id, id).await.map_err(retry)? {
         SizeLock::Released => Err(released()),
         SizeLock::Moved => Err(JobError::defer(
-            Code::Fault,
+            Code::Busy,
             "a document took the file as its size was written",
         )),
         SizeLock::Busy => Err(JobError::defer(
-            Code::Fault,
+            Code::Busy,
             "a write held the file as its size was written",
         )),
         SizeLock::Live { schema_version, .. } if schema_version != c.schema_version => {
@@ -1229,7 +1229,7 @@ pub(crate) async fn run_cleanup(state: &AppState, job: &Job) -> Result<(), JobEr
                         .map_err(retry)?
                 {
                     return Err(JobError::defer(
-                        Code::Fault,
+                        Code::Busy,
                         format!("`{key}` is being claimed"),
                     ));
                 }
@@ -1262,9 +1262,10 @@ pub(crate) async fn run_cleanup(state: &AppState, job: &Job) -> Result<(), JobEr
         "gone" => {}
         "pending" => {
             if !files::expire(&state.pool, id).await.map_err(retry)? {
-                return Err(retry(format!(
-                    "the file `{id}` is still within its grace or was taken meanwhile"
-                )));
+                return Err(JobError::retry(
+                    Code::Busy,
+                    format!("the file `{id}` is still within its grace or was taken meanwhile"),
+                ));
             }
         }
         _ => {
