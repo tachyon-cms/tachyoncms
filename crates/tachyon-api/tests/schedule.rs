@@ -1428,7 +1428,7 @@ async fn a_publish_queued_again_to_retry_stays_scheduled(pool: PgPool) {
         .unwrap();
     // As a worker would: claimed, then a fault worth trying again.
     let lease = Duration::from_secs(60);
-    let claimed = tachyon_db::jobs::claim(&pool, lease)
+    let claimed = tachyon_db::jobs::claim(&pool, lease, &tachyon_db::jobs::Retention::default())
         .await
         .unwrap()
         .unwrap();
@@ -1524,6 +1524,7 @@ async fn a_scheduled_publish_taken_over_leaves_the_job_to_the_taker(pool: PgPool
         jobs: tachyon_api::JobsConfig {
             workers: 1,
             running: running.clone(),
+            ..Default::default()
         },
         ..Default::default()
     };

@@ -1188,6 +1188,7 @@ async fn a_delete_taken_over_as_it_runs_deletes_nothing(pool: PgPool) {
         jobs: tachyon_api::JobsConfig {
             workers: 1,
             running: running.clone(),
+            ..Default::default()
         },
         ..Options::default()
     };

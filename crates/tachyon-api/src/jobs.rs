@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tachyon_db::jobs::{self, Job};
+use tachyon_db::jobs::{self, Job, Retention};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -35,6 +35,8 @@ pub struct JobsConfig {
     pub workers: usize,
     /// Where the workers note what they're running. Keep a clone to read it.
     pub running: RunningJobs,
+    /// How long finished jobs are kept before a worker sweeps them away.
+    pub keep: Retention,
 }
 
 /// The jobs some workers are in the middle of, such as to name the ones a shutdown cut
@@ -299,14 +301,14 @@ pub(crate) async fn keep_leased(
 /// Starts `config.workers` workers, each its own task, until the pool closes.
 pub fn spawn_workers(state: AppState, config: &JobsConfig) {
     for _ in 0..config.workers {
-        tokio::spawn(work(state.clone(), config.running.clone()));
+        tokio::spawn(work(state.clone(), config.running.clone(), config.keep));
     }
 }
 
-async fn work(state: AppState, running: RunningJobs) {
+async fn work(state: AppState, running: RunningJobs, keep: Retention) {
     let pool = &state.pool;
     while !pool.is_closed() {
-        match jobs::claim(pool, LEASE).await {
+        match jobs::claim(pool, LEASE, &keep).await {
             Ok(Some(job)) => run(&state, &running, job).await,
             Ok(None) => idle(&state).await,
             Err(error) => {
@@ -452,6 +454,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         }
     }
@@ -465,7 +468,10 @@ mod tests {
             .await
             .unwrap();
         let state = app_state(pool, crate::schemas::Schemas::load(pool).await.unwrap());
-        let job = jobs::claim(pool, LEASE).await.unwrap().unwrap();
+        let job = jobs::claim(pool, LEASE, &Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         run(&state, &RunningJobs::default(), job).await;
         id
     }
@@ -504,8 +510,14 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        jobs::claim(&pool, Duration::ZERO).await.unwrap().unwrap();
-        let taken = jobs::claim(&pool, Duration::ZERO).await.unwrap().unwrap();
+        jobs::claim(&pool, Duration::ZERO, &Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let taken = jobs::claim(&pool, Duration::ZERO, &Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((taken.id, taken.attempts), (id, 2));
         assert_eq!(
             coded(&pool, id).await,
@@ -521,7 +533,12 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(jobs::claim(&pool, LEASE).await.unwrap().is_none());
+        assert!(
+            jobs::claim(&pool, LEASE, &Retention::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             coded(&pool, id).await,
             ("failed".to_owned(), 2, Some("lease_lost".to_owned())),
@@ -533,7 +550,10 @@ mod tests {
     async fn deferring_too_often_fails_with_its_code(pool: PgPool) {
         let id = add(&pool, "test-defer", db_now(&pool).await).await;
         let state = app_state(&pool, crate::schemas::Schemas::load(&pool).await.unwrap());
-        let job = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let job = jobs::claim(&pool, LEASE, &Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         run(&state, &RunningJobs::default(), job).await;
         assert_eq!(
             coded(&pool, id).await,
@@ -550,7 +570,10 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let job = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let job = jobs::claim(&pool, LEASE, &Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         run(&state, &RunningJobs::default(), job).await;
         assert_eq!(
             coded(&pool, id).await,
@@ -572,6 +595,7 @@ mod tests {
             jobs: JobsConfig {
                 workers: 1,
                 running: running.clone(),
+                ..JobsConfig::default()
             },
             ..Options::default()
         };
@@ -637,18 +661,28 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
-        let job = jobs::claim(&pool, lease).await.unwrap().unwrap();
+        let job = jobs::claim(&pool, lease, &Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         let held = keep_leased(&state, &job, lease).await.unwrap();
         tokio::time::sleep(lease * 3).await;
         assert!(
-            jobs::claim(&pool, lease).await.unwrap().is_none(),
+            jobs::claim(&pool, lease, &Retention::default())
+                .await
+                .unwrap()
+                .is_none(),
             "still leased three leases on"
         );
         drop(held);
         tokio::time::sleep(lease * 2).await;
-        let taken = jobs::claim(&pool, lease).await.unwrap().unwrap();
+        let taken = jobs::claim(&pool, lease, &Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (taken.id, taken.attempts),
             (job.id, 2),
@@ -680,9 +714,13 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
-        let job = jobs::claim(&pool, lease).await.unwrap().unwrap();
+        let job = jobs::claim(&pool, lease, &Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         let _held = keep_leased(&state, &job, lease).await.unwrap();
         // Takes the free slot however long a new connection takes to open, then checks
         // the pool's own count: a short acquire timeout fails when connecting is slow.
@@ -694,7 +732,10 @@ mod tests {
         );
         tokio::time::sleep(lease * 3).await;
         assert!(
-            jobs::claim(&other, lease).await.unwrap().is_none(),
+            jobs::claim(&other, lease, &Retention::default())
+                .await
+                .unwrap()
+                .is_none(),
             "still leased with the pool full"
         );
     }
@@ -721,9 +762,13 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
-        let job = jobs::claim(&pool, lease).await.unwrap().unwrap();
+        let job = jobs::claim(&pool, lease, &Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         let _held = keep_leased(&state, &job, lease).await.unwrap();
         // Ends every connection but this one, the heartbeats' included.
         let mut killer = other.acquire().await.unwrap();
@@ -737,7 +782,10 @@ mod tests {
         drop(killer);
         tokio::time::sleep(lease * 3).await;
         assert!(
-            jobs::claim(&other, lease).await.unwrap().is_none(),
+            jobs::claim(&other, lease, &Retention::default())
+                .await
+                .unwrap()
+                .is_none(),
             "still leased after the heartbeats' connection died"
         );
     }
@@ -754,9 +802,13 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
-        let job = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let job = jobs::claim(&pool, LEASE, &Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         let running = RunningJobs::default();
         let task = {
             let running = running.clone();

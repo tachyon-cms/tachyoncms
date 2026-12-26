@@ -1111,3 +1111,24 @@ async fn the_failed_list_uses_jobs_failed(pool: PgPool) {
         "{explained:#?}"
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_job_sweep_uses_jobs_finished(pool: PgPool) {
+    // The selection `jobs::claim` deletes by, as a generic plan.
+    let sql = format!(
+        "BEGIN; SET LOCAL enable_seqscan = off; EXPLAIN (GENERIC_PLAN) {} LIMIT 100; ROLLBACK",
+        tachyon_db::jobs::SWEEP_SELECT
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    let explained: Vec<String> = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| sqlx::Row::get(row, 0))
+        .collect();
+    assert!(
+        explained.iter().any(|l| l.contains("jobs_finished")),
+        "{explained:#?}"
+    );
+}

@@ -645,3 +645,288 @@ async fn purge_takes_jobs_and_spares_the_living(pool: PgPool) {
     assert_eq!(res["category"]["name"], "News");
     trash(&admin, "posts", &live).await;
 }
+
+/// Starts a server with one job worker whose sweep purges what has been in the trash more
+/// than `days` days, and hands back the runs its worker notes.
+async fn sweeper(pool: &PgPool, days: u32) -> tachyon_api::RunningJobs {
+    let running = tachyon_api::RunningJobs::default();
+    let options = tachyon_api::Options {
+        jobs: tachyon_api::JobsConfig {
+            workers: 1,
+            running: running.clone(),
+            ..Default::default()
+        },
+        trash_empty_after_days: days,
+        ..Default::default()
+    };
+    // Its workers run on after the router drops, until the pool closes.
+    let _ = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    running
+}
+
+/// Runs the queued sweep now and waits until its run has ended.
+async fn sweep_now(pool: &PgPool, running: &tachyon_api::RunningJobs) {
+    let sweep: Uuid = sqlx::query_scalar(
+        "UPDATE jobs SET run_at = now() WHERE kind = 'file_cleanup_sweep' AND state = 'queued'
+         RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    for _ in 0..600 {
+        let state: String = sqlx::query_scalar("SELECT state FROM jobs WHERE id = $1")
+            .bind(sweep)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        if state == "done" {
+            // Done is marked first; the run goes on to its work, noted until it ends.
+            return common::until_runs_end(running).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the sweep never ran");
+}
+
+/// Moves trashed document `id`'s deletion `days` days back.
+async fn trashed_ago(pool: &PgPool, id: &str, days: i32) {
+    sqlx::query(
+        "UPDATE documents SET deleted_at = now() - make_interval(days => $2) WHERE id = $1",
+    )
+    .bind(id.parse::<Uuid>().unwrap())
+    .bind(days)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn exists(pool: &PgPool, id: &str) -> bool {
+    count(pool, "SELECT count(*) FROM documents WHERE id = $1", id).await == 1
+}
+
+/// The `count` of each `trash.auto_purged` audit row, smallest first, after checking each
+/// is the system's, about `slug`.
+async fn auto_purged(pool: &PgPool, slug: &str) -> Vec<i64> {
+    let all: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'trash.auto_purged'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let counts: Vec<i64> = sqlx::query_scalar(
+        "SELECT (detail->>'count')::bigint FROM audit_log
+         WHERE action = 'trash.auto_purged' AND actor_type = 'system' AND actor_id IS NULL
+           AND subject_type = 'collection'
+           AND subject_id = (SELECT id FROM collections WHERE slug = $1)
+         ORDER BY 1",
+    )
+    .bind(slug)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        counts.len() as i64,
+        all,
+        "every row is the system's, about {slug}"
+    );
+    counts
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_sweep_purges_at_the_boundary(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let old = create(&admin, "notes", json!({"title": "Old"})).await;
+    let young = create(&admin, "notes", json!({"title": "Young"})).await;
+    let live = create(&admin, "notes", json!({"title": "Live"})).await;
+    for id in [&old, &young] {
+        trash(&admin, "notes", id).await;
+    }
+    trashed_ago(&pool, &old, 31).await;
+    trashed_ago(&pool, &young, 29).await;
+    let running = sweeper(&pool, 30).await;
+    sweep_now(&pool, &running).await;
+    assert!(!exists(&pool, &old).await, "past the limit, it's gone");
+    assert!(exists(&pool, &young).await, "within the limit, it's kept");
+    assert!(exists(&pool, &live).await);
+    assert_eq!(auto_purged(&pool, "notes").await, [1]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn zero_purges_nothing(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let old = create(&admin, "notes", json!({"title": "Old"})).await;
+    trash(&admin, "notes", &old).await;
+    trashed_ago(&pool, &old, 3650).await;
+    let running = sweeper(&pool, 0).await;
+    sweep_now(&pool, &running).await;
+    assert!(exists(&pool, &old).await);
+    assert_eq!(auto_purged(&pool, "notes").await, [] as [i64; 0]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_linked_document_is_kept(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let held = create(&admin, "posts", json!({"title": "Held"})).await;
+    let linker = create(&admin, "posts", json!({"title": "Linker", "related": held})).await;
+    let other = create(&admin, "posts", json!({"title": "Other"})).await;
+    trash(&admin, "posts", &other).await;
+    trashed_ago(&pool, &other, 31).await;
+    // As if it had slipped into the trash while a live document linked to it, which a
+    // delete refuses.
+    trashed_ago(&pool, &held, 31).await;
+    let running = sweeper(&pool, 30).await;
+    sweep_now(&pool, &running).await;
+    assert!(exists(&pool, &held).await, "a live link keeps it");
+    assert!(exists(&pool, &linker).await);
+    assert!(!exists(&pool, &other).await, "the rest go on");
+    assert_eq!(auto_purged(&pool, "posts").await, [1]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_linked_document_holds_up_no_batch(pool: PgPool) {
+    let admin = blog(&pool).await;
+    for n in 0..120 {
+        create(&admin, "posts", json!({"title": format!("Post {n}")})).await;
+    }
+    // The first in id order, so it's in the first batch and every later one would reach it.
+    let held: Uuid = sqlx::query_scalar(
+        "SELECT min(id::text)::uuid FROM documents
+         WHERE collection_id = (SELECT id FROM collections WHERE slug = 'posts')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let held = held.to_string();
+    let linker = create(&admin, "posts", json!({"title": "Linker", "related": held})).await;
+    sqlx::query(
+        "UPDATE documents SET deleted_at = now() - interval '31 days'
+         WHERE collection_id = (SELECT id FROM collections WHERE slug = 'posts') AND id <> $1",
+    )
+    .bind(linker.parse::<Uuid>().unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let running = sweeper(&pool, 30).await;
+    sweep_now(&pool, &running).await;
+    let left: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM documents
+         WHERE collection_id = (SELECT id FROM collections WHERE slug = 'posts') ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut expected: Vec<Uuid> = [&held, &linker].map(|id| id.parse().unwrap()).to_vec();
+    expected.sort_unstable();
+    assert_eq!(left, expected, "only the linked one and its linker stay");
+    assert_eq!(auto_purged(&pool, "posts").await, [20, 99]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn purged_files_go_through_cleanup_jobs(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let schema = json!({"slug": "media", "upload": true, "fields": []});
+    ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    let res = common::upload(
+        &admin,
+        "POST",
+        "/api/media",
+        Some(&common::png(4, 4)),
+        "a.png",
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let id = res.json["doc"]["id"]
+        .as_str()
+        .or(res.json["id"].as_str())
+        .unwrap()
+        .to_owned();
+    let file: Uuid = sqlx::query_scalar("SELECT published_file FROM documents WHERE id = $1")
+        .bind(id.parse::<Uuid>().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let cleanups = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE kind = 'file_cleanup' AND payload->>'file' = $1",
+        )
+        .bind(file.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    trash(&admin, "media", &id).await;
+    trashed_ago(&pool, &id, 31).await;
+    let before = cleanups().await;
+    let running = sweeper(&pool, 30).await;
+    sweep_now(&pool, &running).await;
+    assert!(!exists(&pool, &id).await);
+    assert_eq!(
+        cleanups().await,
+        before + 1,
+        "its file is cleaned up as the Trash's purge cleans it"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn each_batch_writes_one_audit_row(pool: PgPool) {
+    let admin = blog(&pool).await;
+    for n in 0..150 {
+        create(&admin, "notes", json!({"title": format!("Note {n}")})).await;
+    }
+    sqlx::query(
+        "UPDATE documents SET deleted_at = now() - interval '31 days'
+         WHERE collection_id = (SELECT id FROM collections WHERE slug = 'notes')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let running = sweeper(&pool, 30).await;
+    sweep_now(&pool, &running).await;
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM documents
+         WHERE collection_id = (SELECT id FROM collections WHERE slug = 'notes')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(auto_purged(&pool, "notes").await, [50, 100]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn turning_trash_retention_on_waits_for_the_sweep(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let old = create(&admin, "notes", json!({"title": "Old"})).await;
+    trash(&admin, "notes", &old).await;
+    trashed_ago(&pool, &old, 31).await;
+    // A restart with the setting on: starting purges nothing.
+    let running = sweeper(&pool, 30).await;
+    let res = ok(&admin, "GET", "/api/notes/trash", None).await;
+    assert_eq!(ids(&res), [old.as_str()]);
+    assert!(exists(&pool, &old).await, "only the sweep purges");
+    sweep_now(&pool, &running).await;
+    assert!(!exists(&pool, &old).await, "the next sweep does");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_collection_list_carries_trash_empty_after_days(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let res = ok(&admin, "GET", "/api/admin/collections", None).await;
+    assert!(
+        res.get("trashEmptyAfterDays").is_none(),
+        "off, it isn't there"
+    );
+    let options = tachyon_api::Options {
+        trash_empty_after_days: 30,
+        ..Default::default()
+    };
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    let app = common::signed_in(app, common::ADMIN).await;
+    let res = ok(&app, "GET", "/api/admin/collections", None).await;
+    assert_eq!(res["trashEmptyAfterDays"], 30);
+    assert!(res["docs"].is_array());
+}

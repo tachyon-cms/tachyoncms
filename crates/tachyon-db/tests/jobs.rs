@@ -112,7 +112,10 @@ async fn enqueue_replaces_pending_by_key(pool: PgPool) {
 
     // Replacing a running job cancels it, so its run can't complete.
     let running = add(&pool, &job(now(&pool).await, Some("k"))).await;
-    let claimed = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+    let claimed = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(claimed.id, running);
     let replacement = add(&pool, &job(later, Some("k"))).await;
     let mut tx = pool.begin().await.unwrap();
@@ -151,7 +154,10 @@ async fn claim_skips_locked_and_future(pool: PgPool) {
     )
     .await;
     assert!(
-        jobs::claim(&pool, LEASE).await.unwrap().is_none(),
+        jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .is_none(),
         "a job in the future waits"
     );
 
@@ -167,25 +173,38 @@ async fn claim_skips_locked_and_future(pool: PgPool) {
         .execute(&mut *other)
         .await
         .unwrap();
-    let skipped = tokio::time::timeout(Duration::from_secs(5), jobs::claim(&pool, LEASE))
-        .await
-        .expect("claim waited on a locked row")
-        .unwrap();
+    let skipped = tokio::time::timeout(
+        Duration::from_secs(5),
+        jobs::claim(&pool, LEASE, &jobs::Retention::default()),
+    )
+    .await
+    .expect("claim waited on a locked row")
+    .unwrap();
     assert!(skipped.is_none());
     other.rollback().await.unwrap();
 
-    let claimed = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+    let claimed = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((claimed.id, claimed.attempts), (due, 1));
     assert_eq!(state(&pool, due).await.0, "running");
     assert!(
-        jobs::claim(&pool, LEASE).await.unwrap().is_none(),
+        jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .is_none(),
         "a leased job isn't claimed again"
     );
 
     // Concurrent claims never share a job.
     let one = add(&pool, &job(now(&pool).await, None)).await;
     let two = add(&pool, &job(now(&pool).await, None)).await;
-    let (a, b) = tokio::join!(jobs::claim(&pool, LEASE), jobs::claim(&pool, LEASE));
+    let keep = jobs::Retention::default();
+    let (a, b) = tokio::join!(
+        jobs::claim(&pool, LEASE, &keep),
+        jobs::claim(&pool, LEASE, &keep)
+    );
     let mut got = [a.unwrap().unwrap().id, b.unwrap().unwrap().id];
     got.sort();
     assert_eq!(got, [one, two]);
@@ -200,7 +219,9 @@ async fn claims_at_once(pool: &PgPool, n: usize) -> Vec<Option<Job>> {
     let mut tasks = Vec::new();
     for _ in 0..n {
         let pool = pool.clone();
-        tasks.push(tokio::spawn(async move { jobs::claim(&pool, LEASE).await }));
+        tasks.push(tokio::spawn(async move {
+            jobs::claim(&pool, LEASE, &jobs::Retention::default()).await
+        }));
     }
     let mut out = Vec::new();
     for t in tasks {
@@ -218,10 +239,16 @@ async fn job_runs_once_across_workers(pool: PgPool) {
     let id = add(&pool, &job(now(&pool).await, Some("publish:x"))).await;
 
     // Worker A claims, then stalls past its lease; worker B takes the job over.
-    let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+    let a = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(jobs::heartbeat(&pool, &a, LEASE).await.unwrap());
     expire(&pool, id).await;
-    let b = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+    let b = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((b.id, a.attempts, b.attempts), (id, 1, 2));
     assert!(
         !jobs::heartbeat(&pool, &a, LEASE).await.unwrap(),
@@ -259,13 +286,24 @@ async fn job_runs_once_across_workers(pool: PgPool) {
         .unwrap();
     assert_eq!(effects, [("B".to_owned(),)], "one effect is recorded");
     assert_eq!(state(&pool, id).await, ("done".to_owned(), None));
-    assert!(jobs::claim(&pool, LEASE).await.unwrap().is_none());
+    assert!(
+        jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // A stale run that completes first still loses to the takeover.
     let id = add(&pool, &job(now(&pool).await, None)).await;
-    let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+    let a = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     expire(&pool, id).await;
-    let b = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+    let b = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!run(a, "A").await);
     assert!(run(b, "B").await);
 }
@@ -275,7 +313,10 @@ async fn failures_retry_then_fail(pool: PgPool) {
     let id = add(&pool, &job(now(&pool).await, None)).await;
     let mut delays = Vec::new();
     for attempt in 1..=5 {
-        let j = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let j = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(j.attempts, attempt);
         jobs::fail(&pool, &j, &format!("try {attempt}"), "fault", true)
             .await
@@ -293,7 +334,10 @@ async fn failures_retry_then_fail(pool: PgPool) {
             .unwrap();
             delays.push(delay.round());
             assert!(
-                jobs::claim(&pool, LEASE).await.unwrap().is_none(),
+                jobs::claim(&pool, LEASE, &jobs::Retention::default())
+                    .await
+                    .unwrap()
+                    .is_none(),
                 "it waits out the backoff"
             );
             due_now(&pool, id).await;
@@ -302,11 +346,19 @@ async fn failures_retry_then_fail(pool: PgPool) {
         }
     }
     assert_eq!(delays, [10.0, 40.0, 90.0, 160.0], "10 s × attempts²");
-    assert!(jobs::claim(&pool, LEASE).await.unwrap().is_none());
+    assert!(
+        jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // A permanent failure doesn't retry.
     let id = add(&pool, &job(now(&pool).await, None)).await;
-    let j = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+    let j = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     jobs::fail(&pool, &j, "user deleted", "scheduler_removed", false)
         .await
         .unwrap();
@@ -327,11 +379,19 @@ async fn failures_retry_then_fail(pool: PgPool) {
 async fn a_job_that_keeps_losing_its_lease_fails(pool: PgPool) {
     let id = add(&pool, &job(now(&pool).await, None)).await;
     for attempt in 1..=5 {
-        let j = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let j = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(j.attempts, attempt);
         expire(&pool, id).await;
     }
-    assert!(jobs::claim(&pool, LEASE).await.unwrap().is_none());
+    assert!(
+        jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let (state, error) = state(&pool, id).await;
     assert_eq!(state, "failed");
     assert_eq!(
@@ -359,18 +419,24 @@ async fn a_locked_last_attempt_never_stalls_the_queue(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    let run = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+    let run = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((run.id, run.attempts, run.max_attempts), (stuck, 1, 1));
     expire(&pool, stuck).await;
     let mut holder = pool.begin().await.unwrap();
     assert!(jobs::complete_in(&mut holder, &run).await.unwrap());
 
     let other = add(&pool, &job(now(&pool).await, None)).await;
-    let got = tokio::time::timeout(Duration::from_secs(5), jobs::claim(&pool, LEASE))
-        .await
-        .expect("claim waited on the locked last attempt")
-        .unwrap()
-        .unwrap();
+    let got = tokio::time::timeout(
+        Duration::from_secs(5),
+        jobs::claim(&pool, LEASE, &jobs::Retention::default()),
+    )
+    .await
+    .expect("claim waited on the locked last attempt")
+    .unwrap()
+    .unwrap();
     assert_eq!(got.id, other);
     holder.commit().await.unwrap();
     assert_eq!(state(&pool, stuck).await.0, "done");
@@ -380,22 +446,36 @@ async fn a_locked_last_attempt_never_stalls_the_queue(pool: PgPool) {
 async fn completing_first_blocks_a_takeover_until_the_run_ends(pool: PgPool) {
     for commit in [false, true] {
         let id = add(&pool, &job(now(&pool).await, None)).await;
-        let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let a = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         expire(&pool, id).await;
         let mut tx = pool.begin().await.unwrap();
         assert!(jobs::complete_in(&mut tx, &a).await.unwrap());
-        let during = tokio::time::timeout(Duration::from_secs(5), jobs::claim(&pool, LEASE))
-            .await
-            .expect("claim waited on the running job")
-            .unwrap();
+        let during = tokio::time::timeout(
+            Duration::from_secs(5),
+            jobs::claim(&pool, LEASE, &jobs::Retention::default()),
+        )
+        .await
+        .expect("claim waited on the running job")
+        .unwrap();
         assert!(during.is_none(), "nobody takes over a job mid-commit");
         if commit {
             tx.commit().await.unwrap();
-            assert!(jobs::claim(&pool, LEASE).await.unwrap().is_none());
+            assert!(
+                jobs::claim(&pool, LEASE, &jobs::Retention::default())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             assert_eq!(state(&pool, id).await.0, "done");
         } else {
             tx.rollback().await.unwrap();
-            let b = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+            let b = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 (b.id, b.attempts),
                 (id, 2),
@@ -411,7 +491,10 @@ async fn completing_first_blocks_a_takeover_until_the_run_ends(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn cancelling_a_run_ends_its_lease(pool: PgPool) {
     add(&pool, &job(now(&pool).await, Some("k"))).await;
-    let run = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+    let run = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(jobs::heartbeat(&pool, &run, LEASE).await.unwrap());
     assert!(
         jobs::cancel(&mut pool.acquire().await.unwrap(), "k")
@@ -492,7 +575,10 @@ async fn dedupe_keys_belong_to_a_tenant(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn finished_at_is_when_the_run_ended(pool: PgPool) {
     let id = add(&pool, &job(now(&pool).await, None)).await;
-    let run = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+    let run = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     let mut tx = pool.begin().await.unwrap();
     let started: OffsetDateTime = sqlx::query_scalar("SELECT now()")
         .fetch_one(&mut *tx)
@@ -516,15 +602,16 @@ async fn finished_at_is_when_the_run_ended(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn finished_jobs_are_swept_after_30_days(pool: PgPool) {
+async fn finished_jobs_are_swept_once_old_enough(pool: PgPool) {
     let later = now(&pool).await + time::Duration::days(1);
     let mut ids = Vec::new();
     for (state, days) in [
         ("done", 31),
         ("cancelled", 31),
-        ("failed", 31),
+        ("failed", 91),
         ("done", 29),
-        ("queued", 31),
+        ("failed", 31),
+        ("queued", 91),
     ] {
         let id = add(&pool, &job(later, None)).await;
         sqlx::query(
@@ -542,12 +629,17 @@ async fn finished_jobs_are_swept_after_30_days(pool: PgPool) {
         .unwrap();
         ids.push(id);
     }
-    assert!(jobs::claim(&pool, LEASE).await.unwrap().is_none());
+    assert!(
+        jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM jobs ORDER BY id")
         .fetch_all(&pool)
         .await
         .unwrap();
-    // Only what finished over 30 days ago goes; a recent one and a queued one stay.
+    // Done and cancelled go past 30 days, failed past 90; recent and queued ones stay.
     assert_eq!(left, ids[3..]);
 }
 
@@ -590,7 +682,10 @@ async fn backoff_stops_growing_at_an_hour(pool: PgPool) {
             .execute(&pool)
             .await
             .unwrap();
-        let j = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let j = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(j.attempts, attempts);
         jobs::fail(&pool, &j, "down", "fault", true).await.unwrap();
         let (state, delay): (String, f64) = sqlx::query_as(
@@ -713,14 +808,20 @@ async fn a_failed_replace_ends_its_transaction(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_deferred_job_that_completes_carries_no_code(pool: PgPool) {
     let id = add(&pool, &job(now(&pool).await, None)).await;
-    let claimed = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+    let claimed = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         jobs::defer(&pool, &claimed, Duration::ZERO, "a write held it", "busy")
             .await
             .unwrap()
     );
     due_now(&pool, id).await;
-    let claimed = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+    let claimed = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     let mut tx = pool.begin().await.unwrap();
     assert!(jobs::complete_in(&mut tx, &claimed).await.unwrap());
     tx.commit().await.unwrap();
@@ -737,4 +838,92 @@ async fn a_deferred_job_that_completes_carries_no_code(pool: PgPool) {
         Some("a write held it"),
         "last_error is kept"
     );
+}
+
+/// Adds a job of `kind` and sets it to `state`, finished `days` ago. `ran_out` spends its attempts.
+async fn finished(
+    pool: &PgPool,
+    kind: &'static str,
+    payload: serde_json::Value,
+    state: &str,
+    days: i32,
+    ran_out: bool,
+) -> Uuid {
+    let id = add(
+        pool,
+        &NewJob {
+            kind,
+            payload,
+            ..job(now(pool).await, None)
+        },
+    )
+    .await;
+    sqlx::query(
+        "UPDATE jobs SET state = $2, finished_at = now() - make_interval(days => $3),
+                attempts = CASE WHEN $4 THEN max_attempts ELSE 1 END WHERE id = $1",
+    )
+    .bind(id)
+    .bind(state)
+    .bind(days)
+    .bind(ran_out)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn exists(pool: &PgPool, id: Uuid) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM jobs WHERE id = $1)")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn done_and_cancelled_go_after_keep_finished_days(pool: PgPool) {
+    let keep = jobs::Retention::default();
+    let old_done = finished(&pool, "test", json!({}), "done", 31, false).await;
+    let old_cancelled = finished(&pool, "test", json!({}), "cancelled", 31, false).await;
+    let new_done = finished(&pool, "test", json!({}), "done", 29, false).await;
+    let new_cancelled = finished(&pool, "test", json!({}), "cancelled", 29, false).await;
+    jobs::claim(&pool, LEASE, &keep).await.unwrap();
+    assert!(!exists(&pool, old_done).await && !exists(&pool, old_cancelled).await);
+    assert!(exists(&pool, new_done).await && exists(&pool, new_cancelled).await);
+
+    // The setting decides, not a fixed 30.
+    let short = jobs::Retention {
+        finished_days: 10,
+        ..keep
+    };
+    jobs::claim(&pool, LEASE, &short).await.unwrap();
+    assert!(!exists(&pool, new_done).await && !exists(&pool, new_cancelled).await);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn failed_jobs_stay_until_keep_failed_days(pool: PgPool) {
+    let old = finished(&pool, "test", json!({}), "failed", 91, false).await;
+    let recent = finished(&pool, "test", json!({}), "failed", 31, false).await;
+    jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap();
+    assert!(!exists(&pool, old).await, "gone after 90 days");
+    assert!(
+        exists(&pool, recent).await,
+        "kept past the 30 done jobs get"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_failed_cleanup_with_objects_left_is_kept(pool: PgPool) {
+    // No `file` to look up, so it stands while it has attempts spent.
+    let keys = json!({"keys": ["a/b/c.png"], "storage": "default"});
+    let spent = finished(&pool, "file_cleanup", keys.clone(), "failed", 91, true).await;
+    let retryable = finished(&pool, "file_cleanup", keys, "failed", 91, false).await;
+    let other = finished(&pool, "publish", json!({}), "failed", 91, true).await;
+    jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap();
+    assert!(exists(&pool, spent).await, "the only record of the objects");
+    assert!(!exists(&pool, retryable).await && !exists(&pool, other).await);
 }

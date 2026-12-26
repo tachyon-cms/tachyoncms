@@ -12,6 +12,7 @@ use tachyon_api::auth::AuthConfig;
 use tachyon_api::auth::client::{ClientIpHeader, IpNet};
 use tachyon_api::{JobsConfig, LivePreviewConfig, UploadLimits, UploadsConfig};
 use tachyon_db::files::PENDING_GRACE;
+use tachyon_db::jobs::Retention;
 use tachyon_media::storage::{Adapter, SignedDownloads, StorageConfig, Storages, credential_var};
 
 #[derive(Debug, Deserialize)]
@@ -44,6 +45,8 @@ pub struct Config {
     pub jobs: JobsSettings,
     #[serde(default)]
     pub uploads: UploadsSettings,
+    #[serde(default)]
+    pub trash: TrashSettings,
     /// `[storage.<name>]`; `default` is local `./uploads` unless set here.
     #[serde(default)]
     pub storage: BTreeMap<String, StorageSettings>,
@@ -92,6 +95,10 @@ pub struct JobsSettings {
     /// Rows a schema change scans inside its request; a bigger one runs as a job. A very large
     /// value keeps every change inline, so big changes hold the request open.
     pub schema_inline_rows: i64,
+    /// Days a done or cancelled job is kept before it's swept away, 1 to 3650.
+    pub keep_finished_days: i32,
+    /// Days a failed job is kept, 1 to 3650; longer, as it's the trace of what went wrong.
+    pub keep_failed_days: i32,
 }
 
 impl Default for JobsSettings {
@@ -99,8 +106,19 @@ impl Default for JobsSettings {
         Self {
             workers: 2,
             schema_inline_rows: 2000,
+            keep_finished_days: 30,
+            keep_failed_days: 90,
         }
     }
+}
+
+/// `[trash]` in the config file (or `TACHYON_TRASH__*` in the environment).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrashSettings {
+    /// Days a document stays in the trash before the hourly sweep purges it for good, up
+    /// to 36500; 0 keeps it until someone empties the trash.
+    pub empty_after_days: u32,
 }
 
 /// `[uploads]` in the config file (or `TACHYON_UPLOADS__*` in the environment).
@@ -636,6 +654,7 @@ impl Config {
             );
         }
         self.schema_inline_rows()?;
+        self.job_retention()?;
         Ok(())
     }
 
@@ -699,6 +718,31 @@ impl Config {
         }
     }
 
+    /// Days a trashed document is kept before the sweep purges it, 0 (never) to 36500.
+    pub fn trash_empty_after_days(&self) -> Result<u32, String> {
+        match self.trash.empty_after_days {
+            n if n > tachyon_api::TRASH_MAX_DAYS => Err(format!(
+                "trash.empty_after_days is {n}; it can be at most {} days",
+                tachyon_api::TRASH_MAX_DAYS
+            )),
+            n => Ok(n),
+        }
+    }
+
+    /// How long finished jobs are kept, each 1 to 3650 days.
+    pub fn job_retention(&self) -> Result<Retention, String> {
+        let day = |key: &str, n: i32| match n {
+            1..=3650 => Ok(n),
+            _ => Err(format!(
+                "jobs.{key} is {n}; it has to be between 1 and 3650 days"
+            )),
+        };
+        Ok(Retention {
+            finished_days: day("keep_finished_days", self.jobs.keep_finished_days)?,
+            failed_days: day("keep_failed_days", self.jobs.keep_failed_days)?,
+        })
+    }
+
     /// The job workers the API runs with, given the database pool's size. A worker running a
     /// schema change holds three connections (its heartbeat, the session building its unique
     /// indexes, and the change), so the workers must leave at least one for requests.
@@ -718,6 +762,7 @@ impl Config {
         }
         Ok(JobsConfig {
             workers,
+            keep: self.job_retention()?,
             ..JobsConfig::default()
         })
     }
@@ -1362,7 +1407,7 @@ mod tests {
             let err = Config::load(None).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, storage, live_preview"
+                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, trash, storage, live_preview"
             );
             // A variable that isn't a setting, such as one for another tool, is left alone.
             jail.create_file(
@@ -1401,6 +1446,56 @@ mod tests {
                 ))
             );
         }
+    }
+
+    #[test]
+    fn retention_of_zero_days_is_refused() {
+        for key in ["keep_finished_days", "keep_failed_days"] {
+            for n in [0, -1, 3651] {
+                assert_eq!(
+                    load(&format!("[jobs]\n{key} = {n}")).job_retention(),
+                    Err(format!(
+                        "jobs.{key} is {n}; it has to be between 1 and 3650 days"
+                    ))
+                );
+            }
+        }
+        let kept = load("[jobs]\nkeep_finished_days = 1\nkeep_failed_days = 3650")
+            .job_retention()
+            .unwrap();
+        assert_eq!((kept.finished_days, kept.failed_days), (1, 3650));
+        assert_eq!(
+            load("").job_retention(),
+            Ok(tachyon_db::jobs::Retention::default())
+        );
+    }
+
+    #[test]
+    fn trash_retention_is_off_unless_set_and_capped() {
+        assert_eq!(load("").trash_empty_after_days(), Ok(0));
+        assert_eq!(
+            load("[trash]\nempty_after_days = 30").trash_empty_after_days(),
+            Ok(30)
+        );
+        assert_eq!(
+            load("[trash]\nempty_after_days = 36501").trash_empty_after_days(),
+            Err("trash.empty_after_days is 36501; it can be at most 36500 days".into())
+        );
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            jail.create_file("tachyon.toml", "[trash]\nempty_after_days = -1\n")?;
+            assert!(Config::load(None).is_err(), "a negative limit is refused");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn retention_reaches_the_jobs_config() {
+        let keep = load("[jobs]\nkeep_finished_days = 7\nkeep_failed_days = 14")
+            .jobs_config(10)
+            .unwrap()
+            .keep;
+        assert_eq!((keep.finished_days, keep.failed_days), (7, 14));
     }
 
     #[test]
