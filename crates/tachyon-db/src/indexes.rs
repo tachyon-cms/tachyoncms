@@ -312,10 +312,11 @@ pub const JOBS_FAILED: (&str, &str) = (
     "ON jobs (tenant_id, finished_at DESC) WHERE state = 'failed'",
 );
 
-/// Builds any of `TIME_INDEXES`, then `JOBS_FAILED`, that's missing, after dropping one a
-/// build cut short left invalid and any leftover of a `REINDEX CONCURRENTLY` (`<name>_ccnew`,
-/// `_ccold`). Under the build lock, which is taken by polling, so a server waiting its turn
-/// holds no snapshot for the build to wait out; what's there is read once the lock is held.
+/// Builds any of `TIME_INDEXES`, then `JOBS_FAILED` (the name predates it), that's
+/// missing, after dropping one a build cut short left invalid and any leftover of a
+/// `REINDEX CONCURRENTLY` (`<name>_ccnew`, `_ccold`). Under the build lock, which is taken
+/// by polling, so a server waiting its turn holds no snapshot for the build to wait out;
+/// what's there is read once the lock is held.
 ///
 /// This is where an index on a table that already has rows goes, never a migration (see
 /// `scripts/check_migrations.py`). Another `(tenant_id, collection_id, <column> DESC, id
@@ -471,8 +472,8 @@ pub(crate) async fn ddl(conn: &mut PgConnection, sql: String) -> Result<(), DbEr
     Ok(())
 }
 
-/// Held around each concurrent build or drop on `documents`. Two at once, even for different
-/// collections, can deadlock: each waits out the other's transaction. They take turns on
+/// Held around each concurrent build or drop on `documents`, and the heal builds on `jobs`
+/// (`ensure_time_indexes`). Two at once, even for different collections, can deadlock: each waits out the other's transaction. They take turns on
 /// the table anyway, so nothing is lost by queueing here.
 pub const BUILDING: i64 = 0x7461_6368_7969_6478;
 

@@ -162,7 +162,8 @@ async fn rows_json(
     // Each document as they read it, for its title: its draft where they may read that,
     // else what's published.
     let mut titled: HashMap<Uuid, Document> = HashMap::new();
-    // The documents whose draft, the copy a job works on, they may read.
+    // The documents whose copy a job works on, the draft where there are drafts, they may
+    // read.
     let mut readable: HashSet<Uuid> = HashSet::new();
     for (cid, ids) in by_collection {
         let Some(c) = state.schemas.get_by_id(cid) else {
@@ -171,9 +172,15 @@ async fn rows_json(
         if let Some(read) = viewer.title_readable(&c) {
             let read = HashMap::from([(c.id, read)]);
             let docs = get_many_readable(&state.pool, &ids, &read).await?;
+            // Without drafts both reads are of the published copy: the first settles it.
+            if !c.schema.drafts() {
+                readable.extend(docs.iter().map(|(_, d)| d.id));
+            }
             titled.extend(docs.into_iter().map(|(_, d)| (d.id, d)));
         }
-        if let Some(read) = viewer.job_readable(&c) {
+        if c.schema.drafts()
+            && let Some(read) = viewer.job_readable(&c)
+        {
             let read = HashMap::from([(c.id, read)]);
             readable.extend(readable_ids(&state.pool, &ids, &read).await?);
         }

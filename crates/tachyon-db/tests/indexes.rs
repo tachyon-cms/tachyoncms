@@ -1095,7 +1095,7 @@ async fn the_failed_list_uses_jobs_failed(pool: PgPool) {
     // see bound values, so the state must be in the SQL for the partial index to match.
     let mut conn = pool.acquire().await.unwrap();
     let sql = format!(
-        "SET enable_seqscan = off; EXPLAIN (GENERIC_PLAN) {}",
+        "BEGIN; SET LOCAL enable_seqscan = off; EXPLAIN (GENERIC_PLAN) {}; ROLLBACK",
         list_sql(&failed)
     );
     // The simple protocol, as the `$n` are left unbound.
