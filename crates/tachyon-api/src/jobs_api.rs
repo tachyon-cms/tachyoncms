@@ -1,11 +1,29 @@
 //! The jobs routes: what whoever manages users may see of the jobs queue.
 
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, RawQuery, State};
 use serde_json::{Map, Value, json};
 use tachyon_core::access::path_readable;
+use tachyon_core::auth::Action;
+use tachyon_db::auth::emails_and_roles;
 use tachyon_db::collections::Collection;
+use tachyon_db::documents::Document;
+use tachyon_db::jobs::{self, JobRow};
+use tachyon_db::query::get_many_readable;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
 
-use crate::access::Access;
+use crate::access::{Access, Reach};
+use crate::auth::authorize;
+use crate::auth::principal::Principal;
+use crate::collections::{SCHEMA_CHANGE, SCHEMA_CREATE, SCHEMA_DELETE, SCHEMA_PREVIEW, job_json};
 use crate::jobs::Code;
+use crate::params::job_params;
+use crate::{ApiError, AppState};
 
 /// The keys of a kept problem anyone shown the job may see: the rest (`detail`, `preview`,
 /// `referrers` and the like) can carry values no field rule checks here.
@@ -21,7 +39,6 @@ const SHOWN: [&str; 4] = ["type", "title", "status", "code"];
 /// `c` comes only from the job's `collection_id`, and only when `viewer` can read the job's
 /// document (`ReadDrafts` and its row rule): for one they can't read, or one trashed or
 /// deleted, pass `None`.
-#[allow(dead_code)] // Step 11's jobs routes call it.
 pub(crate) fn error_json(
     code: Option<&str>,
     result: Option<&Value>,
@@ -68,6 +85,154 @@ pub(crate) fn error_json(
     }
     out["problem"] = problem.into();
     Some(out)
+}
+
+/// `GET /api/admin/jobs`: a page of jobs, for whoever manages users (the roles routes'
+/// check), filtered by `job_params`. `limit=0` answers only `totalDocs`.
+pub async fn list(
+    State(state): State<AppState>,
+    principal: Principal,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&principal, Action::Users, "users")?;
+    let filter = job_params(raw.as_deref())?;
+    let (rows, total) = jobs::list(&state.pool, &filter).await?;
+    if filter.limit == 0 {
+        return Ok(Json(json!({ "totalDocs": total })));
+    }
+    let more = (filter.page - 1) * filter.limit + (rows.len() as i64) < total;
+    let docs = rows_json(&state, principal, &rows).await?;
+    Ok(Json(json!({
+        "docs": docs,
+        "totalDocs": total,
+        "page": filter.page,
+        "limit": filter.limit,
+        "hasNextPage": more,
+    })))
+}
+
+/// `GET /api/admin/jobs/{id}`: a schema job, as its builder polls it, for whoever may change
+/// schemas (an Admin too); any job as the list shows it, for whoever manages users. Anything
+/// else is missing.
+pub async fn get_one(
+    State(state): State<AppState>,
+    principal: Principal,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let schemas = authorize(&principal, Action::Schemas, "").is_ok();
+    if !schemas {
+        authorize(&principal, Action::Users, "users")?;
+    }
+    let Path(id) = path.map_err(|_| ApiError::NotFound)?;
+    let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
+    let row = jobs::row(&state.pool, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let schema_kind =
+        [SCHEMA_CHANGE, SCHEMA_PREVIEW, SCHEMA_CREATE, SCHEMA_DELETE].contains(&row.kind.as_str());
+    if schemas && schema_kind {
+        let status = jobs::status(&state.pool, id)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        return Ok(Json(job_json(&status)?));
+    }
+    if authorize(&principal, Action::Users, "users").is_err() {
+        return Err(ApiError::NotFound);
+    }
+    let mut docs = rows_json(&state, principal, std::slice::from_ref(&row)).await?;
+    Ok(Json(docs.pop().unwrap_or_default()))
+}
+
+/// `rows` as `principal` is shown them: each document read under their rules, one read per
+/// collection, its title and the job's kept problem shown only when they can read it.
+async fn rows_json(
+    state: &AppState,
+    principal: Principal,
+    rows: &[JobRow],
+) -> Result<Vec<Value>, ApiError> {
+    let viewer = Access::new(state, principal, Reach::Everything).await?;
+    let mut by_collection: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for r in rows {
+        if let (Some(c), Some(d)) = (r.collection_id, r.document_id) {
+            by_collection.entry(c).or_default().push(d);
+        }
+    }
+    let mut collections = HashMap::new();
+    let mut readable: HashMap<Uuid, Document> = HashMap::new();
+    for (cid, ids) in by_collection {
+        let Some(c) = state.schemas.get_by_id(cid) else {
+            continue;
+        };
+        if let Some(read) = viewer.job_readable(&c) {
+            let read = HashMap::from([(c.id, read)]);
+            let docs = get_many_readable(&state.pool, &ids, &read).await?;
+            readable.extend(docs.into_iter().map(|(_, d)| (d.id, d)));
+        }
+        collections.insert(cid, c);
+    }
+    let users: Vec<Uuid> = rows.iter().filter_map(|r| r.created_by).collect();
+    let emails: HashMap<Uuid, String> = emails_and_roles(&state.pool, &users)
+        .await?
+        .into_iter()
+        .map(|(id, email, _)| (id, email))
+        .collect();
+    let at = |t: OffsetDateTime| {
+        t.format(&Rfc3339)
+            .map_err(|e| ApiError::Internal(e.to_string()))
+    };
+    rows.iter()
+        .map(|r| {
+            let c = r.collection_id.and_then(|id| collections.get(&id));
+            // Only a document they can read lends its collection to the problem's check.
+            let doc = r.document_id.and_then(|id| readable.get(&id));
+            let shown = doc.and(c).map(|c| &**c);
+            let document = match (c, r.document_id) {
+                (Some(c), Some(id)) => json!({
+                    "collection": c.schema.slug,
+                    "id": id,
+                    "title": doc.and_then(|d| title(&viewer, c, d)),
+                }),
+                _ => Value::Null,
+            };
+            let created_by = r.created_by.and_then(|id| {
+                emails
+                    .get(&id)
+                    .map(|email| json!({ "id": id, "email": email }))
+            });
+            Ok(json!({
+                "id": r.id,
+                "kind": r.kind,
+                "state": r.state,
+                "attempts": r.attempts,
+                "maxAttempts": r.max_attempts,
+                "runAt": at(r.run_at)?,
+                "createdAt": at(r.created_at)?,
+                "finishedAt": r.finished_at.map(at).transpose()?,
+                "document": document,
+                "createdBy": created_by,
+                "error": error_json(r.error_code.as_deref(), r.result.as_ref(), &viewer, shown),
+                // Step 12's policy table decides these.
+                "canRetry": false,
+                "canCancel": false,
+            }))
+        })
+        .collect()
+}
+
+/// `doc`'s title as `viewer` may read it: its `admin.useAsTitle` field, else a `title` or
+/// `name` one, when that's a non-empty string or a number.
+fn title(viewer: &Access, c: &Collection, doc: &Document) -> Option<Value> {
+    let named = c.schema.admin.as_ref().and_then(|a| a.use_as_title.clone());
+    let names = match &named {
+        Some(n) => vec![n.as_str()],
+        None => vec!["title", "name"],
+    };
+    names
+        .into_iter()
+        .filter(|n| viewer.reads(c, n))
+        .filter_map(|n| doc.data.get(n))
+        .find(|v| v.is_number() || v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        .cloned()
 }
 
 #[cfg(test)]

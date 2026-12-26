@@ -1001,7 +1001,7 @@ fn already_queued(slug: &str, job: Uuid) -> ApiError {
 /// A job as its route shows it. One that failed with no answer kept, such as one whose
 /// lease ran out on its last attempt, still gets one, so a client never sees a failure it
 /// can't read.
-fn job_json(s: &jobs::Status) -> Result<Value, ApiError> {
+pub(crate) fn job_json(s: &jobs::Status) -> Result<Value, ApiError> {
     let at = |t: OffsetDateTime| {
         t.format(&Rfc3339)
             .map_err(|e| ApiError::Internal(e.to_string()))
@@ -1029,28 +1029,6 @@ fn job_json(s: &jobs::Status) -> Result<Value, ApiError> {
             (result, _) => json!(result),
         },
     }))
-}
-
-/// `GET /api/admin/jobs/{id}`: a schema change or preview a request queued, for whoever may
-/// change schemas, as they're the ones who queue them. Any other job is missing. Its
-/// `last_error` is never shown; `result` says what went wrong.
-pub async fn job(
-    State(state): State<AppState>,
-    principal: Principal,
-    path: Result<Path<String>, PathRejection>,
-) -> Result<Json<Value>, ApiError> {
-    authorize(&principal, Action::Schemas, "")?;
-    let Path(id) = path.map_err(|_| ApiError::NotFound)?;
-    let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
-    match jobs::status(&state.pool, id).await? {
-        Some(s)
-            if [SCHEMA_CHANGE, SCHEMA_PREVIEW, SCHEMA_CREATE, SCHEMA_DELETE]
-                .contains(&s.kind.as_str()) =>
-        {
-            Ok(Json(job_json(&s)?))
-        }
-        _ => Err(ApiError::NotFound),
-    }
 }
 
 /// A fault worth running again: ours, or the database's, a deadlock or serialization
