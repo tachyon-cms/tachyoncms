@@ -235,8 +235,12 @@ async fn non_admins_get_403(pool: PgPool) {
     ] {
         assert_problem(&send(&editor, "GET", &uri, None).await, 403);
     }
+    let retry_uri = format!("/api/admin/jobs/{id}/retry");
+    assert_problem(&send(&editor, "POST", &retry_uri, None).await, 403);
     let anon = tachyon_api::router(pool.clone()).await.unwrap();
     assert_problem(&send(&anon, "GET", "/api/admin/jobs", None).await, 401);
+    assert_problem(&send(&anon, "POST", &retry_uri, None).await, 401);
+    assert_eq!(state(&pool, id).await.0, "failed");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -261,12 +265,26 @@ async fn a_key_without_admin_scope_gets_403(pool: PgPool) {
     ] {
         assert_problem(&send(&narrow, "GET", &uri, None).await, 403);
     }
+    assert_problem(&retry(&narrow, id).await, 403);
     let full = with_key(api, &key(json!(["admin"])).await);
     assert_eq!(ids(&get(&full, "/api/admin/jobs").await), strs(&[id]));
     assert_eq!(
         get(&full, &format!("/api/admin/jobs/{id}")).await["id"],
         id.to_string()
     );
+    let res = retry(&full, id).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let actor: (String, Uuid) =
+        sqlx::query_as("SELECT actor_type, actor_id FROM audit_log WHERE subject_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let key_id: Uuid = sqlx::query_scalar("SELECT id FROM api_keys WHERE scopes = '{admin}'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(actor, ("key".to_owned(), key_id), "the key that retried it");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -704,4 +722,374 @@ async fn a_reader_of_published_copies_sees_the_published_title(pool: PgPool) {
         row["error"]["problem"]["errors"][0]["path"], "title",
         "{row}"
     );
+}
+
+async fn retry(app: &Router, id: Uuid) -> Res {
+    send(app, "POST", &format!("/api/admin/jobs/{id}/retry"), None).await
+}
+
+/// A retry refused with a 409 and `code`.
+async fn refused(app: &Router, id: Uuid, code: &str) {
+    let res = retry(app, id).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], code, "{}", res.json);
+}
+
+/// Makes every queued job due now, then waits until none is queued or running. The
+/// storage sweep is left to its hour.
+async fn run_due(pool: &PgPool) {
+    for _ in 0..200 {
+        sqlx::query(
+            "UPDATE jobs SET run_at = now()
+             WHERE state = 'queued' AND kind <> 'file_cleanup_sweep'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs
+             WHERE state IN ('queued', 'running') AND kind <> 'file_cleanup_sweep'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if pending == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("jobs still pending");
+}
+
+/// Document `doc`'s jobs, oldest first.
+async fn doc_jobs(pool: &PgPool, doc: Uuid) -> Vec<(Uuid, String)> {
+    sqlx::query_as("SELECT id, state FROM jobs WHERE document_id = $1 ORDER BY created_at, id")
+        .bind(doc)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// A post whose scheduled publish failed on its link to an author who's only a draft, with
+/// a worker running: the Admin, the post's id, the author's, and the failed job's.
+async fn failed_schedule(pool: &PgPool) -> (Router, Uuid, Uuid, Uuid) {
+    let admin = admin(pool).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        json!({"slug": "authors", "versions": {"drafts": true},
+               "fields": [{"name": "name", "type": "text"}]}),
+    )
+    .await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "author", "type": "relationship", "relationTo": "authors"}
+        ]}),
+    )
+    .await;
+    let author = id_of(&ok(&admin, "POST", "/api/authors", json!({"name": "D"})).await);
+    let post = id_of(
+        &ok(
+            &admin,
+            "POST",
+            "/api/posts",
+            json!({"title": "Linked", "author": author}),
+        )
+        .await,
+    );
+    let publish_at = at(pool, 1).await;
+    ok(
+        &admin,
+        "PUT",
+        &format!("/api/posts/{post}/schedule"),
+        json!({"publishAt": publish_at}),
+    )
+    .await;
+    // Started now: workers run until the pool closes.
+    drop(app(pool, 1).await);
+    run_due(pool).await;
+    let ran = doc_jobs(pool, post).await;
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert_eq!(ran[0].1, "failed", "{ran:?}");
+    (admin, post, author, ran[0].0)
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn retrying_a_failed_publish_after_fixing_the_link_publishes(pool: PgPool) {
+    let (admin, post, author, job) = failed_schedule(&pool).await;
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    assert_problem(
+        &send(&anon, "GET", &format!("/api/posts/{post}"), None).await,
+        404,
+    );
+    ok(
+        &admin,
+        "POST",
+        &format!("/api/authors/{author}/publish"),
+        json!({}),
+    )
+    .await;
+
+    let res = retry(&admin, job).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["id"], job.to_string(), "{}", res.json);
+    run_due(&pool).await;
+    assert_eq!(doc_jobs(&pool, post).await, [(job, "done".to_owned())]);
+    let live = send(&anon, "GET", &format!("/api/posts/{post}"), None).await;
+    assert_eq!(live.status, 200, "{}", live.json);
+    assert_eq!(live.json["title"], "Linked");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn retry_after_the_document_changed_is_changed_since(pool: PgPool) {
+    let (admin, post, _, job) = failed_schedule(&pool).await;
+    ok(
+        &admin,
+        "PATCH",
+        &format!("/api/posts/{post}"),
+        json!({"title": "Edited"}),
+    )
+    .await;
+    refused(&admin, job, "changed_since").await;
+    assert_eq!(doc_jobs(&pool, post).await, [(job, "failed".to_owned())]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn retry_after_a_later_schedule_ran_is_changed_since(pool: PgPool) {
+    let (admin, post, _, job) = failed_schedule(&pool).await;
+    let publish_at = at(&pool, 1).await;
+    ok(
+        &admin,
+        "PUT",
+        &format!("/api/posts/{post}/schedule"),
+        json!({"publishAt": publish_at}),
+    )
+    .await;
+    run_due(&pool).await;
+    assert_eq!(doc_jobs(&pool, post).await.len(), 2);
+    refused(&admin, job, "changed_since").await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn retry_of_a_trashed_documents_job_is_changed_since(pool: PgPool) {
+    let (admin, post, _, job) = failed_schedule(&pool).await;
+    let res = send(&admin, "DELETE", &format!("/api/posts/{post}"), None).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    refused(&admin, job, "changed_since").await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_schema_job_without_schema_version_is_not_retryable(pool: PgPool) {
+    let admin = admin(&pool).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let version: i32 =
+        sqlx::query_scalar("SELECT schema_version FROM collections WHERE slug = 'posts'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let schema_job = |request: Value| {
+        let pool = pool.clone();
+        async move {
+            let id = seed(&pool, "schema_change", "failed", -1, Some(-1)).await;
+            sqlx::query("UPDATE jobs SET payload = $2 WHERE id = $1")
+                .bind(id)
+                .bind(json!({"slug": "posts", "request": request}))
+                .execute(&pool)
+                .await
+                .unwrap();
+            id
+        }
+    };
+    let schema = json!({"slug": "posts", "fields": [{"name": "headline", "type": "text"}]});
+    let unversioned = schema_job(json!({"schema": schema})).await;
+    refused(&admin, unversioned, "not_retryable").await;
+    let stale = schema_job(json!({"schema": schema, "schemaVersion": version + 1})).await;
+    refused(&admin, stale, "changed_since").await;
+    let current = schema_job(json!({"schema": schema, "schemaVersion": version})).await;
+    let res = retry(&admin, current).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["state"], "queued", "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn retry_raises_the_ceiling_clears_deferred_and_keeps_attempts(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let id = seed(&pool, "image_sizes", "failed", -1, Some(-1)).await;
+    sqlx::query(
+        "UPDATE jobs SET attempts = 5, payload = '{\"deferred\": 3, \"file\": \"f\"}',
+             error_code = 'fault', result = '{\"status\": 500}', locked_until = now()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let res = retry(&admin, id).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let row = &res.json;
+    assert_eq!(row["state"], "queued", "{row}");
+    assert_eq!(row["attempts"], 5, "{row}");
+    assert_eq!(row["maxAttempts"], 10, "{row}");
+    assert_eq!(row["error"], Value::Null, "{row}");
+    assert_eq!(row["finishedAt"], Value::Null, "{row}");
+    let (payload, result, locked, due): (Value, Option<Value>, Option<OffsetDateTime>, bool) =
+        sqlx::query_as(
+            "SELECT payload, result, locked_until, run_at <= now() FROM jobs WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(payload, json!({"file": "f"}));
+    assert_eq!((result, locked, due), (None, None, true));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stale_run_cannot_complete_a_retried_job(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let id = seed(&pool, "image_sizes", "queued", -1, None).await;
+    sqlx::query("UPDATE jobs SET attempts = 4 WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let lease = Duration::from_secs(60);
+    let old = jobs::claim(&pool, lease).await.unwrap().unwrap();
+    assert_eq!((old.id, old.attempts), (id, 5));
+    jobs::fail(&pool, &old, "boom", "fault", false)
+        .await
+        .unwrap();
+
+    let res = retry(&admin, id).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let new = jobs::claim(&pool, lease).await.unwrap().unwrap();
+    assert_eq!((new.id, new.attempts), (id, 6));
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(!jobs::complete_in(&mut conn, &old).await.unwrap());
+    assert!(jobs::complete_in(&mut conn, &new).await.unwrap());
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_newer_pending_job_is_newer_pending(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let failed = seed(&pool, "regenerate_sizes", "failed", -1, Some(-1)).await;
+    let pending = seed(&pool, "regenerate_sizes", "queued", 1, None).await;
+    sqlx::query("UPDATE jobs SET dedupe_key = 'regenerate:x' WHERE id = ANY($1)")
+        .bind([failed, pending])
+        .execute(&pool)
+        .await
+        .unwrap();
+    refused(&admin, failed, "newer_pending").await;
+    assert_eq!(state(&pool, failed).await.0, "failed");
+    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audited, 0, "a refused retry writes no audit row");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn retrying_a_queued_job_is_not_failed(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let queued = seed(&pool, "image_sizes", "queued", 1, None).await;
+    refused(&admin, queued, "not_failed").await;
+    assert_problem(&retry(&admin, Uuid::now_v7()).await, 404);
+    assert_problem(
+        &send(&admin, "POST", "/api/admin/jobs/nope/retry", None).await,
+        404,
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn two_retries_at_once_requeue_once(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let id = seed(&pool, "image_sizes", "failed", -1, Some(-1)).await;
+    let (a, b) = tokio::join!(retry(&admin, id), retry(&admin, id));
+    let mut statuses = [a.status.as_u16(), b.status.as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 409], "{} {}", a.json, b.json);
+    let lost = if a.status == 409 { a } else { b };
+    assert_eq!(lost.json["code"], "not_failed", "{}", lost.json);
+    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE subject_id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audited, 1);
+    assert_eq!(state(&pool, id).await.0, "queued");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_retry_writes_its_audit_row(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let ed = add_user(&pool, "ed@example.com", "editor").await;
+    let id = seed(&pool, "image_sizes", "failed", -1, Some(-1)).await;
+    sqlx::query("UPDATE jobs SET created_by = $2 WHERE id = $1")
+        .bind(id)
+        .bind(ed)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = retry(&admin, id).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let me: Uuid = sqlx::query_scalar("SELECT user_id FROM accounts WHERE email = $1")
+        .bind(common::ADMIN)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('actor_type', actor_type, 'actor_id', actor_id,
+                    'action', action, 'subject_type', subject_type, 'subject_id', subject_id,
+                    'client', host(client), 'detail', detail)
+         FROM audit_log",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        [json!({
+            "actor_type": "user",
+            "actor_id": me,
+            "action": "job.retried",
+            "subject_type": "job",
+            "subject_id": id,
+            // Served without connect info, every client resolves to this.
+            "client": "0.0.0.0",
+            "detail": {"kind": "image_sizes"},
+        })]
+    );
+    let created_by: Option<Uuid> = sqlx::query_scalar("SELECT created_by FROM jobs WHERE id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(created_by, Some(ed), "it still runs as whoever queued it");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn never_give_up_jobs_are_not_retryable(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let sweep = seed(&pool, "file_cleanup_sweep", "failed", -1, Some(-1)).await;
+    sqlx::query("UPDATE jobs SET max_attempts = 2147483647 WHERE id = $1")
+        .bind(sweep)
+        .execute(&pool)
+        .await
+        .unwrap();
+    refused(&admin, sweep, "not_retryable").await;
+    let preview = seed(&pool, "schema_preview", "failed", -1, Some(-1)).await;
+    refused(&admin, preview, "not_retryable").await;
+    assert_eq!(state(&pool, sweep).await.0, "failed");
 }

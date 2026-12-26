@@ -6,19 +6,23 @@ use axum::Json;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, State};
 use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
 use tachyon_core::access::path_readable;
 use tachyon_core::auth::Action;
+use tachyon_db::audit::{self, Actor, Entry};
 use tachyon_db::auth::emails_and_roles;
-use tachyon_db::collections::Collection;
+use tachyon_db::collections::{self, Collection};
 use tachyon_db::documents::Document;
-use tachyon_db::jobs::{self, JobRow};
+use tachyon_db::jobs::{self, JobRow, Requeue};
 use tachyon_db::query::{get_many_readable, readable_ids};
+use tachyon_db::{DbError, End, in_tx};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::access::{Access, Reach};
 use crate::auth::authorize;
+use crate::auth::client::Client;
 use crate::auth::principal::Principal;
 use crate::collections::{SCHEMA_CHANGE, SCHEMA_CREATE, SCHEMA_DELETE, SCHEMA_PREVIEW, job_json};
 use crate::jobs::Code;
@@ -139,6 +143,89 @@ pub async fn get_one(
     if authorize(&principal, Action::Users, "users").is_err() {
         return Err(ApiError::NotFound);
     }
+    let mut docs = rows_json(&state, principal, std::slice::from_ref(&row)).await?;
+    Ok(Json(docs.pop().unwrap_or_default()))
+}
+
+/// `POST /api/admin/jobs/{id}/retry`: queues a failed job again, for whoever manages users,
+/// once the checks its kind needs find the world hasn't moved on since it failed. The
+/// checks, the requeue and its audit row are one transaction under the job's row lock, so
+/// two retries at once requeue it once. It still runs as whoever queued it.
+pub async fn retry(
+    State(state): State<AppState>,
+    principal: Principal,
+    client: Client,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&principal, Action::Users, "users")?;
+    let Path(id) = path.map_err(|_| ApiError::NotFound)?;
+    let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
+    let actor = match &principal {
+        Principal::Key { key, .. } => Actor::Key(*key),
+        p => Actor::User(
+            p.identity()
+                .ok_or_else(|| ApiError::Internal("an authorized caller with no identity".into()))?
+                .user_id,
+        ),
+    };
+    let refused = |code: &'static str, why: &str| -> Result<End<JobRow>, ApiError> {
+        Err(ApiError::Conflict(why.into()).coded(code))
+    };
+    let row = in_tx(&state.pool, async |tx: &mut PgConnection| {
+        let row = jobs::row_locked(tx, id).await?.ok_or(ApiError::NotFound)?;
+        if row.state != "failed" {
+            return refused("not_failed", "only a failed job can be retried");
+        }
+        let changed = "it's out of date: what it works on changed since it failed";
+        match policy(&row.kind, row.max_attempts).0 {
+            RetryPolicy::Never => return refused("not_retryable", "this job can't be retried"),
+            RetryPolicy::Plain => {}
+            RetryPolicy::CheckedDocument => {
+                if jobs::changed_since(tx, id).await? {
+                    return refused("changed_since", changed);
+                }
+            }
+            RetryPolicy::CheckedSchema => {
+                let payload = jobs::payload(tx, id).await?.unwrap_or_default();
+                let (Some(slug), Some(version)) = (
+                    payload["slug"].as_str(),
+                    payload["request"]["schemaVersion"].as_i64(),
+                ) else {
+                    return refused(
+                        "not_retryable",
+                        "it names no schema version to check, so it can't be retried",
+                    );
+                };
+                match collections::get_by_slug(&mut *tx, slug).await {
+                    Ok(c) if i64::from(c.schema_version) == version => {}
+                    Ok(_) | Err(DbError::NotFound) => return refused("changed_since", changed),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        match jobs::requeue_failed(tx, id).await? {
+            Requeue::Done => {}
+            Requeue::NotFailed => {
+                return refused("not_failed", "only a failed job can be retried");
+            }
+            Requeue::NewerPending => {
+                return refused("newer_pending", "a newer job for the same thing is pending");
+            }
+        }
+        let entry = Entry {
+            actor,
+            action: "job.retried",
+            subject: Some(("job", id)),
+            client: Some(client.ip),
+            detail: json!({ "kind": row.kind }),
+        };
+        audit::write(tx, &entry).await?;
+        Ok(End::Commit(row))
+    })
+    .await?;
+    let row = jobs::row(&state.pool, row.id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
     let mut docs = rows_json(&state, principal, std::slice::from_ref(&row)).await?;
     Ok(Json(docs.pop().unwrap_or_default()))
 }
