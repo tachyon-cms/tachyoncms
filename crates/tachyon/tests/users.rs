@@ -520,24 +520,53 @@ fn on_terminal(mut cmd: Command, interrupt: bool, lines: &str) -> OnTerminal {
     // Kept open here, so its settings can be read after the command ends.
     let kept = terminal.try_clone().unwrap();
     let mut child = cmd.stdin(Stdio::from(terminal)).spawn().unwrap();
+    // Every read and wait below blocks, so a hung command would stall the run until the CI
+    // job's own timeout. Past a minute it's killed, which ends them, and the test fails.
+    let pid = rustix::process::Pid::from_child(&child);
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        let hung = finished.recv_timeout(std::time::Duration::from_secs(60))
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        if hung {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+        hung
+    });
+    let hung = |said: &[u8]| -> ! {
+        panic!(
+            "set-password on a terminal didn't finish within 60 s; it said: {}",
+            String::from_utf8_lossy(said)
+        )
+    };
     let mut stderr = child.stderr.take().unwrap();
     let mut said = Vec::new();
     while !said.ends_with(b"New password: ") {
         let mut byte = [0];
-        let n = stderr.read(&mut byte).unwrap();
-        assert_eq!(n, 1, "{}", String::from_utf8_lossy(&said));
+        if stderr.read(&mut byte).unwrap() == 0 {
+            let _ = done.send(());
+            if watchdog.join().unwrap() {
+                hung(&said);
+            }
+            panic!(
+                "ended before the prompt: {}",
+                String::from_utf8_lossy(&said)
+            );
+        }
         said.push(byte[0]);
     }
     // Echo is off by now: the prompt comes after it's turned off.
     let mut master = std::fs::File::from(master);
     if interrupt {
-        let pid = rustix::process::Pid::from_child(&child);
         rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
     } else {
         master.write_all(lines.as_bytes()).unwrap();
     }
     stderr.read_to_end(&mut said).unwrap();
     let status = child.wait().unwrap();
+    let _ = done.send(());
+    if watchdog.join().unwrap() {
+        hung(&said);
+    }
     // Whatever the terminal echoed is waiting on the master; nothing more is coming.
     rustix::fs::fcntl_setfl(&master, rustix::fs::OFlags::NONBLOCK).unwrap();
     let mut echoed = Vec::new();
