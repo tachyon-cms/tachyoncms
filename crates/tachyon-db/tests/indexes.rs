@@ -1115,15 +1115,12 @@ async fn the_failed_list_uses_jobs_failed(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_job_sweep_uses_jobs_finished(pool: PgPool) {
     // The selection `jobs::claim` deletes by, as a generic plan.
-    let sql = "BEGIN; SET LOCAL enable_seqscan = off; EXPLAIN (GENERIC_PLAN)
-        SELECT id FROM jobs
-        WHERE tenant_id = $1 AND state IN ('done', 'cancelled', 'failed')
-          AND finished_at < now() - make_interval(days => LEAST($2::int, $3::int))
-          AND finished_at < now() - make_interval(
-                  days => CASE state WHEN 'failed' THEN $3::int ELSE $2::int END)
-        LIMIT 100; ROLLBACK";
+    let sql = format!(
+        "BEGIN; SET LOCAL enable_seqscan = off; EXPLAIN (GENERIC_PLAN) {} LIMIT 100; ROLLBACK",
+        tachyon_db::jobs::SWEEP_SELECT
+    );
     let mut conn = pool.acquire().await.unwrap();
-    let explained: Vec<String> = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+    let explained: Vec<String> = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
         .fetch_all(&mut *conn)
         .await
         .unwrap()

@@ -300,6 +300,28 @@ pub async fn replace_queued(conn: &mut PgConnection, job: &NewJob<'_>) -> Result
     }
 }
 
+/// What `claim` sweeps: finished jobs past their age, `$1` the tenant, `$2` and `$3` the days
+/// to keep done/cancelled and failed ones. Shared so a test can EXPLAIN the very text.
+#[doc(hidden)]
+pub const SWEEP_SELECT: &str = r#"SELECT id FROM jobs
+WHERE tenant_id = $1 AND state IN ('done', 'cancelled', 'failed')
+      -- The first bound is what `jobs_finished` can serve; the second picks
+      -- each state's own age.
+      AND finished_at < now() - make_interval(days => LEAST($2::int, $3::int))
+      AND finished_at < now() - make_interval(
+              days => CASE state WHEN 'failed' THEN $3::int ELSE $2::int END)
+      -- A failed cleanup is the only record of objects left in storage, so it's
+      -- kept until the sweep gets it done: a file's while the file isn't live
+      -- again, stale sizes' while it ran out of attempts (a refused payload never
+      -- will be done).
+      AND NOT (kind = 'file_cleanup' AND state = 'failed'
+               AND CASE WHEN payload ? 'file' THEN EXISTS (
+                            SELECT 1 FROM files f
+                            WHERE f.id = CASE WHEN payload->>'file' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                                              THEN (payload->>'file')::uuid END
+                              AND f.state <> 'live')
+                        ELSE attempts >= max_attempts END)"#;
+
 /// Leases one job for `lease`: a queued one that's due, or a running one whose lease ran
 /// out, which is recorded as `lease_lost`. Rows another worker holds are skipped, not
 /// waited for. A job that lost its lease
@@ -324,33 +346,13 @@ pub async fn claim(
     )
     .execute(pool)
     .await?;
-    sqlx::query!(
-        r#"DELETE FROM jobs
-           WHERE id IN (
-               SELECT id FROM jobs
-               WHERE tenant_id = $1 AND state IN ('done', 'cancelled', 'failed')
-                 -- The first bound is what `jobs_finished` can serve; the second picks
-                 -- each state's own age.
-                 AND finished_at < now() - make_interval(days => LEAST($2::int, $3::int))
-                 AND finished_at < now() - make_interval(
-                         days => CASE state WHEN 'failed' THEN $3::int ELSE $2::int END)
-                 -- A failed cleanup is the only record of objects left in storage, so it's
-                 -- kept until the sweep gets it done: a file's while the file isn't live
-                 -- again, stale sizes' while it ran out of attempts (a refused payload never
-                 -- will be done).
-                 AND NOT (kind = 'file_cleanup' AND state = 'failed'
-                          AND CASE WHEN payload ? 'file' THEN EXISTS (
-                                       SELECT 1 FROM files f
-                                       WHERE f.id = CASE WHEN payload->>'file' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                                                         THEN (payload->>'file')::uuid END
-                                         AND f.state <> 'live')
-                                   ELSE attempts >= max_attempts END)
-               LIMIT 100
-               FOR UPDATE SKIP LOCKED)"#,
-        DEFAULT_TENANT,
-        keep.finished_days,
-        keep.failed_days,
-    )
+    // Only constants and numbers bound below go into the text.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM jobs WHERE id IN ({SWEEP_SELECT} LIMIT 100 FOR UPDATE SKIP LOCKED)"
+    )))
+    .bind(DEFAULT_TENANT)
+    .bind(keep.finished_days)
+    .bind(keep.failed_days)
     .execute(pool)
     .await?;
     let job = sqlx::query_as!(
