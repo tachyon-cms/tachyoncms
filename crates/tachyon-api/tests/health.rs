@@ -64,7 +64,7 @@ async fn readyz_answers_ready_with_exactly_one_key(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_not_ready_body_has_only_the_fixed_fields(pool: PgPool) {
     let app = tachyon_api::router(pool.clone()).await.unwrap();
-    // A migration recorded as failed: the database isn't at this binary's migrations.
+    // A migration recorded as failed.
     sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
          VALUES (1, 'test', false, '\\x00', 0)",

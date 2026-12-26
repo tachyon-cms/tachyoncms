@@ -195,31 +195,29 @@ async fn select_1(c: impl PgExecutor<'_>) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1").execute(c).await.map(drop)
 }
 
-/// The database is at exactly this binary's newest migration, and none failed. Drops the
-/// connection when the query fails, so the next check starts on a fresh one.
+/// Every migration this binary needs has run, and none failed. A database ahead of the
+/// binary passes: in a rolling upgrade the first new server migrates, and the old ones
+/// must keep serving, which they can because migrations are online (expand, then
+/// contract) by rule. Drops the connection when the query fails, so the next check
+/// starts on a fresh one.
 async fn migrations(conn: &mut Option<PgConnection>) -> Check {
     let Some(c) = conn.as_mut() else {
         return Check::Failed;
     };
-    let newest = tachyon_db::MIGRATOR.iter().map(|m| m.version).max();
-    let row = sqlx::query_as::<_, (Option<i64>, Option<bool>, Option<i64>)>(
-        "SELECT max(version) FILTER (WHERE success), bool_or(NOT success), max(version) \
+    let needed = tachyon_db::MIGRATOR.iter().map(|m| m.version).max();
+    let row = sqlx::query_as::<_, (Option<i64>, Option<bool>)>(
+        "SELECT max(version) FILTER (WHERE success), bool_or(NOT success) \
          FROM _sqlx_migrations",
     )
     .fetch_one(c);
     match within(row).await {
-        Ok((applied, failed, latest))
-            if applied == newest && failed != Some(true) && latest <= newest =>
-        {
-            Check::Ok
-        }
-        Ok((applied, failed, latest)) => {
+        Ok((applied, failed)) if applied >= needed && failed != Some(true) => Check::Ok,
+        Ok((applied, failed)) => {
             tracing::warn!(
                 ?applied,
                 ?failed,
-                ?latest,
-                ?newest,
-                "readiness: the migrations check failed: the database isn't at this binary's migrations"
+                ?needed,
+                "readiness: the migrations check failed: a migration failed, or the database is behind this binary"
             );
             Check::Failed
         }
@@ -394,10 +392,21 @@ mod tests {
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-    async fn a_newer_migration_row_fails_migrations(pool: PgPool) {
+    async fn a_newer_migration_row_keeps_an_old_server_ready(pool: PgPool) {
+        let h = health(&pool);
+        add_migration(&pool, newest(&pool).await + 1, true).await;
+        assert_eq!(h.readiness().await["migrations"], Check::Ok);
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_database_behind_the_binary_fails_migrations(pool: PgPool) {
         let h = health(&pool);
         assert_eq!(h.readiness().await["migrations"], Check::Ok);
-        add_migration(&pool, newest(&pool).await + 1, true).await;
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1")
+            .bind(newest(&pool).await)
+            .execute(&pool)
+            .await
+            .unwrap();
         expire(&h).await;
         assert_eq!(h.readiness().await["migrations"], Check::Failed);
     }
