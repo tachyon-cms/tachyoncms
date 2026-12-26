@@ -361,6 +361,37 @@ async fn invalid_key_token_and_share_link_are_counted(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_429_on_live_preview_answers_the_site_across_origins(pool: PgPool) {
+    const SITE: &str = "https://site.example";
+    let (app, _) = site(&pool, limits("off", "1/hour")).await;
+    let uri = format!("/api/pages/{}/live-preview", uuid::Uuid::now_v7());
+    let preview = |ip: &str, origin: &str| {
+        from(ip, "POST", &uri)
+            .header("origin", origin)
+            .header("authorization", "Bearer tcp_nope_bad")
+    };
+    let body = Some(r#"{"data": {}}"#);
+    for (ip, origin) in [
+        ("203.0.113.1", SITE),
+        ("203.0.113.2", "https://evil.example"),
+    ] {
+        assert_problem(&send_with(&app, preview(ip, origin), body).await, 401);
+        let res = send_with(&app, preview(ip, origin), body).await;
+        assert_limited(&res);
+        let (acao, exposed) = (
+            res.headers.get("access-control-allow-origin"),
+            res.headers.get("access-control-expose-headers"),
+        );
+        if origin == SITE {
+            assert_eq!(acao.unwrap(), SITE);
+            assert_eq!(exposed.unwrap(), "retry-after");
+        } else {
+            assert!(acao.is_none() && exposed.is_none(), "{origin}");
+        }
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_stale_cookie_is_not_a_credential_failure(pool: PgPool) {
     // The production limits: 30 failed credentials a minute.
     let (app, _) = site(&pool, Options::default()).await;
