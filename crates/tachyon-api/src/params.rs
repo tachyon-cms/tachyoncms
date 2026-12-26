@@ -202,7 +202,7 @@ pub(crate) fn job_params(raw: Option<&str>) -> Result<tachyon_db::jobs::ListFilt
     )?;
     let state = single(&params, "state")?.map(str::to_owned);
     if let Some(s) = &state
-        && !["queued", "running", "done", "failed", "cancelled"].contains(&s.as_str())
+        && !tachyon_db::jobs::STATES.contains(&s.as_str())
     {
         return Err(bad(
             "state must be one of queued, running, done, failed and cancelled",

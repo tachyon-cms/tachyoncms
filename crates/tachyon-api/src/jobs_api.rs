@@ -1,6 +1,6 @@
 //! The jobs routes: what whoever manages users may see of the jobs queue.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::rejection::PathRejection;
@@ -12,7 +12,7 @@ use tachyon_db::auth::emails_and_roles;
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::Document;
 use tachyon_db::jobs::{self, JobRow};
-use tachyon_db::query::get_many_readable;
+use tachyon_db::query::{get_many_readable, readable_ids};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -143,8 +143,9 @@ pub async fn get_one(
     Ok(Json(docs.pop().unwrap_or_default()))
 }
 
-/// `rows` as `principal` is shown them: each document read under their rules, one read per
-/// collection, its title and the job's kept problem shown only when they can read it.
+/// `rows` as `principal` is shown them: each document's title as they read it, and the
+/// job's kept problem only when they may read the draft it works on, a read or two per
+/// collection.
 async fn rows_json(
     state: &AppState,
     principal: Principal,
@@ -158,15 +159,23 @@ async fn rows_json(
         }
     }
     let mut collections = HashMap::new();
-    let mut readable: HashMap<Uuid, Document> = HashMap::new();
+    // Each document as they read it, for its title: its draft where they may read that,
+    // else what's published.
+    let mut titled: HashMap<Uuid, Document> = HashMap::new();
+    // The documents whose draft, the copy a job works on, they may read.
+    let mut readable: HashSet<Uuid> = HashSet::new();
     for (cid, ids) in by_collection {
         let Some(c) = state.schemas.get_by_id(cid) else {
             continue;
         };
-        if let Some(read) = viewer.job_readable(&c) {
+        if let Some(read) = viewer.title_readable(&c) {
             let read = HashMap::from([(c.id, read)]);
             let docs = get_many_readable(&state.pool, &ids, &read).await?;
-            readable.extend(docs.into_iter().map(|(_, d)| (d.id, d)));
+            titled.extend(docs.into_iter().map(|(_, d)| (d.id, d)));
+        }
+        if let Some(read) = viewer.job_readable(&c) {
+            let read = HashMap::from([(c.id, read)]);
+            readable.extend(readable_ids(&state.pool, &ids, &read).await?);
         }
         collections.insert(cid, c);
     }
@@ -184,13 +193,14 @@ async fn rows_json(
         .map(|r| {
             let c = r.collection_id.and_then(|id| collections.get(&id));
             // Only a document they can read lends its collection to the problem's check.
-            let doc = r.document_id.and_then(|id| readable.get(&id));
-            let shown = doc.and(c).map(|c| &**c);
+            let shown = c
+                .filter(|_| r.document_id.is_some_and(|id| readable.contains(&id)))
+                .map(|c| &**c);
             let document = match (c, r.document_id) {
                 (Some(c), Some(id)) => json!({
                     "collection": c.schema.slug,
                     "id": id,
-                    "title": doc.and_then(|d| title(&viewer, c, d)),
+                    "title": titled.get(&id).and_then(|d| title(&viewer, c, d)),
                 }),
                 _ => Value::Null,
             };

@@ -596,6 +596,9 @@ pub struct JobRow {
     pub payload_deferred: Option<i32>,
 }
 
+/// Every state a job can be in.
+pub const STATES: [&str; 5] = ["queued", "running", "done", "failed", "cancelled"];
+
 const ROW_COLUMNS: &str = "SELECT id, kind, state, attempts, max_attempts, run_at, created_at, \
      finished_at, document_id, collection_id, created_by, error_code, result, dedupe_key, \
      CASE WHEN payload->>'deferred' ~ '^[0-9]{1,9}$' THEN (payload->>'deferred')::int END \
@@ -604,14 +607,18 @@ const ROW_COLUMNS: &str = "SELECT id, kind, state, attempts, max_attempts, run_a
 /// ` WHERE …` for `f`.
 fn push_list_where(qb: &mut QueryBuilder<Postgres>, f: &ListFilter) {
     qb.push(" WHERE tenant_id = ").push_bind(DEFAULT_TENANT);
-    // Spelled out per state, so a failed list's filter is the `jobs_failed` index's.
     let at = match f.state.as_deref() {
         Some("done" | "failed" | "cancelled") => "finished_at",
         Some(_) => "run_at",
         None => "coalesce(finished_at, run_at)",
     };
     if let Some(state) = &f.state {
-        qb.push(" AND state = ").push_bind(state.clone());
+        // A literal from the fixed list, never the input, and not a bind: a generic plan
+        // can't match a bound state to the `jobs_failed` index's `WHERE state = 'failed'`.
+        match STATES.iter().find(|s| **s == state.as_str()) {
+            Some(s) => qb.push(format!(" AND state = '{s}'")),
+            None => qb.push(" AND FALSE"),
+        };
     }
     if let Some(kind) = &f.kind {
         qb.push(" AND kind = ").push_bind(kind.clone());

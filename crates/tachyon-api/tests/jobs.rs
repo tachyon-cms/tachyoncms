@@ -603,3 +603,86 @@ async fn the_builder_still_polls_schema_jobs(pool: PgPool) {
         ROW_KEYS
     );
 }
+
+async fn ok(app: &Router, method: &str, uri: &str, body: Value) -> Value {
+    let res = send(app, method, uri, Some(&body.to_string())).await;
+    assert!(res.status.is_success(), "{method} {uri}: {}", res.json);
+    res.json
+}
+
+/// The Admin, with `collection` made, and a `manager` (managing users, reading content)
+/// signed in; and the collection's id.
+async fn admin_and_manager(pool: &PgPool, collection: Value) -> (Router, Router, Uuid) {
+    let admin = admin(pool).await;
+    let role = json!({"slug": "manager", "name": "Manager",
+                      "abilities": {"content": "read", "schemas": false, "users": true}});
+    ok(&admin, "POST", "/api/admin/roles", role).await;
+    let slug = collection["slug"].as_str().unwrap().to_owned();
+    ok(&admin, "POST", "/api/admin/collections", collection).await;
+    let id = sqlx::query_scalar("SELECT id FROM collections WHERE slug = $1")
+        .bind(slug)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let manager = app_as(pool, "manager@example.com", "manager").await;
+    (admin, manager, id)
+}
+
+fn id_of(doc: &Value) -> Uuid {
+    doc["id"].as_str().unwrap().parse().unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_title_field_they_cant_read_names_nothing(pool: PgPool) {
+    let notes = json!({"slug": "notes", "fields": [
+        {"name": "title", "type": "text", "access": {"read": {"role": "editor"}}},
+        {"name": "body", "type": "text"}
+    ]});
+    let (admin, manager, notes) = admin_and_manager(&pool, notes).await;
+    let doc = ok(
+        &admin,
+        "POST",
+        "/api/notes",
+        json!({"title": "Secret", "body": "b"}),
+    )
+    .await;
+    let job = failed_publish(&pool, notes, id_of(&doc)).await;
+
+    let row = row_of(&manager, job).await;
+    assert_eq!(
+        row["document"],
+        json!({"collection": "notes", "id": doc["id"], "title": null}),
+        "{row}"
+    );
+    assert!(!row.to_string().contains("Secret"), "{row}");
+    assert_eq!(row_of(&admin, job).await["document"]["title"], "Secret");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_reader_of_published_copies_sees_the_published_title(pool: PgPool) {
+    let pages = json!({"slug": "pages", "versions": {"drafts": true},
+                       "fields": [{"name": "title", "type": "text"}]});
+    let (admin, manager, pages) = admin_and_manager(&pool, pages).await;
+    let live = ok(&admin, "POST", "/api/pages", json!({"title": "Published"})).await;
+    let one = format!("/api/pages/{}", id_of(&live));
+    ok(&admin, "POST", &format!("{one}/publish"), json!({})).await;
+    ok(&admin, "PATCH", &one, json!({"title": "Draft"})).await;
+    let unpublished = ok(&admin, "POST", "/api/pages", json!({"title": "Never"})).await;
+    let on_live = failed_publish(&pool, pages, id_of(&live)).await;
+    let on_unpublished = failed_publish(&pool, pages, id_of(&unpublished)).await;
+
+    let row = row_of(&manager, on_live).await;
+    assert_eq!(row["document"]["title"], "Published", "{row}");
+    // The problem is about the draft, which they can't read.
+    assert_eq!(row["error"], json!({"code": "invalid"}), "{row}");
+    let row = row_of(&manager, on_unpublished).await;
+    assert_eq!(row["document"]["title"], Value::Null, "{row}");
+    assert!(!row.to_string().contains("Never"), "{row}");
+
+    let row = row_of(&admin, on_live).await;
+    assert_eq!(row["document"]["title"], "Draft", "{row}");
+    assert_eq!(
+        row["error"]["problem"]["errors"][0]["path"], "title",
+        "{row}"
+    );
+}

@@ -1157,11 +1157,17 @@ impl Access {
 
     /// How the caller reads the document a job works on, of `c`: its draft where `c` has
     /// drafts (`ReadDrafts` and the read rule), else its published copy. `None` when they
-    /// can't, and then the job shows neither its document's title nor its kept problem.
+    /// can't, and then the job doesn't show its kept problem.
     pub(crate) fn job_readable(&self, c: &Collection) -> Option<Readable> {
         let drafts = c.schema.drafts();
         self.readable_in(c, drafts)
             .filter(|r| (r.copy == DocCopy::Draft) == drafts)
+    }
+
+    /// How the caller reads a document of `c` to name it: its draft where they may read
+    /// that, else what's published (`linked_in`).
+    pub(crate) fn title_readable(&self, c: &Collection) -> Option<Readable> {
+        self.linked_in(c, true)
     }
 
     /// Document `id` of `c` as this request reads it, when the caller may; a 404 when they
