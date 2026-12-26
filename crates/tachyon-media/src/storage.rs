@@ -1215,7 +1215,7 @@ mod tests {
             handed.borrow().iter().map(|(n, _)| n).collect::<Vec<_>>()
         );
         let err = open(&[id]).err().unwrap();
-        assert!(err.contains("needs its keys"), "{err}");
+        assert!(err.contains("needs its keys"));
         let both = ("TACHYON_STORAGE__R2__SECRET_ACCESS_KEY", "hunter2");
         let err = open(&[id, file, both]).err().unwrap();
         assert_eq!(
