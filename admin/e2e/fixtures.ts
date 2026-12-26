@@ -50,7 +50,9 @@ export async function apiAs(email: string, password = PASSWORD, baseURL = BASE):
 
 /** Slugs of the collections the running test made on the shared install, or undefined between
  * tests (a beforeAll's collection outlives one test, so it isn't counted). Each worker is a
- * process of its own, so this is the worker's. */
+ * process of its own, so this is the worker's. Only the `admin` fixture's posts and the pages'
+ * are counted: one made through `apiAs` or a bare `request.newContext` stays, as a slug every
+ * project shares must (content-types.spec's `new`). */
 let made: string[] | undefined;
 
 const COLLECTIONS = `${BASE}/api/admin/collections`;
@@ -64,18 +66,18 @@ function noteMade(url: string, ok: boolean, data: () => unknown) {
 
 /** Drops what the test made. Left behind, a whole run leaves hundreds, and every sign-in
  * reads every schema: late in a run under load, sign-in alone outlasted the 5 s expect. */
-async function dropMade() {
+async function dropMade(admin: () => Promise<APIRequestContext>) {
   let left = made?.reverse() ?? [];
   made = undefined;
   if (!left.length) return;
-  const api = await apiAs(ADMIN.email);
+  const api = await admin();
   // Last made first, again while any drop is refused for a link from one not dropped yet:
   // a schema changed later can link to one made after it.
   // shortcut: two that link to each other are both refused and left (a few a run, from
   // review.spec), not unlinked first; unlink them here if that ever adds up.
   while (left.length) {
     const refused: string[] = [];
-    const why: string[] = [];
+    const why: { slug: string; status: number; text: string; code: unknown }[] = [];
     for (const slug of left) {
       const res = await api.get(`/api/admin/collections/${slug}`);
       if (res.status() === 404) continue; // the test dropped it itself
@@ -86,21 +88,33 @@ async function dropMade() {
       const gone = await api.delete(`/api/admin/collections/${slug}?schemaVersion=${schemaVersion}&confirm=true`);
       if (gone.ok()) continue;
       refused.push(slug);
-      why.push(`${slug}: ${await gone.text()}`);
+      const text = await gone.text();
+      why.push({ slug, status: gone.status(), text, code: codeOf(text) });
     }
     if (refused.length === left.length) {
-      expect(why.every((w) => w.includes('"code":"referenced"')), `dropping what the test made:\n${why.join("\n")}`).toBe(true);
+      const said = why.map((w) => `${w.slug}: ${w.status} ${w.text}`).join("\n");
+      expect(why.every((w) => w.status === 409 && w.code === "referenced"), `dropping what the test made:\n${said}`).toBe(true);
       break;
     }
     left = refused;
   }
-  await api.dispose();
+}
+
+/** A problem answer's `code`, if it's JSON that has one. */
+function codeOf(text: string): unknown {
+  try {
+    return (JSON.parse(text) as { code?: unknown } | null)?.code;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Deletes the folders only `slug` may hold, with their contents moved out: left, its drop
  * would widen them to hold any collection, and they'd show in other tests' lists. */
 async function dropFolders(api: APIRequestContext, slug: string) {
-  for (;;) {
+  // Each pass deletes at least one, so this bounds a test of up to 100 x 20 folders.
+  for (let pass = 0; ; pass++) {
+    expect(pass, `folders of ${slug} still there after 20 passes`).toBeLessThan(20);
     const res = await api.get(`/api/folders?where[collections][contains]=${slug}&limit=100&depth=0`);
     expect(res.status(), await res.text()).toBe(200);
     const { docs } = (await res.json()) as { docs: { id: string; collections: string[] }[] };
@@ -119,7 +133,14 @@ async function dropFolders(api: APIRequestContext, slug: string) {
 /** Counts the collections the context's pages make (a builder's Create) toward the test. */
 function watchMade(context: BrowserContext) {
   context.on("response", (r) => {
-    if (r.request().method() === "POST") noteMade(r.url(), r.ok(), () => r.request().postDataJSON());
+    if (r.request().method() !== "POST") return;
+    noteMade(r.url(), r.ok(), () => {
+      try {
+        return r.request().postDataJSON();
+      } catch {
+        return null; // not JSON, so not a collection the builder made
+      }
+    });
   });
 }
 
@@ -132,6 +153,9 @@ type Fixtures = {
 type WorkerFixtures = {
   /** The API as the seeded Admin. */
   admin: APIRequestContext;
+  /** The Admin's API for dropping, signed in at its first use, once a worker (none yet when
+   * setup.spec runs). */
+  dropper: () => Promise<APIRequestContext>;
 };
 
 export const test = base.extend<Fixtures & { csp: string[] }, WorkerFixtures>({
@@ -143,13 +167,12 @@ export const test = base.extend<Fixtures & { csp: string[] }, WorkerFixtures>({
   },
   // Auto, so it's set up before any context and torn down after they've all closed.
   dropsMade: [
-    // eslint-disable-next-line no-empty-pattern -- as above
-    async ({}, use) => {
+    async ({ dropper }, use) => {
       made = [];
       try {
         await use();
       } finally {
-        await dropMade();
+        await dropMade(dropper);
       }
     },
     { auto: true },
@@ -181,6 +204,18 @@ export const test = base.extend<Fixtures & { csp: string[] }, WorkerFixtures>({
     });
     for (const c of opened) await c.close();
   },
+  dropper: [
+    // eslint-disable-next-line no-empty-pattern -- as above
+    async ({}, use) => {
+      let api: Promise<APIRequestContext> | undefined;
+      try {
+        await use(() => (api ??= apiAs(ADMIN.email)));
+      } finally {
+        await (await api?.catch(() => undefined))?.dispose();
+      }
+    },
+    { scope: "worker" },
+  ],
   admin: [
     // eslint-disable-next-line no-empty-pattern -- as above
     async ({}, use) => {
