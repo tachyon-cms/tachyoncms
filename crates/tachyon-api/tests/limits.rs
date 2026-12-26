@@ -1,0 +1,613 @@
+//! The two rate rules on requests: `anonymous_writes` and `credential_failures`.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::http::Request;
+use axum::http::request::Builder;
+use common::{ADMIN, PASSWORD, Res, add_user, assert_problem, send, send_body, send_with};
+use serde_json::json;
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use tachyon_api::{LimitsConfig, LivePreviewConfig, Options, parse_rate};
+
+const WRITE: &str = r#"{"title": "hi"}"#;
+const PROXY_TRAP: &str = "a proxy is forwarding client addresses but isn't in trusted_proxies, so every visitor may share one limit";
+
+/// Options with the two rules set as the config writes them.
+fn limits(anonymous_writes: &str, credential_failures: &str) -> Options {
+    Options {
+        limits: LimitsConfig {
+            anonymous_writes: parse_rate(anonymous_writes).unwrap(),
+            credential_failures: parse_rate(credential_failures).unwrap(),
+            ..LimitsConfig::default()
+        },
+        live_preview: LivePreviewConfig {
+            site_url: Some("https://site.example/".into()),
+            ..LivePreviewConfig::default()
+        },
+        ..Options::default()
+    }
+}
+
+fn trusting(mut options: Options, nets: &[&str]) -> Options {
+    options.auth.trusted_proxies = nets.iter().map(|n| n.parse().unwrap()).collect();
+    options
+}
+
+/// The API on `pool`, set up, with `messages` (anyone may create) and `pages` (drafts and
+/// share links): the API as anyone, and as its Admin.
+async fn site(pool: &PgPool, options: Options) -> (Router, Router) {
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
+    assert_eq!(res.status, 201, "setup: {}", res.json);
+    let admin = common::signed_in(app.clone(), ADMIN).await;
+    for schema in [
+        json!({"slug": "messages",
+               "access": {"create": {"or": [{"signedIn": true}, {"signedIn": false}]}},
+               "fields": [{"name": "title", "type": "text"}]}),
+        json!({"slug": "pages", "versions": {"drafts": true},
+               "admin": {"preview": {"url": "/p/{path}", "shareUrl": "/p/{path}"}},
+               "fields": [{"name": "path", "type": "text"}]}),
+    ] {
+        let res = send(
+            &admin,
+            "POST",
+            "/api/admin/collections",
+            Some(&schema.to_string()),
+        )
+        .await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    (app, admin)
+}
+
+/// A request from `ip`, the socket's peer.
+fn from(ip: &str, method: &str, uri: &str) -> Builder {
+    let peer = SocketAddr::new(ip.parse().unwrap(), 40_000);
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .extension(axum::extract::ConnectInfo(peer))
+}
+
+/// An anonymous create in `messages` from `ip`.
+async fn write(app: &Router, ip: &str) -> Res {
+    send_with(app, from(ip, "POST", "/api/messages"), Some(WRITE)).await
+}
+
+/// The same, with a `X-Forwarded-For` of `xff`.
+async fn write_via(app: &Router, ip: &str, xff: &str) -> Res {
+    let req = from(ip, "POST", "/api/messages").header("x-forwarded-for", xff);
+    send_with(app, req, Some(WRITE)).await
+}
+
+/// A `GET /api/messages` from `ip` with `Authorization: <authorization>`.
+async fn bearing(app: &Router, ip: &str, authorization: &str) -> Res {
+    let req = from(ip, "GET", "/api/messages").header("authorization", authorization);
+    send_with(app, req, None).await
+}
+
+fn assert_limited(res: &Res) -> u64 {
+    assert_problem(res, 429);
+    assert_eq!(res.json["code"], "rate_limited", "{}", res.json);
+    let secs: u64 = res.headers["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=3_600).contains(&secs), "{secs}");
+    secs
+}
+
+/// The hits counted under `rule`, by client.
+async fn counts(pool: &PgPool, rule: &str) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "SELECT client, sum(hits)::int8 FROM rate_counts WHERE rule = $1
+         GROUP BY client ORDER BY client",
+    )
+    .bind(rule)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Log lines written while the guard is held, on this thread.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let logs = Self::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn count(&self, needle: &str) -> usize {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .matches(needle)
+            .count()
+    }
+}
+
+/// A pool of `size` on `pool`'s database, counting each connection given back.
+async fn counted_pool(pool: &PgPool, size: u32, released: Arc<AtomicUsize>) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(size)
+        .acquire_timeout(Duration::from_secs(60))
+        .after_release(move |_, _| {
+            released.fetch_add(1, SeqCst);
+            Box::pin(async { Ok(true) })
+        })
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap()
+}
+
+/// Takes every connection `pool` has.
+async fn starve(pool: &PgPool) -> Vec<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+    let mut held = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        held.push(pool.acquire().await.unwrap());
+    }
+    held
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_write_over_the_limit_is_429_with_retry_after(pool: PgPool) {
+    let (app, _) = site(&pool, limits("3/min", "off")).await;
+    for _ in 0..3 {
+        let res = write(&app, "203.0.113.1").await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    let secs = assert_limited(&write(&app, "203.0.113.1").await);
+    assert!((1..=60).contains(&secs), "{secs}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn retry_after_holds_after_refused_tries(pool: PgPool) {
+    let (app, _) = site(&pool, limits("3/min", "off")).await;
+    for _ in 0..3 {
+        assert_eq!(write(&app, "203.0.113.1").await.status, 201);
+    }
+    let first = assert_limited(&write(&app, "203.0.113.1").await);
+    for _ in 0..20 {
+        let again = assert_limited(&write(&app, "203.0.113.1").await);
+        assert!(again <= first, "{again} after {first}");
+    }
+    assert_eq!(
+        counts(&pool, "anonymous_writes").await,
+        [("203.0.113.1".into(), 3)]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_forged_forwarded_for_from_an_untrusted_peer_changes_nothing(pool: PgPool) {
+    let (app, _) = site(&pool, limits("1/hour", "off")).await;
+    assert_eq!(
+        write_via(&app, "203.0.113.9", "198.51.100.1").await.status,
+        201
+    );
+    assert_limited(&write_via(&app, "203.0.113.9", "198.51.100.2").await);
+    assert_limited(&write_via(&app, "203.0.113.9", "198.51.100.3, 198.51.100.4").await);
+    assert_limited(&write(&app, "203.0.113.9").await);
+    assert_eq!(
+        counts(&pool, "anonymous_writes").await,
+        [("203.0.113.9".into(), 1)]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn two_routers_on_one_database_share_the_count(pool: PgPool) {
+    let (a, _) = site(&pool, limits("3/hour", "off")).await;
+    let b = tachyon_api::router_with(pool.clone(), limits("3/hour", "off"))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(write(&a, "203.0.113.1").await.status, 201);
+    }
+    assert_eq!(write(&b, "203.0.113.1").await.status, 201);
+    assert_limited(&write(&b, "203.0.113.1").await);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn signed_in_callers_on_the_same_address_are_never_refused(pool: PgPool) {
+    let (app, admin) = site(&pool, limits("1/hour", "off")).await;
+    assert_eq!(write(&app, "203.0.113.1").await.status, 201);
+    assert_limited(&write(&app, "203.0.113.1").await);
+    for _ in 0..5 {
+        let res = write(&admin, "203.0.113.1").await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    assert_eq!(
+        counts(&pool, "anonymous_writes").await,
+        [("203.0.113.1".into(), 1)]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_deleted_users_cookie_writes_count_only_as_anonymous(pool: PgPool) {
+    let (app, admin) = site(&pool, limits("2/hour", "1/hour")).await;
+    let gone = add_user(&pool, "gone@example.com", "editor").await;
+    let tab = common::signed_in(app.clone(), "gone@example.com").await;
+    let res = send(&admin, "DELETE", &format!("/api/users/{gone}"), None).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    // The tab replays its autosaves: signed out, so anonymous, and never a bad credential.
+    for _ in 0..2 {
+        let res = write(&tab, "203.0.113.1").await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    assert_limited(&write(&tab, "203.0.113.1").await);
+    // The office's signed-in editors on the same address keep saving.
+    for _ in 0..3 {
+        assert_eq!(write(&admin, "203.0.113.1").await.status, 201);
+    }
+    assert_eq!(
+        counts(&pool, "anonymous_writes").await,
+        [("203.0.113.1".into(), 2)]
+    );
+    assert_eq!(counts(&pool, "credential_failures").await, []);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn valid_sign_in_key_and_share_link_are_not_counted(pool: PgPool) {
+    let (app, admin) = site(&pool, limits("off", "1/hour")).await;
+    let res = send(
+        &admin,
+        "POST",
+        "/api/auth/keys",
+        Some(&json!({"name": "site", "scopes": ["messages:read"]}).to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let key = res.json["key"].as_str().unwrap().to_owned();
+    let res = send(&admin, "POST", "/api/pages", Some(r#"{"path": "a"}"#)).await;
+    let page = res.json["id"].as_str().unwrap().to_owned();
+    let res = send(&admin, "POST", &format!("/api/pages/{page}/share"), None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let link = res.json["token"].as_str().unwrap().to_owned();
+    let login = json!({"email": ADMIN, "password": PASSWORD}).to_string();
+    for _ in 0..3 {
+        let res = send_with(
+            &app,
+            from("203.0.113.1", "POST", "/api/auth/login"),
+            Some(&login),
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        let res = bearing(&app, "203.0.113.1", &format!("Bearer {key}")).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        let req = from(
+            "203.0.113.1",
+            "GET",
+            &format!("/api/pages/{page}?draft=true"),
+        )
+        .header("authorization", format!("Bearer {link}"))
+        .header("tachyon-share", "1");
+        let res = send_with(&app, req, None).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+    }
+    assert_eq!(counts(&pool, "credential_failures").await, []);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn invalid_key_token_and_share_link_are_counted(pool: PgPool) {
+    let (app, _) = site(&pool, limits("off", "2/hour")).await;
+    assert_problem(
+        &bearing(&app, "203.0.113.1", "Bearer tcy_nope_bad").await,
+        401,
+    );
+    assert_problem(
+        &bearing(&app, "203.0.113.1", "Bearer tcp_nope_bad").await,
+        401,
+    );
+    assert_limited(&bearing(&app, "203.0.113.1", "Bearer tcl_nope_bad").await);
+    // A session bearer that's ended, and an Authorization that isn't a bearer at all.
+    assert_problem(&bearing(&app, "203.0.113.2", "Bearer tcs_nope").await, 401);
+    assert_problem(&bearing(&app, "203.0.113.2", "Basic YTpi").await, 401);
+    assert_limited(&bearing(&app, "203.0.113.2", "Bearer tcy_nope_bad").await);
+    assert_eq!(
+        counts(&pool, "credential_failures").await,
+        [("203.0.113.1".into(), 2), ("203.0.113.2".into(), 2)]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stale_cookie_is_not_a_credential_failure(pool: PgPool) {
+    // The production limits: 30 failed credentials a minute.
+    let (app, _) = site(&pool, Options::default()).await;
+    add_user(&pool, "ed@example.com", "editor").await;
+    let stale = common::signed_in(app, "ed@example.com").await;
+    let res = send(&stale, "POST", "/api/auth/logout", None).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    for _ in 0..40 {
+        let res = send_with(&stale, from("203.0.113.1", "GET", "/api/messages"), None).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+    }
+    assert_eq!(counts(&pool, "credential_failures").await, []);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn no_credential_passes_a_client_over_credential_failures(pool: PgPool) {
+    let (app, admin) = site(&pool, limits("off", "1/hour")).await;
+    let res = send(
+        &admin,
+        "POST",
+        "/api/auth/keys",
+        Some(&json!({"name": "site", "scopes": ["messages:read"]}).to_string()),
+    )
+    .await;
+    let key = res.json["key"].as_str().unwrap().to_owned();
+    assert_problem(
+        &bearing(&app, "203.0.113.1", "Bearer tcy_nope_bad").await,
+        401,
+    );
+    assert_limited(&bearing(&app, "203.0.113.1", "Bearer tcy_nope_bad").await);
+    // Only the request carrying the bad credential is refused [M2].
+    let res = send_with(&app, from("203.0.113.1", "GET", "/api/messages"), None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = bearing(&app, "203.0.113.1", &format!("Bearer {key}")).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = send_with(&admin, from("203.0.113.1", "GET", "/api/messages"), None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let login = json!({"email": ADMIN, "password": PASSWORD}).to_string();
+    let res = send_with(
+        &app,
+        from("203.0.113.1", "POST", "/api/auth/login"),
+        Some(&login),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn live_preview_login_logout_and_setup_are_not_anonymous_writes(pool: PgPool) {
+    let (app, admin) = site(&pool, limits("1/hour", "off")).await;
+    let res = send(&admin, "POST", "/api/messages", Some(WRITE)).await;
+    let id = res.json["id"].as_str().unwrap().to_owned();
+    let wrong = json!({"email": ADMIN, "password": "not the passphrase"}).to_string();
+    let setup = json!({"email": "b@example.com", "name": "B", "password": PASSWORD}).to_string();
+    let preview = format!("/api/messages/{id}/preview");
+    let tries: [(&str, Option<&str>, u16); 5] = [
+        (&preview, None, 401),
+        ("/api/globals/home/preview", None, 401),
+        ("/api/auth/login", Some(&wrong), 401),
+        ("/api/auth/logout", None, 401),
+        ("/api/setup", Some(&setup), 409),
+    ];
+    for _ in 0..3 {
+        for (uri, body, status) in tries {
+            let res = send_with(&app, from("203.0.113.1", "POST", uri), body).await;
+            assert_eq!(res.status, status, "{uri}: {}", res.json);
+        }
+    }
+    assert_eq!(counts(&pool, "anonymous_writes").await, []);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn failed_setups_are_counted(pool: PgPool) {
+    let (app, _) = site(&pool, limits("off", "2/hour")).await;
+    let setup = |email: &str| json!({"email": email, "name": "B", "password": PASSWORD});
+    let post = |body: serde_json::Value| {
+        let app = app.clone();
+        async move {
+            let req = from("203.0.113.1", "POST", "/api/setup");
+            send_with(&app, req, Some(&body.to_string())).await
+        }
+    };
+    // A 422 is the caller's typo, not a guess.
+    for _ in 0..3 {
+        assert_problem(&post(setup("not an email")).await, 422);
+    }
+    for _ in 0..2 {
+        assert_problem(&post(setup("b@example.com")).await, 409);
+    }
+    assert_limited(&post(setup("b@example.com")).await);
+    // Refused from the cache, before the handler.
+    assert_limited(&post(setup("not an email")).await);
+    assert_eq!(
+        counts(&pool, "credential_failures").await,
+        [("203.0.113.1".into(), 2)]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_refused_requests_body_is_never_read(pool: PgPool) {
+    let (app, _) = site(&pool, limits("1/hour", "off")).await;
+    assert_eq!(write(&app, "203.0.113.1").await.status, 201);
+    let untouchable =
+        futures_util::stream::poll_fn(|_| -> Poll<Option<Result<Bytes, std::io::Error>>> {
+            panic!("the body was read")
+        });
+    let req =
+        from("203.0.113.1", "POST", "/api/messages").header("content-type", "application/json");
+    assert_limited(&send_body(&app, req, Body::from_stream(untouchable)).await);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn credential_failures_fail_closed_on_a_starved_pool(pool: PgPool) {
+    let small = counted_pool(&pool, 2, Arc::default()).await;
+    let (app, _) = site(&small, limits("off", "30/min")).await;
+    let held = starve(&small).await;
+    let res = bearing(&app, "203.0.113.1", "Basic YTpi").await;
+    assert_problem(&res, 503);
+    assert_eq!(res.headers["retry-after"], "1");
+    drop(held);
+    small.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn anonymous_writes_fail_open_on_a_starved_pool(pool: PgPool) {
+    let (logs, _guard) = Logs::capture();
+    let small = counted_pool(&pool, 2, Arc::default()).await;
+    let (app, _) = site(&small, limits("20/min", "off")).await;
+    let held = starve(&small).await;
+    let pending = tokio::spawn(async move { write(&app, "203.0.113.1").await });
+    // Once the limiter has given up on the counts, the write may have the pool back.
+    for _ in 0..2_000 {
+        if logs.count("couldn't reach the rate counts") > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(logs.count("couldn't reach the rate counts"), 1);
+    drop(held);
+    let res = pending.await.unwrap();
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(counts(&pool, "anonymous_writes").await, []);
+    small.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn off_disables_a_rule(pool: PgPool) {
+    let (app, _) = site(&pool, limits("off", "off")).await;
+    for _ in 0..40 {
+        assert_eq!(write(&app, "203.0.113.1").await.status, 201);
+        assert_problem(
+            &bearing(&app, "203.0.113.1", "Bearer tcy_nope_bad").await,
+            401,
+        );
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM rate_counts")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_proxy_trap_is_warned_of_for_a_public_untrusted_peer(pool: PgPool) {
+    let (logs, _guard) = Logs::capture();
+    let (app, _) = site(&pool, limits("1/hour", "off")).await;
+    assert_eq!(
+        write_via(&app, "203.0.113.9", "198.51.100.1").await.status,
+        201
+    );
+    assert_eq!(logs.count(PROXY_TRAP), 0, "only a refusal warns");
+    for _ in 0..3 {
+        assert_limited(&write_via(&app, "203.0.113.9", "198.51.100.2").await);
+    }
+    assert_eq!(logs.count(PROXY_TRAP), 1);
+    // A peer that sends no forwarding header is no proxy.
+    assert_eq!(write(&app, "203.0.113.10").await.status, 201);
+    assert_limited(&write(&app, "203.0.113.10").await);
+    assert_eq!(logs.count(PROXY_TRAP), 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn addresses_in_one_v6_64_share_a_count_and_others_dont(pool: PgPool) {
+    let (app, _) = site(&pool, limits("1/hour", "off")).await;
+    assert_eq!(write(&app, "2001:db8::1").await.status, 201);
+    assert_limited(&write(&app, "2001:db8::ffff:2").await);
+    assert_eq!(write(&app, "2001:db8:0:1::1").await.status, 201);
+    assert_eq!(
+        counts(&pool, "anonymous_writes").await,
+        [("2001:db8:0:1::/64".into(), 1), ("2001:db8::/64".into(), 1)]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_mapped_ipv4_peer_keys_as_ipv4(pool: PgPool) {
+    let (app, _) = site(&pool, limits("1/hour", "off")).await;
+    assert_eq!(write(&app, "::ffff:10.0.0.1").await.status, 201);
+    assert_limited(&write(&app, "10.0.0.1").await);
+    assert_eq!(
+        counts(&pool, "anonymous_writes").await,
+        [("10.0.0.1".into(), 1)]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_trusted_chain_keys_on_the_first_untrusted_hop(pool: PgPool) {
+    let options = trusting(limits("1/hour", "off"), &["10.0.0.0/8", "203.0.113.5/32"]);
+    let (app, _) = site(&pool, options).await;
+    let chain = "198.51.100.7, 203.0.113.5, 10.0.0.2";
+    assert_eq!(write_via(&app, "10.0.0.3", chain).await.status, 201);
+    assert_limited(&write_via(&app, "10.0.0.3", chain).await);
+    let other = "198.51.100.8, 203.0.113.5, 10.0.0.2";
+    assert_eq!(write_via(&app, "10.0.0.3", other).await.status, 201);
+    assert_eq!(
+        counts(&pool, "anonymous_writes").await,
+        [("198.51.100.7".into(), 1), ("198.51.100.8".into(), 1)]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn burst_of_ten_thousand_creates_stays_under_the_limit(pool: PgPool) {
+    let released = Arc::new(AtomicUsize::new(0));
+    let small = counted_pool(&pool, 10, released.clone()).await;
+    // The production limits: 20 anonymous writes a minute.
+    let (app, admin) = site(&small, Options::default()).await;
+    let before = released.load(SeqCst);
+    let signed_in = {
+        let admin = admin.clone();
+        tokio::spawn(async move { write(&admin, "203.0.113.1").await.status })
+    };
+    let burst: Vec<_> = (0..10_000)
+        .map(|_| {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let start = tokio::time::Instant::now();
+                let status = write(&app, "203.0.113.1").await.status;
+                (status, start.elapsed())
+            })
+        })
+        .collect();
+    let (mut created, mut refused, mut slowest) = (0_i64, 0, Duration::ZERO);
+    for request in burst {
+        let (status, took) = request.await.unwrap();
+        match status.as_u16() {
+            201 => created += 1,
+            429 => refused += 1,
+            other => panic!("an anonymous create answered {other}"),
+        }
+        slowest = slowest.max(took);
+    }
+    assert_eq!(signed_in.await.unwrap(), 201);
+    let acquires = released.load(SeqCst) - before;
+    eprintln!("slowest of the burst: {slowest:?}; {acquires} pool acquires");
+    assert!(created <= 20, "{created} created");
+    assert_eq!(created + refused, 10_000);
+    // Each create and each check that reached Postgres takes a connection or a few; were
+    // refusals to take one each, there'd be thousands.
+    assert!(
+        acquires < 1_000,
+        "{acquires} acquires for {refused} refusals"
+    );
+    // The signed-in one is the 21st.
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM documents d JOIN collections c ON c.id = d.collection_id
+         WHERE c.slug = 'messages'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, created + 1);
+    small.close().await;
+}

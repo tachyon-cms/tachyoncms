@@ -77,7 +77,6 @@ pub(crate) struct AppState {
     /// See `Options::allow_id_on_create`.
     pub allow_id_on_create: bool,
     pub admin: Arc<admin::AdminState>,
-    #[allow(dead_code, reason = "requests are checked in the next step")]
     pub limits: Arc<limits::Limiter>,
 }
 
@@ -426,6 +425,11 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             folders::retry_stale,
         ))
         .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait))
+        // Directly inside `resolve`, which it reads the caller from (P1).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            limits::guard,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::principal::resolve,

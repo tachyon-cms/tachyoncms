@@ -176,6 +176,11 @@ pub(crate) async fn resolve(
     let state = &state;
     let p = match principal(state, req.headers()).await {
         Ok(p) => p,
+        // A credential presented that didn't work counts against the client [M2].
+        Err(e @ ApiError::Unauthorized(_)) if req.headers().contains_key(AUTHORIZATION) => {
+            let (parts, _) = req.into_parts();
+            return crate::limits::credential_failed(state, &parts, e).await;
+        }
         Err(e) => return e.into_response(),
     };
     // A browser sends cookies with requests other sites start, so a cookie-signed write must

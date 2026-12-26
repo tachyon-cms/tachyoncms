@@ -354,6 +354,19 @@ impl ApiError {
     }
 }
 
+impl ApiError {
+    /// The `Retry-After` this error answers with, a coded one's too.
+    fn retry_after(&self) -> Option<u64> {
+        match self {
+            Self::TooManyRequests { retry_after, .. } | Self::Busy { retry_after, .. } => {
+                Some(*retry_after)
+            }
+            Self::Coded { inner, .. } => inner.retry_after(),
+            _ => None,
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let range = match self {
@@ -364,12 +377,7 @@ impl IntoResponse for ApiError {
             Self::SchemaChanged(id) => Some(SchemaChangedIn(id)),
             _ => None,
         };
-        let retry = match self {
-            Self::TooManyRequests { retry_after, .. } | Self::Busy { retry_after, .. } => {
-                Some(retry_after)
-            }
-            _ => None,
-        };
+        let retry = self.retry_after();
         let (status, body) = self.problem();
         let mut res = (
             status,

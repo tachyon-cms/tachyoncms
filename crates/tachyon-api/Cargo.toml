@@ -46,6 +46,7 @@ image.workspace = true
 img-parts.workspace = true
 rustix.workspace = true
 tower.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

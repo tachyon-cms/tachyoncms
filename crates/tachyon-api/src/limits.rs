@@ -4,9 +4,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::request::Parts;
+use axum::http::{Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use sqlx::PgPool;
 use tachyon_db::rates::{self, Hit};
 use tokio::time::Instant;
+
+use crate::auth::client::{self, Client};
+use crate::auth::principal::Principal;
+use crate::{ApiError, AppState};
 
 /// At most `limit` hits in any `window`, counted as a sliding window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,10 +101,6 @@ pub(crate) fn retry_after(h: &Hit, rate: &Rate) -> u64 {
 
 /// Which limit a hit counts against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(
-    dead_code,
-    reason = "requests are checked against these in the next step"
-)]
 pub(crate) enum Rule {
     AnonymousWrites,
     CredentialFailures,
@@ -132,6 +137,9 @@ const CHECK_BOUND: Duration = Duration::from_secs(1);
 /// How often a limiter warns that it can't reach the counts.
 const WARN_EVERY: Duration = Duration::from_secs(60);
 
+/// How often a limiter warns of the proxy trap, per client.
+const PROXY_WARN_EVERY: Duration = Duration::from_secs(3_600);
+
 type Key = (Rule, String);
 
 /// This server's side of the rate limits. Postgres keeps the counts every server shares;
@@ -147,6 +155,8 @@ pub(crate) struct Limiter {
     gates: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
     /// When it last warned the counts were out of reach.
     warned: Mutex<Option<Instant>>,
+    /// When it last warned of the proxy trap, per client.
+    proxy_warned: Mutex<HashMap<String, Instant>>,
     #[cfg(test)]
     hits_now: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -181,7 +191,6 @@ impl Limiter {
     }
 
     /// Counts a hit for `client` under `rule`, or says why not.
-    #[allow(dead_code, reason = "requests are checked in the next step")]
     pub(crate) async fn check(&self, pool: &PgPool, rule: Rule, client: &str) -> Verdict {
         let Some(rate) = self.rate(rule) else {
             return Verdict::Allowed;
@@ -228,6 +237,40 @@ impl Limiter {
             tracing::warn!(%error, "couldn't reach the rate counts");
         }
         Verdict::Unavailable
+    }
+
+    /// The seconds left on a live refusal of `client` under `rule`, from the cache alone.
+    fn cached(&self, rule: Rule, client: &str) -> Option<u64> {
+        match self.refused(&(rule, client.to_owned()))? {
+            Verdict::Refused { retry_after } => Some(retry_after),
+            _ => None,
+        }
+    }
+
+    /// Warns of the proxy trap for `client`, at most once an hour each. Past `DENIED_MAX`
+    /// clients warned of this hour, the rest go unwarned until some lapse.
+    fn warn_proxy(&self, client: &str) {
+        let now = Instant::now();
+        let mut warned = self
+            .proxy_warned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let fresh = |at: &Instant| now < *at + PROXY_WARN_EVERY;
+        if warned.get(client).is_some_and(fresh) {
+            return;
+        }
+        if warned.len() >= DENIED_MAX {
+            warned.retain(|_, at| fresh(at));
+            if warned.len() >= DENIED_MAX {
+                return;
+            }
+        }
+        warned.insert(client.to_owned(), now);
+        drop(warned);
+        tracing::warn!(
+            client,
+            "a proxy is forwarding client addresses but isn't in trusted_proxies, so every visitor may share one limit"
+        );
     }
 
     /// A live refusal for `key`, with the whole seconds left on it. A lapsed one is dropped.
@@ -310,6 +353,122 @@ impl Drop for Gate<'_> {
             gates.remove(&self.key);
         }
     }
+}
+
+/// Writes `anonymous_writes` never counts, by route [M3]: live preview is read-shaped and
+/// sent often from one front end; login has its lockout; logout and setup would be
+/// counted twice.
+pub(crate) const EXEMPT: &[(Method, &str)] = &[
+    (Method::POST, "/api/{collection}/{id}/preview"),
+    (Method::POST, "/api/globals/{slug}/preview"),
+    (Method::POST, "/api/auth/login"),
+    (Method::POST, "/api/auth/logout"),
+    (Method::POST, "/api/setup"),
+];
+
+/// Who a request is counted against, and whether it springs the proxy trap: it came from a
+/// peer outside `trusted_proxies` that sent the configured `client_ip_header` [M10].
+struct Counted {
+    key: String,
+    untrusted_forwarder: bool,
+}
+
+impl Counted {
+    fn of(state: &AppState, parts: &Parts) -> Self {
+        let config = &state.auth.config;
+        let peer = client::peer(parts).to_canonical();
+        let untrusted_forwarder = !config.trusted_proxies.iter().any(|n| n.contains(&peer))
+            && parts.headers.contains_key(config.client_ip_header.name());
+        Self {
+            key: Client::of(parts, state).key,
+            untrusted_forwarder,
+        }
+    }
+
+    /// The 429 for a refusal, warning of the proxy trap when this request springs it.
+    fn refused(&self, state: &AppState, retry_after: u64) -> Response {
+        if self.untrusted_forwarder {
+            state.limits.warn_proxy(&self.key);
+        }
+        ApiError::TooManyRequests {
+            detail: "Too many requests from your network. Try again later.".into(),
+            retry_after,
+        }
+        .coded("rate_limited")
+        .into_response()
+    }
+
+    /// Counts a failed credential: `failed` when allowed, a 429 when over the limit, and
+    /// 503 when the counts can't be reached, since the request had failed anyway [M4].
+    async fn failed(&self, state: &AppState, failed: Response) -> Response {
+        match state
+            .limits
+            .check(&state.pool, Rule::CredentialFailures, &self.key)
+            .await
+        {
+            Verdict::Allowed => failed,
+            Verdict::Refused { retry_after } => self.refused(state, retry_after),
+            Verdict::Unavailable => ApiError::Busy {
+                detail: "the server is busy; try again in a moment".into(),
+                retry_after: 1,
+            }
+            .into_response(),
+        }
+    }
+}
+
+/// Middleware, directly inside `principal::resolve`: counts anonymous writes before the
+/// body is read, and failed setups (a 409) on the way out, after asking the deny cache.
+pub(crate) async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_owned());
+    let method = req.method();
+    let setup = *method == Method::POST && route.as_deref() == Some("/api/setup");
+    let write = matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) && req.uri().path().starts_with("/api/")
+        && matches!(
+            req.extensions().get::<Principal>(),
+            None | Some(Principal::Anonymous)
+        )
+        && !EXEMPT
+            .iter()
+            .any(|(m, p)| m == method && route.as_deref() == Some(*p));
+    if !setup && !write {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let counted = Counted::of(&state, &parts);
+    let req = Request::from_parts(parts, body);
+    if write {
+        // Fails open: `check` warns, at most once a minute, when it can't count [M4].
+        if let Verdict::Refused { retry_after } = state
+            .limits
+            .check(&state.pool, Rule::AnonymousWrites, &counted.key)
+            .await
+        {
+            return counted.refused(&state, retry_after);
+        }
+        return next.run(req).await;
+    }
+    if let Some(retry_after) = state.limits.cached(Rule::CredentialFailures, &counted.key) {
+        return counted.refused(&state, retry_after);
+    }
+    let response = next.run(req).await;
+    if response.status() != StatusCode::CONFLICT {
+        return response;
+    }
+    counted.failed(&state, response).await
+}
+
+/// Counts a credential `resolve` refused with `e`, a 401, and answers for it.
+pub(crate) async fn credential_failed(state: &AppState, parts: &Parts, e: ApiError) -> Response {
+    Counted::of(state, parts)
+        .failed(state, e.into_response())
+        .await
 }
 
 /// Every `every`, deletes the rate counts older than `older_than`
