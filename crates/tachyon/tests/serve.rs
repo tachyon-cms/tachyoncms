@@ -37,12 +37,17 @@ fn too_many_workers_for_the_pool_refuse_before_connecting() {
 /// One HTTP/1.1 request to `port`, answered whole: the status line and headers, then the
 /// body.
 fn http(port: u16, request: &str) -> String {
+    try_http(port, request).unwrap()
+}
+
+/// `http`, or the error if nothing listens or the answer is cut off.
+fn try_http(port: u16, request: &str) -> std::io::Result<String> {
     use std::io::{Read, Write};
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream.write_all(request.as_bytes()).unwrap();
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))?;
+    stream.write_all(request.as_bytes())?;
     let mut out = String::new();
-    stream.read_to_string(&mut out).unwrap();
-    out
+    stream.read_to_string(&mut out)?;
+    Ok(out)
 }
 
 fn post(port: u16, path: &str, body: &str) -> String {
@@ -66,13 +71,29 @@ impl Drop for Server {
 }
 
 /// `tachyon serve` on `port` against the test database `pool` names, with `envs` too,
-/// logging at `trace` to `log`, and whether it came up listening.
+/// logging at `trace` to `log`, and whether it came up ready.
 fn serve(
     pool: &sqlx::PgPool,
     port: u16,
     log: &std::path::Path,
     envs: &[(&str, &str)],
 ) -> (Server, bool) {
+    let server = spawn(pool, port, log, envs);
+    // It listens before it migrates, so a connect isn't enough: wait until it's ready.
+    let up = poll(port, "/readyz", |res| res.starts_with("HTTP/1.1 200"));
+    (server, up)
+}
+
+/// `GET path` on `port`, every 100 ms for up to 30 s, until an answer passes `done`.
+fn poll(port: u16, path: &str, done: impl Fn(&str) -> bool) -> bool {
+    (0..300).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        try_get(port, path).is_some_and(|res| done(&res))
+    })
+}
+
+/// `serve` without waiting.
+fn spawn(pool: &sqlx::PgPool, port: u16, log: &std::path::Path, envs: &[(&str, &str)]) -> Server {
     let db = pool.connect_options().get_database().unwrap().to_owned();
     let mut url = url::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
     url.set_path(&db);
@@ -84,7 +105,7 @@ fn serve(
         }
     }
     // To a file rather than a pipe, so a chatty server never blocks on a full one.
-    let server = Server(
+    Server(
         cmd.arg("serve")
             .current_dir(dir)
             .env("TACHYON_DATABASE_URL", url.as_str())
@@ -97,12 +118,7 @@ fn serve(
             .stderr(std::fs::File::create(log).unwrap())
             .spawn()
             .unwrap(),
-    );
-    let up = (0..300).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
-    });
-    (server, up)
+    )
 }
 
 fn free_port() -> u16 {
@@ -243,10 +259,57 @@ async fn a_stored_token_in_a_preview_url_is_warned_of_at_startup(pool: sqlx::PgP
 }
 
 fn get(port: u16, path: &str) -> String {
-    http(
-        port,
-        &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
-    )
+    try_get(port, path).unwrap()
+}
+
+fn try_get(port: u16, path: &str) -> Option<String> {
+    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    try_http(port, &request).ok()
+}
+
+/// A transaction holding `_sqlx_migrations` so a migrator waits until it ends.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the lock is held open on purpose"
+)]
+async fn lock_migrations(pool: &sqlx::PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE _sqlx_migrations IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    lock
+}
+
+/// The server listens and answers its probes while a migration waits on a lock, and takes
+/// traffic once the migration is through: a liveness probe mustn't kill it mid-migration.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_server_answers_while_its_migration_waits(pool: sqlx::PgPool) {
+    let lock = lock_migrations(&pool).await;
+    let port = free_port();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stderr.log");
+    let server = spawn(&pool, port, &log, &[]);
+    let stderr = || std::fs::read_to_string(&log).unwrap_or_default();
+    let live = poll(port, "/healthz", |res| res.starts_with("HTTP/1.1 200"));
+    assert!(live, "never answered /healthz:\n{}", stderr());
+    let starting = poll(port, "/readyz", |res| {
+        res.starts_with("HTTP/1.1 503") && res.contains(r#""starting":"starting""#)
+    });
+    assert!(starting, "/readyz never said starting:\n{}", stderr());
+    let setup = get(port, "/api/setup");
+    assert!(setup.starts_with("HTTP/1.1 503"), "{setup}\n{}", stderr());
+    assert!(setup.contains("The server is starting up."), "{setup}");
+    assert!(
+        setup.to_ascii_lowercase().contains("retry-after: 5"),
+        "{setup}"
+    );
+    lock.commit().await.unwrap();
+    let ready = poll(port, "/readyz", |res| res.starts_with("HTTP/1.1 200"));
+    assert!(ready, "never became ready:\n{}", stderr());
+    let setup = get(port, "/api/setup");
+    assert!(setup.starts_with("HTTP/1.1 200"), "{setup}\n{}", stderr());
+    drop(server);
 }
 
 /// Sends `tachyon` SIGTERM.
@@ -415,5 +478,56 @@ fn version_reports_the_admin_on_line_two() {
     assert!(
         ["admin: built", "admin: not built"].contains(&lines[1]),
         "{stdout}"
+    );
+}
+
+/// A stop signal while a migration waits stops the server cleanly, without waiting for it.
+#[cfg(unix)]
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_sigterm_while_migrating_stops_cleanly(pool: sqlx::PgPool) {
+    let lock = lock_migrations(&pool).await;
+    let port = free_port();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stderr.log");
+    let mut server = spawn(&pool, port, &log, &[]);
+    let stderr = || std::fs::read_to_string(&log).unwrap_or_default();
+    let live = poll(port, "/healthz", |res| res.starts_with("HTTP/1.1 200"));
+    assert!(live, "never answered /healthz:\n{}", stderr());
+    terminate(&server);
+    let status = exited(&mut server, std::time::Duration::from_secs(15))
+        .unwrap_or_else(|| panic!("the server never stopped:\n{}", stderr()));
+    assert!(status.success(), "{status}\n{}", stderr());
+    assert!(
+        stderr().contains("stopped before startup finished"),
+        "{}",
+        stderr()
+    );
+    lock.rollback().await.unwrap();
+}
+
+/// A migration that fails after the server listens still ends it with an error, rather
+/// than leaving it up answering 503s.
+#[cfg(unix)]
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_failed_migration_after_listening_exits_non_zero(pool: sqlx::PgPool) {
+    // A row left dirty by an earlier failed run: the migrator refuses to go on.
+    sqlx::query(
+        "UPDATE _sqlx_migrations SET success = false \
+         WHERE version = (SELECT max(version) FROM _sqlx_migrations)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stderr.log");
+    let mut server = spawn(&pool, free_port(), &log, &[]);
+    let stderr = || std::fs::read_to_string(&log).unwrap_or_default();
+    let status = exited(&mut server, std::time::Duration::from_secs(30))
+        .unwrap_or_else(|| panic!("the server never stopped:\n{}", stderr()));
+    assert!(!status.success(), "{status}\n{}", stderr());
+    assert!(
+        stderr().contains(r#""message":"listening""#),
+        "{}",
+        stderr()
     );
 }
