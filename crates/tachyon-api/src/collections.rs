@@ -1405,6 +1405,11 @@ mod tests {
     /// An Admin, `posts` with a title, and a queued rename of it to `headline`.
     async fn queued(pool: &PgPool) -> (AppState, Uuid) {
         let app = crate::router(pool.clone()).await.unwrap();
+        // The router's startup build, finished: one still running when a test holds a row
+        // waits that transaction out, and `waiting` would count it as a run.
+        tachyon_db::indexes::ensure_time_indexes(pool)
+            .await
+            .unwrap();
         let setup =
             json!({"email": "a@example.com", "name": "A", "password": "a long enough passphrase"});
         let res = app
