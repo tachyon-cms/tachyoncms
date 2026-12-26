@@ -10,6 +10,7 @@ mod files;
 mod folders;
 mod globals;
 mod jobs;
+mod jobs_api;
 mod joins;
 mod media_jobs;
 #[cfg(test)]

@@ -330,7 +330,7 @@ async fn idle(state: &AppState) {
 /// Runs `job` in a task of its own, so a handler that panics fails its run, not the worker.
 /// The task holds the note in `running`: dropping this future leaves the handler running,
 /// and it stays listed until it ends.
-async fn run(state: &AppState, running: &RunningJobs, job: Job) {
+pub(crate) async fn run(state: &AppState, running: &RunningJobs, job: Job) {
     let started = running.start(&job);
     let outcome = {
         let (state, job) = (state.clone(), job.clone());
