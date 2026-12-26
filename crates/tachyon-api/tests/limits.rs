@@ -513,7 +513,7 @@ async fn credential_failures_fail_closed_on_a_starved_pool(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn anonymous_writes_fail_open_on_a_starved_pool(pool: PgPool) {
+async fn anonymous_writes_fail_open_when_the_counts_dont_answer(pool: PgPool) {
     let (app, _) = site(&pool, limits("20/min", "off")).await;
     // The counts' statement waits on this lock past the check's bound, as it would on a
     // pool with no connection to give; the write itself doesn't touch the table. (A log
@@ -527,8 +527,10 @@ async fn anonymous_writes_fail_open_on_a_starved_pool(pool: PgPool) {
     }
     let res = write(&app, "203.0.113.1").await;
     assert_eq!(res.status, 201, "{}", res.json);
-    sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
+    // Read while the lock holds: the timed-out hit is still queued in Postgres and lands once
+    // the lock goes. A plain SELECT isn't blocked by this lock mode.
     assert_eq!(counts(&pool, "anonymous_writes").await, []);
+    sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
