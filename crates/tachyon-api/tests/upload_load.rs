@@ -1,7 +1,7 @@
 //! Many large uploads at once: eight bodies near the 25 MB limit and two images at the
 //! 50-megapixel cap, all in flight together. The spool directory and the memory the
-//! uploads hold stay under stated bounds. Its own test binary, so no other test shares the allocator
-//! that counts its memory.
+//! uploads hold stay under stated bounds. Its own test binary, so no other test shares the
+//! allocator that counts its memory.
 
 mod common;
 
