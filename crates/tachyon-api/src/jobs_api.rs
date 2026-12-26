@@ -1,17 +1,26 @@
 //! The jobs routes: what whoever manages users may see of the jobs queue.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tachyon_core::access::path_readable;
 use tachyon_db::collections::Collection;
 
 use crate::access::Access;
 use crate::jobs::Code;
 
+/// The keys of a kept problem anyone shown the job may see: the rest (`detail`, `preview`,
+/// `referrers` and the like) can carry values no field rule checks here.
+const SHOWN: [&str; 4] = ["type", "title", "status", "code"];
+
 /// What `viewer` may see of a job's failure: `None` without a code, else the code, and for
-/// a refusal (`invalid`, `refused`) of a job on `c` the problem kept in `result` without
-/// the errors about a field of `c` they can't read through every field on its way, or one
-/// `c` doesn't have. Those are counted in `hiddenErrors`, when there are any. A job on no
-/// collection shows its code alone. `last_error` is free text for operators: never pass it.
+/// a refusal (`invalid`, `refused`) of a job on `c` the problem kept in `result`, cut down
+/// to `SHOWN` and its `errors`. An error about a field of `c` they can't read through every
+/// field on its way, or one `c` doesn't have, is left out and counted in `hiddenErrors`,
+/// when there are any; one with no path is left out uncounted. A job on no collection shows
+/// its code alone. `last_error` is free text for operators: never pass it.
+///
+/// `c` comes only from the job's `collection_id`, and only when `viewer` can read the job's
+/// document (`ReadDrafts` and its row rule): for one they can't read, or one trashed or
+/// deleted, pass `None`.
 #[allow(dead_code)] // Step 11's jobs routes call it.
 pub(crate) fn error_json(
     code: Option<&str>,
@@ -24,25 +33,40 @@ pub(crate) fn error_json(
     let refusal = [Code::Invalid, Code::Refused]
         .map(Code::as_str)
         .contains(&code);
-    let (true, Some(c), Some(mut problem)) =
-        (refusal, c, result.and_then(|r| r.get("problem")).cloned())
-    else {
+    let (true, Some(c), Some(kept)) = (
+        refusal,
+        c,
+        result
+            .and_then(|r| r.get("problem"))
+            .and_then(Value::as_object),
+    ) else {
         return Some(out);
     };
-    if let Some(errors) = problem.get_mut("errors").and_then(Value::as_array_mut) {
+    let mut problem: Map<String, Value> = SHOWN
+        .iter()
+        .filter_map(|&k| Some((k.to_owned(), kept.get(k)?.clone())))
+        .collect();
+    if let Some(errors) = kept.get("errors").and_then(Value::as_array) {
         let caller = viewer.caller();
-        let before = errors.len();
-        errors.retain(|e| {
-            e.get("path")
-                .and_then(Value::as_str)
-                .is_some_and(|path| path_readable(c.schema.data(), path, &caller))
-        });
-        let hidden = before - errors.len();
+        let mut hidden = 0;
+        let shown: Vec<Value> = errors
+            .iter()
+            .filter(|e| match e.get("path").and_then(Value::as_str) {
+                None | Some("") => false,
+                Some(path) if path_readable(c.schema.data(), path, &caller) => true,
+                Some(_) => {
+                    hidden += 1;
+                    false
+                }
+            })
+            .cloned()
+            .collect();
+        problem.insert("errors".into(), shown.into());
         if hidden > 0 {
-            problem["hiddenErrors"] = hidden.into();
+            problem.insert("hiddenErrors".into(), hidden.into());
         }
     }
-    out["problem"] = problem;
+    out["problem"] = problem.into();
     Some(out)
 }
 
@@ -266,16 +290,20 @@ mod tests {
             .map(|e| e["path"].as_str().unwrap())
             .collect();
         assert_eq!(paths, ["title", "seo.shown", "rows.0.shown"], "{out}");
-        assert_eq!(problem["hiddenErrors"], 6, "{out}");
-        for key in ["title", "status", "detail", "type", "code"] {
+        // The two with no path are left out, but only fields they can't read count.
+        assert_eq!(problem["hiddenErrors"], 4, "{out}");
+        for key in ["title", "status", "type", "code"] {
             assert_eq!(problem[key], result["problem"][key], "{key}");
         }
 
-        let none_hidden = json!({"status": 403, "problem": {"status": 403, "detail": "no"}});
+        let none_hidden = json!({"status": 403, "problem": {"status": 403, "errors": [
+            error(json!("title")), error(json!("")), error(Value::Null)
+        ]}});
         let out = error_json(Some("refused"), Some(&none_hidden), &viewer, Some(&*c)).unwrap();
         assert_eq!(
             out,
-            json!({"code": "refused", "problem": none_hidden["problem"]})
+            json!({"code": "refused", "problem": {"status": 403, "errors": [error(json!("title"))]}}),
+            "no hiddenErrors for errors with no path"
         );
 
         assert_eq!(
@@ -289,5 +317,31 @@ mod tests {
             "not a refusal"
         );
         assert_eq!(error_json(None, Some(&result), &viewer, Some(&*c)), None);
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_kept_problem_shows_only_the_keys_a_viewer_may_see(pool: PgPool) {
+        const CANARY: &str = "canary-5d1e";
+        let posts = json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}]});
+        collections::create(&pool, &serde_json::from_value(posts).unwrap())
+            .await
+            .unwrap();
+        let state = app_state(&pool, Schemas::load(&pool).await.unwrap());
+        let c = state.schemas.get("posts").unwrap();
+        let viewer = viewer(&state, &c, "manager").await;
+        let result = json!({"status": 409, "problem": {
+            "type": "t", "title": "Conflict", "status": 409, "code": "linked",
+            "detail": CANARY, "preview": {"title": CANARY}, "referrers": [CANARY],
+            "fields": [CANARY], "documents": [CANARY], "requestId": CANARY,
+        }});
+        for code in ["refused", "invalid"] {
+            let out = error_json(Some(code), Some(&result), &viewer, Some(&*c)).unwrap();
+            assert_eq!(
+                out,
+                json!({"code": code, "problem":
+                    {"type": "t", "title": "Conflict", "status": 409, "code": "linked"}}),
+            );
+            assert!(!out.to_string().contains(CANARY), "{out}");
+        }
     }
 }
