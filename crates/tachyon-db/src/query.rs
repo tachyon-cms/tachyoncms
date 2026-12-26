@@ -1570,6 +1570,32 @@ pub async fn lock_trash_in(
     Ok(qb.build_query_scalar().fetch_all(conn).await?)
 }
 
+/// Locks up to `limit` documents of `collection_id` that went to the trash more than
+/// `older_than_days` days ago, in id order, whoever may reach them: the system sweep's
+/// share of the trash. Rows another transaction holds, such as a restore under way, are
+/// passed over.
+pub async fn lock_old_trash_in(
+    conn: &mut sqlx::PgConnection,
+    collection_id: Uuid,
+    schema_version: i32,
+    older_than_days: i32,
+    limit: i64,
+) -> Result<Vec<Uuid>, DbError> {
+    crate::documents::check_schema(&mut *conn, collection_id, schema_version).await?;
+    Ok(sqlx::query_scalar!(
+        "SELECT id FROM documents
+         WHERE tenant_id = $1 AND collection_id = $2 AND deleted_at IS NOT NULL
+           AND deleted_at < now() - make_interval(days => $3)
+         ORDER BY id LIMIT $4 FOR UPDATE SKIP LOCKED",
+        DEFAULT_TENANT,
+        collection_id,
+        older_than_days,
+        limit,
+    )
+    .fetch_all(conn)
+    .await?)
+}
+
 /// `lock_trash_in`, as a plain read that locks nothing: whether `read` reaches trashed
 /// document `id` of `collection_id`.
 pub async fn in_trash(

@@ -410,7 +410,12 @@ pub async fn list(
         }
         Some(shown) => shown.iter().map(shown_json).collect(),
     };
-    Ok(Json(json!({ "docs": docs })))
+    let mut out = json!({ "docs": docs });
+    // So the Trash can say when its documents go for good.
+    if state.trash_empty_after_days > 0 {
+        out["trashEmptyAfterDays"] = json!(state.trash_empty_after_days);
+    }
+    Ok(Json(out))
 }
 
 /// The storage names and upload limits the builder offers, for callers who change schemas.
@@ -1404,6 +1409,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
         let request = json!({

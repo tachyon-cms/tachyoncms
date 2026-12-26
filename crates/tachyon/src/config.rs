@@ -45,6 +45,8 @@ pub struct Config {
     pub jobs: JobsSettings,
     #[serde(default)]
     pub uploads: UploadsSettings,
+    #[serde(default)]
+    pub trash: TrashSettings,
     /// `[storage.<name>]`; `default` is local `./uploads` unless set here.
     #[serde(default)]
     pub storage: BTreeMap<String, StorageSettings>,
@@ -108,6 +110,15 @@ impl Default for JobsSettings {
             keep_failed_days: 90,
         }
     }
+}
+
+/// `[trash]` in the config file (or `TACHYON_TRASH__*` in the environment).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrashSettings {
+    /// Days a document stays in the trash before the hourly sweep purges it for good, up
+    /// to 36500; 0 keeps it until someone empties the trash.
+    pub empty_after_days: u32,
 }
 
 /// `[uploads]` in the config file (or `TACHYON_UPLOADS__*` in the environment).
@@ -702,6 +713,17 @@ impl Config {
         match self.jobs.schema_inline_rows {
             n if n < 1 => Err(format!(
                 "jobs.schema_inline_rows is {n}; it has to be 1 or more"
+            )),
+            n => Ok(n),
+        }
+    }
+
+    /// Days a trashed document is kept before the sweep purges it, 0 (never) to 36500.
+    pub fn trash_empty_after_days(&self) -> Result<u32, String> {
+        match self.trash.empty_after_days {
+            n if n > tachyon_api::TRASH_MAX_DAYS => Err(format!(
+                "trash.empty_after_days is {n}; it can be at most {} days",
+                tachyon_api::TRASH_MAX_DAYS
             )),
             n => Ok(n),
         }
@@ -1385,7 +1407,7 @@ mod tests {
             let err = Config::load(None).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, storage, live_preview"
+                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, trash, storage, live_preview"
             );
             // A variable that isn't a setting, such as one for another tool, is left alone.
             jail.create_file(
@@ -1446,6 +1468,25 @@ mod tests {
             load("").job_retention(),
             Ok(tachyon_db::jobs::Retention::default())
         );
+    }
+
+    #[test]
+    fn trash_retention_is_off_unless_set_and_capped() {
+        assert_eq!(load("").trash_empty_after_days(), Ok(0));
+        assert_eq!(
+            load("[trash]\nempty_after_days = 30").trash_empty_after_days(),
+            Ok(30)
+        );
+        assert_eq!(
+            load("[trash]\nempty_after_days = 36501").trash_empty_after_days(),
+            Err("trash.empty_after_days is 36501; it can be at most 36500 days".into())
+        );
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            jail.create_file("tachyon.toml", "[trash]\nempty_after_days = -1\n")?;
+            assert!(Config::load(None).is_err(), "a negative limit is refused");
+            Ok(())
+        });
     }
 
     #[test]
