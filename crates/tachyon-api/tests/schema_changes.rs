@@ -376,12 +376,22 @@ async fn startup_doesnt_wait_for_another_servers_index_build(pool: PgPool) {
     // Another server is mid-reconcile for this collection.
     let key = i64::from_le_bytes(posts.id.as_bytes()[..8].try_into().unwrap());
     let mut other = hold(&pool, key).await;
-    let started = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        tachyon_api::router(pool.clone()),
+    // No time limit: startup does a dozen queries, which a loaded machine can stretch past
+    // any. One that waited on the lock wouldn't return at all, as it's held till after.
+    let _started = tachyon_api::router(pool.clone()).await.unwrap();
+    let held: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted
+           AND pid = pg_backend_pid() AND objsubid = 1
+           AND (classid::bigint << 32 | objid::bigint) = $1)",
     )
-    .await;
-    assert!(started.is_ok(), "startup waited on the lock");
+    .bind(key)
+    .fetch_one(&mut *other)
+    .await
+    .unwrap();
+    assert!(
+        held,
+        "the other server lost the lock before startup returned"
+    );
     sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(key)
         .execute(&mut *other)
