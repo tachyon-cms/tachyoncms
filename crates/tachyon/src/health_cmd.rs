@@ -20,7 +20,8 @@ pub fn default_url(
         (Some(l), _) => Some(l.to_owned()),
         (None, Some(file)) => read_listen(Path::new(file))
             .map_err(|e| anyhow::anyhow!("couldn't read listen from {file}: {e}"))?,
-        (None, None) => read_listen(default_file).ok().flatten(),
+        (None, None) if default_file.exists() => read_listen(default_file).ok().flatten(),
+        (None, None) => None,
     }
     .unwrap_or_else(|| "127.0.0.1:3000".to_owned());
     Ok(match listen.parse::<SocketAddr>() {
@@ -38,12 +39,9 @@ pub fn default_url(
     })
 }
 
-/// `listen` from a TOML file; `None` when the file is missing or has no such key.
+/// `listen` from a TOML file; `None` when it has no such key. A missing file is an error.
 fn read_listen(file: &Path) -> anyhow::Result<Option<String>> {
-    if !file.exists() {
-        return Ok(None);
-    }
-    match Figment::from(Toml::file(file)).extract_inner::<String>("listen") {
+    match Figment::from(Toml::file_exact(file)).extract_inner::<String>("listen") {
         Ok(l) => Ok(Some(l)),
         Err(e) if e.missing() => Ok(None),
         Err(e) => Err(e.into()),
@@ -65,7 +63,7 @@ pub async fn run(url: &str, live: bool) -> i32 {
         }
     };
     match client.get(&target).send().await {
-        Ok(res) if res.status().is_success() => {
+        Ok(res) if res.status() == reqwest::StatusCode::OK => {
             println!("{}", if live { "live" } else { "ready" });
             0
         }
@@ -81,7 +79,7 @@ pub async fn run(url: &str, live: bool) -> i32 {
                 })
                 .unwrap_or_default();
             failed.sort_unstable();
-            if failed.is_empty() {
+            if live || failed.is_empty() {
                 println!("not {}", if live { "live" } else { "ready" });
             } else {
                 println!("not ready: {}", failed.join(", "));
@@ -131,6 +129,8 @@ mod tests {
         assert_eq!(url(None, &f), "http://127.0.0.1:3000");
         // The same file named with --config is reported.
         assert!(default_url(None, f.to_str(), &f).is_err());
+        let missing = dir.path().join("missing.toml");
+        assert!(default_url(None, missing.to_str(), &f).is_err());
     }
 
     #[test]
