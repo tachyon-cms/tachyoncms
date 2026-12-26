@@ -1,24 +1,28 @@
 //! Settings that can come from the environment or from a file.
 
-use std::{io, path::Path};
+use std::{env::VarError, io, path::Path};
 
 /// `NAME` gives the value directly; `NAME_FILE` names a file holding it
 /// (one trailing newline dropped). Setting both is an error.
 pub fn env_value(name: &str) -> Result<Option<String>, String> {
-    env_value_with(
-        name,
-        |k| std::env::var(k).ok(),
-        |p| std::fs::read_to_string(p),
-    )
+    env_value_with(name, |k| std::env::var(k), |p| std::fs::read_to_string(p))
 }
 
+/// The testable core of `env_value`: `var` looks up a variable like
+/// `std::env::var`, `read` reads a file. A value that isn't UTF-8 counts as set,
+/// but is an error.
 pub fn env_value_with(
     name: &str,
-    var: impl Fn(&str) -> Option<String>,
+    var: impl Fn(&str) -> Result<String, VarError>,
     read: impl Fn(&Path) -> io::Result<String>,
 ) -> Result<Option<String>, String> {
     let file_name = format!("{name}_FILE");
-    match (var(name), var(&file_name)) {
+    let look = |k: &str| match var(k) {
+        Ok(v) => Ok(Some(v)),
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => Err(format!("{k} isn't valid UTF-8")),
+    };
+    match (look(name)?, look(&file_name)?) {
         (None, None) => Ok(None),
         (Some(v), None) => Ok(Some(v)),
         (Some(_), Some(_)) => Err(format!("set {name} or {file_name}, not both")),
@@ -47,12 +51,13 @@ pub fn env_value_with(
 mod tests {
     use super::*;
 
-    fn vars<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    fn vars<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Result<String, VarError> + 'a {
         move |k| {
             pairs
                 .iter()
                 .find(|(n, _)| *n == k)
                 .map(|(_, v)| v.to_string())
+                .ok_or(VarError::NotPresent)
         }
     }
 
@@ -128,5 +133,35 @@ mod tests {
             let err = from_file(body).unwrap_err();
             assert!(err.ends_with(", which is empty"), "{err}");
         }
+    }
+
+    #[test]
+    fn a_missing_file_names_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("nope").to_str().unwrap().to_string();
+        let err =
+            env_value_with("TACHYON_X", vars(&[("TACHYON_X_FILE", &p)]), real_read).unwrap_err();
+        assert_eq!(
+            err,
+            format!("TACHYON_X_FILE names {p}, which can't be read: entity not found")
+        );
+    }
+
+    #[test]
+    fn a_non_utf8_value_is_an_error_not_unset() {
+        use std::ffi::OsString;
+        let bad = |k: &str| match k {
+            "TACHYON_X" => Err(VarError::NotUnicode(OsString::from("secret"))),
+            "TACHYON_X_FILE" => Ok("/f".to_string()),
+            _ => Err(VarError::NotPresent),
+        };
+        let err = env_value_with("TACHYON_X", bad, real_read).unwrap_err();
+        assert_eq!(err, "TACHYON_X isn't valid UTF-8");
+        let bad_file = |k: &str| match k {
+            "TACHYON_X_FILE" => Err(VarError::NotUnicode(OsString::from("secret"))),
+            _ => Err(VarError::NotPresent),
+        };
+        let err = env_value_with("TACHYON_X", bad_file, real_read).unwrap_err();
+        assert_eq!(err, "TACHYON_X_FILE isn't valid UTF-8");
     }
 }
