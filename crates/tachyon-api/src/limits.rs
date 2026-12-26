@@ -64,7 +64,8 @@ pub struct LimitsConfig {
     /// Of those, the most from callers who aren't signed in; 0 for no cap.
     pub anonymous_in_flight: usize,
     /// How long a client may take none of an answer before `serve` cuts it off, so a
-    /// stalled reader can't keep its in-flight slot.
+    /// stalled reader can't keep its in-flight slot. Not used by `router_with`: pass it to
+    /// `tachyon_api::serve`, which is what applies it.
     pub send_timeout: Duration,
     /// The longest a rate check takes, waiting in line included, before it's `Busy`. Not
     /// a config setting: the `tachyon` binary uses 1 s. `Default` is 10 s, so tests and
