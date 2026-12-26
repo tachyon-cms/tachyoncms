@@ -12,10 +12,10 @@ use tachyon_core::auth::Action;
 use tachyon_db::audit::{self, Actor, Entry};
 use tachyon_db::auth::emails_and_roles;
 use tachyon_db::collections::{self, Collection};
-use tachyon_db::documents::Document;
+use tachyon_db::documents::{self, Document};
 use tachyon_db::jobs::{self, JobRow, Requeue};
 use tachyon_db::query::{get_many_readable, readable_ids};
-use tachyon_db::{DbError, End, in_tx};
+use tachyon_db::{DbError, DocCopy, End, in_tx};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -171,7 +171,41 @@ pub async fn retry(
     let refused = |code: &'static str, why: &str| -> Result<End<JobRow>, ApiError> {
         Err(ApiError::Conflict(why.into()).coded(code))
     };
+    // A document job's document is locked before the job, the order a running publish
+    // takes them, so no edit commits between the check and the requeue.
+    let peek = jobs::row(&state.pool, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let document = match (policy(&peek.kind, peek.max_attempts).0, peek.collection_id) {
+        (RetryPolicy::CheckedDocument, Some(c)) => peek.document_id.map(|d| (c, d)),
+        _ => None,
+    };
     let row = in_tx(&state.pool, async |tx: &mut PgConnection| {
+        // False when the document, or its collection's schema, moved on: trashed, deleted,
+        // or changed under the version cached here.
+        let mut locked = true;
+        if let Some((cid, doc)) = document {
+            locked = match state.schemas.get_by_id(cid) {
+                None => false,
+                Some(c) => {
+                    match documents::lock_in(
+                        tx,
+                        c.id,
+                        c.schema_version,
+                        doc,
+                        DocCopy::Draft,
+                        None,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(_) => true,
+                        Err(DbError::NotFound | DbError::SchemaChanged(_)) => false,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            };
+        }
         let row = jobs::row_locked(tx, id).await?.ok_or(ApiError::NotFound)?;
         if row.state != "failed" {
             return refused("not_failed", "only a failed job can be retried");
@@ -181,7 +215,7 @@ pub async fn retry(
             RetryPolicy::Never => return refused("not_retryable", "this job can't be retried"),
             RetryPolicy::Plain => {}
             RetryPolicy::CheckedDocument => {
-                if jobs::changed_since(tx, id).await? {
+                if !locked || jobs::changed_since(tx, id).await? {
                     return refused("changed_since", changed);
                 }
             }
@@ -216,7 +250,8 @@ pub async fn retry(
             actor,
             action: "job.retried",
             subject: Some(("job", id)),
-            client: Some(client.ip),
+            // The placeholder of a server without connect info is no one's address.
+            client: Some(client.ip).filter(|ip| !ip.is_unspecified()),
             detail: json!({ "kind": row.kind }),
         };
         audit::write(tx, &entry).await?;

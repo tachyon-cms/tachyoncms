@@ -767,7 +767,10 @@ pub async fn requeue_failed(tx: &mut PgConnection, id: Uuid) -> Result<Requeue, 
 }
 
 /// Whether the world moved on since job `job_id` failed: its document was written or
-/// published since, trashed or deleted, or a later job of its dedupe key was added.
+/// published since, trashed or deleted, or a later job of its dedupe key was added. The
+/// caller locks the document first, so no edit commits while it decides. A write that
+/// began before the failure and committed after it carries its earlier `now()` stamp and
+/// isn't seen: accepted, since the retried run checks everything again as its creator.
 pub async fn changed_since(tx: &mut PgConnection, job_id: Uuid) -> Result<bool, DbError> {
     let changed = sqlx::query_scalar!(
         r#"SELECT EXISTS (

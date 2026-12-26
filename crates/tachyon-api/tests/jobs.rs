@@ -860,6 +860,73 @@ async fn retry_after_the_document_changed_is_changed_since(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn retry_after_the_published_copy_changed_is_changed_since(pool: PgPool) {
+    let (admin, post, _, job) = failed_schedule(&pool).await;
+    // Only the published copy's stamp moves, so the draft's can't be what's seen.
+    sqlx::query("UPDATE documents SET published_updated_at = clock_timestamp() WHERE id = $1")
+        .bind(post)
+        .execute(&pool)
+        .await
+        .unwrap();
+    refused(&admin, job, "changed_since").await;
+    assert_eq!(doc_jobs(&pool, post).await, [(job, "failed".to_owned())]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn retrying_a_failed_unpublish_unpublishes(pool: PgPool) {
+    let (admin, post, author, _) = failed_schedule(&pool).await;
+    sqlx::query("DELETE FROM jobs")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    ok(
+        &admin,
+        "POST",
+        &format!("/api/authors/{author}/publish"),
+        json!({}),
+    )
+    .await;
+    ok(
+        &admin,
+        "POST",
+        &format!("/api/posts/{post}/publish"),
+        json!({}),
+    )
+    .await;
+    let unpublish_at = at(&pool, 1).await;
+    ok(
+        &admin,
+        "PUT",
+        &format!("/api/posts/{post}/schedule"),
+        json!({"unpublishAt": unpublish_at}),
+    )
+    .await;
+    let ran = doc_jobs(&pool, post).await;
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    let job = ran[0].0;
+    // Failed for good, as a run out of attempts leaves it.
+    sqlx::query(
+        "UPDATE jobs SET state = 'failed', attempts = max_attempts, error_code = 'fault',
+             finished_at = clock_timestamp()
+         WHERE id = $1",
+    )
+    .bind(job)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let res = retry(&admin, job).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["kind"], "unpublish", "{}", res.json);
+    run_due(&pool).await;
+    assert_eq!(doc_jobs(&pool, post).await, [(job, "done".to_owned())]);
+    assert_problem(
+        &send(&anon, "GET", &format!("/api/posts/{post}"), None).await,
+        404,
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn retry_after_a_later_schedule_ran_is_changed_since(pool: PgPool) {
     let (admin, post, _, job) = failed_schedule(&pool).await;
     let publish_at = at(&pool, 1).await;
@@ -1066,8 +1133,8 @@ async fn a_retry_writes_its_audit_row(pool: PgPool) {
             "action": "job.retried",
             "subject_type": "job",
             "subject_id": id,
-            // Served without connect info, every client resolves to this.
-            "client": "0.0.0.0",
+            // Served without connect info, the client is a placeholder, never recorded.
+            "client": null,
             "detail": {"kind": "image_sizes"},
         })]
     );
