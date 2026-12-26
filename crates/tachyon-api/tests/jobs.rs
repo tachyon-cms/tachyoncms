@@ -235,12 +235,17 @@ async fn non_admins_get_403(pool: PgPool) {
     ] {
         assert_problem(&send(&editor, "GET", &uri, None).await, 403);
     }
+    let queued = seed(&pool, "schema_preview", "queued", 1, None).await;
     let retry_uri = format!("/api/admin/jobs/{id}/retry");
+    let cancel_uri = format!("/api/admin/jobs/{queued}/cancel");
     assert_problem(&send(&editor, "POST", &retry_uri, None).await, 403);
+    assert_problem(&send(&editor, "POST", &cancel_uri, None).await, 403);
     let anon = tachyon_api::router(pool.clone()).await.unwrap();
     assert_problem(&send(&anon, "GET", "/api/admin/jobs", None).await, 401);
     assert_problem(&send(&anon, "POST", &retry_uri, None).await, 401);
+    assert_problem(&send(&anon, "POST", &cancel_uri, None).await, 401);
     assert_eq!(state(&pool, id).await.0, "failed");
+    assert_eq!(state(&pool, queued).await.0, "queued");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -266,6 +271,14 @@ async fn a_key_without_admin_scope_gets_403(pool: PgPool) {
         assert_problem(&send(&narrow, "GET", &uri, None).await, 403);
     }
     assert_problem(&retry(&narrow, id).await, 403);
+    let queued = seed(&pool, "schema_preview", "queued", 1, None).await;
+    assert_problem(&cancel(&narrow, queued).await, 403);
+    assert_eq!(state(&pool, queued).await.0, "queued");
+    sqlx::query("DELETE FROM jobs WHERE id = $1")
+        .bind(queued)
+        .execute(&pool)
+        .await
+        .unwrap();
     let full = with_key(api, &key(json!(["admin"])).await);
     assert_eq!(ids(&get(&full, "/api/admin/jobs").await), strs(&[id]));
     assert_eq!(
