@@ -1427,6 +1427,7 @@ mod tests {
         .unwrap();
         schema_change::create(pool, &posts).await.unwrap();
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: std::sync::Arc::new(Schemas::load(pool).await.unwrap()),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),

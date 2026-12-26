@@ -1,8 +1,12 @@
 //! Rate limits: how they're written in the config, and how long a refused client waits.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tachyon_db::rates::Hit;
+use sqlx::PgPool;
+use tachyon_db::rates::{self, Hit};
+use tokio::time::Instant;
 
 /// At most `limit` hits in any `window`, counted as a sliding window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,10 +71,6 @@ impl Default for LimitsConfig {
 /// `previous × (1 − elapsed) + current` is at most `limit − 1`. At least 1, never more
 /// than the window: a longer wait (any refusal at limit 1, say) is reported as the
 /// window, so the client may be refused once more when it comes back.
-#[allow(
-    dead_code,
-    reason = "the limiter that sends Retry-After comes in a later step"
-)]
 pub(crate) fn retry_after(h: &Hit, rate: &Rate) -> u64 {
     let room = f64::from(rate.limit) - 1.0;
     let (previous, current) = (f64::from(h.previous.max(0)), f64::from(h.current.max(0)));
@@ -88,6 +88,222 @@ pub(crate) fn retry_after(h: &Hit, rate: &Rate) -> u64 {
     let secs = ((target - h.elapsed) * window).ceil();
     // `as` saturates, and NaN becomes 0, which the clamp lifts to 1.
     (secs as u64).clamp(1, rate.window.as_secs().max(1))
+}
+
+/// Which limit a hit counts against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(
+    dead_code,
+    reason = "requests are checked against these in the next step"
+)]
+pub(crate) enum Rule {
+    AnonymousWrites,
+    CredentialFailures,
+}
+
+impl Rule {
+    /// The rule's name in `rate_counts`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::AnonymousWrites => "anonymous_writes",
+            Self::CredentialFailures => "credential_failures",
+        }
+    }
+}
+
+/// What `Limiter::check` decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Allowed,
+    /// Over the limit: ask again in `retry_after` seconds.
+    Refused {
+        retry_after: u64,
+    },
+    /// The counts couldn't be reached.
+    Unavailable,
+}
+
+/// The most refusals this server remembers.
+const DENIED_MAX: usize = 10_000;
+
+/// How often a limiter warns that it can't reach the counts.
+const WARN_EVERY: Duration = Duration::from_secs(60);
+
+type Key = (Rule, String);
+
+/// This server's side of the rate limits. Postgres keeps the counts every server shares;
+/// this only remembers refusals until they lapse, so a refused client costs no query, and
+/// lets one query per client and rule run at a time, so a burst from one address waits
+/// here and not on one row's lock with a connection each.
+#[derive(Debug, Default)]
+pub(crate) struct Limiter {
+    config: LimitsConfig,
+    /// When each refusal lapses. Only refusals: a hit is never allowed from here.
+    denied: Mutex<HashMap<Key, Instant>>,
+    /// One per key with a check under way; gone when the last of them finishes.
+    gates: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
+    /// When it last warned the counts were out of reach.
+    warned: Mutex<Option<Instant>>,
+    #[cfg(test)]
+    hits_now: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    hits_most: std::sync::atomic::AtomicUsize,
+}
+
+impl Limiter {
+    pub(crate) fn new(config: LimitsConfig) -> Self {
+        Self {
+            config,
+            ..Self::default()
+        }
+    }
+
+    fn rate(&self, rule: Rule) -> Option<Rate> {
+        match rule {
+            Rule::AnonymousWrites => self.config.anonymous_writes,
+            Rule::CredentialFailures => self.config.credential_failures,
+        }
+    }
+
+    /// How old a count may get before the sweep takes it: twice the longest window, so
+    /// the window before the current one is always there, and never under 2 minutes.
+    pub(crate) fn sweep_after(&self) -> Duration {
+        [Rule::AnonymousWrites, Rule::CredentialFailures]
+            .into_iter()
+            .filter_map(|r| self.rate(r))
+            .map(|r| r.window * 2)
+            .fold(Duration::from_secs(120), Duration::max)
+    }
+
+    /// Counts a hit for `client` under `rule`, or says why not.
+    #[allow(dead_code, reason = "requests are checked in the next step")]
+    pub(crate) async fn check(&self, pool: &PgPool, rule: Rule, client: &str) -> Verdict {
+        let Some(rate) = self.rate(rule) else {
+            return Verdict::Allowed;
+        };
+        let key = (rule, client.to_owned());
+        if let Some(refused) = self.refused(&key) {
+            return refused;
+        }
+        let gate = self.gate(&key);
+        let _held = gate.mutex.lock().await;
+        // Whoever held the gate may have just been refused.
+        if let Some(refused) = self.refused(&key) {
+            return refused;
+        }
+        #[cfg(test)]
+        let _counted = self.count_hit();
+        // A parsed rate's limit fits an i32.
+        let limit = i32::try_from(rate.limit).unwrap_or(i32::MAX);
+        match rates::hit(pool, rule.name(), client, rate.window, limit).await {
+            Ok(h) if h.allowed => Verdict::Allowed,
+            Ok(h) => {
+                let retry_after = retry_after(&h, &rate);
+                self.deny(key, Instant::now() + Duration::from_secs(retry_after));
+                Verdict::Refused { retry_after }
+            }
+            Err(error) => {
+                let now = Instant::now();
+                let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+                if warned.is_none_or(|at| now >= at + WARN_EVERY) {
+                    *warned = Some(now);
+                    tracing::warn!(%error, "couldn't reach the rate counts");
+                }
+                Verdict::Unavailable
+            }
+        }
+    }
+
+    /// A live refusal for `key`, with the whole seconds left on it. A lapsed one is dropped.
+    fn refused(&self, key: &Key) -> Option<Verdict> {
+        let mut denied = self.denied.lock().unwrap_or_else(PoisonError::into_inner);
+        let until = *denied.get(key)?;
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            denied.remove(key);
+            return None;
+        }
+        let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+        Some(Verdict::Refused { retry_after: secs })
+    }
+
+    /// Remembers that `key` is refused until `until`. When full, lapsed refusals go
+    /// first, then the one that lapses soonest.
+    fn deny(&self, key: Key, until: Instant) {
+        let mut denied = self.denied.lock().unwrap_or_else(PoisonError::into_inner);
+        if denied.len() >= DENIED_MAX && !denied.contains_key(&key) {
+            let now = Instant::now();
+            denied.retain(|_, t| *t > now);
+            if denied.len() >= DENIED_MAX {
+                let soonest = denied
+                    .iter()
+                    .min_by_key(|(_, t)| **t)
+                    .map(|(k, _)| k.clone());
+                if let Some(soonest) = soonest {
+                    denied.remove(&soonest);
+                }
+            }
+        }
+        denied.insert(key, until);
+    }
+
+    fn gate(&self, key: &Key) -> Gate<'_> {
+        let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
+        let mutex = gates.entry(key.clone()).or_default().clone();
+        Gate {
+            gates: &self.gates,
+            key: key.clone(),
+            mutex,
+        }
+    }
+
+    #[cfg(test)]
+    fn count_hit(&self) -> impl Drop + '_ {
+        use std::sync::atomic::Ordering::SeqCst;
+        struct Counted<'a>(&'a Limiter);
+        impl Drop for Counted<'_> {
+            fn drop(&mut self) {
+                self.0.hits_now.fetch_sub(1, SeqCst);
+            }
+        }
+        let now = self.hits_now.fetch_add(1, SeqCst) + 1;
+        self.hits_most.fetch_max(now, SeqCst);
+        Counted(self)
+    }
+}
+
+/// A key's place in line. Dropped, waiting or done, it takes the key's gate away with it
+/// when nobody else holds or waits on it.
+struct Gate<'a> {
+    gates: &'a Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
+    key: Key,
+    mutex: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for Gate<'_> {
+    fn drop(&mut self) {
+        let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
+        // Clones are only taken under this lock: two means the map's and this one.
+        if Arc::strong_count(&self.mutex) == 2 {
+            gates.remove(&self.key);
+        }
+    }
+}
+
+/// Every `every`, deletes the rate counts older than `older_than`
+/// (`Limiter::sweep_after`), until the pool closes.
+pub(crate) async fn keep_sweeping(pool: PgPool, every: Duration, older_than: Duration) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = pool.close_event() => return,
+        }
+        if let Err(error) = rates::sweep(&pool, older_than).await {
+            tracing::warn!(%error, "couldn't sweep old rate counts");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -215,5 +431,162 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn limiter(limit: u32) -> Limiter {
+        Limiter::new(LimitsConfig {
+            // An hour, so no test straddles a window's end.
+            anonymous_writes: Some(Rate {
+                limit,
+                window: Duration::from_secs(3_600),
+            }),
+            ..LimitsConfig::default()
+        })
+    }
+
+    async fn small_pool(pool: &PgPool, size: u32, wait: Duration) -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(size)
+            .acquire_timeout(wait)
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_cached_refusal_needs_no_database(pool: PgPool) {
+        let limits = limiter(2);
+        let rule = Rule::AnonymousWrites;
+        for _ in 0..2 {
+            assert_eq!(limits.check(&pool, rule, "1.2.3.4").await, Verdict::Allowed);
+        }
+        let Verdict::Refused { retry_after } = limits.check(&pool, rule, "1.2.3.4").await else {
+            panic!("the third hit wasn't refused");
+        };
+        // A pool whose only connection is taken: a query would wait the full minute.
+        let held = small_pool(&pool, 1, Duration::from_secs(60)).await;
+        let _conn = held.acquire().await.unwrap();
+        let again = tokio::time::timeout(
+            Duration::from_secs(10),
+            limits.check(&held, rule, "1.2.3.4"),
+        )
+        .await
+        .expect("the cached refusal waited on the database");
+        let Verdict::Refused { retry_after: left } = again else {
+            panic!("{again:?}");
+        };
+        assert!((1..=retry_after).contains(&left), "{left} of {retry_after}");
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn the_cache_never_allows_what_postgres_refused(pool: PgPool) {
+        // Two servers on one database.
+        let (a, b) = (limiter(3), limiter(3));
+        let rule = Rule::AnonymousWrites;
+        for _ in 0..3 {
+            assert_eq!(a.check(&pool, rule, "5.6.7.8").await, Verdict::Allowed);
+        }
+        // b has refused nobody, so it asks Postgres, which says no.
+        assert!(matches!(
+            b.check(&pool, rule, "5.6.7.8").await,
+            Verdict::Refused { .. }
+        ));
+        assert!(matches!(
+            a.check(&pool, rule, "5.6.7.8").await,
+            Verdict::Refused { .. }
+        ));
+        assert!(matches!(
+            b.check(&pool, rule, "5.6.7.8").await,
+            Verdict::Refused { .. }
+        ));
+        let hits: i32 = sqlx::query_scalar("SELECT sum(hits)::int FROM rate_counts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(hits, 3);
+        // Another client is its own count.
+        assert_eq!(b.check(&pool, rule, "9.9.9.9").await, Verdict::Allowed);
+    }
+
+    #[test]
+    fn the_sweep_keeps_twice_the_longest_window() {
+        let hourly = Some(Rate {
+            limit: 5,
+            window: Duration::from_secs(3_600),
+        });
+        let config = |anonymous_writes, credential_failures| LimitsConfig {
+            anonymous_writes,
+            credential_failures,
+            ..LimitsConfig::default()
+        };
+        let after = |c| Limiter::new(c).sweep_after().as_secs();
+        assert_eq!(after(LimitsConfig::default()), 120);
+        assert_eq!(after(config(None, None)), 120);
+        assert_eq!(after(config(None, hourly)), 7_200);
+        assert_eq!(
+            after(config(LimitsConfig::default().anonymous_writes, hourly)),
+            7_200
+        );
+    }
+
+    #[test]
+    fn the_cache_evicts_at_ten_thousand() {
+        let limits = Limiter::default();
+        let now = Instant::now();
+        let key = |i: usize| {
+            (
+                Rule::AnonymousWrites,
+                format!("10.0.{}.{}", i / 256, i % 256),
+            )
+        };
+        // Key 0 lapses soonest; every other one later.
+        for i in 0..DENIED_MAX {
+            limits.deny(key(i), now + Duration::from_secs(60 + i as u64));
+        }
+        limits.deny(key(DENIED_MAX), now + Duration::from_secs(30));
+        let denied = limits.denied.lock().unwrap();
+        assert_eq!(denied.len(), DENIED_MAX);
+        assert!(!denied.contains_key(&key(0)));
+        assert!(denied.contains_key(&key(1)));
+        assert!(denied.contains_key(&key(DENIED_MAX)));
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn one_key_asks_postgres_once_at_a_time(pool: PgPool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let small = small_pool(&pool, 10, Duration::from_secs(30)).await;
+        // Enough room that every check reaches Postgres.
+        let limits = Arc::new(limiter(1_000));
+        let checks: Vec<_> = (0..100)
+            .map(|_| {
+                let (limits, small) = (limits.clone(), small.clone());
+                tokio::spawn(
+                    async move { limits.check(&small, Rule::AnonymousWrites, "1.1.1.1").await },
+                )
+            })
+            .collect();
+        for check in checks {
+            assert_eq!(check.await.unwrap(), Verdict::Allowed);
+        }
+        assert_eq!(limits.hits_most.load(SeqCst), 1);
+        assert_eq!(limits.hits_now.load(SeqCst), 0);
+        assert!(limits.gates.lock().unwrap().is_empty(), "a gate was left");
+        let hits: i32 = sqlx::query_scalar("SELECT hits FROM rate_counts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(hits, 100);
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_starved_pool_is_unavailable(pool: PgPool) {
+        let held = small_pool(&pool, 1, Duration::from_millis(200)).await;
+        let _conn = held.acquire().await.unwrap();
+        let limits = limiter(5);
+        assert_eq!(
+            limits.check(&held, Rule::AnonymousWrites, "2.2.2.2").await,
+            Verdict::Unavailable
+        );
+        assert!(limits.gates.lock().unwrap().is_empty(), "a gate was left");
     }
 }

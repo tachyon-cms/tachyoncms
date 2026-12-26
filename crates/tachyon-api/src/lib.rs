@@ -77,6 +77,8 @@ pub(crate) struct AppState {
     /// See `Options::allow_id_on_create`.
     pub allow_id_on_create: bool,
     pub admin: Arc<admin::AdminState>,
+    #[allow(dead_code, reason = "requests are checked in the next step")]
+    pub limits: Arc<limits::Limiter>,
 }
 
 /// `[uploads]` and the `[storage.*]` they go to.
@@ -243,6 +245,12 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         pool.clone(),
         media_jobs::REQUEUE_HASHES_EVERY,
     ));
+    let limiter = Arc::new(limits::Limiter::new(options.limits.clone()));
+    tokio::spawn(limits::keep_sweeping(
+        pool.clone(),
+        Duration::from_secs(300),
+        limiter.sweep_after(),
+    ));
     schemas::spawn_listener(pool.clone(), schemas.clone());
     let routes = Router::new()
         .route(
@@ -403,6 +411,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         admin: Arc::new(
             admin::AdminState::new(options.admin, origins).map_err(StartError::Config)?,
         ),
+        limits: limiter,
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
@@ -883,6 +892,7 @@ mod tests {
             uploads: Duration::from_millis(2_000),
         };
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(auth::AuthState::new(Default::default()).unwrap()),

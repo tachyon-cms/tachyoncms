@@ -455,6 +455,7 @@ mod tests {
 
     async fn state(pool: &sqlx::PgPool) -> AppState {
         AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(crate::schemas::Schemas::load(pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
