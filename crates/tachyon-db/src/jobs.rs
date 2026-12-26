@@ -653,6 +653,12 @@ pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<(Vec<JobRow>, i64), D
     if f.limit == 0 {
         return Ok((Vec::new(), total));
     }
+    let rows = page_query(f).build_query_as().fetch_all(pool).await?;
+    Ok((rows, total))
+}
+
+/// The page query `list` runs for `f`.
+fn page_query(f: &ListFilter) -> QueryBuilder<Postgres> {
     let mut qb = QueryBuilder::new(ROW_COLUMNS);
     push_list_where(&mut qb, f);
     qb.push(match f.state.as_deref() {
@@ -663,8 +669,13 @@ pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<(Vec<JobRow>, i64), D
         .push_bind(f.limit)
         .push(" OFFSET ")
         .push_bind((f.page - 1).saturating_mul(f.limit));
-    let rows = qb.build_query_as().fetch_all(pool).await?;
-    Ok((rows, total))
+    qb
+}
+
+/// The SQL of the page query `list` runs for `f`, its values as `$n` parameters, so a
+/// test can check the plan Postgres gives it.
+pub fn list_sql(f: &ListFilter) -> String {
+    page_query(f).into_string()
 }
 
 /// Job `id` as `list` reads it.

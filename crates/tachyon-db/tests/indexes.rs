@@ -9,8 +9,9 @@ use tachyon_core::CollectionSchema;
 use tachyon_core::query::{Cursor, DocCopy, Scalar, ValueKind, parse_filter, parse_query};
 use tachyon_db::documents::{self, Prepared};
 use tachyon_db::indexes::{
-    IndexKind, TIME_INDEXES, ensure_time_indexes, index_name, reconcile_indexes,
+    IndexKind, JOBS_FAILED, TIME_INDEXES, ensure_time_indexes, index_name, reconcile_indexes,
 };
+use tachyon_db::jobs::{ListFilter, list_sql};
 use tachyon_db::query::{self, ListQuery, Readable};
 use tachyon_db::{DbError, collections};
 
@@ -1038,4 +1039,75 @@ async fn a_waiter_gets_the_build_lock_between_time_indexes(pool: PgPool) {
     for (name, _) in TIME_INDEXES {
         assert_eq!(index_state(&pool, name).await, Some(true), "{name}");
     }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn startup_heal_builds_jobs_failed(pool: PgPool) {
+    assert_eq!(index_state(&pool, JOBS_FAILED.0).await, None);
+    ensure_time_indexes(&pool).await.unwrap();
+    assert_eq!(index_state(&pool, JOBS_FAILED.0).await, Some(true));
+    let definition: String = sqlx::query_scalar("SELECT pg_get_indexdef('jobs_failed'::regclass)")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        definition.ends_with("ON public.jobs USING btree (tenant_id, finished_at DESC) WHERE (state = 'failed'::text)"),
+        "{definition}"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_invalid_jobs_failed_is_rebuilt(pool: PgPool) {
+    ensure_time_indexes(&pool).await.unwrap();
+    let oid = || async {
+        sqlx::query_scalar::<_, i64>("SELECT 'jobs_failed'::regclass::oid::bigint")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = oid().await;
+    sqlx::query(
+        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'jobs_failed'::regclass",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE INDEX jobs_failed_ccnew ON jobs (id)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    ensure_time_indexes(&pool).await.unwrap();
+    assert_eq!(index_state(&pool, JOBS_FAILED.0).await, Some(true));
+    assert_ne!(oid().await, before, "rebuilt");
+    assert_eq!(index_state(&pool, "jobs_failed_ccnew").await, None);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_failed_list_uses_jobs_failed(pool: PgPool) {
+    ensure_time_indexes(&pool).await.unwrap();
+    let failed = ListFilter {
+        state: Some("failed".into()),
+        page: 1,
+        limit: 20,
+        ..ListFilter::default()
+    };
+    // The generic plan, the one a prepared statement settles on after a few runs: it can't
+    // see bound values, so the state must be in the SQL for the partial index to match.
+    let mut conn = pool.acquire().await.unwrap();
+    let sql = format!(
+        "SET enable_seqscan = off; EXPLAIN (GENERIC_PLAN) {}",
+        list_sql(&failed)
+    );
+    // The simple protocol, as the `$n` are left unbound.
+    let explained: Vec<String> = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| sqlx::Row::get(row, 0))
+        .collect();
+    assert!(
+        explained.iter().any(|l| l.contains("jobs_failed")),
+        "{explained:#?}"
+    );
 }

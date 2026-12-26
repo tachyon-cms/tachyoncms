@@ -305,28 +305,47 @@ pub const TIME_INDEXES: [(&str, &str); 3] = [
     ("documents_created", "created_at"),
 ];
 
-/// Builds any of `TIME_INDEXES` that's missing, after dropping one a build cut short left
-/// invalid and any leftover of a `REINDEX CONCURRENTLY` (`<name>_ccnew`, `_ccold`). Under
-/// the build lock, which is taken by polling, so a server waiting its turn holds no
-/// snapshot for the build to wait out; what's there is read once the lock is held.
+/// The failed jobs, latest failure first, as the jobs list reads them with `state=failed`
+/// (`jobs::list`): its name, and its definition after the name.
+pub const JOBS_FAILED: (&str, &str) = (
+    "jobs_failed",
+    "ON jobs (tenant_id, finished_at DESC) WHERE state = 'failed'",
+);
+
+/// Builds any of `TIME_INDEXES`, then `JOBS_FAILED`, that's missing, after dropping one a
+/// build cut short left invalid and any leftover of a `REINDEX CONCURRENTLY` (`<name>_ccnew`,
+/// `_ccold`). Under the build lock, which is taken by polling, so a server waiting its turn
+/// holds no snapshot for the build to wait out; what's there is read once the lock is held.
 ///
 /// This is where an index on a table that already has rows goes, never a migration (see
 /// `scripts/check_migrations.py`). Another `(tenant_id, collection_id, <column> DESC, id
-/// DESC)` index on live documents is one more `TIME_INDEXES` entry. Any other shape or
-/// table: `ensure_time_index` hardcodes `documents` and that shape, so change it to take
-/// the table and the full definition, and call it from this loop the same way, one index
-/// per turn of the lock. Keep its name off the `documents_uq_`,
-/// `documents_ix_` and `documents_eq_` prefixes: reconcile and `drop_orphans` own those.
+/// DESC)` index on live documents is one more `TIME_INDEXES` entry; any other is one more
+/// `(table, name, definition)` in this loop, as `JOBS_FAILED` is, one index per turn of the
+/// lock. Keep its name off the `documents_uq_`, `documents_ix_` and `documents_eq_`
+/// prefixes: reconcile and `drop_orphans` own those.
 pub async fn ensure_time_indexes(pool: &PgPool) -> Result<(), DbError> {
     let mut conn = session(pool).await?;
-    // One at a time, so a schema change waiting on the lock waits out one build, not three.
+    let indexes = TIME_INDEXES
+        .into_iter()
+        .map(|(name, column)| {
+            (
+                "documents",
+                name,
+                format!(
+                    "ON documents (tenant_id, collection_id, {column} DESC, id DESC) \
+                     WHERE deleted_at IS NULL"
+                ),
+            )
+        })
+        .chain([("jobs", JOBS_FAILED.0, JOBS_FAILED.1.to_owned())]);
+    // One at a time, so a schema change waiting on the lock waits out one build, not all.
     // Between them the lock is left free for longer than a waiter's poll, so it gets a turn.
-    for (i, (name, column)) in TIME_INDEXES.into_iter().enumerate() {
+    for (i, (table, name, definition)) in indexes.enumerate() {
         if i > 0 {
             tokio::time::sleep(POLL * 4).await;
         }
         take(&mut conn, BUILDING, None).await?;
-        let result = ensure_time_index(&mut conn, name, column).await;
+        let result = ensure_index(&mut conn, table, name, &definition).await;
         sqlx::query("SELECT pg_advisory_unlock($1)")
             .bind(BUILDING)
             .execute(&mut *conn)
@@ -336,18 +355,23 @@ pub async fn ensure_time_indexes(pool: &PgPool) -> Result<(), DbError> {
     Ok(())
 }
 
-async fn ensure_time_index(
+/// Builds index `name` on `table` as `CREATE INDEX CONCURRENTLY <name> <definition>`
+/// unless a valid one is there, first dropping an invalid one and any `REINDEX
+/// CONCURRENTLY` leftover. `name` and `definition` are ours, never input.
+async fn ensure_index(
     conn: &mut PgConnection,
+    table: &str,
     name: &str,
-    column: &str,
+    definition: &str,
 ) -> Result<(), DbError> {
     let existing: Vec<(String, bool)> = sqlx::query_as(
         "SELECT c.relname::text, i.indisvalid FROM pg_index i
          JOIN pg_class c ON c.oid = i.indexrelid
-         WHERE i.indrelid = 'documents'::regclass
+         WHERE i.indrelid = $2::regclass
            AND (c.relname = $1 OR c.relname ~ ('^' || $1 || '_cc(new|old)[0-9]*$'))",
     )
     .bind(name)
+    .bind(table)
     .fetch_all(&mut *conn)
     .await?;
     // A `REINDEX CONCURRENTLY` run by hand on one of these as a server starts can have its
@@ -367,10 +391,7 @@ async fn ensure_time_index(
     {
         ddl(
             &mut *conn,
-            format!(
-                "CREATE INDEX CONCURRENTLY {name} ON documents \
-                 (tenant_id, collection_id, {column} DESC, id DESC) WHERE deleted_at IS NULL"
-            ),
+            format!("CREATE INDEX CONCURRENTLY {name} {definition}"),
         )
         .await?;
     }
