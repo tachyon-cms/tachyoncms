@@ -597,7 +597,7 @@ pub async fn settle_in(
     )
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(|| DbError::Refused(format!("the file `{id}` was deleted meanwhile")))?;
+    .ok_or_else(|| DbError::Refused("the file was deleted meanwhile".into()))?;
     let filename = free_name(
         &mut *tx,
         f.collection_id,
