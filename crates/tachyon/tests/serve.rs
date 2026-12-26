@@ -270,21 +270,22 @@ async fn two_servers_started_together_both_come_up(pool: sqlx::PgPool) {
         .await
         .unwrap();
     assert_eq!(applied as usize, tachyon_db::MIGRATOR.iter().count());
-    // Heal runs in the background after listening; it's done once all three are valid.
+    // Heal runs in the background after listening; it's done once all four are valid.
     let built = "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
                  WHERE i.indisvalid AND c.relname IN \
-                 ('documents_updated', 'documents_published_updated', 'documents_created')";
+                 ('documents_updated', 'documents_published_updated', 'documents_created', \
+                  'jobs_failed')";
     let mut seen = 0_i64;
     for _ in 0..300 {
         seen = sqlx::query_scalar(built).fetch_one(&pool).await.unwrap();
-        if seen == 3 {
+        if seen == 4 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     drop(started);
     let logs = stderr();
-    assert_eq!(seen, 3, "heal never built the time indexes:\n{logs:?}");
+    assert_eq!(seen, 4, "heal never built its indexes:\n{logs:?}");
     for log in &logs {
         assert!(!log.contains("couldn't drop indexes"), "{log}");
         assert!(!log.contains("couldn't build the indexes"), "{log}");

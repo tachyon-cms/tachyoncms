@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use sqlx::types::Json;
-use sqlx::{PgConnection, PgExecutor, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, QueryBuilder};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -555,4 +555,135 @@ pub async fn pending_key(pool: &PgPool, dedupe_key: &str) -> Result<Option<Uuid>
     .fetch_optional(pool)
     .await?;
     Ok(id)
+}
+
+/// What `list` narrows to. `since` and `until` are on `finished_at` for a finished state
+/// (done, failed, cancelled), on `run_at` for a pending one, and on whichever a job has
+/// without a `state`. `after` is a job id: only jobs later than it in the list's order,
+/// for a failed list (`state` failed) by when they failed, a mark no longer failed
+/// counting for nothing; otherwise by id, newer ones.
+#[derive(Debug, Clone, Default)]
+pub struct ListFilter {
+    pub state: Option<String>,
+    pub kind: Option<String>,
+    pub since: Option<OffsetDateTime>,
+    pub until: Option<OffsetDateTime>,
+    pub after: Option<Uuid>,
+    /// From 1.
+    pub page: i64,
+    /// `0` counts without reading a page.
+    pub limit: i64,
+}
+
+/// A job as the jobs list reads it. `payload` stays out, and so does `last_error`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct JobRow {
+    pub id: Uuid,
+    pub kind: String,
+    pub state: String,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub run_at: OffsetDateTime,
+    pub created_at: OffsetDateTime,
+    pub finished_at: Option<OffsetDateTime>,
+    pub document_id: Option<Uuid>,
+    pub collection_id: Option<Uuid>,
+    pub created_by: Option<Uuid>,
+    pub error_code: Option<String>,
+    pub result: Option<Value>,
+    pub dedupe_key: Option<String>,
+    /// How often `defer` put it back, from its payload.
+    pub payload_deferred: Option<i32>,
+}
+
+/// Every state a job can be in.
+pub const STATES: [&str; 5] = ["queued", "running", "done", "failed", "cancelled"];
+
+const ROW_COLUMNS: &str = "SELECT id, kind, state, attempts, max_attempts, run_at, created_at, \
+     finished_at, document_id, collection_id, created_by, error_code, result, dedupe_key, \
+     CASE WHEN payload->>'deferred' ~ '^[0-9]{1,9}$' THEN (payload->>'deferred')::int END \
+     AS payload_deferred FROM jobs";
+
+/// ` WHERE …` for `f`.
+fn push_list_where(qb: &mut QueryBuilder<Postgres>, f: &ListFilter) {
+    qb.push(" WHERE tenant_id = ").push_bind(DEFAULT_TENANT);
+    let at = match f.state.as_deref() {
+        Some("done" | "failed" | "cancelled") => "finished_at",
+        Some(_) => "run_at",
+        None => "coalesce(finished_at, run_at)",
+    };
+    if let Some(state) = &f.state {
+        // A literal from the fixed list, never the input, and not a bind: a generic plan
+        // can't match a bound state to the `jobs_failed` index's `WHERE state = 'failed'`.
+        match STATES.iter().find(|s| **s == state.as_str()) {
+            Some(s) => qb.push(format!(" AND state = '{s}'")),
+            None => qb.push(" AND FALSE"),
+        };
+    }
+    if let Some(kind) = &f.kind {
+        qb.push(" AND kind = ").push_bind(kind.clone());
+    }
+    if let Some(since) = f.since {
+        qb.push(format!(" AND {at} >= ")).push_bind(since);
+    }
+    if let Some(until) = f.until {
+        qb.push(format!(" AND {at} <= ")).push_bind(until);
+    }
+    if let Some(after) = f.after {
+        if f.state.as_deref() == Some("failed") {
+            qb.push(
+                " AND NOT EXISTS (SELECT 1 FROM jobs m WHERE m.tenant_id = jobs.tenant_id \
+                 AND m.state = 'failed' AND (m.finished_at, m.id) >= (jobs.finished_at, jobs.id) \
+                 AND m.id = ",
+            )
+            .push_bind(after)
+            .push(")");
+        } else {
+            qb.push(" AND id > ").push_bind(after);
+        }
+    }
+}
+
+/// A page of jobs matching `f`, newest first (a failed list, latest failure first), and
+/// how many match in all.
+pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<(Vec<JobRow>, i64), DbError> {
+    let mut count = QueryBuilder::new("SELECT count(*) FROM jobs");
+    push_list_where(&mut count, f);
+    let total: i64 = count.build_query_scalar().fetch_one(pool).await?;
+    if f.limit == 0 {
+        return Ok((Vec::new(), total));
+    }
+    let rows = page_query(f).build_query_as().fetch_all(pool).await?;
+    Ok((rows, total))
+}
+
+/// The page query `list` runs for `f`.
+fn page_query(f: &ListFilter) -> QueryBuilder<Postgres> {
+    let mut qb = QueryBuilder::new(ROW_COLUMNS);
+    push_list_where(&mut qb, f);
+    qb.push(match f.state.as_deref() {
+        Some("failed") => " ORDER BY finished_at DESC, id DESC",
+        _ => " ORDER BY id DESC",
+    });
+    qb.push(" LIMIT ")
+        .push_bind(f.limit)
+        .push(" OFFSET ")
+        .push_bind((f.page - 1).saturating_mul(f.limit));
+    qb
+}
+
+/// The SQL of the page query `list` runs for `f`, its values as `$n` parameters, so a
+/// test can check the plan Postgres gives it.
+pub fn list_sql(f: &ListFilter) -> String {
+    page_query(f).into_string()
+}
+
+/// Job `id` as `list` reads it.
+pub async fn row(pool: &PgPool, id: Uuid) -> Result<Option<JobRow>, DbError> {
+    let mut qb = QueryBuilder::new(ROW_COLUMNS);
+    qb.push(" WHERE tenant_id = ")
+        .push_bind(DEFAULT_TENANT)
+        .push(" AND id = ")
+        .push_bind(id);
+    Ok(qb.build_query_as().fetch_optional(pool).await?)
 }

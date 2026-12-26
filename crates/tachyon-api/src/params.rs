@@ -193,6 +193,52 @@ pub(crate) fn page_params(raw: Option<&str>) -> Result<(i64, i64), ApiError> {
     Ok((limit.min(MAX_LIMIT), page))
 }
 
+/// The jobs list's `?state&kind&since&until&after&page&limit`. `limit` is 20 unless given,
+/// at most 100, and `0` asks only for the count.
+pub(crate) fn job_params(raw: Option<&str>) -> Result<tachyon_db::jobs::ListFilter, ApiError> {
+    let params = params(
+        raw,
+        &["state", "kind", "since", "until", "after", "page", "limit"],
+    )?;
+    let state = single(&params, "state")?.map(str::to_owned);
+    if let Some(s) = &state
+        && !tachyon_db::jobs::STATES.contains(&s.as_str())
+    {
+        return Err(bad(
+            "state must be one of queued, running, done, failed and cancelled",
+        ));
+    }
+    let time = |name: &str| {
+        single(&params, name)?
+            .map(|s| {
+                OffsetDateTime::parse(s, &Rfc3339)
+                    .map_err(|_| bad(format!("{name} must be an RFC 3339 time")))
+            })
+            .transpose()
+    };
+    let after = single(&params, "after")?
+        .map(|s| Uuid::try_parse(s).map_err(|_| bad("after must be a job ID")))
+        .transpose()?;
+    let limit = number(&params, "limit")?.unwrap_or(20);
+    if limit < 0 {
+        return Err(bad("limit must be at least 0"));
+    }
+    let limit = limit.min(MAX_LIMIT);
+    let page = number(&params, "page")?.unwrap_or(1);
+    if page < 1 || (page - 1).checked_mul(limit).is_none() {
+        return Err(bad("page must be at least 1, and not too large"));
+    }
+    Ok(tachyon_db::jobs::ListFilter {
+        state,
+        kind: single(&params, "kind")?.map(str::to_owned),
+        since: time("since")?,
+        until: time("until")?,
+        after,
+        page,
+        limit,
+    })
+}
+
 /// `?limit&page` for a list of share links: `(limit, page, offset)`. Never clamped: a
 /// `limit` past 200 is refused, as is a `page` whose offset overflows.
 pub(crate) fn share_page(raw: Option<&str>) -> Result<(i64, i64, i64), ApiError> {

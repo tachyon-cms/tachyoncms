@@ -229,7 +229,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             tracing::warn!(%error, "couldn't drop indexes left by an unfinished change");
         }
         if let Err(error) = tachyon_db::indexes::ensure_time_indexes(&heal).await {
-            tracing::warn!(%error, "couldn't build the indexes lists sort on by time");
+            tracing::warn!(%error, "couldn't build the indexes lists sort on by time, or the failed jobs' index");
         }
         for c in collections {
             if let Err(error) = tachyon_db::indexes::reconcile_indexes(&heal, c.id).await {
@@ -261,7 +261,8 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             "/api/admin/collections/{slug}/delete-preview",
             post(collections::delete_preview),
         )
-        .route("/api/admin/jobs/{id}", get(collections::job))
+        .route("/api/admin/jobs", get(jobs_api::list))
+        .route("/api/admin/jobs/{id}", get(jobs_api::get_one))
         .route("/api/admin/uploads", get(collections::upload_limits))
         .route("/api/access", get(access::report))
         .route(
