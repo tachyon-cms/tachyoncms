@@ -1,9 +1,13 @@
 //! Rate limits: how they're written in the config, and how long a refused client waits.
+//! And the caps on requests in flight, so a flood is turned away and doesn't pile up.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::body::{Body, HttpBody};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::Method;
 use axum::http::request::Parts;
@@ -11,6 +15,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sqlx::PgPool;
 use tachyon_db::rates::{self, Hit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::time::Instant;
 
 use crate::auth::client::Client;
@@ -54,9 +59,9 @@ pub struct LimitsConfig {
     pub anonymous_writes: Option<Rate>,
     /// Failed sign-ins and bad keys, per client.
     pub credential_failures: Option<Rate>,
-    /// Requests this server handles at once.
+    /// Requests this server handles at once; 0 for no cap.
     pub max_in_flight: usize,
-    /// Of those, the most from callers who aren't signed in.
+    /// Of those, the most from callers who aren't signed in; 0 for no cap.
     pub anonymous_in_flight: usize,
     /// The longest a rate check takes, waiting in line included, before it's `Busy`. Not
     /// a config setting: the `tachyon` binary uses 1 s. `Default` is 10 s, so tests and
@@ -157,6 +162,7 @@ type Key = (Rule, String);
 #[derive(Debug, Default)]
 pub(crate) struct Limiter {
     config: LimitsConfig,
+    pub(crate) permits: Permits,
     /// When each refusal lapses. Only refusals: a hit is never allowed from here.
     denied: Mutex<HashMap<Key, Instant>>,
     /// One per key with a check under way; gone when the last of them finishes.
@@ -176,6 +182,7 @@ pub(crate) struct Limiter {
 impl Limiter {
     pub(crate) fn new(config: LimitsConfig) -> Self {
         Self {
+            permits: Permits::new(&config),
             config,
             ..Self::default()
         }
@@ -423,20 +430,128 @@ impl Counted {
     }
 }
 
-/// Middleware, directly inside `principal::resolve`: counts anonymous writes before the
-/// body is read, and anonymous failed setups (`setup_done`) on the way out, after asking
-/// the deny cache.
+/// The slots for requests in flight, one semaphore per cap; `None` when the cap is 0.
+#[derive(Debug, Default)]
+pub(crate) struct Permits {
+    pub(crate) all: Option<Arc<Semaphore>>,
+    pub(crate) anonymous: Option<Arc<Semaphore>>,
+}
+
+impl Permits {
+    fn new(config: &LimitsConfig) -> Self {
+        let cap = |n: usize| (n > 0).then(|| Arc::new(Semaphore::new(n)));
+        Self {
+            all: cap(config.max_in_flight),
+            anonymous: cap(config.anonymous_in_flight),
+        }
+    }
+}
+
+/// A slot from `sem`, if it's on. Never queues: a flood waiting in line would hold its
+/// memory and sockets all the same.
+fn take(sem: Option<&Arc<Semaphore>>) -> Result<Option<OwnedSemaphorePermit>, TryAcquireError> {
+    sem.map(|sem| sem.clone().try_acquire_owned()).transpose()
+}
+
+/// The answer when a cap is full.
+fn busy() -> Response {
+    ApiError::Busy {
+        detail: "The server is busy.".into(),
+        retry_after: 1,
+    }
+    .into_response()
+}
+
+/// `response`, holding `permit` until its body has been sent or dropped.
+fn held(response: Response, permit: Option<OwnedSemaphorePermit>) -> Response {
+    match permit {
+        Some(permit) => response.map(|inner| {
+            Body::new(HeldBody {
+                inner,
+                permit: Some(permit),
+            })
+        }),
+        None => response,
+    }
+}
+
+/// Middleware, the outer cap: every request but the health checks takes a slot of
+/// `max_in_flight` and keeps it until its response body is done (P1).
+pub(crate) async fn in_flight(
+    State(all): State<Option<Arc<Semaphore>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if matches!(req.uri().path(), "/healthz" | "/readyz") {
+        return next.run(req).await;
+    }
+    match take(all.as_ref()) {
+        Ok(permit) => held(next.run(req).await, permit),
+        Err(_) => busy(),
+    }
+}
+
+/// A response body that holds its request's slots until it ends, fails or is dropped
+/// [M12]: a streamed download keeps its slot for as long as it streams.
+pub(crate) struct HeldBody<B> {
+    inner: B,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl<B: HttpBody + Unpin> HttpBody for HeldBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
+            self.permit = None;
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Middleware, directly inside `principal::resolve`: holds an anonymous caller to
+/// `anonymous_in_flight`, counts anonymous writes before the body is read, and anonymous
+/// failed setups (`setup_done`) on the way out, after asking the deny cache.
 pub(crate) async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let route = req
-        .extensions()
-        .get::<MatchedPath>()
-        .map(|p| p.as_str().to_owned());
-    let method = req.method();
     // Signed-in callers are never counted per address.
     let anonymous = matches!(
         req.extensions().get::<Principal>(),
         None | Some(Principal::Anonymous)
     );
+    let permit = match take(
+        state
+            .limits
+            .permits
+            .anonymous
+            .as_ref()
+            .filter(|_| anonymous),
+    ) {
+        Ok(permit) => permit,
+        Err(_) => return busy(),
+    };
+    held(count(state, anonymous, req, next).await, permit)
+}
+
+/// `guard`'s rate rules.
+async fn count(state: AppState, anonymous: bool, req: Request, next: Next) -> Response {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_owned());
+    let method = req.method();
     let setup = anonymous && *method == Method::POST && route.as_deref() == Some("/api/setup");
     let write = anonymous
         && matches!(
@@ -881,5 +996,42 @@ mod tests {
         }
         assert_eq!(limits.hits_total.load(SeqCst), 0, "a waiter asked Postgres");
         assert!(limits.gates.lock().unwrap().is_empty(), "a gate was left");
+    }
+
+    /// Here, not in `tests/in_flight.rs`: no route there panics.
+    #[tokio::test]
+    async fn a_slot_comes_back_after_a_panic() {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let routes = axum::Router::new()
+            .route(
+                "/panic",
+                axum::routing::get(|| async {
+                    if true {
+                        panic!("boom");
+                    }
+                    "unreachable"
+                }),
+            )
+            .route("/ok", axum::routing::get(|| async { "ok" }));
+        let limits = crate::TimeLimits {
+            normal: Duration::from_secs(30),
+            uploads: Duration::from_secs(30),
+        };
+        let all = Arc::new(Semaphore::new(1));
+        let app = crate::layers(routes, limits, false, None, Some(all.clone()));
+        let get = |uri| {
+            let app = app.clone();
+            async move {
+                let req = Request::get(uri).body(Body::empty()).unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                res.into_body().collect().await.unwrap();
+                status
+            }
+        };
+        assert_eq!(get("/panic").await, 500);
+        assert_eq!(all.available_permits(), 1);
+        assert_eq!(get("/ok").await, 200);
     }
 }

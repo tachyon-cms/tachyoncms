@@ -3469,6 +3469,7 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "hex",
+ "http-body",
  "http-body-util",
  "httpdate",
  "image",

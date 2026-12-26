@@ -658,8 +658,18 @@ async fn a_trusted_chain_keys_on_the_first_untrusted_hop(pool: PgPool) {
 async fn burst_of_ten_thousand_creates_stays_under_the_limit(pool: PgPool) {
     let released = Arc::new(AtomicUsize::new(0));
     let small = counted_pool(&pool, 10, released.clone()).await;
-    // The production limits: 20 anonymous writes a minute, checked within the binary's 1 s.
-    let (app, admin) = site(&small, short_bound(Options::default())).await;
+    // The production rates: 20 anonymous writes a minute, checked within the binary's 1 s.
+    // The in-flight caps are off, or they'd turn most of the burst away with a 503 before
+    // the rate rule saw it.
+    let uncapped = Options {
+        limits: LimitsConfig {
+            max_in_flight: 0,
+            anonymous_in_flight: 0,
+            ..LimitsConfig::default()
+        },
+        ..Options::default()
+    };
+    let (app, admin) = site(&small, short_bound(uncapped)).await;
     let before = released.load(SeqCst);
     let signed_in = {
         let admin = admin.clone();
