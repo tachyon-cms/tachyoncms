@@ -492,7 +492,10 @@ async fn lookups_find_live_files_and_their_holders(pool: PgPool) {
         .unwrap();
     let mut tx = pool.begin().await.unwrap();
     let refused = files::go_live_in(&mut tx, c.id, a.id).await;
-    assert!(matches!(refused, Err(DbError::Refused(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(DbError::Refused(ref why)) if !why.contains(&a.id.to_string())),
+        "{refused:?}"
+    );
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -838,7 +841,10 @@ async fn a_file_stays_in_its_collection(pool: PgPool) {
         None,
     )
     .await;
-    assert!(matches!(refused, Err(DbError::Refused(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(DbError::Refused(ref why)) if !why.contains(&theirs.to_string())),
+        "{refused:?}"
+    );
     drop(tx);
     assert_eq!(state(&pool, theirs).await, "pending");
 }
@@ -1364,7 +1370,7 @@ async fn a_deferred_job_keeps_its_attempts_up_to_a_cap(pool: PgPool) {
         let claimed = jobs::claim(&pool, lease).await.unwrap().unwrap();
         assert_eq!(claimed.attempts, 1, "deferral {n} spent nothing");
         assert!(
-            jobs::defer(&pool, &claimed, std::time::Duration::ZERO, "busy")
+            jobs::defer(&pool, &claimed, std::time::Duration::ZERO, "busy", "fault")
                 .await
                 .unwrap()
         );
@@ -1376,7 +1382,7 @@ async fn a_deferred_job_keeps_its_attempts_up_to_a_cap(pool: PgPool) {
         .unwrap();
     let claimed = jobs::claim(&pool, lease).await.unwrap().unwrap();
     assert!(
-        !jobs::defer(&pool, &claimed, std::time::Duration::ZERO, "busy")
+        !jobs::defer(&pool, &claimed, std::time::Duration::ZERO, "busy", "fault")
             .await
             .unwrap(),
         "past the cap it must spend an attempt"

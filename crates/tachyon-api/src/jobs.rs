@@ -15,11 +15,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tachyon_db::jobs::{self, Job};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::error::ApiError;
 
 /// How long a claimed job is a worker's before another may take it over.
 pub(crate) const LEASE: Duration = Duration::from_secs(60);
@@ -67,25 +68,163 @@ impl RunningJobs {
     }
 }
 
-/// Why a run failed. A `Retry` runs again later, until the job is out of attempts.
+/// What a failed run is recorded as in `jobs.error_code`, from a closed list: the one
+/// thing about a failure anyone may be shown, as `last_error` is free text for operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Code {
+    DocumentDeleted,
+    NotScheduledByAnyone,
+    SchedulerRemoved,
+    Refused,
+    Invalid,
+    SchemaChanged,
+    DeferredTooOften,
+    /// Written by `jobs::claim` in SQL, never built here; a test holds the two names alike.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "`jobs::claim` writes it in SQL")
+    )]
+    LeaseLost,
+    Panicked,
+    Fault,
+    UnknownKind,
+    Storage,
+    /// Held off by other work for now, such as a write holding the file.
+    Busy,
+}
+
+impl Code {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::DocumentDeleted => "document_deleted",
+            Self::NotScheduledByAnyone => "not_scheduled_by_anyone",
+            Self::SchedulerRemoved => "scheduler_removed",
+            Self::Refused => "refused",
+            Self::Invalid => "invalid",
+            Self::SchemaChanged => "schema_changed",
+            Self::DeferredTooOften => "deferred_too_often",
+            Self::LeaseLost => "lease_lost",
+            Self::Panicked => "panicked",
+            Self::Fault => "fault",
+            Self::UnknownKind => "unknown_kind",
+            Self::Storage => "storage",
+            Self::Busy => "busy",
+        }
+    }
+
+    /// The code of a run the route's answer `e` ended: what was asked for doesn't pass
+    /// (`Invalid`), whoever asked may not have it (`Refused`), or a fault of ours.
+    pub(crate) fn of(e: &ApiError) -> Self {
+        match e {
+            ApiError::Coded { inner: e, .. } | ApiError::InBatch { error: e, .. } => Self::of(e),
+            ApiError::SchemaChanged(_) => Self::SchemaChanged,
+            ApiError::Busy { .. } | ApiError::TooManyRequests { .. } => Self::Busy,
+            ApiError::Conflict(d) if d == crate::error::TRY_AGAIN => Self::Fault,
+            ApiError::MethodNotAllowed
+            | ApiError::BadRequest(_)
+            | ApiError::BodyTooLarge(_)
+            | ApiError::UnsupportedMediaType(_)
+            | ApiError::RangeNotSatisfiable(_)
+            | ApiError::Validation(_)
+            | ApiError::Unique(_)
+            | ApiError::NeedsConfirmation { .. }
+            | ApiError::OutsideFields { .. } => Self::Invalid,
+            ApiError::NotFound
+            | ApiError::Unauthorized(_)
+            | ApiError::Forbidden(_)
+            | ApiError::CrossSite
+            | ApiError::Conflict(_)
+            | ApiError::Stale
+            | ApiError::Unchanged => Self::Refused,
+            ApiError::Timeout | ApiError::Unavailable(_) | ApiError::Internal(_) => Self::Fault,
+        }
+    }
+}
+
+/// Why a run failed, with its code. A `Retry` runs again later, until the job is out of
+/// attempts. Build one with `JobError::retry` and the rest, which take the code first.
 #[derive(Debug)]
 pub(crate) enum JobError {
-    Retry(String),
-    Permanent(String),
+    Retry {
+        code: Code,
+        error: String,
+    },
+    Permanent {
+        code: Code,
+        error: String,
+    },
     /// Permanent, with the answer to keep for whoever waits on the job.
     Failed {
+        code: Code,
         error: String,
         result: Value,
     },
     /// Held off by other work, such as a schema change or a user's write: run again soon
     /// without spending an attempt, `MAX_DEFERRALS` times at most, then as a `Retry`.
-    Defer(String),
+    Defer {
+        code: Code,
+        error: String,
+    },
+}
+
+impl JobError {
+    pub(crate) fn retry(code: Code, error: impl Into<String>) -> Self {
+        Self::Retry {
+            code,
+            error: error.into(),
+        }
+    }
+
+    pub(crate) fn permanent(code: Code, error: impl Into<String>) -> Self {
+        Self::Permanent {
+            code,
+            error: error.into(),
+        }
+    }
+
+    pub(crate) fn failed(code: Code, error: impl Into<String>, result: Value) -> Self {
+        Self::Failed {
+            code,
+            error: error.into(),
+            result,
+        }
+    }
+
+    pub(crate) fn defer(code: Code, error: impl Into<String>) -> Self {
+        Self::Defer {
+            code,
+            error: error.into(),
+        }
+    }
+}
+
+/// `e` with its errors capped, as logged and kept: as long as the answer, at most.
+pub(crate) fn capped(e: ApiError) -> ApiError {
+    match e {
+        ApiError::Validation(errors) => ApiError::Validation(crate::error::capped(errors)),
+        ApiError::Coded { code, extra, inner } => ApiError::Coded {
+            code,
+            extra,
+            inner: Box::new(capped(*inner)),
+        },
+        e => e,
+    }
+}
+
+/// What a failed job keeps as its result: the status and problem the route would have
+/// answered with `e`, without a request ID, there being no request.
+pub(crate) fn failed_answer(e: ApiError) -> Value {
+    let (status, mut problem) = e.problem();
+    if let Some(p) = problem.as_object_mut() {
+        p.remove("requestId");
+    }
+    json!({ "status": status.as_u16(), "problem": problem })
 }
 
 /// A database error is worth another try, as `media_jobs::retry` has it.
 impl From<tachyon_db::DbError> for JobError {
     fn from(e: tachyon_db::DbError) -> Self {
-        Self::Retry(e.to_string())
+        Self::retry(Code::Fault, e.to_string())
     }
 }
 
@@ -121,15 +260,17 @@ pub(crate) async fn keep_leased(
     job: &Job,
     lease: Duration,
 ) -> Result<Leased, JobError> {
-    let mut conn =
-        state.pool.acquire().await.map_err(|e| {
-            JobError::Retry(format!("no connection to keep the job's lease on: {e}"))
-        })?;
+    let mut conn = state.pool.acquire().await.map_err(|e| {
+        JobError::retry(
+            Code::Fault,
+            format!("no connection to keep the job's lease on: {e}"),
+        )
+    })?;
     let lost = Arc::new(AtomicBool::new(false));
     // The first one here, so a run that already lost the job stops before its work.
     match jobs::heartbeat(&mut *conn, job, lease).await {
         Ok(held) => lost.store(!held, Ordering::Relaxed),
-        Err(e) => return Err(JobError::Retry(e.to_string())),
+        Err(e) => return Err(e.into()),
     }
     let (flag, job, state) = (lost.clone(), job.clone(), state.clone());
     let beating = tokio::spawn(async move {
@@ -189,7 +330,7 @@ async fn idle(state: &AppState) {
 /// Runs `job` in a task of its own, so a handler that panics fails its run, not the worker.
 /// The task holds the note in `running`: dropping this future leaves the handler running,
 /// and it stays listed until it ends.
-async fn run(state: &AppState, running: &RunningJobs, job: Job) {
+pub(crate) async fn run(state: &AppState, running: &RunningJobs, job: Job) {
     let started = running.start(&job);
     let outcome = {
         let (state, job) = (state.clone(), job.clone());
@@ -199,24 +340,36 @@ async fn run(state: &AppState, running: &RunningJobs, job: Job) {
         })
         .await
     };
-    let (error, retry, result) = match outcome {
+    let (code, error, retry, result) = match outcome {
         Ok(Ok(())) => return,
-        Ok(Err(JobError::Defer(why))) => match jobs::defer(&state.pool, &job, DEFER, &why).await {
-            Ok(true) => return,
-            // Deferred too often: it spends an attempt now.
-            Ok(false) => (why, true, None),
-            Err(e) => {
-                tracing::warn!(job = %job.id, error = %e, "couldn't defer a job");
-                (why, true, None)
+        Ok(Err(JobError::Defer { code, error })) => {
+            match jobs::defer(&state.pool, &job, DEFER, &error, code.as_str()).await {
+                Ok(true) => return,
+                // Deferred too often: it spends an attempt now.
+                Ok(false) => (Code::DeferredTooOften, error, true, None),
+                Err(e) => {
+                    tracing::warn!(job = %job.id, error = %e, "couldn't defer a job");
+                    (code, error, true, None)
+                }
             }
-        },
-        Ok(Err(JobError::Retry(e))) => (e, true, None),
-        Ok(Err(JobError::Permanent(e))) => (e, false, None),
-        Ok(Err(JobError::Failed { error, result })) => (error, false, Some(result)),
-        Err(_) => ("the job's handler panicked".to_owned(), true, None),
+        }
+        Ok(Err(JobError::Retry { code, error })) => (code, error, true, None),
+        Ok(Err(JobError::Permanent { code, error })) => (code, error, false, None),
+        Ok(Err(JobError::Failed {
+            code,
+            error,
+            result,
+        })) => (code, error, false, Some(result)),
+        Err(_) => (
+            Code::Panicked,
+            "the job's handler panicked".to_owned(),
+            true,
+            None,
+        ),
     };
-    tracing::warn!(job = %job.id, kind = %job.kind, attempt = job.attempts, %error, retry, "job failed");
-    if let Err(e) = jobs::fail_with(&state.pool, &job, &error, retry, result.as_ref()).await {
+    let code = code.as_str();
+    tracing::warn!(job = %job.id, kind = %job.kind, attempt = job.attempts, code, %error, retry, "job failed");
+    if let Err(e) = jobs::fail_with(&state.pool, &job, &error, code, retry, result.as_ref()).await {
         // Its lease runs out, and the job is claimed again.
         tracing::warn!(job = %job.id, error = %e, "couldn't record a job's failure");
     }
@@ -239,7 +392,9 @@ async fn dispatch(state: &AppState, job: &Job) -> Result<(), JobError> {
         "test-panic" => panic!("a handler panicked"),
         #[cfg(test)]
         "test-hang" => std::future::pending().await,
-        _ => Err(JobError::Permanent("unknown job kind".into())),
+        #[cfg(test)]
+        "test-defer" => Err(JobError::defer(Code::Busy, "held off")),
+        _ => Err(JobError::permanent(Code::UnknownKind, "unknown job kind")),
     }
 }
 
@@ -285,6 +440,126 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    fn app_state(pool: &PgPool, schemas: crate::schemas::Schemas) -> AppState {
+        AppState {
+            pool: pool.clone(),
+            schemas: std::sync::Arc::new(schemas),
+            auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
+            inline_rows: crate::collections::INLINE_ROWS,
+            media: Default::default(),
+            live_preview: Default::default(),
+            fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+            allow_id_on_create: false,
+            admin: crate::admin::AdminState::unbuilt(),
+        }
+    }
+
+    /// A job of `kind` with one attempt, claimed and run to its end on this task.
+    async fn run_last_attempt(pool: &PgPool, kind: &str) -> Uuid {
+        let id = add(pool, kind, db_now(pool).await).await;
+        sqlx::query("UPDATE jobs SET max_attempts = 1 WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let state = app_state(pool, crate::schemas::Schemas::load(pool).await.unwrap());
+        let job = jobs::claim(pool, LEASE).await.unwrap().unwrap();
+        run(&state, &RunningJobs::default(), job).await;
+        id
+    }
+
+    async fn coded(pool: &PgPool, id: Uuid) -> (String, i32, Option<String>) {
+        sqlx::query_as("SELECT state, attempts, error_code FROM jobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_panicking_job_fails_with_panicked(pool: PgPool) {
+        let id = run_last_attempt(&pool, "test-panic").await;
+        assert_eq!(
+            coded(&pool, id).await,
+            ("failed".to_owned(), 1, Some("panicked".to_owned()))
+        );
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_unknown_kind_fails_with_unknown_kind(pool: PgPool) {
+        let id = run_last_attempt(&pool, "nothing-handles-this").await;
+        assert_eq!(
+            coded(&pool, id).await,
+            ("failed".to_owned(), 1, Some("unknown_kind".to_owned()))
+        );
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_lost_lease_is_recorded_as_lease_lost(pool: PgPool) {
+        let id = add(&pool, "test", db_now(&pool).await).await;
+        sqlx::query("UPDATE jobs SET max_attempts = 2 WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        jobs::claim(&pool, Duration::ZERO).await.unwrap().unwrap();
+        let taken = jobs::claim(&pool, Duration::ZERO).await.unwrap().unwrap();
+        assert_eq!((taken.id, taken.attempts), (id, 2));
+        assert_eq!(
+            coded(&pool, id).await,
+            (
+                "running".to_owned(),
+                2,
+                Some(Code::LeaseLost.as_str().to_owned())
+            ),
+            "taken over"
+        );
+        sqlx::query("UPDATE jobs SET error_code = NULL WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(jobs::claim(&pool, LEASE).await.unwrap().is_none());
+        assert_eq!(
+            coded(&pool, id).await,
+            ("failed".to_owned(), 2, Some("lease_lost".to_owned())),
+            "lost on its last attempt"
+        );
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn deferring_too_often_fails_with_its_code(pool: PgPool) {
+        let id = add(&pool, "test-defer", db_now(&pool).await).await;
+        let state = app_state(&pool, crate::schemas::Schemas::load(&pool).await.unwrap());
+        let job = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        run(&state, &RunningJobs::default(), job).await;
+        assert_eq!(
+            coded(&pool, id).await,
+            ("queued".to_owned(), 0, Some("busy".to_owned())),
+            "deferred with the handler's code, spending nothing"
+        );
+        sqlx::query(
+            "UPDATE jobs SET max_attempts = 1, run_at = now(),
+                 payload = jsonb_build_object('deferred', $2::int)
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(jobs::MAX_DEFERRALS)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let job = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        run(&state, &RunningJobs::default(), job).await;
+        assert_eq!(
+            coded(&pool, id).await,
+            (
+                "failed".to_owned(),
+                1,
+                Some("deferred_too_often".to_owned())
+            )
+        );
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

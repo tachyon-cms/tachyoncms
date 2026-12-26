@@ -36,7 +36,7 @@ use crate::access::Access;
 use crate::auth::authorize;
 use crate::auth::principal::Principal;
 use crate::documents::json_body;
-use crate::jobs::{JobError, LEASE, keep_leased};
+use crate::jobs::{Code, JobError, LEASE, keep_leased};
 use crate::schemas::Indexing;
 use crate::{ApiError, AppState, UploadLimits};
 use tachyon_media::storage::check_prefix;
@@ -1067,31 +1067,17 @@ fn fault(e: &ApiError) -> bool {
 /// else ends the job with what the route would have answered: its status and problem,
 /// without a request ID, there being no request.
 fn failed(job: &Job, e: ApiError, retry: bool) -> JobError {
-    // Logged and kept: as long as the answer, at most.
-    fn cap(e: ApiError) -> ApiError {
-        match e {
-            ApiError::Validation(errors) => ApiError::Validation(crate::error::capped(errors)),
-            ApiError::Coded { code, extra, inner } => ApiError::Coded {
-                code,
-                extra,
-                inner: Box::new(cap(*inner)),
-            },
-            e => e,
-        }
-    }
-    let e = cap(e);
+    failed_as(job, Code::of(&e), e, retry)
+}
+
+/// `failed`, recorded as `code`.
+fn failed_as(job: &Job, code: Code, e: ApiError, retry: bool) -> JobError {
+    let e = crate::jobs::capped(e);
     let error = format!("{e:?}");
     if retry && job.attempts < job.max_attempts {
-        return JobError::Retry(error);
+        return JobError::retry(code, error);
     }
-    let (status, mut problem) = e.problem();
-    if let Some(p) = problem.as_object_mut() {
-        p.remove("requestId");
-    }
-    JobError::Failed {
-        error,
-        result: json!({ "status": status.as_u16(), "problem": problem }),
-    }
+    JobError::failed(code, error, crate::jobs::failed_answer(e))
 }
 
 /// Runs a queued schema change or preview as whoever queued it is now, making every check
@@ -1107,7 +1093,10 @@ pub(crate) async fn run_job(state: &AppState, job: &Job) -> Result<(), JobError>
         .await
         .unwrap_or_else(|e| match e.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
-            Err(_) => Err(JobError::Retry("stopped as the server shut down".into())),
+            Err(_) => Err(JobError::retry(
+                Code::Fault,
+                "stopped as the server shut down",
+            )),
         })
 }
 
@@ -1119,8 +1108,9 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         job.payload["slug"].as_str(),
         ChangeRequest::deserialize(&job.payload["request"]),
     ) else {
-        return Err(JobError::Permanent(
-            "the job's payload isn't a schema change".into(),
+        return Err(JobError::permanent(
+            Code::Fault,
+            "the job's payload isn't a schema change",
         ));
     };
     let leased = keep_leased(state, job, LEASE).await?;
@@ -1302,13 +1292,13 @@ async fn may_still_change_schemas(state: &AppState, job: &Job) -> Result<(), Job
     };
     let user = job
         .created_by
-        .ok_or_else(|| JobError::Permanent("nobody queued it".into()))?;
+        .ok_or_else(|| JobError::permanent(Code::NotScheduledByAnyone, "nobody queued it"))?;
     let principal = Principal::for_job(state, user, job.key_id)
         .await
         .map_err(api)?
         .ok_or_else(|| {
             let why = "whoever queued this change was removed, or the API key they used was revoked or has expired";
-            failed(job, ApiError::Forbidden(why.into()), false)
+            failed_as(job, Code::SchedulerRemoved, ApiError::Forbidden(why.into()), false)
         })?;
     authorize(&principal, Action::Schemas, "").map_err(api)?;
     Ok(())
@@ -1321,8 +1311,9 @@ async fn run_delete(state: &AppState, job: &Job) -> Result<(), JobError> {
         job.payload["slug"].as_str(),
         DeleteParams::deserialize(&job.payload["request"]),
     ) else {
-        return Err(JobError::Permanent(
-            "the job's payload isn't a schema delete".into(),
+        return Err(JobError::permanent(
+            Code::Fault,
+            "the job's payload isn't a schema delete",
         ));
     };
     let leased = keep_leased(state, job, LEASE).await?;
@@ -1641,7 +1632,7 @@ mod tests {
             run_at: OffsetDateTime::UNIX_EPOCH,
         };
         let e = ApiError::Validation(errors).coded("duplicates");
-        let JobError::Failed { error, result } = failed(&job, e, false) else {
+        let JobError::Failed { error, result, .. } = failed(&job, e, false) else {
             panic!("not failed");
         };
         assert_eq!(result["problem"]["code"], "duplicates");

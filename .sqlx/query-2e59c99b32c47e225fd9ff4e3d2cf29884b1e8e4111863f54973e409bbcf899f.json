@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE jobs SET state = 'failed', locked_until = NULL, finished_at = clock_timestamp(),\n               last_error = 'its lease ran out on the last attempt', error_code = 'lease_lost'\n           WHERE id IN (\n               SELECT id FROM jobs\n               WHERE tenant_id = $1 AND state = 'running' AND locked_until < now()\n                 AND attempts >= max_attempts\n               FOR UPDATE SKIP LOCKED)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2e59c99b32c47e225fd9ff4e3d2cf29884b1e8e4111863f54973e409bbcf899f"
+}
