@@ -522,31 +522,16 @@ impl<B: HttpBody + Unpin> HttpBody for HeldBody<B> {
     }
 }
 
-/// Middleware, directly inside `principal::resolve`: holds an anonymous caller to
-/// `anonymous_in_flight`, counts anonymous writes before the body is read, and anonymous
-/// failed setups (`setup_done`) on the way out, after asking the deny cache.
+/// Middleware, directly inside `principal::resolve`. For a caller who isn't signed in: a
+/// refusal still live in the deny cache first, so the client hears its real wait; then
+/// `anonymous_in_flight`; then the count of an anonymous write, before the body is read, or
+/// of a failed setup (`setup_done`), on the way out.
 pub(crate) async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
     // Signed-in callers are never counted per address.
     let anonymous = matches!(
         req.extensions().get::<Principal>(),
         None | Some(Principal::Anonymous)
     );
-    let permit = match take(
-        state
-            .limits
-            .permits
-            .anonymous
-            .as_ref()
-            .filter(|_| anonymous),
-    ) {
-        Ok(permit) => permit,
-        Err(_) => return busy(),
-    };
-    held(count(state, anonymous, req, next).await, permit)
-}
-
-/// `guard`'s rate rules.
-async fn count(state: AppState, anonymous: bool, req: Request, next: Next) -> Response {
     let route = req
         .extensions()
         .get::<MatchedPath>()
@@ -562,12 +547,41 @@ async fn count(state: AppState, anonymous: bool, req: Request, next: Next) -> Re
         && !EXEMPT
             .iter()
             .any(|(m, p)| m == method && route.as_deref() == Some(*p));
-    if !setup && !write {
-        return next.run(req).await;
-    }
+    // Probes are anonymous; a full cap mustn't fail them (P1).
+    let probe = matches!(req.uri().path(), "/healthz" | "/readyz");
     let (parts, body) = req.into_parts();
-    let counted = Counted::of(&state, &parts);
+    let counted = (setup || write).then(|| Counted::of(&state, &parts));
     let req = Request::from_parts(parts, body);
+    if let Some(counted) = &counted {
+        let rule = if write {
+            Rule::AnonymousWrites
+        } else {
+            Rule::CredentialFailures
+        };
+        if let Some(retry_after) = state.limits.cached(rule, &counted.key) {
+            return counted.refused(&state, retry_after);
+        }
+    }
+    let anonymous_cap = state.limits.permits.anonymous.as_ref();
+    let permit = match take(anonymous_cap.filter(|_| anonymous && !probe)) {
+        Ok(permit) => permit,
+        Err(_) => return busy(),
+    };
+    let response = match counted {
+        None => next.run(req).await,
+        Some(counted) => count(&state, write, &counted, req, next).await,
+    };
+    held(response, permit)
+}
+
+/// `guard`'s count of an anonymous write (`write`) or setup, past the deny cache.
+async fn count(
+    state: &AppState,
+    write: bool,
+    counted: &Counted,
+    req: Request,
+    next: Next,
+) -> Response {
     if write {
         // Fails open only when the counts are unreachable: `check` warns, at most once a
         // minute [M4]. No answer in time, queued or mid-query, is refused.
@@ -576,20 +590,17 @@ async fn count(state: AppState, anonymous: bool, req: Request, next: Next) -> Re
             .check(&state.pool, Rule::AnonymousWrites, &counted.key)
             .await
         {
-            Verdict::Refused { retry_after } => counted.refused(&state, retry_after),
-            Verdict::Busy => counted.refused(&state, 1),
+            Verdict::Refused { retry_after } => counted.refused(state, retry_after),
+            Verdict::Busy => counted.refused(state, 1),
             Verdict::Allowed | Verdict::Unavailable => next.run(req).await,
         };
-    }
-    if let Some(retry_after) = state.limits.cached(Rule::CredentialFailures, &counted.key) {
-        return counted.refused(&state, retry_after);
     }
     let response = next.run(req).await;
     let code = response.extensions().get::<ProblemCode>().map(|c| c.0);
     if code != Some("setup_done") {
         return response;
     }
-    counted.failed(&state, response).await
+    counted.failed(state, response).await
 }
 
 /// Counts a credential `resolve` refused with `e`, a 401, and answers for it.
@@ -1033,5 +1044,65 @@ mod tests {
         assert_eq!(get("/panic").await, 500);
         assert_eq!(all.available_permits(), 1);
         assert_eq!(get("/ok").await, 200);
+    }
+
+    /// Here, not in `tests/in_flight.rs`: no probe route there sits behind `guard`.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn probes_pass_a_full_anonymous_cap(pool: PgPool) {
+        use tokio::sync::Notify;
+        use tower::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = AppState {
+            limits: Arc::new(Limiter::new(LimitsConfig {
+                anonymous_in_flight: 1,
+                ..LimitsConfig::default()
+            })),
+            pool: pool.clone(),
+            schemas: Arc::new(crate::Schemas::load(&pool).await.unwrap()),
+            auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
+            inline_rows: crate::collections::INLINE_ROWS,
+            media: Arc::new(crate::UploadsConfig {
+                temp_dir: temp.path().to_path_buf(),
+                ..crate::UploadsConfig::default()
+            }),
+            fetch: tachyon_media::fetch::SafeFetch::new(Duration::from_secs(5)).unwrap(),
+            live_preview: Default::default(),
+            allow_id_on_create: false,
+            admin: crate::admin::AdminState::unbuilt(),
+        };
+        let (reached, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let held = {
+            let (reached, go) = (reached.clone(), go.clone());
+            move || async move {
+                reached.notify_one();
+                go.notified().await;
+                "done"
+            }
+        };
+        let ok = || async { "ok" };
+        // No `resolve`, so every caller is anonymous.
+        let app = axum::Router::new()
+            .route("/held", axum::routing::get(held))
+            .route("/healthz", axum::routing::get(ok))
+            .route("/readyz", axum::routing::get(ok))
+            .route("/other", axum::routing::get(ok))
+            .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
+            .with_state(state);
+        let status = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let req = Request::get(uri).body(Body::empty()).unwrap();
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+        let holding = tokio::spawn(status("/held"));
+        tokio::time::timeout(Duration::from_secs(30), reached.notified())
+            .await
+            .expect("the held request never arrived");
+        assert_eq!(status("/other").await, 503);
+        assert_eq!(status("/healthz").await, 200);
+        assert_eq!(status("/readyz").await, 200);
+        go.notify_one();
+        assert_eq!(holding.await.unwrap(), 200);
     }
 }

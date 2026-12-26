@@ -10,12 +10,15 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
+use std::net::SocketAddr;
+
+use axum::extract::ConnectInfo;
 use axum::http::Request;
-use common::{ADMIN, PASSWORD, Res, assert_problem, png, send, signed_in, upload};
+use common::{ADMIN, PASSWORD, Res, assert_problem, png, send, send_with, signed_in, upload};
 use http_body_util::BodyExt;
 use serde_json::json;
 use sqlx::PgPool;
-use tachyon_api::{LimitsConfig, Options, Pause, UploadsConfig};
+use tachyon_api::{LimitsConfig, Options, Pause, Rate, UploadsConfig};
 use tachyon_media::storage::{StorageConfig, Storages};
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
@@ -151,17 +154,25 @@ async fn the_request_past_the_cap_is_503_with_headers(pool: PgPool) {
 async fn health_answers_at_the_cap(pool: PgPool) {
     let d = dirs();
     let _ = setup(&pool, &d).await;
-    let (app, _) = capped(&pool, options(&d, 1, 0)).await;
-    let held = hold(&app).await;
-    assert_busy(&list(&app).await);
+    let (app, admin) = capped(&pool, options(&d, 2, 1)).await;
     // The health routes aren't in this tree yet, so these get the fallback's 404; what
-    // matters is that a full cap never turns them away.
-    for path in ["/healthz", "/readyz"] {
-        let res = send(&app, "GET", path, None).await;
-        assert_ne!(res.json["detail"], BUSY, "{path}");
-        assert_eq!(res.status, 404, "{path}: {}", res.json);
-    }
-    finish(vec![held]).await;
+    // matters is that a full cap, anonymous or outer, never turns them away.
+    let probes = |app: Router| async move {
+        for path in ["/healthz", "/readyz"] {
+            let res = send(&app, "GET", path, None).await;
+            assert_ne!(res.json["detail"], BUSY, "{path}");
+            assert_eq!(res.status, 404, "{path}: {}", res.json);
+        }
+    };
+    let mut held = vec![hold(&app).await];
+    // The anonymous cap is full; the outer one has a slot left.
+    assert_busy(&list(&app).await);
+    probes(app.clone()).await;
+    held.push(hold(&admin).await);
+    // Both are full.
+    assert_busy(&list(&admin).await);
+    probes(app.clone()).await;
+    finish(held).await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -174,6 +185,38 @@ async fn anonymous_stops_at_its_cap_while_signed_in_passes(pool: PgPool) {
     assert_eq!(list(&admin).await.status, 200);
     finish(vec![held]).await;
     assert_eq!(list(&app).await.status, 200);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_refused_client_hears_its_real_wait_at_a_full_cap(pool: PgPool) {
+    let d = dirs();
+    let _ = setup(&pool, &d).await;
+    let mut options = options(&d, 0, 1);
+    options.limits.anonymous_writes = Some(Rate {
+        limit: 1,
+        window: Duration::from_secs(3_600),
+    });
+    let (app, _) = capped(&pool, options).await;
+    let write = || {
+        let peer = SocketAddr::from(([198, 51, 100, 9], 40_000));
+        let req = Request::post("/api/messages").extension(ConnectInfo(peer));
+        send_with(&app, req, Some(r#"{"title": "hi"}"#))
+    };
+    assert_eq!(write().await.status, 201);
+    assert_eq!(write().await.status, 429);
+    // Another client, with no address, fills the anonymous cap.
+    let held = hold(&app).await;
+    assert_busy(&list(&app).await);
+    let res = write().await;
+    assert_problem(&res, 429);
+    assert_eq!(res.json["code"], "rate_limited", "{}", res.json);
+    let wait: u64 = res.headers["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(wait > 1, "{wait}");
+    finish(vec![held]).await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

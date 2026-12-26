@@ -17,6 +17,7 @@ use serde_json::json;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tachyon_api::{LimitsConfig, LivePreviewConfig, Options, parse_rate};
+use tower::ServiceExt;
 
 const WRITE: &str = r#"{"title": "hi"}"#;
 const PROXY_TRAP: &str = "a proxy is forwarding client addresses but isn't in trusted_proxies, so every visitor may share one limit";
@@ -717,5 +718,81 @@ async fn burst_of_ten_thousand_creates_stays_under_the_limit(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(stored, created + 1);
+    small.close().await;
+}
+
+/// `uri` through `app`, its response kept unread: its body holds the request's slots.
+async fn held_open(app: &Router, uri: &str) -> axum::response::Response {
+    let req = from("198.51.100.1", "GET", uri)
+        .body(Body::empty())
+        .unwrap();
+    app.clone().oneshot(req).await.unwrap()
+}
+
+/// The same burst on the production caps (512 in flight, 384 anonymous) as well as rates,
+/// checked within the binary's 1 s.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn burst_on_the_default_caps_gives_every_slot_back(pool: PgPool) {
+    let released = Arc::new(AtomicUsize::new(0));
+    let small = counted_pool(&pool, 10, released.clone()).await;
+    let (app, admin) = site(&small, short_bound(Options::default())).await;
+    let limits = LimitsConfig::default();
+    let before = released.load(SeqCst);
+    let signed_in = {
+        let admin = admin.clone();
+        tokio::spawn(async move { write(&admin, "203.0.113.1").await.status })
+    };
+    let burst: Vec<_> = (0..10_000)
+        .map(|_| {
+            let app = app.clone();
+            tokio::spawn(async move { write(&app, "203.0.113.1").await.status })
+        })
+        .collect();
+    let (mut created, mut refused, mut busy) = (0_i64, 0, 0);
+    for request in burst {
+        match request.await.unwrap().as_u16() {
+            201 => created += 1,
+            429 => refused += 1,
+            503 => busy += 1,
+            other => panic!("an anonymous create answered {other}"),
+        }
+    }
+    // Under a burst, a signed-in write can lose an outer slot to anonymous requests that
+    // `guard` will refuse; recorded, not asserted.
+    let signed_in = signed_in.await.unwrap();
+    let acquires = released.load(SeqCst) - before;
+    eprintln!(
+        "{created} created, {refused} refused, {busy} busy; signed-in write {signed_in}; \
+         {acquires} pool acquires"
+    );
+    assert!(matches!(signed_in.as_u16(), 201 | 503), "{signed_in}");
+    assert!(created <= 20, "{created} created");
+    assert_eq!(created + refused + busy, 10_000);
+    assert!(
+        acquires < 1_000,
+        "{acquires} acquires for {refused} refusals"
+    );
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM documents d JOIN collections c ON c.id = d.collection_id
+         WHERE c.slug = 'messages'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, created + i64::from(signed_in == 201));
+    // Every slot is back: the anonymous cap fills at exactly 384, the outer one at 512.
+    let mut held = Vec::new();
+    for _ in 0..limits.anonymous_in_flight {
+        held.push(held_open(&app, "/api/messages").await);
+        assert_ne!(held.last().unwrap().status(), 503);
+    }
+    assert_eq!(held_open(&app, "/api/messages").await.status(), 503);
+    for _ in limits.anonymous_in_flight..limits.max_in_flight {
+        held.push(held_open(&admin, "/api/messages").await);
+        assert_ne!(held.last().unwrap().status(), 503);
+    }
+    assert_eq!(held_open(&admin, "/api/messages").await.status(), 503);
+    drop(held);
+    assert_eq!(send(&admin, "GET", "/api/messages", None).await.status, 200);
     small.close().await;
 }
