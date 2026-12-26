@@ -4,6 +4,7 @@ mod client;
 mod config;
 mod content;
 mod schema_cmd;
+mod users_cmd;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,7 +20,7 @@ use config::Config;
 #[derive(Parser)]
 #[command(name = "tachyon", version, about = "TachyonCMS server")]
 struct Cli {
-    /// Config file for serve, migrate and schema. Without it, they read tachyon.toml if it
+    /// Config file for serve, migrate, schema and users. Without it, they read tachyon.toml if it
     /// exists. Every setting can also come from a TACHYON_* environment variable.
     #[arg(long, global = true)]
     config: Option<String>,
@@ -43,6 +44,30 @@ enum Command {
         #[command(subcommand)]
         command: ContentCommand,
     },
+    /// See, recover and promote accounts from the host, such as an Admin locked out. Never
+    /// migrates: the database must be at this binary's version.
+    Users {
+        #[command(subcommand)]
+        command: UsersCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum UsersCommand {
+    /// Every account, with its role and whether it's locked out.
+    List {
+        /// Only accounts with this role, such as admin.
+        #[arg(long)]
+        role: Option<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set an account's password, end its sessions and clear its lockout. Asks for the
+    /// password on a terminal, or reads one line from stdin.
+    SetPassword { email: String },
+    /// Make an account an Admin.
+    MakeAdmin { email: String },
 }
 
 #[derive(Subcommand)]
@@ -160,7 +185,14 @@ async fn main() -> anyhow::Result<()> {
                 database_location(&config.database_url)
             )
         })?;
-    {
+    if matches!(cli.command, Command::Users { .. }) {
+        // A recovery tool mustn't change the schema under a server of another version.
+        if !tachyon_db::migrations_match(&pool).await? {
+            anyhow::bail!(
+                "the database's migrations don't match this binary; run the same version as the server"
+            );
+        }
+    } else {
         // A migration may rewrite a big table; the connection, unlimited, ends after it.
         let mut conn = pool.acquire().await?;
         conn.close_on_drop();
@@ -217,6 +249,17 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Command::Migrate => {}
+        Command::Users { command } => match command {
+            UsersCommand::List { role, json } => {
+                users_cmd::list(&pool, role.as_deref(), json).await?;
+            }
+            UsersCommand::SetPassword { email } => {
+                let auth = config.auth_config().map_err(anyhow::Error::msg)?;
+                let auth = tachyon_api::AuthState::new(auth).map_err(anyhow::Error::msg)?;
+                users_cmd::set_password(&pool, &auth, &email).await?;
+            }
+            UsersCommand::MakeAdmin { email } => users_cmd::make_admin(&pool, &email).await?,
+        },
         Command::Content { .. } => unreachable!("client commands return before Config::load"),
         Command::Schema { command } => match command {
             SchemaCommand::Export { out } => {

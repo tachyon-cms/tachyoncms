@@ -29,10 +29,15 @@ url.workspace = true
 tracing-subscriber.workspace = true
 unicode-normalization.workspace = true
 reqwest = { workspace = true, features = ["json", "multipart", "stream"] }
+# Reading a password without echo, and naming the host in the audit log.
+rustix = { workspace = true, features = ["termios", "system"] }
+time.workspace = true
 
 [dev-dependencies]
 figment = { workspace = true, features = ["test"] }
+hex.workspace = true
 image.workspace = true
+sha1.workspace = true
 tempfile.workspace = true
 
 [lints]

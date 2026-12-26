@@ -10,13 +10,13 @@ pub(crate) mod users;
 
 use std::time::Duration;
 
-use tachyon_core::auth::{Action, Decision, decide, decide_anonymous};
+use tachyon_core::auth::{Action, Decision, check_password, decide, decide_anonymous};
 use tachyon_db::auth::Limits;
 use tachyon_db::documents::Actor;
 
 pub(crate) use routes::routes;
 
-use password::{BreachCheck, Hasher};
+use password::{Breach, BreachCheck, Hasher};
 
 /// A new session token: 32 random bytes, sent as `tcs_<base64url>`.
 pub(crate) fn new_session_token() -> String {
@@ -74,14 +74,14 @@ pub(crate) fn actor(principal: &principal::Principal, decision: Decision) -> Opt
 }
 
 /// What the sign-in code shares across requests.
-pub(crate) struct AuthState {
-    pub config: AuthConfig,
-    pub hasher: Hasher,
-    pub breach: Option<BreachCheck>,
+pub struct AuthState {
+    pub(crate) config: AuthConfig,
+    pub(crate) hasher: Hasher,
+    pub(crate) breach: Option<BreachCheck>,
 }
 
 impl AuthState {
-    pub(crate) fn new(config: AuthConfig) -> Result<Self, String> {
+    pub fn new(config: AuthConfig) -> Result<Self, String> {
         let hasher = Hasher::new(config.argon2_memory_kib)?;
         let breach = config
             .breach_check
@@ -90,6 +90,35 @@ impl AuthState {
             config,
             hasher,
             breach,
+        })
+    }
+
+    /// Why `password` can't be the new password of the account with `email`, or `None` when
+    /// it can: `check_password`, then the breach check when it's on. Every way a password is
+    /// set goes through here, so they all apply the same rules.
+    pub(crate) async fn refusal(&self, password: &str, email: &str) -> Option<&'static str> {
+        if let Err(message) = check_password(password, email) {
+            return Some(message);
+        }
+        match &self.breach {
+            Some(breach) if breach.check(password).await == Breach::Found => {
+                Some("This password has appeared in a data breach. Choose another.")
+            }
+            _ => None,
+        }
+    }
+
+    /// `password`'s hash, once it passes the rules a new password for `email` must (as
+    /// `refusal` judges them); otherwise why not, in a sentence.
+    pub async fn checked_hash(&self, password: &str, email: &str) -> Result<String, String> {
+        if let Some(message) = self.refusal(password, email).await {
+            return Err(message.into());
+        }
+        self.hasher.hash(password).await.map_err(|e| match e {
+            crate::ApiError::TooManyRequests { detail, .. } | crate::ApiError::Internal(detail) => {
+                detail
+            }
+            _ => "couldn't hash the password".into(),
         })
     }
 }
