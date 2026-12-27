@@ -13,6 +13,7 @@
   import { ApiError } from "#lib/api/errors.ts";
   import { cancelJob, countJobs, listJobs, retryJob, type Job, type JobPage, type JobState } from "#lib/jobs/api.ts";
   import JobRow from "#lib/jobs/JobRow.svelte";
+  import { seeFailed } from "#lib/jobs/count.svelte.ts";
   import { KINDS, SCHEMA_KINDS, kindLabel, refusalText } from "#lib/jobs/labels.ts";
   import { docHref, typesHref } from "#lib/nav.ts";
   import { errorText, session, type Problem } from "#lib/session.svelte.ts";
@@ -118,6 +119,8 @@
         const had = document.activeElement;
         const ids = data?.docs.map((j) => j.id) ?? [];
         [data, failed, shown] = [p, undefined, k];
+        // The Failed view's first page, unfiltered, shows the newest failure: seen (spec D3).
+        if (view === "failed" && at === 1 && !kind && p.docs[0]) seeFailed(p.docs[0].id);
         if (had?.closest("tbody")) void tick().then(() => refocus(had, ids));
         // Past the end (jobs finished while polling): the last page that has rows.
         const last = Math.max(1, Math.ceil(p.totalDocs / limit));

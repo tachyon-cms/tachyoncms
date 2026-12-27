@@ -175,6 +175,9 @@ fieldset.bare {
 .banner.info {
   color: var(--c-accent);
 }
+.banner.warn {
+  color: var(--c-warn);
+}
 .banner .request {
   margin-top: 0.25rem;
   font-size: 0.8125rem;

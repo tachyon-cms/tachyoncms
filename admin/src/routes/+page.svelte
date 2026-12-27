@@ -5,7 +5,8 @@
   import { ago } from "#lib/i18n/ago.ts";
   import { may, rowAccess } from "#lib/list/access.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { docHref, listHref, navItems, newTypeHref, templatesHref } from "#lib/nav.ts";
+  import { failedCount, seeFailed } from "#lib/jobs/count.svelte.ts";
+  import { docHref, jobsHref, listHref, navItems, newTypeHref, templatesHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import { can, errorText, session, type Problem, type Schema } from "#lib/session.svelte.ts";
@@ -86,6 +87,12 @@
 <main>
   <h1>{t("dashboard.heading")}</h1>
   {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
+  <!-- Failed jobs the Admin hasn't seen (spec D3); Dismiss clears the sidebar's bubble too. -->
+  {#if failedCount.count}
+    <Banner tone="warn" text={t("jobs.notice", { count: failedCount.count })}>
+      <p class="actions"><a href={jobsHref("failed")}>{t("jobs.review")}</a> <button type="button" onclick={() => seeFailed()}>{t("session.dismiss")}</button></p>
+    </Banner>
+  {/if}
   {#if noCollections}
     {#if session.access?.schemas}
       <!-- The template link opens the Content types screen's template dialog (D2, D4). -->
@@ -186,6 +193,9 @@
   }
   [aria-hidden] {
     color: var(--c-muted);
+  }
+  .actions {
+    margin-top: 0.5rem;
   }
   .meta {
     color: var(--c-muted);

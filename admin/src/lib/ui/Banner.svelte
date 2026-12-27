@@ -13,7 +13,7 @@
   }: {
     text: string;
     requestId?: string;
-    tone?: "error" | "info";
+    tone?: "error" | "info" | "warn";
     /** False for an info banner whose words a live region elsewhere already reads out. */
     live?: boolean;
     children?: Snippet;

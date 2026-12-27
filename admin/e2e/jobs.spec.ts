@@ -74,6 +74,27 @@ test.describe("Tools › Jobs", { tag: "@cross" }, () => {
     await expectAccessible(page);
   });
 
+  test("a failure shows in the sidebar and on the Dashboard until dismissed", async ({ page }) => {
+    await signIn(page, { email: ADMIN.email }, base);
+    const jobs = page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: /^Jobs/ });
+    await expect(jobs).toHaveAccessibleName("Jobs, 1 failed");
+    const notice = page.getByRole("main").getByRole("status").filter({ hasText: "failed in the last 7 days" });
+    await expect(notice).toContainText("1 job failed in the last 7 days.");
+    await expect(notice.getByRole("link", { name: "Review jobs" })).toHaveAttribute("href", "/admin/tools/jobs/?state=failed");
+    await expectAccessible(page);
+    await page.setViewportSize({ width: 320, height: 800 });
+    await expectAccessible(page);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await notice.getByRole("button", { name: "Dismiss" }).click();
+    await expect(notice).toHaveCount(0);
+    await expect(jobs).toHaveAccessibleName("Jobs");
+    // The mark outlives the page: read again, the same failure counts as seen.
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+    await expect(jobs).toHaveAccessibleName("Jobs");
+    await expect(notice).toHaveCount(0);
+  });
+
   // Last: it adds a failed job, which the tests above count.
   test("retry a failed job and cancel a queued one by keyboard alone", async ({ page }) => {
     seedFailedJob(own!.db, { kind: "hash_files", errorCode: "storage", attempts: 5, maxAttempts: 5, finishedAgo: "1 hour", createdBy: ADMIN.email });
