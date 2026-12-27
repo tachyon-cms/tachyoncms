@@ -34,6 +34,7 @@ tachyon-media.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 time.workspace = true
+tower.workspace = true
 tower-http.workspace = true
 url.workspace = true
 tracing.workspace = true
@@ -48,6 +49,7 @@ img-parts.workspace = true
 rustix.workspace = true
 tower.workspace = true
 tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
