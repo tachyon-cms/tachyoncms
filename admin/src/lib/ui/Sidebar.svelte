@@ -5,6 +5,7 @@
   import { t } from "#lib/i18n/t.ts";
   import { failedCount, refreshFailed } from "#lib/jobs/count.svelte.ts";
   import { jobsHref, type NavItem } from "#lib/nav.ts";
+  import { session } from "#lib/session.svelte.ts";
   import Icon, { type IconName } from "./icons/Icon.svelte";
 
   let { items }: { items: NavItem[] } = $props();
@@ -34,7 +35,8 @@
     refreshFailed();
   });
   // Failed jobs the Admin hasn't seen (spec D3): a bubble on Tools and on Jobs.
-  const failed = $derived(failedCount.count);
+  // The ability too, so losing it hides the bubble at once, before the next read.
+  const failed = $derived(session.access?.users ? failedCount.count : 0);
   $effect(() => {
     const wide = matchMedia("(min-width: 960px)");
     wide.addEventListener("change", close);

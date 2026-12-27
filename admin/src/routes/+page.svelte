@@ -78,6 +78,13 @@
   }
 
   onMount(load);
+
+  // The failed-jobs notice's Dismiss goes with the notice: focus goes to the heading, not the page.
+  let heading = $state<HTMLElement>();
+  function dismiss() {
+    seeFailed();
+    heading?.focus();
+  }
 </script>
 
 <svelte:head>
@@ -85,12 +92,12 @@
 </svelte:head>
 
 <main>
-  <h1>{t("dashboard.heading")}</h1>
+  <h1 tabindex="-1" bind:this={heading}>{t("dashboard.heading")}</h1>
   {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
   <!-- Failed jobs the Admin hasn't seen (spec D3); Dismiss clears the sidebar's bubble too. -->
-  {#if failedCount.count}
+  {#if session.access?.users && failedCount.count}
     <Banner tone="warn" text={t("jobs.notice", { count: failedCount.count })}>
-      <p class="actions"><a href={jobsHref("failed")}>{t("jobs.review")}</a> <button type="button" onclick={() => seeFailed()}>{t("session.dismiss")}</button></p>
+      <p class="actions"><a href={jobsHref("failed")}>{t("jobs.review")}</a> <button type="button" onclick={dismiss}>{t("session.dismiss")}</button></p>
     </Banner>
   {/if}
   {#if noCollections}

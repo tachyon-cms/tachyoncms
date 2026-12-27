@@ -106,6 +106,7 @@ test("opens on Failed when something failed this week", async () => {
 
 test("opening the Failed view marks its newest failure seen, and clears the bubble", async () => {
   localStorage.clear();
+  session.me = { id: "u1", email: "ann@example.com", role: "admin" };
   failedCount.count = 2;
   const older = job({ id: "j0", state: "failed", canRetry: true });
   serve([failedPublish, older, sizes]);
@@ -113,12 +114,13 @@ test("opening the Failed view marks its newest failure seen, and clears the bubb
   page.url = new URL("https://cms.test/admin/tools/jobs/?state=failed&kind=image_sizes");
   render(Jobs);
   await vi.waitFor(() => screen.getByText("No jobs in this view."));
-  expect(localStorage.getItem("tachyon.jobs.seen")).toBeNull();
+  expect(localStorage.getItem("tachyon.jobs.seen.u1")).toBeNull();
   cleanup();
   page.url = new URL("https://cms.test/admin/tools/jobs/?state=failed");
   render(Jobs);
   await vi.waitFor(() => screen.getByRole("table", { name: "Failed jobs" }));
-  expect(localStorage.getItem("tachyon.jobs.seen")).toBe("j1");
+  // When it failed, too: the mark is that moment, so a retry of it can't undo it.
+  expect(JSON.parse(localStorage.getItem("tachyon.jobs.seen.u1")!)).toEqual({ id: "j1", finishedAt: failedPublish.finishedAt });
   expect(failedCount.count).toBe(0);
 });
 
