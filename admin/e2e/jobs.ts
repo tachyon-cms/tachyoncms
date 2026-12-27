@@ -34,7 +34,7 @@ export function seedQueuedJob(db: string, opts: { kind: string; dueIn: string; c
   const vars = { kind: opts.kind, due: opts.dueIn, email: opts.createdBy ?? "" };
   const sql = `
     INSERT INTO jobs (id, tenant_id, kind, run_at, state, attempts, max_attempts, created_by, created_at)
-    SELECT uuidv7(), '00000000-0000-0000-0000-000000000001', :'kind', now() + :'due'::interval, 'queued', 0, 5,
+    SELECT gen_random_uuid(), '00000000-0000-0000-0000-000000000001', :'kind', now() + :'due'::interval, 'queued', 0, 5,
            (SELECT user_id FROM accounts WHERE email = NULLIF(:'email', '')), now()
     RETURNING id;`;
   const args = Object.entries(vars).flatMap(([k, v]) => ["-v", `${k}=${v}`]);
