@@ -8,16 +8,16 @@ TACHYON_WRITE_INVENTORY=1 SQLX_OFFLINE=true cargo test -p tachyon-api --test inv
 
 While it migrates at startup, the server answers every other path with a 503 from a separate router (`startup::Switch`); it holds no routes of its own, so it isn't listed.
 
-- **Who** is exactly what the handler enforces:
+- **Who** is the identity gate the handler enforces, exactly. It names the identity only: on a route with a collection or global in its path, that one's access rules also apply after it (read, drafts, or the right to share), as on the `/preview`, share and live-preview rows.
   - `Public`: no identity checked.
   - `Rules`: the collection's access rules decide, anonymous callers included; a read or share token also reaches the read of its one document or global.
   - `SignedIn`: anyone but anonymous: a session or an API key with any scopes.
   - `Session`: a signed-in session only; API keys and preview tokens are refused.
   - `SessionOrAdminKey`: a session, or an API key with the `admin` scope.
   - `OwnOrUsers`: a session or `admin`-scoped key acting on its own account; another account needs the Users ability.
-  - `SessionOrShareKey`: a session, or an API key with a `share` scope (for that collection, or any on `/api/auth/shares`).
+  - `SessionOrShareOrAdminKey`: a session, an API key with the `admin` scope, or an API key with a `share` scope (for that collection on a document's or global's share routes, or any on `/api/auth/shares`).
   - `SessionOrPopulate`: a session, or a live-preview token for this document or global.
-  - `Users`, `Schemas`: that ability, through a session or a key whose scopes allow it.
+  - `Users`, `Schemas`: that ability, through a session or an API key with the `admin` scope.
   - `UsersOrSchemas`: either ability; with Schemas alone, only schema jobs.
 - **Limit** is the per-address rate rule. `AnonymousWrites`: counted by `anonymous_writes` when the caller isn't signed in. `Exempt`: a write `anonymous_writes` never counts. `CredentialOnly`: only `credential_failures` can refuse it. `None`: outside the session layer, so no rate rule sees it. Every route but `/healthz` and `/readyz` also takes an in-flight slot, and any route behind the session layer counts a credential that doesn't resolve.
 - **Document data** says whether a response can carry document content.
@@ -49,13 +49,13 @@ While it migrates at startup, the server answers every other path with a 503 fro
 | GET | `/api/globals/{slug}/diff` | Rules | CredentialOnly | yes | Global, Version |
 | GET | `/api/globals/{slug}/access` | Rules | CredentialOnly | no | Global |
 | POST | `/api/globals/{slug}/preview` | Session | AnonymousWrites | no | Global, PreviewUrl |
-| POST | `/api/globals/{slug}/share` | SessionOrShareKey | AnonymousWrites | no | Global |
-| DELETE | `/api/globals/{slug}/share` | SessionOrShareKey | AnonymousWrites | no | Global |
-| GET | `/api/globals/{slug}/share` | SessionOrShareKey | CredentialOnly | no | Global |
-| DELETE | `/api/globals/{slug}/share/{share}` | SessionOrShareKey | AnonymousWrites | no | Global, Share |
-| GET | `/api/auth/shares` | SessionOrShareKey | CredentialOnly | no |  |
-| DELETE | `/api/auth/shares` | SessionOrShareKey | AnonymousWrites | no |  |
-| DELETE | `/api/auth/shares/{share}` | SessionOrShareKey | AnonymousWrites | no | Share |
+| POST | `/api/globals/{slug}/share` | SessionOrShareOrAdminKey | AnonymousWrites | no | Global |
+| DELETE | `/api/globals/{slug}/share` | SessionOrShareOrAdminKey | AnonymousWrites | no | Global |
+| GET | `/api/globals/{slug}/share` | SessionOrShareOrAdminKey | CredentialOnly | no | Global |
+| DELETE | `/api/globals/{slug}/share/{share}` | SessionOrShareOrAdminKey | AnonymousWrites | no | Global, Share |
+| GET | `/api/auth/shares` | SessionOrShareOrAdminKey | CredentialOnly | no |  |
+| DELETE | `/api/auth/shares` | SessionOrShareOrAdminKey | AnonymousWrites | no |  |
+| DELETE | `/api/auth/shares/{share}` | SessionOrShareOrAdminKey | AnonymousWrites | no | Share |
 | POST | `/api/globals/{slug}/live-preview` | SessionOrPopulate | AnonymousWrites | yes | Global, PreviewUrl |
 | PUT | `/api/globals/{slug}/schedule` | Rules | AnonymousWrites | no | Global |
 | GET | `/api/globals/{slug}/schedule` | Rules | CredentialOnly | no | Global |
@@ -83,10 +83,10 @@ While it migrates at startup, the server answers every other path with a 503 fro
 | GET | `/api/{collection}/{id}/diff` | Rules | CredentialOnly | yes | Document, Version |
 | GET | `/api/{collection}/{id}/access` | Rules | CredentialOnly | no | Document |
 | POST | `/api/{collection}/{id}/preview` | Session | AnonymousWrites | no | Document, PreviewUrl |
-| POST | `/api/{collection}/{id}/share` | SessionOrShareKey | AnonymousWrites | no | Document |
-| DELETE | `/api/{collection}/{id}/share` | SessionOrShareKey | AnonymousWrites | no | Document |
-| GET | `/api/{collection}/{id}/share` | SessionOrShareKey | CredentialOnly | no | Document |
-| DELETE | `/api/{collection}/{id}/share/{share}` | SessionOrShareKey | AnonymousWrites | no | Document, Share |
+| POST | `/api/{collection}/{id}/share` | SessionOrShareOrAdminKey | AnonymousWrites | no | Document |
+| DELETE | `/api/{collection}/{id}/share` | SessionOrShareOrAdminKey | AnonymousWrites | no | Document |
+| GET | `/api/{collection}/{id}/share` | SessionOrShareOrAdminKey | CredentialOnly | no | Document |
+| DELETE | `/api/{collection}/{id}/share/{share}` | SessionOrShareOrAdminKey | AnonymousWrites | no | Document, Share |
 | POST | `/api/{collection}/{id}/live-preview` | SessionOrPopulate | AnonymousWrites | yes | Document, PreviewUrl |
 | PUT | `/api/{collection}/{id}/schedule` | Rules | AnonymousWrites | no | Document |
 | GET | `/api/{collection}/{id}/schedule` | Rules | CredentialOnly | no | Document |

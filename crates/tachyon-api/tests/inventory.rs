@@ -108,6 +108,11 @@ async fn every_route_answers_as_routed(pool: PgPool) {
         };
         assert!(rules.contains(&row.limit), "{what}: {:?}", row.limit);
     }
+    // `Routes::service` mounts the probes for the methods it records only.
+    for path in ["/healthz", "/readyz"] {
+        let res = call(&app, request(Method::POST, path, None)).await;
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED, "POST {path}");
+    }
 }
 
 /// S6 as corrected on 12-26: the preview and live-preview routes are counted, so only
@@ -163,8 +168,9 @@ async fn the_exemptions_are_the_spec_list(pool: PgPool) {
     assert_eq!(call(&app, put()).await.status(), 429);
 }
 
-/// The source text of `crates/tachyon-api/src`, by path from the crate, with each inline
-/// `#[cfg(test)] mod … { … }` cut off (they sit at the end of their files).
+/// The source text of the crates that build the served router, `tachyon-api` and the
+/// `tachyon` binary, by path from `crates/`, with each inline `#[cfg(test)] mod … { … }` cut
+/// off (they sit at the end of their files).
 fn sources() -> Vec<(String, String)> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -176,9 +182,11 @@ fn sources() -> Vec<(String, String)> {
             }
         }
     }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
-    walk(&src, &mut files);
+    for krate in ["tachyon-api", "tachyon"] {
+        walk(&crates.join(krate).join("src"), &mut files);
+    }
     files.sort();
     files
         .into_iter()
@@ -193,7 +201,7 @@ fn sources() -> Vec<(String, String)> {
                 })
                 .map_or(lines.len(), |i| i - 1);
             let rel = path
-                .strip_prefix(&src)
+                .strip_prefix(&crates)
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
@@ -202,8 +210,9 @@ fn sources() -> Vec<(String, String)> {
         .collect()
 }
 
-/// The calls that add a route or a handler to an axum router.
-const ROUTER_CALLS: [&str; 7] = [
+/// The calls that add a route or a handler to an axum router, as methods or, like
+/// `Router::route(r, …)`, as paths.
+const ROUTER_CALLS: [&str; 14] = [
     ".route(",
     ".route_service(",
     ".nest(",
@@ -211,6 +220,13 @@ const ROUTER_CALLS: [&str; 7] = [
     ".merge(",
     ".fallback(",
     ".fallback_service(",
+    "::route(",
+    "::route_service(",
+    "::nest(",
+    "::nest_service(",
+    "::merge(",
+    "::fallback(",
+    "::fallback_service(",
 ];
 
 /// The name of the function `line` declares, if it declares one.
@@ -251,67 +267,81 @@ fn router_calls(file: &str, text: &str) -> Vec<(String, String, &'static str)> {
 /// route without a row).
 const ALLOWED: &[(&str, &str, &str, usize, &str)] = &[
     (
-        "routes.rs",
+        "tachyon-api/src/routes.rs",
         "add",
         ".route(",
         1,
         "the builder: records the row it routes",
     ),
     (
-        "routes.rs",
+        "tachyon-api/src/routes.rs",
         "service",
-        ".route_service(",
+        ".route(",
         1,
-        "the builder: records a row per method",
+        "the builder: mounts a service for the methods it records",
     ),
     (
-        "routes.rs",
+        "tachyon-api/src/routes.rs",
         "merge",
         ".merge(",
         1,
         "the builder: merges a router with its rows",
     ),
     (
-        "lib.rs",
+        "tachyon-api/src/lib.rs",
         "api_routes",
         ".merge(",
         1,
         "`Routes::merge` of `auth::routes`, built by `Routes`",
     ),
     (
-        "lib.rs",
+        "tachyon-api/src/lib.rs",
         "router_with",
         ".merge(",
         2,
         "`admin::routes` (rows from `admin::file_routes`) and `routes::probe_routes`, both built by `Routes`",
     ),
     (
-        "lib.rs",
+        "tachyon-api/src/lib.rs",
         "layers",
         ".fallback(",
         1,
         "the 404 for an unmatched path, not a route",
     ),
     (
-        "health.rs",
+        "tachyon-api/src/health.rs",
         "router",
         ".route(",
         2,
         "the probes' own router, mounted whole by `routes::probe_routes` at the same two paths",
     ),
     (
-        "startup.rs",
+        "tachyon-api/src/startup.rs",
         "router",
         ".fallback(",
         1,
         "the startup router's 503, which serves only while migrating (named in routes.md)",
     ),
     (
-        "startup.rs",
+        "tachyon-api/src/startup.rs",
         "router",
         ".fallback_service(",
         1,
         "the startup router, which hands over to the built app once ready",
+    ),
+    (
+        "tachyon/src/config.rs",
+        "load",
+        ".merge(",
+        3,
+        "figment's config layers, not a router",
+    ),
+    (
+        "tachyon/src/content/uploads.rs",
+        "send",
+        "::route(",
+        2,
+        "the content client's `push::route`, which names an API path to call, not a router",
     ),
 ];
 
@@ -347,6 +377,11 @@ fn every_route_is_added_through_the_builder() {
 
 #[test]
 fn the_router_call_scan_sees_what_it_should() {
+    assert!(sources().iter().any(|(f, _)| f == "tachyon/src/main.rs"));
+    assert_eq!(
+        router_calls("f.rs", "fn c() {\n    Router::merge(r, x);\n}\n"),
+        [("f.rs".into(), "c".into(), "::merge(")]
+    );
     let text = "fn a() {\n    Router::new().route(\"/x\", get(h)).merge(b());\n}\n#[cfg(test)]\nfn b() {\n    // .route(\n    r.fallback(f)\n}\n";
     assert_eq!(
         router_calls("f.rs", text),
@@ -359,7 +394,7 @@ fn the_router_call_scan_sees_what_it_should() {
     assert!(
         sources()
             .iter()
-            .any(|(f, t)| f == "lib.rs" && !t.contains("mod tests {"))
+            .any(|(f, t)| f == "tachyon-api/src/lib.rs" && !t.contains("mod tests {"))
     );
 }
 
@@ -727,6 +762,18 @@ impl Signer for FakeSigner {
 const DOCUMENTED: &[(&str, &str, u16, &str)] = &[
     (
         "GET",
+        "/",
+        307,
+        "sends the browser to the admin app at /admin/",
+    ),
+    (
+        "GET",
+        "/admin",
+        307,
+        "sends the browser to the admin app at /admin/",
+    ),
+    (
+        "GET",
         "/admin/",
         503,
         "a build without the admin app serves its placeholder page",
@@ -739,9 +786,9 @@ const DOCUMENTED: &[(&str, &str, u16, &str)] = &[
     ),
 ];
 
-/// B6a: every row's sample, sent with its needs made first by a caller the row allows (the
-/// Admin, or nobody for `Public`), gets past validation: never 400, 404, 405 or 422, nor
-/// refused, nor a server error.
+/// B6a: every row's sample, sent with its needs made first, gets past validation when sent
+/// as the Admin (anonymously for `Public` rows): a success, or an answer `DOCUMENTED` for
+/// that row. Narrower callers, with fixtures of their own, are step 21's matrix.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn every_sample_gets_past_validation(pool: PgPool) {
     let dir = tempfile::tempdir().unwrap();
@@ -827,7 +874,7 @@ async fn every_sample_gets_past_validation(pool: PgPool) {
         let documented = DOCUMENTED
             .iter()
             .any(|&(m, p, s, _)| r.method == m && r.path == p && status == s);
-        if !(status.is_success() || status.is_redirection() || documented) {
+        if !(status.is_success() || documented) {
             wrong.push(format!(
                 "  {} {} ({uri}): {status} {json}",
                 r.method, r.path
@@ -853,7 +900,10 @@ fn markdown(table: &[RouteInfo]) -> String {
     out += "While it migrates at startup, the server answers every other path with a 503 from \
             a separate router (`startup::Switch`); it holds no routes of its own, so it isn't \
             listed.\n\n\
-            - **Who** is exactly what the handler enforces:\n  \
+            - **Who** is the identity gate the handler enforces, exactly. It names the \
+            identity only: on a route with a collection or global in its path, that one's \
+            access rules also apply after it (read, drafts, or the right to share), as on \
+            the `/preview`, share and live-preview rows.\n  \
             - `Public`: no identity checked.\n  \
             - `Rules`: the collection's access rules decide, anonymous callers included; a \
             read or share token also reaches the read of its one document or global.\n  \
@@ -862,12 +912,13 @@ fn markdown(table: &[RouteInfo]) -> String {
             - `SessionOrAdminKey`: a session, or an API key with the `admin` scope.\n  \
             - `OwnOrUsers`: a session or `admin`-scoped key acting on its own account; \
             another account needs the Users ability.\n  \
-            - `SessionOrShareKey`: a session, or an API key with a `share` scope (for that \
-            collection, or any on `/api/auth/shares`).\n  \
+            - `SessionOrShareOrAdminKey`: a session, an API key with the `admin` scope, or \
+            an API key with a `share` scope (for that collection on a document's or global's \
+            share routes, or any on `/api/auth/shares`).\n  \
             - `SessionOrPopulate`: a session, or a live-preview token for this document or \
             global.\n  \
-            - `Users`, `Schemas`: that ability, through a session or a key whose scopes allow \
-            it.\n  \
+            - `Users`, `Schemas`: that ability, through a session or an API key with the \
+            `admin` scope.\n  \
             - `UsersOrSchemas`: either ability; with Schemas alone, only schema jobs.\n\
             - **Limit** is the per-address rate rule. `AnonymousWrites`: counted by \
             `anonymous_writes` when the caller isn't signed in. `Exempt`: a write \

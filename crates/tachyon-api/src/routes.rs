@@ -17,9 +17,12 @@ use axum::routing::{MethodFilter, on};
 
 use crate::AppState;
 
-/// Who may call a route: exactly what its handler, and `resolve` before it, enforce. A
-/// preview token reaches only the routes `principal::preview_allows` lets it: the read of one
-/// document or global (`Rules` rows) and live preview (`SessionOrPopulate`).
+/// Who may call a route: the identity gate its handler, and `resolve` before it, enforce,
+/// exactly. It names the identity only: on a route with a collection or global in its path,
+/// that one's access rules also apply after this gate (read, drafts, or the right to share),
+/// as on the `/preview`, share and live-preview rows. A preview token reaches only the routes
+/// `principal::preview_allows` lets it: the read of one document or global (`Rules` rows) and
+/// live preview (`SessionOrPopulate`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Who {
     /// No identity checked: health, setup, sign-in and the admin app's files.
@@ -37,15 +40,16 @@ pub enum Who {
     /// `Principal::require` acting on its own account; another account needs the Users
     /// ability (`users::self_or_admin`).
     OwnOrUsers,
-    /// A session, or an API key with a `share` scope: for that collection on a document's or
-    /// global's share routes (`share::minter`), any share scope on `/api/auth/shares`
-    /// (`share::sharer`).
-    SessionOrShareKey,
+    /// A session, an API key with the `admin` scope, or an API key with a `share` scope: for
+    /// that collection on a document's or global's share routes (`share::minter`, through
+    /// `Principal::may_share`), any share scope on `/api/auth/shares` (`share::sharer`,
+    /// through `Principal::share_slugs`).
+    SessionOrShareOrAdminKey,
     /// A session, or a `populate` preview token for this document or global
-    /// (`preview::live_caller`); API keys refused.
+    /// (`preview::live_caller`, after `principal::preview_allows`); API keys refused.
     SessionOrPopulate,
-    /// The Users ability (`authorize(Action::Users)`): a session whose role has it, or a key
-    /// whose scopes allow it; never a preview token.
+    /// The Users ability (`authorize(Action::Users)`): a session whose role has it, or an API
+    /// key with the `admin` scope whose owner's role has it; never a preview token.
     Users,
     /// The Schemas ability (`authorize(Action::Schemas)`), as `Users` is checked.
     Schemas,
@@ -115,9 +119,11 @@ pub enum Need {
     Role,
 }
 
-/// A request that gets past a route's validation, sent by a caller the row allows once its
-/// `needs` exist: its query string and JSON body, with `{collection}`, `{id}` and `{vid}`
-/// filled in as in the path, and `{soon}` as a time a day from now.
+/// A request that gets past a route's validation once its `needs` exist, as
+/// `tests/inventory.rs` proves sending it as the Admin (anonymously for `Public` rows): its
+/// query string and JSON body, with `{collection}`, `{id}` and `{vid}` filled in as in the
+/// path, and `{soon}` as a time a day from now. A narrower caller may need its own fixtures,
+/// such as its own id on an `OwnOrUsers` row; step 21's matrix makes those.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sample {
     pub query: Option<&'static str>,
@@ -240,7 +246,8 @@ impl Routes {
         self
     }
 
-    /// Mounts `service` whole at `path`, recording a row for each of `methods`.
+    /// Mounts `service` at `path` for `methods` only, recording a row for each, so the table
+    /// and the router agree: any other method gets 405.
     pub(crate) fn service<T>(
         mut self,
         path: &'static str,
@@ -257,7 +264,14 @@ impl Routes {
         T::Response: axum::response::IntoResponse,
         T::Future: Send + 'static,
     {
-        self.router = self.router.route_service(path, service);
+        let filter = methods
+            .iter()
+            .map(|m| MethodFilter::try_from(m.clone()).expect("a method axum routes"))
+            .reduce(MethodFilter::or)
+            .expect("at least one method");
+        self.router = self
+            .router
+            .route(path, axum::routing::on_service(filter, service));
         self.table.extend(methods.iter().map(|method| RouteInfo {
             method: method.clone(),
             path,
