@@ -44,10 +44,10 @@ afterEach(() => {
 
 const sent = (i = 0) => JSON.parse(String(fetchMock.mock.calls[i][1]?.body));
 
-test("the screen takes ?token= from the setup link, drops it from the address, and sends it", async () => {
-  history.replaceState({ kept: 1 }, "", "/admin/setup?token=abc-_9&other=1#top");
+test("the screen takes #token= from the setup link, drops it from the address, and sends it", async () => {
+  history.replaceState({ kept: 1 }, "", "/admin/setup?other=1#token=abc-_9");
   takeSetupToken();
-  expect(location.pathname + location.search + location.hash).toBe("/admin/setup?other=1#top");
+  expect(location.href).toBe(`${location.origin}/admin/setup?other=1`);
   expect(history.state).toEqual({ kept: 1 });
   expect(localStorage.length + sessionStorage.length).toBe(0);
   render(Page);
@@ -59,10 +59,17 @@ test("the screen takes ?token= from the setup link, drops it from the address, a
   expect(sent()).toEqual({ name: "Ann", email: "ann@example.com", password: "a long password", token: "abc-_9" });
 });
 
-test("only a setup address gives up a token", () => {
-  history.replaceState(null, "", "/admin/sign-in/?token=abc");
+test("an older link's ?token= is taken the same way", () => {
+  history.replaceState(null, "", "/admin/setup/?token=old&other=1#top");
   takeSetupToken();
-  expect(location.search).toBe("?token=abc");
+  expect(location.pathname + location.search + location.hash).toBe("/admin/setup/?other=1#top");
+  expect(setupToken()).toBe("old");
+});
+
+test("only a setup address gives up a token", () => {
+  history.replaceState(null, "", "/admin/sign-in/?token=abc#token=def");
+  takeSetupToken();
+  expect(location.search + location.hash).toBe("?token=abc#token=def");
   expect(setupToken()).toBe("");
 });
 
@@ -80,7 +87,7 @@ test("without a link, a Setup token field says where to find it", async () => {
 });
 
 test("403 setup_token shows the hint as the token field's error", async () => {
-  history.replaceState(null, "", "/admin/setup/?token=stale");
+  history.replaceState(null, "", "/admin/setup/#token=stale");
   takeSetupToken();
   render(Page);
   fetchMock.mockResolvedValueOnce(

@@ -604,13 +604,14 @@ fn check_origin(origin: &str) -> Result<(), String> {
 }
 
 /// The admin's setup screen with `token` filled in. Only the origin: the admin is served at
-/// its root, and userinfo has no place in a log.
+/// its root, and userinfo has no place in a log. The token goes in the fragment, which the
+/// browser never sends: no server, proxy access log or Referer ever sees it.
 pub fn setup_link(public_url: &str, token: &str) -> String {
     let origin = url::Url::parse(public_url)
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_else(|_| public_url.to_owned());
     let base = origin.trim_end_matches('/');
-    format!("{base}/admin/setup?token={token}")
+    format!("{base}/admin/setup#token={token}")
 }
 
 /// While no account exists the API is waiting for its first Admin; point the owner at the
@@ -1289,7 +1290,7 @@ mod tests {
 
     #[test]
     fn setup_warning_links_the_token() {
-        let want = "setup needed: open http://localhost:3000/admin/setup?token=abc-_9 to create the first Admin";
+        let want = "setup needed: open http://localhost:3000/admin/setup#token=abc-_9 to create the first Admin";
         for url in ["http://localhost:3000/", "http://localhost:3000"] {
             assert_eq!(
                 super::setup_warning(false, url, Some("abc-_9")).as_deref(),
@@ -1304,7 +1305,7 @@ mod tests {
             )
             .as_deref(),
             Some(
-                "setup needed: open https://cms.example.com/admin/setup?token=t to create the first Admin"
+                "setup needed: open https://cms.example.com/admin/setup#token=t to create the first Admin"
             )
         );
         // Another server stored the token, so this one can only point at the CLI.

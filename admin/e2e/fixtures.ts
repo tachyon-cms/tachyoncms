@@ -190,7 +190,7 @@ export async function ownInstall(opts: { lockoutAttempts?: number | null; env?: 
     db: server.db,
     /** What `POST /api/setup` needs, and the link to setup with it, as the server would log. */
     setupToken: server.setupToken,
-    setupLink: `${base}/admin/setup?token=${server.setupToken}`,
+    setupLink: `${base}/admin/setup#token=${server.setupToken}`,
     async stop() {
       await proxy.stop();
       await server.stop();

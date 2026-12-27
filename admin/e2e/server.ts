@@ -39,7 +39,7 @@ export type Server = { url: string; db: string; uploads: string; setupToken: str
  * get one: the link it prints ends in the token. */
 function setupToken(cwd: string, env: NodeJS.ProcessEnv): string {
   const out = execFileSync(BIN, ["setup-token"], { cwd, env, stdio: ["ignore", "pipe", "pipe"] }).toString();
-  const token = /\/admin\/setup\?token=([A-Za-z0-9_-]{43})\s*$/.exec(out)?.[1];
+  const token = /\/admin\/setup#token=([A-Za-z0-9_-]{43})\s*$/.exec(out)?.[1];
   if (!token) throw new Error(`tachyon setup-token printed no setup link: ${out}`);
   return token;
 }

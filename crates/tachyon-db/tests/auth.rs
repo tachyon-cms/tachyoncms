@@ -72,6 +72,66 @@ async fn setup_creates_an_account_only_when_there_are_none(pool: PgPool) {
     assert_eq!(auth::setup_token_hash(&pool).await.unwrap(), None);
 }
 
+/// A server starting while a setup commits: its token insert waits on the setup lock, then
+/// finds the account and stores nothing, so no token outlives setup and none is logged.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_server_starting_during_setup_waits_for_it_and_stores_no_token(pool: PgPool) {
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    assert!(
+        auth::insert_setup_token(&pool, b"token hash")
+            .await
+            .unwrap()
+    );
+    let new = NewAccount {
+        email: "a@b.co",
+        name: "A",
+        password_hash: "h",
+        role: "admin",
+    };
+    let profile = tachyon_db::documents::Prepared::plain(Default::default());
+    // The setup, holding the lock with the token deleted and the account made, uncommitted.
+    let mut setup = pool.begin().await.unwrap();
+    auth::create_account_in(
+        &mut setup,
+        &users,
+        &new,
+        &profile,
+        Some(b"token hash"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let starting = tokio::spawn({
+        let pool = pool.clone();
+        async move { auth::insert_setup_token(&pool, b"another").await.unwrap() }
+    });
+    // Only once the insert is queued behind the setup's lock does the setup commit.
+    let mut waits = 0;
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+                            WHERE d.datname = current_database() AND l.locktype = 'advisory'
+                              AND l.objid = 7311001 AND NOT l.granted)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        waits += 1;
+        assert!(
+            waits < 500,
+            "the token insert never waited on the setup lock"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    setup.commit().await.unwrap();
+    assert!(!starting.await.unwrap(), "a token was stored after setup");
+    assert_eq!(auth::setup_token_hash(&pool).await.unwrap(), None);
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn accounts_are_unique_by_lowercased_email(pool: PgPool) {
     account(&pool, "Ann@Example.com", "editor").await;

@@ -213,6 +213,38 @@ async fn a_replaced_token_no_longer_works(pool: PgPool) {
     assert_eq!(setup_with(&app, &new).await.status, 201);
 }
 
+/// Setup counts a deleted user's account as setup done, everywhere, so deleting every user
+/// never leaves a setup screen asking for a token nobody can get.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn setup_stays_done_with_every_user_deleted(pool: PgPool) {
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let token = common::setup_token(&pool).await;
+    assert_eq!(setup_with(&app, &token).await.status, 201);
+    sqlx::query(
+        "UPDATE documents SET deleted_at = now() WHERE id IN (SELECT user_id FROM accounts)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Setup is done, whichever way it's asked.
+    let get = send(&app, "GET", "/api/setup", None).await;
+    assert_eq!(get.json["needed"], false, "{}", get.json);
+    assert_problem(&setup_with(&app, &token).await, 409);
+    assert_problem(&setup_with(&app, "").await, 409);
+    // `tachyon setup-token` refuses, and a starting server stores no token.
+    assert!(matches!(
+        tachyon_api::auth::setup_token::replace(&pool).await,
+        Err(tachyon_db::DbError::Conflict(_))
+    ));
+    assert_eq!(
+        tachyon_api::auth::setup_token::on_start(&pool)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(tachyon_db::auth::has_accounts(&pool).await.unwrap());
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn two_servers_starting_make_one_token(pool: PgPool) {
     use tachyon_api::auth::setup_token::on_start;

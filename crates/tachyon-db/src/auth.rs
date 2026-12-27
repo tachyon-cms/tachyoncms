@@ -228,45 +228,42 @@ pub async fn ensure_users_collection(pool: &PgPool) -> Result<Collection, DbErro
     }
 }
 
-/// Takes the one lock every setup attempt and token change shares, and refuses with
-/// `Conflict` once any account exists.
-async fn lock_setup(tx: &mut PgConnection) -> Result<(), DbError> {
+/// Takes the one lock every setup attempt and token change shares, held to the end of `tx`,
+/// then answers whether setup has run (`has_accounts`), as of after the lock.
+async fn lock_setup(tx: &mut PgConnection) -> Result<bool, DbError> {
     // An arbitrary constant.
     sqlx::query!("SELECT pg_advisory_xact_lock(7311001)")
         .fetch_one(&mut *tx)
         .await?;
-    let any = sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM accounts WHERE tenant_id = $1) AS "any!""#,
-        DEFAULT_TENANT,
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    if any {
-        return Err(DbError::Conflict("an account".into()));
-    }
-    Ok(())
+    has_accounts(&mut *tx).await
 }
 
-/// Stores `hash` as the setup token, unless one is stored already or an account exists:
-/// true when this call stored it. Servers starting together store one between them.
+/// Stores `hash` as the setup token, unless one is stored already or setup has run: true when
+/// this call stored it. Servers starting together store one between them, and one starting
+/// while a setup commits waits for it on the setup lock, then stores nothing.
 pub async fn insert_setup_token(pool: &PgPool, hash: &[u8]) -> Result<bool, DbError> {
-    let done = sqlx::query!(
-        r#"INSERT INTO setup_tokens (hash)
-           SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE tenant_id = $2)
-           ON CONFLICT (id) DO NOTHING"#,
-        hash,
-        DEFAULT_TENANT,
-    )
-    .execute(pool)
-    .await?;
-    Ok(done.rows_affected() == 1)
+    in_tx(pool, async |tx| {
+        if lock_setup(tx).await? {
+            return Ok(End::Commit(false));
+        }
+        let done = sqlx::query!(
+            "INSERT INTO setup_tokens (hash) VALUES ($1) ON CONFLICT (id) DO NOTHING",
+            hash,
+        )
+        .execute(&mut *tx)
+        .await?;
+        Ok(End::Commit(done.rows_affected() == 1))
+    })
+    .await
 }
 
 /// Stores `hash` as the setup token in place of any other; refused with `Conflict` once an
 /// account exists.
 pub async fn replace_setup_token(pool: &PgPool, hash: &[u8]) -> Result<(), DbError> {
     in_tx(pool, async |tx| {
-        lock_setup(tx).await?;
+        if lock_setup(tx).await? {
+            return Err(DbError::Conflict("an account".into()));
+        }
         sqlx::query!(
             r#"INSERT INTO setup_tokens (hash) VALUES ($1)
                ON CONFLICT (id) DO UPDATE SET hash = EXCLUDED.hash, created_at = now()"#,
@@ -288,16 +285,15 @@ pub async fn setup_token_hash(pool: &PgPool) -> Result<Option<Vec<u8>>, DbError>
     )
 }
 
-/// Whether anyone has an account yet (so setup has run).
-pub async fn has_accounts(pool: &PgPool) -> Result<bool, DbError> {
+/// Whether setup has run: any account row, a deleted user's too. The one test of it, for
+/// the setup route and its GET, the token's insert and replacement, and the setup lock.
+/// A deleted user keeps their (wiped) row, so deleting every user doesn't reopen setup.
+pub async fn has_accounts(db: impl sqlx::PgExecutor<'_>) -> Result<bool, DbError> {
     Ok(sqlx::query_scalar!(
-        r#"SELECT EXISTS (
-             SELECT 1 FROM accounts a JOIN documents d ON d.id = a.user_id
-             WHERE a.tenant_id = $1 AND d.deleted_at IS NULL
-           ) AS "any!""#,
+        r#"SELECT EXISTS (SELECT 1 FROM accounts WHERE tenant_id = $1) AS "any!""#,
         DEFAULT_TENANT,
     )
-    .fetch_one(pool)
+    .fetch_one(db)
     .await?)
 }
 
@@ -351,7 +347,9 @@ pub async fn create_account_in(
     sent: Option<Uuid>,
 ) -> Result<Uuid, DbError> {
     if let Some(token_hash) = setup {
-        lock_setup(&mut *tx).await?;
+        if lock_setup(&mut *tx).await? {
+            return Err(DbError::Conflict("an account".into()));
+        }
         // The caller checked the token already; this catches one replaced since.
         let taken = sqlx::query!("DELETE FROM setup_tokens WHERE hash = $1", token_hash)
             .execute(&mut *tx)

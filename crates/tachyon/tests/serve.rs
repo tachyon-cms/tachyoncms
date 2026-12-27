@@ -107,13 +107,16 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Sent as `?token=` on the setup page; it must never reach the log.
+const QUERY_CANARY: &str = "QUERYLEAKCANARY7311";
+
 /// The setup token from the `setup needed` line `tachyon serve` logs to `log`, waiting for it
 /// a while, since the server listens before it logs it.
 fn logged_setup_token(log: &std::path::Path) -> String {
     for _ in 0..100 {
         let stderr = std::fs::read_to_string(log).unwrap_or_default();
         if let Some(token) = stderr
-            .split("/admin/setup?token=")
+            .split("/admin/setup#token=")
             .nth(1)
             .and_then(|t| t.split(' ').next())
         {
@@ -156,6 +159,16 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
             ),
         );
         assert!(setup.starts_with("HTTP/1.1 201"), "{setup}");
+        // The old link's form, with the real token and with a canary: the query string is
+        // never logged, so neither is.
+        for token in [setup_token.as_str(), QUERY_CANARY] {
+            http(
+                port,
+                &format!(
+                    "GET /admin/setup?token={token} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                ),
+            );
+        }
         let login = post(
             port,
             "/api/auth/login",
@@ -234,6 +247,14 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
         stderr.matches(&setup_token).count(),
         1,
         "the setup token was logged outside its setup line"
+    );
+    assert!(
+        stderr.contains(r#""path":"/admin/setup""#),
+        "the setup page request wasn't logged:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains(QUERY_CANARY),
+        "a setup URL's query reached the log"
     );
     for (what, secret) in [
         ("the share secret", secret_part),
@@ -336,7 +357,7 @@ async fn setup_token_cli_replaces_it_and_refuses_after_setup(pool: sqlx::PgPool)
     let token = |out: &str| {
         let link = out.trim();
         let token = link
-            .strip_prefix("http://localhost:3000/admin/setup?token=")
+            .strip_prefix("http://localhost:3000/admin/setup#token=")
             .unwrap_or_else(|| panic!("not a setup link: {link}"));
         assert_eq!(token.len(), 43, "{link}");
         token.to_owned()
