@@ -59,11 +59,14 @@ test("the screen takes #token= from the setup link, drops it from the address, a
   expect(sent()).toEqual({ name: "Ann", email: "ann@example.com", password: "a long password", token: "abc-_9" });
 });
 
-test("an older link's ?token= is taken the same way", () => {
-  history.replaceState(null, "", "/admin/setup/?token=old&other=1#top");
+test("a ?token= is dropped from the address but never used", async () => {
+  history.replaceState(null, "", "/admin/setup/?token=leaked&other=1#top");
   takeSetupToken();
   expect(location.pathname + location.search + location.hash).toBe("/admin/setup/?other=1#top");
-  expect(setupToken()).toBe("old");
+  expect(setupToken()).toBe("");
+  // So the owner is asked for the one from the log.
+  render(Page);
+  expect(screen.getByLabelText("Setup token")).toBeTruthy();
 });
 
 test("only a setup address gives up a token", () => {

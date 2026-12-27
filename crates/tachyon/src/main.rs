@@ -38,7 +38,12 @@ enum Command {
         #[command(subcommand)]
         command: SchemaCommand,
     },
-    /// Print a new link to the admin's setup, replacing any earlier one. Only before setup.
+    /// Print a new link to the admin's setup. Only before setup.
+    ///
+    /// Running it again retires any link already printed or logged: use it when setup waits,
+    /// so the link in the server's log stops working. During a rolling upgrade of an install
+    /// that was never set up, replicas older than the setup token still accept setup without
+    /// one until they're replaced.
     SetupToken,
     /// Keep a server's content as a folder of Markdown and JSON files. Uses TACHYON_API_KEY.
     Content {
