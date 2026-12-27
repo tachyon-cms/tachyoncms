@@ -20,6 +20,8 @@ export const CEILINGS = {
   accountProfile: ["account profile route", 10],
   accountSecurity: ["password and sessions route", 10],
   accountKeys: ["API keys route", 10],
+  // Safe-to-expose's Tools › Jobs (spec, Performance budgets).
+  toolsJobs: ["tools jobs route", 10],
 };
 /** The build as measured on 2026-12-07 plus 10%, rounded up to a whole KB: growth shows here
  * long before it reaches a ceiling. Never above the ceilings. `builder`, `total` and `css` are
@@ -30,7 +32,7 @@ export const CEILINGS = {
  * had grown to 399.9, and dropping TipTap's unused extensions (vite.config.ts) took it to 397.8.
  * On 2026-12-24 admin step 3's screens (spec D23, M1) raised the total from 400 to 420 when
  * Your account's Password and sessions tab took it to 403.1; the other budgets stay. */
-export const BUDGETS = { signIn: 67, largest: 148, total: 420, css: 22, builder: 50, roles: 10, accountProfile: 10, accountSecurity: 10, accountKeys: 10 };
+export const BUDGETS = { signIn: 67, largest: 148, total: 420, css: 22, builder: 50, roles: 10, accountProfile: 10, accountSecurity: 10, accountKeys: 10, toolsJobs: 10 };
 const EDIT = "/content-types/edit/[slug]";
 /** The route each per-route budget measures, and any route that mounts the same code. A new
  * route a step adds goes here too, with its budget in CEILINGS and BUDGETS: one left out has
@@ -42,6 +44,7 @@ const ROUTES = {
   accountProfile: ["/account"],
   accountSecurity: ["/account/security"],
   accountKeys: ["/account/keys"],
+  toolsJobs: ["/tools/jobs"],
 };
 const gz = (p) => gzipSync(readFileSync(p), { level: 9 }).length;
 

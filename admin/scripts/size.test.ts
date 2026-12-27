@@ -117,7 +117,7 @@ test("no budget is above its ceiling", () => {
 test("the CLI prints each measure against its budget", () => {
   const out = execFileSync("node", [cli, fixture({ "index.html": modulepreload("_app/x.js"), "_app/x.js": "let a = 1;" })], { encoding: "utf8" });
   expect(out).toMatch(/^sign-in JS: 0\.0 KB gzip, budget 67 KB, ceiling 100 KB$/m);
-  expect(out.trim().split("\n")).toHaveLength(9);
+  expect(out.trim().split("\n")).toHaveLength(10);
 });
 
 const app = (dictionary: string) => ({
@@ -171,7 +171,7 @@ test("an over-budget builder route fails, and an app.js with no builder route fa
 });
 
 // Every route measured on its own, each node with a file of its own.
-const routes = '"/sign-in":[4],"/content-types/edit/[slug]":[7],"/settings/roles":[15],"/account":[5,[2]],"/account/security":[6,[2]],"/account/keys":[8,[2]]';
+const routes = '"/sign-in":[4],"/content-types/edit/[slug]":[7],"/settings/roles":[15],"/account":[5,[2]],"/account/security":[6,[2]],"/account/keys":[8,[2]],"/tools/jobs":[16]';
 const nodes = {
   "_app/immutable/nodes/2.l.js": 'import"../chunks/shell.js";',
   "_app/immutable/nodes/4.b.js": "",
@@ -180,6 +180,8 @@ const nodes = {
   "_app/immutable/nodes/5.p.js": 'import"../chunks/shell.js";',
   "_app/immutable/nodes/6.s.js": 'import"../chunks/shell.js";',
   "_app/immutable/nodes/8.k.js": 'import"../chunks/keys.js";import"../chunks/shared.js";',
+  "_app/immutable/nodes/16.j.js": 'import"../chunks/jobs.js";import"../chunks/shared.js";',
+  "_app/immutable/chunks/jobs.js": random(3 * 1024),
   "_app/immutable/chunks/shell.js": random(30 * 1024),
   "_app/immutable/chunks/shared.js": random(30 * 1024),
   "_app/immutable/chunks/lazy.js": random(30 * 1024),
@@ -206,7 +208,17 @@ test("an over-budget route fails, and a missing route node is reported", () => {
     "app.js names no /account route, so the account profile route could not be measured.",
     "app.js names no /account/security route, so the password and sessions route could not be measured.",
     "app.js names no /account/keys route, so the API keys route could not be measured.",
+    "app.js names no /tools/jobs route, so the tools jobs route could not be measured.",
   ]);
+});
+
+test("toolsJobs is measured", () => {
+  const m = measure(fixture({ ...app(routes), ...nodes, "_app/immutable/chunks/roles.js": "", "_app/immutable/chunks/keys.js": "" }));
+  // Its own chunk counts; the chunk it shares with the keys route doesn't.
+  expect(m.toolsJobs).toBeGreaterThan(3 * 1024);
+  expect(m.toolsJobs).toBeLessThan(4 * 1024);
+  const big = measure(fixture({ ...app(routes), ...nodes, "_app/immutable/chunks/roles.js": "", "_app/immutable/chunks/keys.js": "", "_app/immutable/chunks/jobs.js": random(11 * 1024) }));
+  expect(overBudget(big)).toEqual([expect.stringMatching(/^The tools jobs route is .* over its 10 KB budget\. That is its ceiling too, so cut it back under 10 KB\.$/)]);
 });
 
 test("entry/start importing anything but payload and the preload helper fails", () => {
