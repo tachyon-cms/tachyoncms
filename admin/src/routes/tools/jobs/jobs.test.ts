@@ -2,6 +2,7 @@
 // Tools › Jobs (spec D2, D5): what ran in the background, and what failed.
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { goto } from "$app/navigation";
 import { session } from "#lib/session.svelte.ts";
 import type { Job } from "#lib/jobs/api.ts";
 import { page } from "../../test-page.svelte.ts";
@@ -47,7 +48,8 @@ const serve = (jobs: Job[], recent = jobs.filter((j) => j.state === "failed").le
       const q = new URL(url, "https://cms.test").searchParams;
       const docs = jobs.filter((j) => (!q.get("state") || j.state === q.get("state")) && (!q.get("kind") || j.kind === q.get("kind")));
       if (q.get("limit") === "0") return answer({ totalDocs: q.has("since") ? recent : docs.length });
-      return answer({ docs, totalDocs: docs.length, page: 1, limit: 20, hasNextPage: false });
+      const at = Number(q.get("page") ?? 1);
+      return answer({ docs: docs.slice((at - 1) * 20, at * 20), totalDocs: docs.length, page: at, limit: 20, hasNextPage: false });
     }),
   );
 const lists = () => vi.mocked(fetch).mock.calls.map((c) => String(c[0])).filter((u) => !u.includes("limit=0"));
@@ -63,6 +65,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.mocked(goto).mockClear();
   vi.useRealTimers();
   vi.unstubAllGlobals();
   session.access = null;
@@ -89,7 +92,8 @@ test("opens on Failed when something failed this week", async () => {
   render(Jobs);
   await vi.waitFor(() => screen.getByRole("table", { name: "All jobs" }));
   expect(lists().at(-1)).toBe("/api/admin/jobs?page=1&limit=20");
-  expect(screen.getByRole("cell", { name: "The server" })).toBeTruthy();
+  // No creator: a system job or a removed user, so it claims neither.
+  expect(screen.getByRole("cell", { name: "Not recorded" }).textContent).toBe("—Not recorded");
 });
 
 test("status links carry their counts and aria-current", async () => {
@@ -116,7 +120,7 @@ test("Details shows the error text, field errors and the hidden count", async ()
   await fireEvent.click(details);
   expect(details.getAttribute("aria-expanded")).toBe("true");
   const panel = document.getElementById(details.getAttribute("aria-controls")!)!;
-  expect(panel.textContent).toContain("The document didn't pass its checks when the job ran.");
+  expect(panel.textContent).toContain("What it was changing didn't pass its checks when it ran.");
   expect(within(panel).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["title: is required"]);
   expect(panel.textContent).toContain("1 more problem is in a field you can't see.");
   expect(panel.textContent).toContain("Gave up after attempt 2.");
@@ -190,7 +194,120 @@ test("the empty state and the refused screen", async () => {
   vi.mocked(fetch).mockClear();
   session.access = { collections: {}, globals: {}, schemas: true, users: false };
   render(Jobs);
-  await vi.waitFor(() => screen.getByText("You don't have permission to manage users."));
+  await vi.waitFor(() => screen.getByText("You need permission to manage users to see jobs."));
   expect(screen.getByRole("heading", { level: 1, name: "Jobs" })).toBeTruthy();
   expect(fetch).not.toHaveBeenCalled();
+});
+
+/** Answers list reads only when `release` is called; counts at once. Keeps each request's signal. */
+const hold = () => {
+  const signals: AbortSignal[] = [];
+  const waiting: (() => void)[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string, init?: RequestInit) => {
+      signals.push(init!.signal!);
+      if (url.includes("limit=0")) return Promise.resolve(answer({ totalDocs: 0 }));
+      return new Promise<Response>((resolve) => waiting.push(() => resolve(answer({ docs: [sizes], totalDocs: 1, page: 1, limit: 20, hasNextPage: false }))));
+    }),
+  );
+  return { signals, release: () => waiting.splice(0).forEach((f) => f()) };
+};
+
+test("a failed poll keeps the rows and focus, and says so above them", async () => {
+  serve([queued]);
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=all");
+  render(Jobs);
+  const details = await vi.waitFor(() => screen.getByRole("button", { name: "Details Scheduled publish Hello" }));
+  details.focus();
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ title: "Down", status: 503, requestId: "r2" }), { status: 503, headers: { "content-type": "application/problem+json" } })));
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(screen.getByRole("alert").textContent).toContain("r2");
+  expect(screen.getByRole("table", { name: "All jobs" })).toBeTruthy();
+  expect(document.activeElement).toBe(details);
+  // No more polls while it says it failed; Try again reads again.
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(fetch).toHaveBeenCalledTimes(7);
+});
+
+test("a deferred job waits; it never claims attempt 0 failed", async () => {
+  serve([job({ id: "j4", kind: "image_sizes", state: "queued", attempts: 0, finishedAt: null, error: { code: "busy" } })]);
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=all");
+  render(Jobs);
+  await fireEvent.click(await vi.waitFor(() => screen.getByRole("button", { name: "Details Image sizes Hello" })));
+  const panel = document.getElementById(screen.getByRole("button", { name: /^Details/ }).getAttribute("aria-controls")!)!;
+  expect(panel.textContent).toContain("The server was too busy to run it.");
+  expect(panel.textContent).toMatch(/Waiting to try again at .+\./);
+  expect(panel.textContent).not.toMatch(/Attempt/);
+});
+
+test("an unknown state counts as none asked for, and the default looks back 7 days", async () => {
+  serve([failedPublish]);
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=paused");
+  render(Jobs);
+  await vi.waitFor(() => screen.getByRole("table", { name: "Failed jobs" }));
+  const recent = vi.mocked(fetch).mock.calls.map((c) => new URL(String(c[0]), "https://cms.test").searchParams).find((q) => q.has("since"))!;
+  expect(recent.get("since")).toBe("2026-12-19T11:00:00.000Z");
+  expect(recent.get("state")).toBe("failed");
+  expect(screen.getByRole("link", { name: "Failed (1)" }).getAttribute("aria-current")).toBe("page");
+});
+
+test("a running job's When has no time: its due time isn't when it started", async () => {
+  serve([job({ id: "j5", state: "running", finishedAt: null })]);
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=all");
+  render(Jobs);
+  const table = await vi.waitFor(() => screen.getByRole("table", { name: "All jobs" }));
+  const [, row] = within(table).getAllByRole("row");
+  expect(row.children[2].textContent).toBe("Running");
+});
+
+test("losing access here puts focus on the heading", async () => {
+  serve([failedPublish]);
+  render(Jobs);
+  (await vi.waitFor(() => screen.getByRole("button", { name: "Details Scheduled publish Hello" }))).focus();
+  session.access = { collections: {}, globals: {}, schemas: false, users: false };
+  await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1, name: "Jobs" })));
+  expect(screen.getByText("You need permission to manage users to see jobs.")).toBeTruthy();
+});
+
+test("a filtered empty view isn't the empty install, and a page past the end goes back", async () => {
+  serve([sizes]);
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=all&kind=publish");
+  render(Jobs);
+  await vi.waitFor(() => screen.getByText("No jobs in this view."));
+  cleanup();
+  // Polling emptied page 2 of Queued: the last page with rows, kept out of history.
+  serve([sizes]);
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=all&page=3");
+  render(Jobs);
+  await vi.waitFor(() => expect(goto).toHaveBeenCalledWith("/admin/tools/jobs/?state=all", { replaceState: true }));
+});
+
+test("a new view shows no old rows while it loads, and drops the old read", async () => {
+  const { signals, release } = hold();
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=all");
+  render(Jobs);
+  release();
+  await vi.waitFor(() => screen.getByRole("table", { name: "All jobs" }));
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=queued");
+  await vi.waitFor(() => expect(screen.queryByRole("table")).toBeNull());
+  expect(document.querySelector("[aria-busy=true]")).toBeTruthy();
+  // A filter change before the first read lands aborts that read.
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=done");
+  await vi.waitFor(() => expect(signals.at(-2)!.aborted).toBe(true));
+});
+
+test("leaving the screen aborts its reads and stops the poll", async () => {
+  serve([queued]);
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=all");
+  render(Jobs);
+  await vi.waitFor(() => screen.getByRole("table", { name: "All jobs" }));
+  expect(vi.getTimerCount()).toBe(1);
+  cleanup();
+  expect(vi.getTimerCount()).toBe(0);
+  const { signals } = hold();
+  render(Jobs);
+  await vi.waitFor(() => expect(signals.length).toBeGreaterThan(0));
+  cleanup();
+  expect(signals.every((s) => s.aborted)).toBe(true);
 });

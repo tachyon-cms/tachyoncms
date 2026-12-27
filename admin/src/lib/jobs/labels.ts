@@ -41,4 +41,4 @@ export const KINDS = Object.keys(kinds);
 export const kindLabel = (kind: string): string => (Object.hasOwn(kinds, kind) ? kinds[kind]() : kind);
 
 /** Why a job failed, from its code; one this admin doesn't know gets a general line. */
-export const errorText = (code: string): string => (Object.hasOwn(codes, code) ? codes[code]() : t("jobs.error.unknown"));
+export const jobErrorText = (code: string): string => (Object.hasOwn(codes, code) ? codes[code]() : t("jobs.error.unknown"));

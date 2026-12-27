@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { countJobs, listJobs } from "./api.ts";
-import { errorText, kindLabel } from "./labels.ts";
+import { jobErrorText, kindLabel } from "./labels.ts";
 
 const fetchMock = vi.fn<typeof fetch>();
 const answer = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
@@ -28,6 +28,6 @@ test("an unknown kind shows its raw name, an unknown code the fallback", () => {
   expect(kindLabel("reindex_search")).toBe("reindex_search");
   // An inherited name isn't a kind.
   expect(kindLabel("toString")).toBe("toString");
-  expect(errorText("lease_lost")).toBe("The server stopped while it ran.");
-  expect(errorText("from_a_newer_server")).toBe("It failed for a reason this admin doesn't know yet.");
+  expect(jobErrorText("lease_lost")).toBe("The server stopped while it ran.");
+  expect(jobErrorText("from_a_newer_server")).toBe("It failed for a reason this admin doesn't know yet.");
 });
