@@ -34,6 +34,20 @@ const codes: Record<string, () => string> = {
   busy: () => t("jobs.error.busy"),
 };
 
+// What each refusal of a Retry or Cancel means (jobs_api.rs retry, cancel); changed_since and
+// a gone job (404) the page words itself, as they depend on the job.
+const refusals: Record<string, () => string> = {
+  not_failed: () => t("jobs.refused.notFailed"),
+  not_retryable: () => t("jobs.refused.notRetryable"),
+  newer_pending: () => t("jobs.refused.newerPending"),
+  running: () => t("jobs.refused.running"),
+  not_queued: () => t("jobs.refused.notQueued"),
+  not_cancellable: () => t("jobs.refused.notCancellable"),
+};
+
+/** The kinds a `changed_since` refusal means a content type moved for. */
+export const SCHEMA_KINDS = ["schema_change", "schema_create", "schema_delete"];
+
 /** Every kind this admin has a name for, for the Kind filter. */
 export const KINDS = Object.keys(kinds);
 
@@ -42,3 +56,6 @@ export const kindLabel = (kind: string): string => (Object.hasOwn(kinds, kind) ?
 
 /** Why a job failed, from its code; one this admin doesn't know gets a general line. */
 export const jobErrorText = (code: string): string => (Object.hasOwn(codes, code) ? codes[code]() : t("jobs.error.unknown"));
+
+/** A refused Retry or Cancel in words, from its code; undefined for a code this admin doesn't know. */
+export const refusalText = (code: string): string | undefined => (Object.hasOwn(refusals, code) ? refusals[code]() : undefined);

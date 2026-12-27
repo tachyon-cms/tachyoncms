@@ -65,5 +65,14 @@
   "jobs.cancelTitle": "Cancel this job?",
   "jobs.cancelBody": "It won't run. A scheduled publish is unscheduled.",
   "jobs.cancelJob": "Cancel job",
-  "jobs.keep": "Keep it"
+  "jobs.keep": "Keep it",
+  "jobs.changedSinceType": "This content type changed after the job failed, so retrying could apply an older version. Make the change again from Content types.",
+  "jobs.openTypes": "Open Content types",
+  "jobs.gone": "This job is gone. It may have been cleaned up.",
+  "jobs.refused.notFailed": "This job isn't failed any more, so there's nothing to retry.",
+  "jobs.refused.notRetryable": "This kind of job can't be retried. Start it again from where it began.",
+  "jobs.refused.newerPending": "A newer job for the same thing is already waiting to run, so this one can't go back in the queue.",
+  "jobs.refused.running": "This job is running now, and a running job can't be stopped.",
+  "jobs.refused.notQueued": "This job isn't waiting to run any more, so there's nothing to cancel.",
+  "jobs.refused.notCancellable": "This kind of job has to finish, so it can't be cancelled."
 }

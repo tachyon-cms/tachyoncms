@@ -4,6 +4,7 @@
   // refusal, and nothing is fetched.
   import "#lib/jobs/text.ts";
   import { goto } from "$app/navigation";
+  import type { ResolvedPathname } from "$app/types";
   import { resolve } from "$app/paths";
   import { page } from "$app/state";
   import { tick } from "svelte";
@@ -12,8 +13,8 @@
   import { ApiError } from "#lib/api/errors.ts";
   import { cancelJob, countJobs, listJobs, retryJob, type Job, type JobPage, type JobState } from "#lib/jobs/api.ts";
   import JobRow from "#lib/jobs/JobRow.svelte";
-  import { KINDS, kindLabel } from "#lib/jobs/labels.ts";
-  import { docHref } from "#lib/nav.ts";
+  import { KINDS, SCHEMA_KINDS, kindLabel, refusalText } from "#lib/jobs/labels.ts";
+  import { docHref, typesHref } from "#lib/nav.ts";
   import { errorText, session, type Problem } from "#lib/session.svelte.ts";
   import Confirm from "#lib/users/Confirm.svelte";
   import Banner from "#lib/ui/Banner.svelte";
@@ -50,12 +51,14 @@
   let heading = $state<HTMLElement>();
   // The filters the rows on screen were read for: rows from other filters never show.
   let shown = "";
+  const key = $derived(`${view} ${kind} ${at} ${limit}`);
   // What a Retry or Cancel did, read out (D5).
   let said = $state("");
-  // A refused Retry, and for changed_since the document to schedule it again from.
-  let refusal = $state<Problem & { doc?: Job["document"] }>();
+  // A refused Retry, and for changed_since where to make it again: the post, or Content types.
+  let refusal = $state<Problem & { href?: ResolvedPathname; link?: string }>();
   let refusalBox = $state<HTMLElement>();
-  let retrying = false;
+  // Jobs with a Retry on its way: a second press of the same one does nothing.
+  const retrying = new SvelteSet<string>();
   // The job whose Cancel is being confirmed, and the button that asked.
   let asking = $state<{ job: Job; opener: HTMLElement }>();
   let cancelling = $state(false);
@@ -104,14 +107,16 @@
   $effect(() => {
     if (!allowed || !view) return;
     void reads;
-    const key = `${view} ${kind} ${at} ${limit}`;
-    // Another view's rows, or its error, never show over this one's skeleton.
-    if (key !== shown) [data, failed, refusal] = [undefined, undefined, undefined];
+    const k = key;
+    // Another view's rows, or its error, or what an action there said, never show over this one.
+    if (k !== shown) [data, failed, refusal, said] = [undefined, undefined, undefined, ""];
     const ctl = new AbortController();
     listJobs({ state: view === "all" ? undefined : view, kind, page: at, limit }, ctl.signal).then(
       (p) => {
+        // Overtaken (an action's re-read aborts a poll that left before it): its rows are older.
+        if (ctl.signal.aborted) return;
         const had = document.activeElement;
-        [data, failed, shown] = [p, undefined, key];
+        [data, failed, shown] = [p, undefined, k];
         // A row that left the view (retried out of Failed) took focus with it: the heading gets it.
         if (had?.closest("tbody")) void tick().then(() => !had.isConnected && document.activeElement === document.body && heading?.focus());
         // Past the end (jobs finished while polling): the last page that has rows.
@@ -156,33 +161,69 @@
     await tick();
     if (document.activeElement === document.body) (document.getElementById(`job-${id}`) ?? heading)?.focus();
   }
+  /** After an action: its answer in place, then the counts and this view read once more. That
+   * re-read also aborts a poll already on its way, whose rows predate the action. */
+  function acted(j: Job) {
+    swap(j);
+    reads++;
+  }
+  const gone = (e: unknown) => e instanceof ApiError && e.status === 404;
+  /** Why the server refused, in this admin's words; its own text only for a code this admin doesn't know. */
+  function refused(e: unknown): Problem {
+    const text = e instanceof ApiError && e.code ? refusalText(e.code) : undefined;
+    return text ? { text, requestId: (e as ApiError).requestId } : errorText(e);
+  }
   async function retry(job: Job) {
-    if (retrying) return;
-    retrying = true;
+    if (retrying.has(job.id)) return;
+    retrying.add(job.id);
+    const k = key;
     [said, refusal] = ["", undefined];
     try {
-      swap(await retryJob(job.id));
+      const j = await retryJob(job.id);
+      if (k !== key) return; // the Admin moved on; the new view reads its own rows
+      acted(j);
       said = t("jobs.done.retried");
       await keep(job.id);
     } catch (e) {
-      refusal = e instanceof ApiError && e.code === "changed_since" ? { text: t("jobs.changedSince"), requestId: e.requestId, doc: job.document } : errorText(e);
+      if (k !== key) return;
+      if (gone(e)) {
+        said = t("jobs.gone");
+        reads++;
+        return void keep(job.id);
+      }
+      // A post that changed goes back to its post; a content type to Content types.
+      const doc = job.document;
+      refusal = !(e instanceof ApiError && e.code === "changed_since")
+        ? refused(e)
+        : SCHEMA_KINDS.includes(job.kind)
+          ? { text: t("jobs.changedSinceType"), requestId: e.requestId, href: typesHref(), link: t("jobs.openTypes") }
+          : { text: t("jobs.changedSince"), requestId: e.requestId, ...(doc && { href: docHref(doc.collection, doc.id), link: t("jobs.openPost") }) };
       await tick();
       refusalBox?.focus();
     } finally {
-      retrying = false;
+      retrying.delete(job.id);
     }
   }
   async function cancel() {
-    if (!asking) return;
+    if (!asking || cancelling) return;
     const { job } = asking;
+    const k = key;
     [cancelling, cancelProblem, said] = [true, undefined, ""];
     try {
-      swap(await cancelJob(job.id));
+      const j = await cancelJob(job.id);
       asking = undefined;
+      if (k !== key) return;
+      acted(j);
       said = t("jobs.done.cancelled");
       await keep(job.id);
     } catch (e) {
-      cancelProblem = errorText(e);
+      if (gone(e)) {
+        asking = undefined;
+        if (k !== key) return;
+        said = t("jobs.gone");
+        reads++;
+        await keep(job.id);
+      } else cancelProblem = refused(e);
     } finally {
       cancelling = false;
     }
@@ -245,7 +286,7 @@
     {#if refusal}
       <div tabindex="-1" bind:this={refusalBox}>
         <Banner text={refusal.text} requestId={refusal.requestId}>
-          {#if refusal.doc}<p><a href={docHref(refusal.doc.collection, refusal.doc.id)}>{t("jobs.openPost")}</a></p>{/if}
+          {#if refusal.href}<p><a href={refusal.href}>{refusal.link}</a></p>{/if}
         </Banner>
       </div>
     {/if}

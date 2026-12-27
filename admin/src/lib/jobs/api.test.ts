@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { cancelJob, countJobs, listJobs, retryJob } from "./api.ts";
-import { jobErrorText, kindLabel } from "./labels.ts";
+import { jobErrorText, kindLabel, refusalText } from "./labels.ts";
 
 const fetchMock = vi.fn<typeof fetch>();
 const answer = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
@@ -41,4 +41,10 @@ test("retryJob and cancelJob post to the job and answer its row", async () => {
     ["/api/admin/jobs/j1/retry", "POST"],
     ["/api/admin/jobs/j%2F1/cancel", "POST"],
   ]);
+});
+
+test("every refusal code the server sends has a sentence; others none", () => {
+  for (const code of ["not_failed", "not_retryable", "newer_pending", "running", "not_queued", "not_cancellable"]) expect(refusalText(code)).toMatch(/^[A-Z].+\.$/);
+  expect(refusalText("from_a_newer_server")).toBeUndefined();
+  expect(refusalText("toString")).toBeUndefined();
 });
