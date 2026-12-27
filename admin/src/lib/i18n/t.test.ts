@@ -7,6 +7,7 @@ import en from "./en.json";
 import roles from "./roles.json";
 import account from "./account.json";
 import users from "./users.json";
+import jobs from "./jobs.json";
 import { t } from "./t.ts";
 
 test("fills placeholders", () => expect(t("test.hello", { name: "Ann" })).toBe("Hello, Ann"));
@@ -39,9 +40,16 @@ test("every literal key exists and every key is used", () => {
       used.add(key);
     }
   }
-  const keys = new Set([...Object.keys(en), ...Object.keys(builder), ...Object.keys(deleting), ...Object.keys(users), ...Object.keys(roles), ...Object.keys(account)].map((key) => key.replace(/_(one|other)$/, "")));
+  const keys = new Set([...Object.keys(en), ...Object.keys(builder), ...Object.keys(deleting), ...Object.keys(users), ...Object.keys(roles), ...Object.keys(account), ...Object.keys(jobs)].map((key) => key.replace(/_(one|other)$/, "")));
   expect([...used].filter((key) => !keys.has(key))).toEqual([]);
   expect([...keys].filter((key) => !used.has(key))).toEqual([]);
+});
+
+test("no key is defined in two files", () => {
+  // Each file's text is added over the rest, so a key in two would show whichever loaded last.
+  const seen = new Map<string, number>();
+  for (const file of [en, builder, deleting, users, roles, account, jobs]) for (const key of Object.keys(file)) seen.set(key, (seen.get(key) ?? 0) + 1);
+  expect([...seen].filter(([, n]) => n > 1).map(([key]) => key)).toEqual([]);
 });
 
 test("the builder's text is kept apart from the rest, so sign-in doesn't load it", () => {

@@ -90,6 +90,8 @@
   "nav.contentTypes": "Content types",
   "nav.users": "Users",
   "nav.roles": "Roles",
+  "nav.tools": "Tools",
+  "nav.jobs": "Jobs",
   "account.label": "{name} ({role})",
   "account.menu": "Your account",
   "app.loading": "Loading…",

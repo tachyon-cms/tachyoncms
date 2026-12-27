@@ -1,0 +1,33 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { countJobs, listJobs } from "./api.ts";
+import { errorText, kindLabel } from "./labels.ts";
+
+const fetchMock = vi.fn<typeof fetch>();
+const answer = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+
+beforeEach(() => vi.stubGlobal("fetch", fetchMock));
+afterEach(() => {
+  fetchMock.mockReset();
+  vi.unstubAllGlobals();
+});
+
+test("listJobs sends the filters and limit=0 counts", async () => {
+  const page = { docs: [], totalDocs: 0, page: 2, limit: 20, hasNextPage: false };
+  fetchMock.mockResolvedValueOnce(answer(page));
+  expect(await listJobs({ state: "failed", kind: "publish", page: 2, limit: 20, since: undefined })).toEqual(page);
+  // Left-out filters aren't sent.
+  expect(String(fetchMock.mock.calls[0][0])).toBe("/api/admin/jobs?state=failed&kind=publish&page=2&limit=20");
+  fetchMock.mockResolvedValueOnce(answer({ totalDocs: 3 }));
+  expect(await countJobs({ state: "failed", since: "2026-12-20T00:00:00Z", after: "j9" })).toBe(3);
+  expect(String(fetchMock.mock.calls[1][0])).toBe("/api/admin/jobs?state=failed&since=2026-12-20T00%3A00%3A00Z&after=j9&limit=0");
+});
+
+test("an unknown kind shows its raw name, an unknown code the fallback", () => {
+  expect(kindLabel("publish")).toBe("Scheduled publish");
+  expect(kindLabel("schema_preview")).toBe("Content type preview");
+  expect(kindLabel("reindex_search")).toBe("reindex_search");
+  // An inherited name isn't a kind.
+  expect(kindLabel("toString")).toBe("toString");
+  expect(errorText("lease_lost")).toBe("The server stopped while it ran.");
+  expect(errorText("from_a_newer_server")).toBe("It failed for a reason this admin doesn't know yet.");
+});
