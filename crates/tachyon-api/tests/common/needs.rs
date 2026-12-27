@@ -126,6 +126,13 @@ impl Made {
     }
 }
 
+/// The collection and global an earlier request made (`Made`'s), for another to reuse.
+#[derive(Default, Clone)]
+pub struct Schemas {
+    pub collection: Option<String>,
+    pub global: Option<String>,
+}
+
 /// The admin a sample test signs in as: the setup sample's account.
 pub const EMAIL: &str = "ada@example.com";
 pub const PASSWORD: &str = "correct horse battery";
@@ -163,16 +170,24 @@ impl Site {
 
     /// As the Admin, expecting success: the JSON.
     pub async fn ok(&self, method: Method, uri: &str, body: Value) -> Value {
+        self.ok_as(&self.admin, method, uri, body).await
+    }
+
+    /// As the browser holding `cookie`, expecting success: the JSON.
+    pub async fn ok_as(&self, cookie: &str, method: Method, uri: &str, body: Value) -> Value {
         let body = (!body.is_null()).then(|| body.to_string());
-        let (status, json) = self
-            .send(&method, uri, body.as_deref(), Some(&self.admin))
-            .await;
+        let (status, json) = self.send(&method, uri, body.as_deref(), Some(cookie)).await;
         assert!(status.is_success(), "{method} {uri}: {status} {json}");
         json
     }
 
     pub async fn id(&self, method: Method, uri: &str, body: Value) -> String {
-        let json = self.ok(method, uri, body).await;
+        self.id_as(&self.admin, method, uri, body).await
+    }
+
+    /// `id`, as the browser holding `cookie`.
+    pub async fn id_as(&self, cookie: &str, method: Method, uri: &str, body: Value) -> String {
+        let json = self.ok_as(cookie, method, uri, body).await;
         json["id"]
             .as_str()
             .map(str::to_owned)
@@ -225,6 +240,14 @@ impl Site {
 
     /// What `needs` asks for, made fresh for row `n`.
     pub async fn make(&self, n: usize, needs: &[Need]) -> Made {
+        self.make_as(n, needs, &self.admin, Schemas::default())
+            .await
+    }
+
+    /// `make`, with a collection's documents written (created, edited, trashed) by the
+    /// browser holding `writer`, so they're its user's own; the rest is the Admin's. A
+    /// collection or global in `reuse` is made into rather than made anew.
+    pub async fn make_as(&self, n: usize, needs: &[Need], writer: &str, reuse: Schemas) -> Made {
         let has = |need| needs.contains(&need);
         let mut made = Made::default();
         let admin = has(Need::PreviewUrl).then(|| {
@@ -233,14 +256,20 @@ impl Site {
         });
         let title = json!([{"name": "title", "type": "text"}]);
         if has(Need::UploadCollection) || has(Need::File) {
-            let slug = format!("u{n}");
-            let upload = match has(Need::UploadCollection) {
-                true => json!({"storage": "bucket"}),
-                false => json!(true),
+            let slug = match reuse.collection.clone() {
+                Some(slug) => slug,
+                None => {
+                    let slug = format!("u{n}");
+                    let upload = match has(Need::UploadCollection) {
+                        true => json!({"storage": "bucket"}),
+                        false => json!(true),
+                    };
+                    let schema = json!({"slug": slug, "upload": upload, "fields": []});
+                    self.ok(Method::POST, "/api/admin/collections", schema)
+                        .await;
+                    slug
+                }
             };
-            let schema = json!({"slug": slug, "upload": upload, "fields": []});
-            self.ok(Method::POST, "/api/admin/collections", schema)
-                .await;
             if has(Need::File) {
                 let res = crate::common::upload(
                     &self.signed_in(),
@@ -261,7 +290,9 @@ impl Site {
             .into_iter()
             .any(has)
             || (!global && (has(Need::Version) || has(Need::Share)));
-        if in_collection {
+        if in_collection && let Some(slug) = reuse.collection.clone() {
+            made.collection = Some(slug);
+        } else if in_collection {
             let slug = format!("c{n}");
             let mut schema = json!({"slug": slug, "versions": {"drafts": true}, "fields": title});
             if let Some(admin) = &admin {
@@ -271,7 +302,9 @@ impl Site {
                 .await;
             made.collection = Some(slug);
         }
-        if global {
+        if global && let Some(slug) = reuse.global.clone() {
+            made.global = Some(slug);
+        } else if global {
             let slug = format!("g{n}");
             let mut schema = json!({"slug": slug, "kind": "global",
                                     "versions": {"drafts": true}, "fields": title});
@@ -288,16 +321,16 @@ impl Site {
         let docs = made.collection.as_ref().map(|c| format!("/api/{c}"));
         if in_collection && (has(Need::Document) || has(Need::Version) || has(Need::Share)) {
             let docs = docs.as_ref().unwrap();
-            let id = self.id(Method::POST, docs, json!({"title": "hi"})).await;
-            made.document = Some(id);
+            let body = json!({"title": "hi"});
+            made.document = Some(self.id_as(writer, Method::POST, docs, body).await);
         }
         if has(Need::Version) {
-            let at = match (&made.global, &made.document) {
-                (Some(g), _) => format!("/api/globals/{g}"),
-                (None, Some(d)) => format!("{}/{d}", docs.as_ref().unwrap()),
+            let (at, by) = match (&made.global, &made.document) {
+                (Some(g), _) => (format!("/api/globals/{g}"), self.admin.as_str()),
+                (None, Some(d)) => (format!("{}/{d}", docs.as_ref().unwrap()), writer),
                 (None, None) => unreachable!(),
             };
-            self.ok(Method::PATCH, &at, json!({"title": "edited"}))
+            self.ok_as(by, Method::PATCH, &at, json!({"title": "edited"}))
                 .await;
             let list = self
                 .ok(Method::GET, &format!("{at}/versions"), Value::Null)
@@ -314,14 +347,10 @@ impl Site {
         }
         if has(Need::Trashed) {
             let docs = docs.as_ref().unwrap();
-            let id = self.id(Method::POST, docs, json!({"title": "gone"})).await;
+            let body = json!({"title": "gone"});
+            let id = self.id_as(writer, Method::POST, docs, body).await;
             let (status, json) = self
-                .send(
-                    &Method::DELETE,
-                    &format!("{docs}/{id}"),
-                    None,
-                    Some(&self.admin),
-                )
+                .send(&Method::DELETE, &format!("{docs}/{id}"), None, Some(writer))
                 .await;
             assert_eq!(status, 204, "{json}");
             made.trashed = Some(id);

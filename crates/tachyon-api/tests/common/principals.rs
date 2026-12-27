@@ -3,14 +3,17 @@
 //!
 //! Every request gets credentials of its own, made for it, so no row can spend another's:
 //! a logout, a password change or a revoke only ever ends what its own request was given.
-//! Fixtures a row needs are made fresh for it too (`needs::Site::make`), and those that
-//! belong to someone (a session, a key, a share link, a user to act on) belong to the
-//! principal's own account, except for `AuthorOther`, whose belong to another Author.
+//! Fixtures a request needs are made fresh for it too (`needs::Site::make_as`), in the
+//! row's one collection or global; those that belong to someone (a session, a key, a share
+//! link, a user to act on) belong to the principal's own account, except for
+//! `AuthorOther`, whose belong to another Author. Documents are an Author's own for
+//! `AuthorOwn`, another Author's for `AuthorOther`, and the Admin's for everyone else.
 
 #![allow(dead_code)] // the matrix uses all of it, other binaries none
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::{HeaderValue, Method, StatusCode};
@@ -25,7 +28,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::common::ORIGIN;
-use crate::needs::{EMAIL, Made, Site, call, request_from, sample_options};
+use crate::needs::{EMAIL, Made, Schemas, Site, call, request_from, sample_options};
 
 /// A caller of the matrix, with how it presents itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +51,8 @@ pub enum P {
     /// user's row, so with the cookie forms both sides of `OwnOrUsers` are tried per role.
     Bearer(&'static str),
     /// An API key of the Admin with this one scope, `{collection}` filled with the row's
-    /// collection (`posts` when the row makes none), sent as a bearer token. Owned by an
-    /// Admin, so only the scope narrows it.
+    /// collection or global (`posts` when the row makes neither), sent as a bearer token.
+    /// Owned by an Admin, so only the scope narrows it.
     Key(&'static str),
     /// An `admin`-scoped key of an Editor (`keyowner`), made through the keys route while
     /// they were an Admin: the scope reaches `Users` routes, the owner's role doesn't.
@@ -70,14 +73,18 @@ pub enum P {
 /// The roles whose sessions are also sent as bearer tokens.
 pub const BEARER_ROLES: [&str; 4] = ["viewer", "author", "editor", "admin"];
 
-/// Every scope a key can have, each a principal of its own.
-pub const KEY_SCOPES: [&str; 6] = [
+/// Every scope a key can have, each a principal of its own, and two for a collection that
+/// isn't the row's (`elsewhere`, which needn't exist): a key's scopes reach only what they
+/// name.
+pub const KEY_SCOPES: [&str; 8] = [
     "admin",
     "{collection}:read",
     "{collection}:read:drafts",
     "{collection}:write",
     "{collection}:publish",
     "{collection}:share",
+    "elsewhere:write",
+    "elsewhere:share",
 ];
 
 impl P {
@@ -119,6 +126,16 @@ impl P {
     /// Whether it acts on its own account on a user's row (`Need::User`).
     pub fn own_account(self) -> bool {
         matches!(self, P::Viewer | P::AuthorOwn | P::Editor)
+    }
+
+    /// Who writes the documents a row makes for this principal: an Author's own, another
+    /// Author's, else the Admin's (so a bearer Author's are someone else's too).
+    fn doc_writer(self) -> &'static str {
+        match self {
+            P::AuthorOwn => "author",
+            P::AuthorOther => "author2",
+            _ => "admin",
+        }
     }
 
     /// Whose the fixtures a row makes for this principal are.
@@ -164,6 +181,8 @@ pub struct World {
     deleted_cookie: String,
     /// Counts requests and fixtures, for fresh names and client addresses.
     n: AtomicUsize,
+    /// The collection and global each row's requests make their documents in, by row.
+    schemas: Mutex<HashMap<String, Schemas>>,
     _dir: tempfile::TempDir,
 }
 
@@ -241,6 +260,7 @@ pub async fn world(pool: PgPool) -> World {
         revoked_key: String::new(),
         deleted_cookie: String::new(),
         n: AtomicUsize::new(0),
+        schemas: Mutex::default(),
         _dir: dir,
     };
     world.site.admin = cookie(&world.session(admin).await.1);
@@ -483,7 +503,29 @@ impl World {
         if has(Need::Share) && !has(Need::Global) && !has(Need::Document) {
             shared.push(Need::Document);
         }
-        let mut made = self.site.make(n, &shared).await;
+        let writer = cookie(&self.session(self.ids[p.doc_writer()]).await.1);
+        // Each request of a row makes its documents in the row's one collection or global:
+        // a schema made per request would cost most of the matrix's time. Not on a
+        // schema's own rows, which change or delete it.
+        let key = format!("{} {}", row.method, row.path);
+        let reuse = match row.path.starts_with("/api/admin/collections/") {
+            true => Schemas::default(),
+            false => self
+                .schemas
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .unwrap_or_default(),
+        };
+        let mut made = self.site.make_as(n, &shared, &writer, reuse).await;
+        self.schemas.lock().unwrap().insert(
+            key,
+            Schemas {
+                collection: made.collection.clone(),
+                global: made.global.clone(),
+            },
+        );
         let owner = self.ids[p.owner()];
         if has(Need::Session) {
             made.session = Some(self.session(owner).await.0.to_string());
@@ -511,9 +553,16 @@ impl World {
             uri = format!("{uri}?{}", made.fill(row.path, query));
         }
         let mut body = row.sample.body.map(|b| made.fill(row.path, b));
-        // The create's sample names one email; each create here gets its own.
-        if row.path == "/api/users" && row.method == Method::POST {
-            body = body.map(|b| b.replace("ed@example.com", &format!("ed{n}@example.com")));
+        // A create's sample names one email or slug; each create here gets its own, so
+        // the second caller let through isn't told it's taken.
+        let unique = match (row.method.as_str(), row.path) {
+            ("POST", "/api/users") => Some(("ed@example.com", format!("ed{n}@example.com"))),
+            ("POST", "/api/admin/collections") => Some((r#""made""#, format!(r#""made{n}""#))),
+            ("POST", "/api/admin/roles") => Some((r#""writer""#, format!(r#""writer{n}""#))),
+            _ => None,
+        };
+        if let Some((one, own)) = unique {
+            body = body.map(|b| b.replace(one, &own));
         }
         (made, uri, body)
     }
@@ -633,7 +682,7 @@ pub async fn answer(res: axum::http::Response<axum::body::Body>) -> Answer {
     }
 }
 
-/// What a caller is, as far as `Who` asks.
+/// What a caller is, as far as `Who` and the content rules ask.
 enum Caller {
     /// Nobody: anonymous, or a cookie whose session is over (read as signed out).
     Nobody,
@@ -667,6 +716,40 @@ impl Caller {
             _ => Err(403),
         }
     }
+
+    /// The refusal that says why: sign in first, or not allowed.
+    fn refuse(&self) -> u16 {
+        match self {
+            Caller::Nobody => 401,
+            _ => 403,
+        }
+    }
+
+    /// Whether a key's scope covers `act` on the row's collection or global; anyone
+    /// else's credential has no scope to narrow it.
+    fn scoped(&self, act: Act) -> bool {
+        match self {
+            Caller::Key(scope, _) => scope_allows(scope, act),
+            _ => true,
+        }
+    }
+
+    /// What the role defaults say to `act`: signed out's, a session's role's, or a key's
+    /// owner's, whatever its scope.
+    fn by_role(&self, act: Act) -> Grant {
+        match self {
+            Caller::Nobody => role_grant(None, act),
+            Caller::Session(role) | Caller::Key(_, role) => role_grant(Some(role), act),
+        }
+    }
+
+    /// `by_role`, narrowed by a key's scope.
+    fn grant(&self, act: Act) -> Grant {
+        match self.scoped(act) {
+            true => self.by_role(act),
+            false => Grant::No,
+        }
+    }
 }
 
 /// What `role` may do beyond content: (Users, Schemas). Only the built-in Admin has either.
@@ -674,9 +757,62 @@ fn abilities(role: &str) -> (bool, bool) {
     (role == "admin", role == "admin")
 }
 
-/// The routes a preview token may reach at all (`principal::preview_allows`): a read
-/// token's, and a share link's with its header, which is all the matrix sends.
-const PREVIEW_READS: [&str; 2] = ["/api/{collection}/{id}", "/api/globals/{slug}"];
+/// Something a content route does (`tachyon_core::auth::Action`, content only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    Read,
+    Create,
+    Update,
+    Delete,
+    UpdateGlobal,
+    ReadDrafts,
+    ReadVersions,
+    Publish,
+}
+
+/// A role default's answer: yes, only on documents the caller created, or no.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grant {
+    Yes,
+    Own,
+    No,
+}
+
+/// The defaults a collection or global with no `access` rules goes by, as
+/// `tachyon_core::auth::Content` documents them on the built-in roles: anyone may read, signed
+/// out included; a Viewer only reads; an Author creates, and changes, deletes and reads the
+/// drafts and history of only what they created, and never publishes or changes a global;
+/// an Editor and an Admin do everything.
+fn role_grant(role: Option<&str>, act: Act) -> Grant {
+    use Act::*;
+    match (role, act) {
+        (_, Read) => Grant::Yes,
+        (None | Some("viewer"), _) => Grant::No,
+        (Some("author"), Create) => Grant::Yes,
+        (Some("author"), Update | Delete | ReadDrafts | ReadVersions) => Grant::Own,
+        (Some("author"), UpdateGlobal | Publish) => Grant::No,
+        (Some("editor" | "admin"), _) => Grant::Yes,
+        (Some(role), _) => panic!("no defaults for role {role}"),
+    }
+}
+
+/// What a key's scope lets it do on the row's collection or global, as `Scope`'s docs say:
+/// `read` reads; `read:drafts` reads drafts too; `write` creates, changes and deletes,
+/// reading drafts and versions too, but never publishes; `publish` publishes and nothing
+/// else; `share` reads drafts and shares; `admin` anything. A scope naming another
+/// collection reaches nothing here.
+pub fn scope_allows(scope: &str, act: Act) -> bool {
+    use Act::*;
+    match scope {
+        "admin" => true,
+        "{collection}:read" => act == Read,
+        "{collection}:read:drafts" | "{collection}:share" => matches!(act, Read | ReadDrafts),
+        "{collection}:write" => act != Publish,
+        "{collection}:publish" => act == Publish,
+        s if s.starts_with("elsewhere:") => false,
+        s => panic!("no scope {s}"),
+    }
+}
 
 /// What `p` should get from `info`'s sample, its needs made for `p`:
 ///
@@ -684,11 +820,16 @@ const PREVIEW_READS: [&str; 2] = ["/api/{collection}/{id}", "/api/globals/{slug}
 ///   own answer, for everyone.
 /// - A credential sent as a bearer that doesn't resolve is a 401 on every other route
 ///   (`principal::resolve`), and a preview token or share link off its allowlist the 404
-///   a missing document gets.
+///   a missing document gets. Every row works on fixtures of its own, never the one
+///   document a token is for, so that's every row (their own document is
+///   `tokens_reach_only_their_document`).
 /// - Then `Who`: 401 with no identity, 403 with one lacking the right, else the route's
 ///   answer. A stale cookie is no identity. A session's form (cookie or bearer) never
 ///   changes the answer: only `resolve`'s `Origin` check reads it, and the matrix sends
 ///   cookies with our `Origin`.
+/// - Then, on a route with a collection or global in its path, that one's rules
+///   (`content`): the row's fixtures have no `access` rules, so the role defaults decide,
+///   narrowed by a key's scope.
 /// - Past the gate, a fixture that isn't the caller's (`AuthorOther`'s session, key or
 ///   share link) is a 404, as one that isn't there.
 pub fn expected(info: &RouteInfo, p: &P) -> u16 {
@@ -696,20 +837,14 @@ pub fn expected(info: &RouteInfo, p: &P) -> u16 {
         return success(info);
     }
     let Some(caller) = Caller::of(*p) else {
-        if *p == P::RevokedKey {
-            return 401;
-        }
-        if info.method == Method::GET && PREVIEW_READS.contains(&info.path) {
-            panic!(
-                "{} {}: step 22 reads Rules rows off the world's collections",
-                info.method, info.path
-            );
-        }
-        return 404;
+        return match p {
+            P::RevokedKey => 401,
+            _ => 404,
+        };
     };
     let gate: Result<(), u16> = match info.who {
         Who::Public => Ok(()),
-        Who::Rules => return rules(info, &caller),
+        Who::Rules => Ok(()),
         Who::SignedIn => match caller {
             Caller::Nobody => Err(401),
             _ => Ok(()),
@@ -733,8 +868,15 @@ pub fn expected(info: &RouteInfo, p: &P) -> u16 {
         },
         Who::SessionOrShareOrAdminKey => match caller {
             Caller::Nobody => Err(401),
-            // A share scope is filled with the row's collection, so it's the right one.
-            Caller::Session(_) | Caller::Key("admin" | "{collection}:share", _) => Ok(()),
+            Caller::Session(_) | Caller::Key("admin", _) => Ok(()),
+            // For the row's collection on a document's or global's routes; any on
+            // `/api/auth/shares`.
+            Caller::Key("{collection}:share", _) => Ok(()),
+            Caller::Key(scope, _)
+                if scope.ends_with(":share") && info.path.starts_with("/api/auth/shares") =>
+            {
+                Ok(())
+            }
             Caller::Key(..) => Err(403),
         },
         Who::SessionOrPopulate => match caller {
@@ -750,6 +892,9 @@ pub fn expected(info: &RouteInfo, p: &P) -> u16 {
     if let Err(status) = gate {
         return status;
     }
+    if let Some(status) = content(info, p, &caller) {
+        return status;
+    }
     let theirs = [Need::Session, Need::Key, Need::Share];
     if *p == P::AuthorOther && info.sample.needs.iter().any(|n| theirs.contains(n)) {
         return 404;
@@ -757,24 +902,286 @@ pub fn expected(info: &RouteInfo, p: &P) -> u16 {
     success(info)
 }
 
-/// `Rules` rows: the rules of the collection the route reads decide.
-fn rules(info: &RouteInfo, caller: &Caller) -> u16 {
-    match info.path {
-        // What the caller may do, signed out included, is always an answer.
-        "/api/access" => 200,
+/// What a route's collection or global decides once `Who` has let `caller` through, or
+/// `None` where it decides nothing. Each answer is the handler's documented order of
+/// checks, read against the role defaults (`role_grant`) and a key's scope
+/// (`scope_allows`):
+///
+/// - A key's scope is checked first, before anything about the document: its 403.
+/// - A refusal for the whole collection or global says why: 401 signed out, else 403.
+/// - A document the caller can't read, in the copy the route works on, is a 404, as one
+///   that isn't there. A document's draft they can't read, when they can read what's
+///   published, is theirs to know about: a 403. A global's existence isn't secret, so its
+///   refusals stay 401 or 403.
+/// - An own-only right reaches only what the caller created: here, only `AuthorOwn`'s
+///   documents. Nobody created a global, so it reaches no global.
+/// - Publishing and sharing read the draft with the owner's rights, not a key's: its
+///   scope only gates the route (Ruling T1-2, D11).
+fn content(info: &RouteInfo, p: &P, caller: &Caller) -> Option<u16> {
+    use Act::*;
+    let global = info.path.starts_with("/api/globals/");
+    let published = info.sample.needs.contains(&Need::Published);
+    let own = *p == P::AuthorOwn && !global;
+    let refuse = caller.refuse();
+    let scoped = |a| caller.scoped(a);
+    let reach = |g: Grant| match g {
+        Grant::Yes => true,
+        Grant::Own => !global,
+        Grant::No => false,
+    };
+    // `a` on some document of the collection (own-only counts), or on the global.
+    let coll = |a| reach(caller.grant(a));
+    // `a` on this document.
+    let may = |a| match caller.grant(a) {
+        Grant::Yes => true,
+        Grant::Own => own,
+        Grant::No => false,
+    };
+    let owner_may = |a| match caller.by_role(a) {
+        Grant::Yes => true,
+        Grant::Own => own,
+        Grant::No => false,
+    };
+    let draft = may(Read) && may(ReadDrafts);
+    let sees = draft || (published && may(Read));
+    // This document's draft can't be read: a 404, or a 403 when what's published can be.
+    let unseen = || match published && may(Read) {
+        true => refuse,
+        false => 404,
+    };
+    let ok = success(info);
+    let publish = || {
+        if !scoped(Publish) {
+            403
+        } else if caller.grant(Publish) != Grant::Yes {
+            refuse
+        } else if !(owner_may(Read) && owner_may(ReadDrafts)) {
+            unseen()
+        } else {
+            ok
+        }
+    };
+    // An update or delete: refused for the whole collection first, then this document.
+    let write = |a| {
+        if !scoped(a) {
+            403
+        } else if !coll(a) || !coll(ReadDrafts) {
+            refuse
+        } else if !(may(a) && draft) {
+            unseen()
+        } else {
+            ok
+        }
+    };
+    // Past versions (`versions_of`): refused and missing are both a 404 for a document,
+    // a refusal for a global.
+    let versions = || {
+        if !scoped(ReadVersions) {
+            403
+        } else if !coll(Read) || !coll(ReadVersions) {
+            if global { refuse } else { 404 }
+        } else if !(sees && may(ReadVersions)) {
+            404
+        } else {
+            ok
+        }
+    };
+    // Anything at all: `/api/access` leaves out a collection whose answers are all false.
+    let anything = [
+        Read,
+        Create,
+        Update,
+        Delete,
+        ReadDrafts,
+        ReadVersions,
+        Publish,
+    ]
+    .into_iter()
+    .any(coll);
+    let doc_id = info.path.contains("{id}");
+    Some(match (info.method.as_str(), info.path) {
+        ("GET", "/api/access") => 200,
         // A 404 only when the caller may do nothing at all with users
         // (`access::many_report`). Everyone may read profiles by role, as content
         // (`Access::allows_in`), so only a key's scopes take that away, and only `admin`
         // stretches to `users`. Which ids it then answers is narrower: `lists_user`.
-        "/api/users/access" => match caller {
+        ("GET", "/api/users/access") => match caller {
             Caller::Key(scope, _) if *scope != "admin" => 404,
             _ => 200,
         },
-        path => panic!(
-            "{} {path}: step 22 reads Rules rows off the world's collections",
-            info.method
-        ),
-    }
+        // A key reaches only the links of collections its scopes may share in.
+        ("DELETE", "/api/auth/shares/{share}") => match caller {
+            Caller::Key("elsewhere:share", _) => 404,
+            _ => return None,
+        },
+        // A schema shown only where the caller may read something (`collections::shown`).
+        ("GET", "/api/admin/collections/{slug}") => match coll(Read) {
+            true => ok,
+            false => 404,
+        },
+
+        ("GET", "/api/{collection}") | ("GET", "/api/globals/{slug}") => match coll(Read) {
+            true => ok,
+            false => refuse,
+        },
+        ("POST", "/api/{collection}") => match caller.grant(Create) {
+            Grant::Yes => ok,
+            _ => refuse,
+        },
+        ("POST", "/api/upload-instructions" | "/api/{collection}/upload-instructions") => {
+            match (caller, caller.grant(Create)) {
+                // Instructions are for someone signed in, whatever the rules say.
+                (Caller::Nobody, _) => 401,
+                (_, Grant::Yes) => ok,
+                _ => 403,
+            }
+        }
+        ("POST", "/api/publish-batch")
+        | ("POST", "/api/{collection}/{id}/publish" | "/api/{collection}/{id}/unpublish")
+        | ("POST", "/api/globals/{slug}/publish" | "/api/globals/{slug}/unpublish")
+        | ("PUT" | "DELETE", "/api/{collection}/{id}/schedule" | "/api/globals/{slug}/schedule") => {
+            publish()
+        }
+        // The trash takes `delete` for everything, and the draft a delete judges.
+        (_, "/api/{collection}/trash" | "/api/{collection}/trash/{id}")
+        | ("POST", "/api/{collection}/trash/{id}/restore") => {
+            if !scoped(Delete) {
+                403
+            } else if !coll(Delete) || !coll(ReadDrafts) {
+                refuse
+            } else if doc_id && !(may(Delete) && may(ReadDrafts)) {
+                404
+            } else {
+                ok
+            }
+        }
+        ("GET", "/api/{collection}/access" | "/api/globals/{slug}/access") => match anything {
+            true => ok,
+            false => 404,
+        },
+        ("GET", "/api/{collection}/file/{filename}") => {
+            if !scoped(Read) {
+                403
+            } else if !coll(Read) {
+                refuse
+            } else {
+                ok
+            }
+        }
+        ("GET", "/api/{collection}/{id}") | ("GET", "/api/{collection}/{id}/schedule") => {
+            let act = match info.path.ends_with("/schedule") {
+                true => ReadDrafts,
+                false => Read,
+            };
+            if !scoped(act) {
+                403
+            } else if !coll(ReadDrafts) {
+                refuse
+            } else if !draft {
+                404
+            } else {
+                ok
+            }
+        }
+        ("PATCH", "/api/{collection}/{id}") => write(Update),
+        ("DELETE", "/api/{collection}/{id}") => write(Delete),
+        // Its access answer, for a document the caller can't read in either copy, is the
+        // 404 of one that isn't there, a key's scope included.
+        ("GET", "/api/{collection}/{id}/access") => match sees {
+            true => ok,
+            false => 404,
+        },
+        ("GET", "/api/{collection}/{id}/references") => {
+            if !scoped(Read) {
+                403
+            } else if !sees {
+                404
+            } else {
+                ok
+            }
+        }
+        ("GET", "/api/{collection}/{id}/versions" | "/api/{collection}/{id}/versions/{vid}")
+        | ("GET", "/api/globals/{slug}/versions" | "/api/globals/{slug}/versions/{vid}") => {
+            versions()
+        }
+        ("GET", "/api/{collection}/{id}/diff" | "/api/globals/{slug}/diff") => {
+            if !scoped(Read) {
+                403
+            } else {
+                versions()
+            }
+        }
+        ("POST", "/api/{collection}/{id}/versions/{vid}/restore") => {
+            if !scoped(Update) {
+                403
+            } else if !coll(Update) || !coll(ReadDrafts) {
+                refuse
+            } else if versions() != ok {
+                versions()
+            } else if !(may(Update) && draft) {
+                unseen()
+            } else {
+                ok
+            }
+        }
+        ("POST", "/api/globals/{slug}/versions/{vid}/restore") => {
+            if !scoped(UpdateGlobal) {
+                403
+            } else if versions() != ok {
+                versions()
+            } else if !coll(UpdateGlobal) || !coll(ReadDrafts) {
+                refuse
+            } else {
+                ok
+            }
+        }
+        ("PATCH", "/api/globals/{slug}") => {
+            if !scoped(UpdateGlobal) {
+                403
+            } else if !coll(UpdateGlobal) || !coll(ReadDrafts) {
+                refuse
+            } else {
+                ok
+            }
+        }
+        ("GET", "/api/globals/{slug}/schedule") => {
+            if !scoped(ReadDrafts) {
+                403
+            } else if !coll(ReadDrafts) {
+                refuse
+            } else {
+                ok
+            }
+        }
+        // A preview or live preview reads the draft as the caller may: refused for the
+        // whole collection or global with a 403, a document they can't read a 404.
+        ("POST", "/api/{collection}/{id}/preview" | "/api/{collection}/{id}/live-preview")
+        | ("POST", "/api/globals/{slug}/preview" | "/api/globals/{slug}/live-preview") => {
+            if !coll(Read) {
+                refuse
+            } else if !coll(ReadDrafts) {
+                403
+            } else if !draft {
+                404
+            } else {
+                ok
+            }
+        }
+        // A document's share routes read its draft as the caller may, and one they can't
+        // is as missing as one that isn't there; a global's stay refusals. Minting also
+        // takes the right to publish it, with the owner's rights.
+        (m, "/api/{collection}/{id}/share" | "/api/{collection}/{id}/share/{share}")
+        | (m, "/api/globals/{slug}/share" | "/api/globals/{slug}/share/{share}") => {
+            if !draft {
+                if global { refuse } else { 404 }
+            } else if m == "POST" && !owner_may(Publish) {
+                403
+            } else {
+                ok
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// Whether `GET /api/users/access?ids=<the row's user>` answers for that user, when it's a
@@ -788,15 +1195,79 @@ pub fn lists_user(p: &P) -> bool {
         })
 }
 
-/// The routes the matrix covers so far (step 21): the auth area.
-pub fn in_auth_area(info: &RouteInfo) -> bool {
-    ["/api/auth", "/api/setup", "/api/users", "/api/access"]
-        .iter()
-        .any(|area| info.path == *area || info.path.starts_with(&format!("{area}/")))
+/// Which of the matrix's tests a row belongs to: each row is in exactly one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Area {
+    /// `/api/auth`, `/api/setup`, `/api/users`, `/api/access`.
+    Auth,
+    /// A collection's documents: `/api/{collection}/...`, the batch publish and the
+    /// upload instructions.
+    Content,
+    /// `/api/globals/...`.
+    Global,
+    /// Everything else: schemas, jobs, upload limits, roles, the admin app's files and the
+    /// probes.
+    Admin,
 }
 
-/// What each covered row answers a caller it lets through, its needs made: a route's
-/// success, or the answer its state makes it.
+pub fn area(info: &RouteInfo) -> Area {
+    let under = |area: &str| info.path == area || info.path.starts_with(&format!("{area}/"));
+    if ["/api/auth", "/api/setup", "/api/users", "/api/access"]
+        .into_iter()
+        .any(under)
+    {
+        Area::Auth
+    } else if under("/api/globals") {
+        Area::Global
+    } else if under("/api/{collection}")
+        || ["/api/publish-batch", "/api/upload-instructions"].contains(&info.path)
+    {
+        Area::Content
+    } else {
+        Area::Admin
+    }
+}
+
+/// Who `p` is to a collection's rules, once `resolve` has let it through: the role they
+/// read (signed out is none; a key's is its owner's) and a key's one scope. `None` for a
+/// principal refused before any rule is read: a token off its document, a revoked key.
+pub fn to_rules(p: &P) -> Option<(Option<&'static str>, Option<&'static str>)> {
+    Some(match Caller::of(*p)? {
+        Caller::Nobody => (None, None),
+        Caller::Session(role) => (Some(role), None),
+        Caller::Key(scope, role) => (Some(role), Some(scope)),
+    })
+}
+
+/// Whether `p` may read the row's document in some copy, as `/api/{collection}/access`
+/// lists it: its draft (the read and `readDrafts` defaults, an own-only one on
+/// `AuthorOwn`'s alone), or what's published where it is.
+pub fn reads_document(info: &RouteInfo, p: &P) -> bool {
+    let Some(caller) = Caller::of(*p) else {
+        return false;
+    };
+    let may = |a| match caller.grant(a) {
+        Grant::Yes => true,
+        Grant::Own => *p == P::AuthorOwn,
+        Grant::No => false,
+    };
+    let published = info.sample.needs.contains(&Need::Published);
+    may(Act::Read) && (may(Act::ReadDrafts) || published)
+}
+
+/// Whether `json` holds, anywhere, a value the rows' documents are written with
+/// (`needs::Site::make`): a refusal must carry none.
+pub fn holds_document_value(json: &Value) -> bool {
+    match json {
+        Value::String(s) => ["hi", "edited", "gone"].contains(&s.as_str()),
+        Value::Array(items) => items.iter().any(holds_document_value),
+        Value::Object(map) => map.values().any(holds_document_value),
+        _ => false,
+    }
+}
+
+/// What each row answers a caller it lets through, its needs made: a route's success, or
+/// the answer its state makes it.
 pub const SUCCESS: &[(&str, &str, u16)] = &[
     ("GET", "/api/setup", 200),
     // The world has its Admin, so setup is done: the 409 it gives anyone it lets through.
@@ -821,6 +1292,81 @@ pub const SUCCESS: &[(&str, &str, u16)] = &[
     ("GET", "/api/auth/shares", 200),
     ("DELETE", "/api/auth/shares", 200),
     ("DELETE", "/api/auth/shares/{share}", 204),
+    ("GET", "/api/admin/collections", 200),
+    ("POST", "/api/admin/collections", 201),
+    ("GET", "/api/admin/collections/{slug}", 200),
+    ("PUT", "/api/admin/collections/{slug}", 200),
+    ("DELETE", "/api/admin/collections/{slug}", 204),
+    ("POST", "/api/admin/collections/{slug}/preview", 200),
+    ("POST", "/api/admin/collections/{slug}/delete-preview", 200),
+    ("GET", "/api/admin/jobs", 200),
+    ("GET", "/api/admin/jobs/{id}", 200),
+    ("POST", "/api/admin/jobs/{id}/retry", 200),
+    ("POST", "/api/admin/jobs/{id}/cancel", 200),
+    ("GET", "/api/admin/uploads", 200),
+    ("GET", "/api/globals/{slug}", 200),
+    ("PATCH", "/api/globals/{slug}", 200),
+    ("POST", "/api/globals/{slug}/publish", 200),
+    ("POST", "/api/globals/{slug}/unpublish", 200),
+    ("GET", "/api/globals/{slug}/versions", 200),
+    ("GET", "/api/globals/{slug}/versions/{vid}", 200),
+    ("POST", "/api/globals/{slug}/versions/{vid}/restore", 200),
+    ("GET", "/api/globals/{slug}/diff", 200),
+    ("GET", "/api/globals/{slug}/access", 200),
+    ("POST", "/api/globals/{slug}/preview", 200),
+    ("POST", "/api/globals/{slug}/share", 201),
+    ("DELETE", "/api/globals/{slug}/share", 200),
+    ("GET", "/api/globals/{slug}/share", 200),
+    ("DELETE", "/api/globals/{slug}/share/{share}", 204),
+    ("POST", "/api/globals/{slug}/live-preview", 200),
+    ("PUT", "/api/globals/{slug}/schedule", 200),
+    ("GET", "/api/globals/{slug}/schedule", 200),
+    ("DELETE", "/api/globals/{slug}/schedule", 204),
+    ("GET", "/api/{collection}", 200),
+    ("POST", "/api/{collection}", 201),
+    ("POST", "/api/publish-batch", 200),
+    ("POST", "/api/upload-instructions", 200),
+    ("POST", "/api/{collection}/upload-instructions", 200),
+    ("GET", "/api/{collection}/trash", 200),
+    ("DELETE", "/api/{collection}/trash", 200),
+    ("DELETE", "/api/{collection}/trash/{id}", 204),
+    ("GET", "/api/{collection}/access", 200),
+    ("GET", "/api/{collection}/file/{filename}", 200),
+    ("POST", "/api/{collection}/trash/{id}/restore", 200),
+    ("GET", "/api/{collection}/{id}", 200),
+    ("PATCH", "/api/{collection}/{id}", 200),
+    ("DELETE", "/api/{collection}/{id}", 204),
+    ("GET", "/api/{collection}/{id}/references", 200),
+    ("POST", "/api/{collection}/{id}/publish", 200),
+    ("POST", "/api/{collection}/{id}/unpublish", 200),
+    ("GET", "/api/{collection}/{id}/versions", 200),
+    ("GET", "/api/{collection}/{id}/versions/{vid}", 200),
+    ("POST", "/api/{collection}/{id}/versions/{vid}/restore", 200),
+    ("GET", "/api/{collection}/{id}/diff", 200),
+    ("GET", "/api/{collection}/{id}/access", 200),
+    ("POST", "/api/{collection}/{id}/preview", 200),
+    ("POST", "/api/{collection}/{id}/share", 201),
+    ("DELETE", "/api/{collection}/{id}/share", 200),
+    ("GET", "/api/{collection}/{id}/share", 200),
+    ("DELETE", "/api/{collection}/{id}/share/{share}", 204),
+    ("POST", "/api/{collection}/{id}/live-preview", 200),
+    ("PUT", "/api/{collection}/{id}/schedule", 200),
+    ("GET", "/api/{collection}/{id}/schedule", 200),
+    ("DELETE", "/api/{collection}/{id}/schedule", 204),
+    ("GET", "/api/admin/roles", 200),
+    ("POST", "/api/admin/roles", 201),
+    ("PUT", "/api/admin/roles/{slug}", 200),
+    ("DELETE", "/api/admin/roles/{slug}", 204),
+    // To the admin app.
+    ("GET", "/", 307),
+    ("GET", "/admin", 307),
+    // The tests' server has no admin build to serve, whoever asks.
+    ("GET", "/admin/", 503),
+    ("GET", "/admin/{*path}", 503),
+    ("GET", "/healthz", 200),
+    ("HEAD", "/healthz", 200),
+    ("GET", "/readyz", 200),
+    ("HEAD", "/readyz", 200),
 ];
 
 fn success(info: &RouteInfo) -> u16 {
