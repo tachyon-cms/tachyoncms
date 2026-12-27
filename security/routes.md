@@ -48,8 +48,8 @@ While it migrates at startup, the server answers every other path with a 503 fro
 | POST | `/api/globals/{slug}/versions/{vid}/restore` | Rules | AnonymousWrites | yes | Global, Version |
 | GET | `/api/globals/{slug}/diff` | Rules | CredentialOnly | yes | Global, Version |
 | GET | `/api/globals/{slug}/access` | Rules | CredentialOnly | no | Global |
-| POST | `/api/globals/{slug}/preview` | Session | AnonymousWrites | no | Global, PreviewUrl |
-| POST | `/api/globals/{slug}/share` | SessionOrShareOrAdminKey | AnonymousWrites | no | Global |
+| POST | `/api/globals/{slug}/preview` | Session | AnonymousWrites | yes | Global, PreviewUrl |
+| POST | `/api/globals/{slug}/share` | SessionOrShareOrAdminKey | AnonymousWrites | yes | Global |
 | DELETE | `/api/globals/{slug}/share` | SessionOrShareOrAdminKey | AnonymousWrites | no | Global |
 | GET | `/api/globals/{slug}/share` | SessionOrShareOrAdminKey | CredentialOnly | no | Global |
 | DELETE | `/api/globals/{slug}/share/{share}` | SessionOrShareOrAdminKey | AnonymousWrites | no | Global, Share |
@@ -82,8 +82,8 @@ While it migrates at startup, the server answers every other path with a 503 fro
 | POST | `/api/{collection}/{id}/versions/{vid}/restore` | Rules | AnonymousWrites | yes | Document, Version |
 | GET | `/api/{collection}/{id}/diff` | Rules | CredentialOnly | yes | Document, Version |
 | GET | `/api/{collection}/{id}/access` | Rules | CredentialOnly | no | Document |
-| POST | `/api/{collection}/{id}/preview` | Session | AnonymousWrites | no | Document, PreviewUrl |
-| POST | `/api/{collection}/{id}/share` | SessionOrShareOrAdminKey | AnonymousWrites | no | Document |
+| POST | `/api/{collection}/{id}/preview` | Session | AnonymousWrites | yes | Document, PreviewUrl |
+| POST | `/api/{collection}/{id}/share` | SessionOrShareOrAdminKey | AnonymousWrites | yes | Document |
 | DELETE | `/api/{collection}/{id}/share` | SessionOrShareOrAdminKey | AnonymousWrites | no | Document |
 | GET | `/api/{collection}/{id}/share` | SessionOrShareOrAdminKey | CredentialOnly | no | Document |
 | DELETE | `/api/{collection}/{id}/share/{share}` | SessionOrShareOrAdminKey | AnonymousWrites | no | Document, Share |

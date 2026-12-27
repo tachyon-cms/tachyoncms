@@ -170,7 +170,13 @@ async fn the_exemptions_are_the_spec_list(pool: PgPool) {
 
 /// The source text of the crates that build the served router, `tachyon-api` and the
 /// `tachyon` binary, by path from `crates/`, with each inline `#[cfg(test)] mod … { … }` cut
-/// off (they sit at the end of their files).
+/// out. Only these two depend on axum (`only_two_crates_can_build_routes`), so no other crate
+/// can add a route.
+///
+/// Out of scope: a middleware that answers a request by itself is a way in without a row,
+/// and no scan of router calls can see one. The two today, the live-preview CORS preflight
+/// (`preview::cors`) and the in-flight cap's 503 (`limits`), have their own sections in
+/// `security/threat-model.md`; a new one needs one too (`security/README.md`).
 fn sources() -> Vec<(String, String)> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -192,27 +198,44 @@ fn sources() -> Vec<(String, String)> {
         .into_iter()
         .map(|path| {
             let text = std::fs::read_to_string(&path).unwrap();
-            let lines: Vec<&str> = text.lines().collect();
-            let end = (1..lines.len())
-                .find(|&i| {
-                    lines[i - 1].trim() == "#[cfg(test)]"
-                        && lines[i].starts_with("mod ")
-                        && lines[i].trim_end().ends_with('{')
-                })
-                .map_or(lines.len(), |i| i - 1);
             let rel = path
                 .strip_prefix(&crates)
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            (rel, lines[..end].join("\n"))
+            let kept = without_test_modules(&text)
+                .unwrap_or_else(|| panic!("{rel}: a `#[cfg(test)] mod` with no closing `}}`"));
+            (rel, kept)
         })
         .collect()
 }
 
+/// `text` without each top-level `#[cfg(test)]` module written inline, from its attribute to
+/// the `}` rustfmt puts at column 0 to close it; the code after it is kept. A `}` at column 0
+/// inside the module (in a raw string) only ends the cut early, so more is scanned, not less.
+/// `None` when a module never closes.
+fn without_test_modules(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let opens_test_mod = lines[i].trim() == "#[cfg(test)]"
+            && lines
+                .get(i + 1)
+                .is_some_and(|l| l.starts_with("mod ") && l.trim_end().ends_with('{'));
+        if opens_test_mod {
+            i = (i + 2..lines.len()).find(|&j| lines[j] == "}")? + 1;
+            continue;
+        }
+        kept.push(lines[i]);
+        i += 1;
+    }
+    Some(kept.join("\n"))
+}
+
 /// The calls that add a route or a handler to an axum router, as methods or, like
 /// `Router::route(r, …)`, as paths.
-const ROUTER_CALLS: [&str; 14] = [
+const ROUTER_CALLS: [&str; 16] = [
     ".route(",
     ".route_service(",
     ".nest(",
@@ -220,6 +243,7 @@ const ROUTER_CALLS: [&str; 14] = [
     ".merge(",
     ".fallback(",
     ".fallback_service(",
+    ".method_not_allowed_fallback(",
     "::route(",
     "::route_service(",
     "::nest(",
@@ -227,6 +251,7 @@ const ROUTER_CALLS: [&str; 14] = [
     "::merge(",
     "::fallback(",
     "::fallback_service(",
+    "::method_not_allowed_fallback(",
 ];
 
 /// The name of the function `line` declares, if it declares one.
@@ -300,6 +325,27 @@ const ALLOWED: &[(&str, &str, &str, usize, &str)] = &[
         ".merge(",
         2,
         "`admin::routes` (rows from `admin::file_routes`) and `routes::probe_routes`, both built by `Routes`",
+    ),
+    (
+        "tachyon-api/src/lib.rs",
+        "router_with",
+        ".method_not_allowed_fallback(",
+        1,
+        "the 405 for an unrouted method on the API's own paths, not a route",
+    ),
+    (
+        "tachyon-api/src/admin.rs",
+        "routes",
+        ".method_not_allowed_fallback(",
+        1,
+        "the 405 for an unrouted method on the admin's paths, not a route",
+    ),
+    (
+        "tachyon-api/src/health.rs",
+        "router",
+        ".method_not_allowed_fallback(",
+        1,
+        "the 405 for an unrouted method on the probes, not a route",
     ),
     (
         "tachyon-api/src/lib.rs",
@@ -396,6 +442,36 @@ fn the_router_call_scan_sees_what_it_should() {
             .iter()
             .any(|(f, t)| f == "tachyon-api/src/lib.rs" && !t.contains("mod tests {"))
     );
+    // Code after a test module is still scanned; only the module is cut.
+    let text = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() {\n        r.route(x);\n    }\n}\nfn b() {\n    r.method_not_allowed_fallback(f);\n}\n";
+    let kept = without_test_modules(text).unwrap();
+    assert_eq!(
+        router_calls("f.rs", &kept),
+        [("f.rs".into(), "b".into(), ".method_not_allowed_fallback(")]
+    );
+    assert_eq!(
+        without_test_modules("#[cfg(test)]\nmod tests {\n    fn t() {}\n"),
+        None
+    );
+}
+
+/// The scan reads `tachyon-api` and `tachyon` only. A crate that can build an axum router is
+/// one whose `Cargo.toml` names axum; a third would need adding to `sources`.
+#[test]
+fn only_two_crates_can_build_routes() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut with_axum = Vec::new();
+    for entry in std::fs::read_dir(&crates).unwrap() {
+        let dir = entry.unwrap().path();
+        let Ok(manifest) = std::fs::read_to_string(dir.join("Cargo.toml")) else {
+            continue;
+        };
+        if manifest.lines().any(|l| l.trim_start().starts_with("axum")) {
+            with_axum.push(dir.file_name().unwrap().to_string_lossy().into_owned());
+        }
+    }
+    with_axum.sort();
+    assert_eq!(with_axum, ["tachyon", "tachyon-api"]);
 }
 
 /// What a sample's needs made, for filling in its path and body.
@@ -966,4 +1042,123 @@ fn security_routes_md_matches_the_table() {
         have == want,
         "security/routes.md doesn't match the route table; from the repository root, run\n\n    {REGENERATE}\n"
     );
+}
+
+/// Every `.rs`, `.ts`, `.js` and `.svelte` file under `dir`, past dependencies and builds.
+fn source_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        if path.is_dir() {
+            let skip = ["node_modules", "target", "build", "dist", ".svelte-kit"];
+            if !skip.contains(&name.as_ref()) {
+                source_files(&path, out);
+            }
+        } else if [".rs", ".ts", ".js", ".svelte"]
+            .iter()
+            .any(|e| name.ends_with(e))
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// The tests `threat-model.md` cites in its `Test` columns: each backticked snake_case name,
+/// as Rust tests are cited, and each double-quoted title, as JS tests are.
+fn cited_tests(doc: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (mut rust, mut js) = (BTreeSet::new(), BTreeSet::new());
+    let cells = |line: &str| -> Vec<String> {
+        let line = line.trim().trim_start_matches('|').trim_end_matches('|');
+        line.split('|').map(|c| c.trim().to_owned()).collect()
+    };
+    let mut column = None;
+    let mut lines = doc.lines().peekable();
+    while let Some(line) = lines.next() {
+        if !line.starts_with('|') {
+            column = None;
+            continue;
+        }
+        if lines.peek().is_some_and(|next| next.starts_with("|---")) {
+            column = cells(line).iter().position(|c| c == "Test");
+            lines.next();
+            continue;
+        }
+        let Some(cell) = column.and_then(|i| cells(line).get(i).cloned()) else {
+            continue;
+        };
+        for (i, part) in cell.split('`').enumerate() {
+            let snake = part.contains('_')
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            if i % 2 == 1 && snake {
+                rust.insert(part.to_owned());
+            }
+        }
+        for (i, part) in cell.split('"').enumerate() {
+            if i % 2 == 1 {
+                js.insert(part.to_owned());
+            }
+        }
+    }
+    (rust, js)
+}
+
+/// Each test name in the threat model is exact, so grep finds it: a Rust test as
+/// `fn <name>(` under `crates/`, a JS test as a quoted title under `admin/` or `packages/`.
+/// A renamed or deleted test fails here, in the pull request that renames it.
+#[test]
+fn every_cited_test_exists() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let doc = std::fs::read_to_string(root.join("security/threat-model.md")).unwrap();
+    let (rust, js) = cited_tests(&doc);
+    assert!(
+        rust.len() > 100 && js.len() >= 4,
+        "{} and {}",
+        rust.len(),
+        js.len()
+    );
+    let read = |dirs: &[&str]| {
+        let mut files = Vec::new();
+        for dir in dirs {
+            source_files(&root.join(dir), &mut files);
+        }
+        files
+            .iter()
+            .map(|f| std::fs::read_to_string(f).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let crates = read(&["crates"]);
+    let js_sources = read(&["admin", "packages"]);
+    let mut missing: Vec<String> = rust
+        .iter()
+        .filter(|name| !crates.contains(&format!("fn {name}(")))
+        .cloned()
+        .collect();
+    missing.extend(
+        js.iter()
+            .filter(|title| {
+                !['"', '\'', '`']
+                    .iter()
+                    .any(|q| js_sources.contains(&format!("{q}{title}{q}")))
+            })
+            .map(|t| format!("\"{t}\"")),
+    );
+    assert!(
+        missing.is_empty(),
+        "security/threat-model.md cites tests that don't exist; rename them there too:\n  {}",
+        missing.join("\n  ")
+    );
+}
+
+#[test]
+fn the_cited_test_scan_sees_what_it_should() {
+    let doc = "| ID | Control | Test | Status |\n|---|---|---|---|\n| X | `not_this_one` | `a_test`, `Crate`, `two_words` and \"a title\" (`admin/x.ts`) | Tested |\n\nProse `outside_a_table`.\n| A | B |\n|---|---|\n| `no_test_column` | x |\n";
+    let (rust, js) = cited_tests(doc);
+    assert_eq!(
+        rust,
+        BTreeSet::from(["a_test".to_owned(), "two_words".to_owned()])
+    );
+    assert_eq!(js, BTreeSet::from(["a title".to_owned()]));
 }
