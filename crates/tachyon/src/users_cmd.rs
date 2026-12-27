@@ -89,24 +89,11 @@ pub async fn set_password(pool: &PgPool, auth: &AuthState, email: &str) -> anyho
         .await
         .map_err(anyhow::Error::msg)?;
     drop(password);
-    let id = account.user_id;
-    let (sessions, was_locked, keys) = in_tx::<_, anyhow::Error>(pool, async |tx| {
-        auth::lock_live_user(tx, id).await?;
-        auth::set_password(&mut *tx, id, &hash).await?;
-        let was_locked = auth::clear_account_failures(&mut *tx, id).await?;
-        let sessions = auth::revoke_all_sessions(&mut *tx, id).await?;
-        let keys = auth::live_key_count(&mut *tx, id).await?;
-        let entry = Entry {
-            actor: Actor::Host,
-            action: "user.password_set",
-            subject: Some(("user", id)),
-            client: None,
-            detail: Value::Object(host_detail()),
-        };
-        audit::write(tx, &entry).await?;
-        Ok(End::Commit((sessions, was_locked, keys)))
-    })
-    .await?;
+    let auth::HostReset {
+        sessions,
+        was_locked,
+        keys,
+    } = auth::host_set_password(pool, account.user_id, &hash, Value::Object(host_detail())).await?;
     let ended = plural(i64::try_from(sessions)?, "session", "sessions");
     let mut said = format!("Password set for {}. Ended {ended}.", account.email);
     if was_locked {

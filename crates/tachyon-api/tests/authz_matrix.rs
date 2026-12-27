@@ -14,10 +14,11 @@ use axum::http::{HeaderValue, Method};
 use serde_json::json;
 use sqlx::PgPool;
 use tachyon_api::{AuthConfig, AuthState, LimitRule, Who, route_table};
-use tachyon_db::{DbError, End, in_tx};
 
 use needs::{PASSWORD, call, concrete, request_from};
-use principals::{P, POSTS, SUCCESS, World, answer, cookie, expected, in_auth_area, world};
+use principals::{
+    P, POSTS, SUCCESS, World, answer, cookie, expected, in_auth_area, lists_user, world,
+};
 
 /// What a password change or the recovery sets.
 const NEW_PASSWORD: &str = "another horse battery";
@@ -45,6 +46,29 @@ async fn auth_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
                     "  {} {} as {p:?} ({uri}): expected {want}, got {} {}",
                     row.method, row.path, res.status, res.json
                 ));
+            } else if row.path == "/api/users/access" && want == 200 {
+                // A 200 can still leak: the body answers for the user only when it may.
+                let user = made.user.as_deref().unwrap();
+                let body = match lists_user(p) {
+                    true => res
+                        .json
+                        .as_object()
+                        .is_some_and(|m| m.len() == 1 && m.contains_key(user)),
+                    false => res.json == json!({}),
+                };
+                if !body {
+                    wrong.push(format!(
+                        "  {} {} as {p:?} ({uri}): {} the user, got {}",
+                        row.method,
+                        row.path,
+                        if lists_user(p) {
+                            "should answer for just"
+                        } else {
+                            "should answer {} for"
+                        },
+                        res.json
+                    ));
+                }
             }
             if row.path == "/api/auth/password" {
                 world.restore().await;
@@ -204,9 +228,10 @@ async fn a_password_change_ends_other_sessions(pool: PgPool) {
     assert_eq!(login(&world, "editor@example.com", NEW_PASSWORD).await, 200);
 }
 
-/// `tachyon users set-password` (`users_cmd::set_password`), through the same calls in the
-/// same transaction, minus its prompt and audit row: every session ends. Its keys still
-/// work, as the command tells the host.
+/// `tachyon users set-password` (`users_cmd::set_password`), through the change it makes
+/// (`auth::host_set_password`), minus its prompt: every session ends. Its keys still work,
+/// as the command tells the host. The command itself, end to end, is
+/// `crates/tachyon/tests/users.rs`'s `set_password_ends_every_session`.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_recovery_cli_ends_every_session(pool: PgPool) {
     use tachyon_db::auth;
@@ -218,15 +243,11 @@ async fn the_recovery_cli_ends_every_session(pool: PgPool) {
         .checked_hash(NEW_PASSWORD, "editor@example.com")
         .await
         .unwrap();
-    in_tx::<_, DbError>(&pool, async |tx| {
-        auth::lock_live_user(tx, id).await?;
-        auth::set_password(&mut *tx, id, &hash).await?;
-        auth::clear_account_failures(&mut *tx, id).await?;
-        auth::revoke_all_sessions(&mut *tx, id).await?;
-        Ok(End::Commit(()))
-    })
-    .await
-    .unwrap();
+    let reset = auth::host_set_password(&pool, id, &hash, json!({}))
+        .await
+        .unwrap();
+    // `holdings` made a cookie and a bearer session, and one key.
+    assert_eq!((reset.sessions, reset.keys), (2, 1), "{reset:?}");
     assert_eq!(me_by_cookie(&world, &h.current).await, 401);
     assert_eq!(by_bearer(&world, &h.other, "/api/auth/me").await, 401);
     assert_eq!(by_bearer(&world, &h.key, "/api/access").await, 200);
@@ -240,14 +261,6 @@ async fn a_role_change_applies_on_the_next_request(pool: PgPool) {
     let world = world(pool).await;
     let id = world.ids["editor"];
     let (_, session) = world.session(id).await;
-    // Made while they could, as an Admin's key is.
-    let (_, key) = world.key(id, &["admin".to_owned()]).await;
-    let users = "/api/users";
-    let both = async |want: u16| {
-        assert_eq!(by_bearer(&world, &session, users).await, want, "session");
-        assert_eq!(by_bearer(&world, &key, users).await, want, "key");
-    };
-    both(403).await;
     let set = async |role: &str| {
         let body = json!({ "role": role });
         world
@@ -255,6 +268,22 @@ async fn a_role_change_applies_on_the_next_request(pool: PgPool) {
             .ok(Method::PATCH, &format!("/api/users/{id}"), body)
             .await;
     };
+    // An `admin` key, made through the keys route while they're an Admin.
+    set("admin").await;
+    let body = json!({"name": "site", "scopes": ["admin"]});
+    let browser = cookie(&world.session(id).await.1);
+    let made = world
+        .as_cookie(&browser, Method::POST, "/api/auth/keys", Some(body))
+        .await;
+    assert_eq!(made.status, 201, "{}", made.json);
+    let key = made.json["key"].as_str().unwrap().to_owned();
+    set("editor").await;
+    let users = "/api/users";
+    let both = async |want: u16| {
+        assert_eq!(by_bearer(&world, &session, users).await, want, "session");
+        assert_eq!(by_bearer(&world, &key, users).await, want, "key");
+    };
+    both(403).await;
     set("admin").await;
     both(200).await;
     set("viewer").await;
@@ -309,6 +338,67 @@ async fn a_deleted_users_session_and_keys_stop_at_once(pool: PgPool) {
     assert_eq!(by_bearer(&world, &h.other, "/api/auth/me").await, 401);
     assert_eq!(by_bearer(&world, &h.key, "/api/access").await, 401);
     assert_eq!(shared().await, 401);
+}
+
+/// The session, key and share routes under `/api/auth` reach only the caller's own: an
+/// Admin, by session or `admin` key, ending someone else's gets the 404 of one that isn't
+/// there (`auth::revoke_session`, `revoke_api_key`, `revoke_share` all match on the
+/// caller's user), and theirs keep working. An Admin ends another's sessions and keys by
+/// changing their password instead (`users::update`).
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_admin_ends_only_their_own_sessions_keys_and_links(pool: PgPool) {
+    let world = world(pool).await;
+    let editor = world.ids["editor"];
+    let (session, token) = world.session(editor).await;
+    let (key, secret) = world.key(editor, &[format!("{POSTS}:read")]).await;
+    let browser = cookie(&world.session(editor).await.1);
+    let doc = &world.doc;
+    let minted = world
+        .as_cookie(
+            &browser,
+            Method::POST,
+            &format!("/api/posts/{doc}/share"),
+            None,
+        )
+        .await;
+    assert_eq!(minted.status, 201, "{}", minted.json);
+    let share = minted.json["id"].as_str().unwrap().to_owned();
+    let theirs = |what: &str| match what {
+        "session" => format!("/api/auth/sessions/{session}"),
+        "key" => format!("/api/auth/keys/{key}"),
+        _ => format!("/api/auth/shares/{share}"),
+    };
+    let admin = world.ids["admin"];
+    let admin_key = world.key(admin, &["admin".to_owned()]).await.1;
+    for what in ["session", "key", "share"] {
+        let browser = cookie(&world.session(admin).await.1);
+        let res = world
+            .as_cookie(&browser, Method::DELETE, &theirs(what), None)
+            .await;
+        assert_eq!(res.status, 404, "Admin session, {what}: {}", res.json);
+        let res = world
+            .as_bearer(&admin_key, Method::DELETE, &theirs(what))
+            .await;
+        // Keys are managed from a session only.
+        let want = if what == "key" { 403 } else { 404 };
+        assert_eq!(res.status, want, "admin key, {what}: {}", res.json);
+    }
+    let res = world
+        .as_bearer(&admin_key, Method::DELETE, "/api/auth/shares")
+        .await;
+    assert_eq!(res.json, json!({"revoked": 0}), "{}", res.status);
+    assert_eq!(by_bearer(&world, &token, "/api/auth/me").await, 200);
+    assert_eq!(by_bearer(&world, &secret, "/api/access").await, 200);
+    let listed = world
+        .as_cookie(&browser, Method::GET, "/api/auth/shares", None)
+        .await;
+    let ids: Vec<&str> = listed.json["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    assert_eq!(ids, [share.as_str()], "{}", listed.json);
 }
 
 /// No key makes or rotates a key, whatever its scope, `admin` included; and a session

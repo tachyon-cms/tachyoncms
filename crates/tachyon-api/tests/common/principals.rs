@@ -33,22 +33,31 @@ pub enum P {
     /// No credentials at all.
     Anonymous,
     /// A session of a Viewer, as a browser sends it: the cookie and our own `Origin`.
+    /// Acts on its own account on a user's row.
     Viewer,
     /// An Author's session, acting on what's theirs (their own account on a user's row).
     AuthorOwn,
     /// The same Author's session, acting on what's another Author's.
     AuthorOther,
-    /// An Editor's session.
+    /// An Editor's session, acting on its own account on a user's row.
     Editor,
-    /// An Admin's session (the setup account).
+    /// An Admin's session (the setup account), acting on another user on a user's row.
     Admin,
+    /// A session of this role (`viewer`, `author`, `editor`, `admin`) sent as a `tcs_`
+    /// bearer token, as a front end does: no cookie, no `Origin`. Acts on another user on a
+    /// user's row, so with the cookie forms both sides of `OwnOrUsers` are tried per role.
+    Bearer(&'static str),
     /// An API key of the Admin with this one scope, `{collection}` filled with the row's
     /// collection (`posts` when the row makes none), sent as a bearer token. Owned by an
     /// Admin, so only the scope narrows it.
     Key(&'static str),
+    /// An `admin`-scoped key of an Editor (`keyowner`), made through the keys route while
+    /// they were an Admin: the scope reaches `Users` routes, the owner's role doesn't.
+    EditorAdminKey,
     /// A share link to a draft, minted by an Editor, sent with its `Tachyon-Share: 1`.
     ShareLink,
-    /// A `read` preview token, minted by an Editor.
+    /// A `read` preview token, minted by an Editor for this request alone (they last
+    /// five minutes).
     PreviewToken,
     /// An Admin's session past its end, sent as a browser would: a stale cookie.
     ExpiredSession,
@@ -57,6 +66,9 @@ pub enum P {
     /// The cookie of a session of an Admin since deleted.
     DeletedUser,
 }
+
+/// The roles whose sessions are also sent as bearer tokens.
+pub const BEARER_ROLES: [&str; 4] = ["viewer", "author", "editor", "admin"];
 
 /// Every scope a key can have, each a principal of its own.
 pub const KEY_SCOPES: [&str; 6] = [
@@ -79,8 +91,10 @@ impl P {
             P::Editor,
             P::Admin,
         ];
+        all.extend(BEARER_ROLES.map(P::Bearer));
         all.extend(KEY_SCOPES.map(P::Key));
         all.extend([
+            P::EditorAdminKey,
             P::ShareLink,
             P::PreviewToken,
             P::ExpiredSession,
@@ -97,14 +111,21 @@ impl P {
             P::AuthorOwn | P::AuthorOther => Some("author"),
             P::Editor => Some("editor"),
             P::Admin => Some("admin"),
+            P::Bearer(role) => Some(role),
             _ => None,
         }
+    }
+
+    /// Whether it acts on its own account on a user's row (`Need::User`).
+    pub fn own_account(self) -> bool {
+        matches!(self, P::Viewer | P::AuthorOwn | P::Editor)
     }
 
     /// Whose the fixtures a row makes for this principal are.
     fn owner(self) -> &'static str {
         match self {
             P::AuthorOther => "author2",
+            P::EditorAdminKey => "keyowner",
             p => p.account().unwrap_or("admin"),
         }
     }
@@ -113,12 +134,14 @@ impl P {
 /// The world's accounts, by name: their emails are `<name>@example.com`, except the Admin's,
 /// which is the setup sample's. `minter` mints the share link and the preview token;
 /// no principal acts as it, so nothing a row does ends them.
-const ACCOUNTS: [(&str, &str); 5] = [
+/// `keyowner` owns `EditorAdminKey`.
+const ACCOUNTS: [(&str, &str); 6] = [
     ("viewer", "viewer"),
     ("author", "author"),
     ("author2", "author"),
     ("editor", "editor"),
     ("minter", "editor"),
+    ("keyowner", "editor"),
 ];
 
 /// The world's collection: drafts, a text `title`, and preview URLs, so a share link and a
@@ -135,7 +158,7 @@ pub struct World {
     hash: String,
     limits: Limits,
     share_link: String,
-    preview_token: String,
+    editor_admin_key: String,
     expired_cookie: String,
     revoked_key: String,
     deleted_cookie: String,
@@ -213,7 +236,7 @@ pub async fn world(pool: PgPool) -> World {
         hash,
         limits,
         share_link: String::new(),
-        preview_token: String::new(),
+        editor_admin_key: String::new(),
         expired_cookie: String::new(),
         revoked_key: String::new(),
         deleted_cookie: String::new(),
@@ -237,28 +260,18 @@ pub async fn world(pool: PgPool) -> World {
         .id(Method::POST, "/api/posts", json!({"title": "hi"}))
         .await;
 
-    // The minter's tokens, each shown to work before the matrix leans on its refusals.
+    // The minter's share link, and a preview token like those `send_as` mints, each
+    // shown to work before the matrix leans on its refusals.
     let minter = cookie(&world.session(world.ids["minter"]).await.1);
     let doc = world.doc.clone();
     let minted = world
         .as_cookie(
             &minter,
             Method::POST,
-            &format!("/api/posts/{doc}/preview"),
-            Some(json!({"previewToken": true})),
-        )
-        .await;
-    assert_eq!(minted.status, 200, "preview token: {}", minted.json);
-    world.preview_token = minted.json["previewToken"]["token"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let minted = world
-        .as_cookie(
-            &minter,
-            Method::POST,
             &format!("/api/posts/{doc}/share"),
-            None,
+            // The longest a link may last: the default 15 minutes is a clock a slow
+            // matrix could run into, and minting one per request would meet the cap.
+            Some(json!({"expiresIn": 604_800})),
         )
         .await;
     assert_eq!(minted.status, 201, "share link: {}", minted.json);
@@ -268,6 +281,36 @@ pub async fn world(pool: PgPool) -> World {
         let res = world.send_as(p, POSTS, Method::GET, &read, None).await;
         assert_eq!(res.status, 200, "{p:?} reads its document: {}", res.json);
     }
+
+    // `keyowner`'s `admin` key, made through the keys route while they're an Admin, then
+    // left with an Editor's role: it still works, but no longer reaches the Users routes.
+    let owner = world.ids["keyowner"];
+    let role = |role: &str| json!({ "role": role });
+    let at = format!("/api/users/{owner}");
+    world.site.ok(Method::PATCH, &at, role("admin")).await;
+    let browser = cookie(&world.session(owner).await.1);
+    let body = json!({"name": "site", "scopes": ["admin"]});
+    let made = world
+        .as_cookie(&browser, Method::POST, "/api/auth/keys", Some(body))
+        .await;
+    assert_eq!(made.status, 201, "keyowner's key: {}", made.json);
+    world.editor_admin_key = made.json["key"].as_str().unwrap().to_owned();
+    world.site.ok(Method::PATCH, &at, role("editor")).await;
+    let key = world.editor_admin_key.clone();
+    assert_eq!(
+        world
+            .as_bearer(&key, Method::GET, "/api/auth/me")
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        world
+            .as_bearer(&key, Method::GET, "/api/users")
+            .await
+            .status,
+        403
+    );
 
     // The dead principals, each alive first.
     let me = "/api/auth/me";
@@ -458,7 +501,7 @@ impl World {
         }
         if has(Need::User) {
             let user = match p {
-                P::AuthorOwn => self.ids["author"],
+                p if p.own_account() => self.ids[p.account().unwrap()],
                 _ => self.account(&format!("u{n}@example.com"), "editor").await,
             };
             made.user = Some(user.to_string());
@@ -494,16 +537,19 @@ impl World {
                 let id = self.ids[p.account().unwrap()];
                 browser = Some(cookie(&self.session(id).await.1));
             }
+            // No `Origin`: a bearer token is never held to it.
+            P::Bearer(role) => bearer = Some(self.session(self.ids[role]).await.1),
             P::Key(scope) => {
                 let scopes = [scope.replace("{collection}", collection)];
                 bearer = Some(self.key(self.ids["admin"], &scopes).await.1);
             }
+            P::EditorAdminKey => bearer = Some(self.editor_admin_key.clone()),
             P::ShareLink => {
                 bearer = Some(self.share_link.clone());
                 req.headers_mut()
                     .insert("tachyon-share", HeaderValue::from_static("1"));
             }
-            P::PreviewToken => bearer = Some(self.preview_token.clone()),
+            P::PreviewToken => bearer = Some(self.preview_token().await),
             P::ExpiredSession => browser = Some(self.expired_cookie.clone()),
             P::RevokedKey => bearer = Some(self.revoked_key.clone()),
             P::DeletedUser => browser = Some(self.deleted_cookie.clone()),
@@ -518,6 +564,25 @@ impl World {
             headers.insert("origin", HeaderValue::from_static(ORIGIN));
         }
         answer(call(&self.site.app, req).await).await
+    }
+
+    /// A fresh `read` preview token on `doc`, minted by `minter` through a session of its
+    /// own (a token lasts five minutes, longer than no slow matrix should be trusted to run).
+    async fn preview_token(&self) -> String {
+        let minter = cookie(&self.session(self.ids["minter"]).await.1);
+        let minted = self
+            .as_cookie(
+                &minter,
+                Method::POST,
+                &format!("/api/posts/{}/preview", self.doc),
+                Some(json!({"previewToken": true})),
+            )
+            .await;
+        assert_eq!(minted.status, 200, "preview token: {}", minted.json);
+        minted.json["previewToken"]["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 
     /// Sends as the browser holding `cookie`.
@@ -572,10 +637,36 @@ pub async fn answer(res: axum::http::Response<axum::body::Body>) -> Answer {
 enum Caller {
     /// Nobody: anonymous, or a cookie whose session is over (read as signed out).
     Nobody,
-    /// A session of this role.
+    /// A session of this role, as a cookie or a bearer.
     Session(&'static str),
-    /// An Admin's key with this scope.
-    Key(&'static str),
+    /// A key with this scope, whose owner holds this role.
+    Key(&'static str, &'static str),
+}
+
+impl Caller {
+    fn of(p: P) -> Option<Caller> {
+        Some(match p {
+            P::Anonymous | P::ExpiredSession | P::DeletedUser => Caller::Nobody,
+            P::Key(scope) => Caller::Key(scope, "admin"),
+            P::EditorAdminKey => Caller::Key("admin", "editor"),
+            P::Viewer => Caller::Session("viewer"),
+            P::AuthorOwn | P::AuthorOther => Caller::Session("author"),
+            P::Editor => Caller::Session("editor"),
+            P::Admin => Caller::Session("admin"),
+            P::Bearer(role) => Caller::Session(role),
+            P::ShareLink | P::PreviewToken | P::RevokedKey => return None,
+        })
+    }
+
+    /// `pick` of the abilities this caller acts with: a session's role's, or for a key
+    /// with the `admin` scope its owner's role's (`decide`: the scope only narrows).
+    fn has(&self, pick: fn((bool, bool)) -> bool) -> Result<(), u16> {
+        match self {
+            Caller::Nobody => Err(401),
+            Caller::Session(role) | Caller::Key("admin", role) if pick(abilities(role)) => Ok(()),
+            _ => Err(403),
+        }
+    }
 }
 
 /// What `role` may do beyond content: (Users, Schemas). Only the built-in Admin has either.
@@ -595,39 +686,26 @@ const PREVIEW_READS: [&str; 2] = ["/api/{collection}/{id}", "/api/globals/{slug}
 ///   (`principal::resolve`), and a preview token or share link off its allowlist the 404
 ///   a missing document gets.
 /// - Then `Who`: 401 with no identity, 403 with one lacking the right, else the route's
-///   answer. A stale cookie is no identity.
+///   answer. A stale cookie is no identity. A session's form (cookie or bearer) never
+///   changes the answer: only `resolve`'s `Origin` check reads it, and the matrix sends
+///   cookies with our `Origin`.
 /// - Past the gate, a fixture that isn't the caller's (`AuthorOther`'s session, key or
 ///   share link) is a 404, as one that isn't there.
 pub fn expected(info: &RouteInfo, p: &P) -> u16 {
     if info.limit == LimitRule::None {
         return success(info);
     }
-    let caller = match *p {
-        P::Anonymous | P::ExpiredSession | P::DeletedUser => Caller::Nobody,
-        P::RevokedKey => return 401,
-        P::ShareLink | P::PreviewToken => {
-            if info.method == Method::GET && PREVIEW_READS.contains(&info.path) {
-                panic!(
-                    "{} {}: step 22 reads Rules rows off the world's collections",
-                    info.method, info.path
-                );
-            }
-            return 404;
+    let Some(caller) = Caller::of(*p) else {
+        if *p == P::RevokedKey {
+            return 401;
         }
-        P::Key(scope) => Caller::Key(scope),
-        p => Caller::Session(match p {
-            P::Viewer => "viewer",
-            P::AuthorOwn | P::AuthorOther => "author",
-            P::Editor => "editor",
-            _ => "admin",
-        }),
-    };
-    let ability = |pick: fn((bool, bool)) -> bool| match &caller {
-        Caller::Nobody => Err(401),
-        Caller::Session(role) if pick(abilities(role)) => Ok(()),
-        // The Admin's key: only `admin` reaches the Users and Schemas abilities.
-        Caller::Key("admin") => Ok(()),
-        _ => Err(403),
+        if info.method == Method::GET && PREVIEW_READS.contains(&info.path) {
+            panic!(
+                "{} {}: step 22 reads Rules rows off the world's collections",
+                info.method, info.path
+            );
+        }
+        return 404;
     };
     let gate: Result<(), u16> = match info.who {
         Who::Public => Ok(()),
@@ -639,34 +717,34 @@ pub fn expected(info: &RouteInfo, p: &P) -> u16 {
         Who::Session => match caller {
             Caller::Nobody => Err(401),
             Caller::Session(_) => Ok(()),
-            Caller::Key(_) => Err(403),
+            Caller::Key(..) => Err(403),
         },
         Who::SessionOrAdminKey => match caller {
             Caller::Nobody => Err(401),
-            Caller::Session(_) | Caller::Key("admin") => Ok(()),
-            Caller::Key(_) => Err(403),
+            Caller::Session(_) | Caller::Key("admin", _) => Ok(()),
+            Caller::Key(..) => Err(403),
         },
         Who::OwnOrUsers => match caller {
             Caller::Nobody => Err(401),
-            Caller::Key(scope) if scope != "admin" => Err(403),
+            Caller::Key(scope, _) if scope != "admin" => Err(403),
             // Acting on their own account, or with the Users ability.
-            _ if *p == P::AuthorOwn => Ok(()),
-            _ => ability(|(users, _)| users),
+            _ if p.own_account() => Ok(()),
+            _ => caller.has(|(users, _)| users),
         },
         Who::SessionOrShareOrAdminKey => match caller {
             Caller::Nobody => Err(401),
             // A share scope is filled with the row's collection, so it's the right one.
-            Caller::Session(_) | Caller::Key("admin" | "{collection}:share") => Ok(()),
-            Caller::Key(_) => Err(403),
+            Caller::Session(_) | Caller::Key("admin" | "{collection}:share", _) => Ok(()),
+            Caller::Key(..) => Err(403),
         },
         Who::SessionOrPopulate => match caller {
             Caller::Nobody => Err(401),
             Caller::Session(_) => Ok(()),
-            Caller::Key(_) => Err(403),
+            Caller::Key(..) => Err(403),
         },
-        Who::Users => ability(|(users, _)| users),
-        Who::Schemas => ability(|(_, schemas)| schemas),
-        Who::UsersOrSchemas => ability(|(users, schemas)| users || schemas),
+        Who::Users => caller.has(|(users, _)| users),
+        Who::Schemas => caller.has(|(_, schemas)| schemas),
+        Who::UsersOrSchemas => caller.has(|(users, schemas)| users || schemas),
         Who::Host => panic!("{} {} is never served", info.method, info.path),
     };
     if let Err(status) = gate {
@@ -684,11 +762,12 @@ fn rules(info: &RouteInfo, caller: &Caller) -> u16 {
     match info.path {
         // What the caller may do, signed out included, is always an answer.
         "/api/access" => 200,
-        // Profiles read like content (`Access::allows_in`): by role, which lets everyone
-        // read, narrowed by a key's scopes, which only `admin` stretches to `users`. With
-        // nothing the caller may do with users, the collection is a 404.
+        // A 404 only when the caller may do nothing at all with users
+        // (`access::many_report`). Everyone may read profiles by role, as content
+        // (`Access::allows_in`), so only a key's scopes take that away, and only `admin`
+        // stretches to `users`. Which ids it then answers is narrower: `lists_user`.
         "/api/users/access" => match caller {
-            Caller::Key(scope) if *scope != "admin" => 404,
+            Caller::Key(scope, _) if *scope != "admin" => 404,
             _ => 200,
         },
         path => panic!(
@@ -696,6 +775,17 @@ fn rules(info: &RouteInfo, caller: &Caller) -> u16 {
             info.method
         ),
     }
+}
+
+/// Whether `GET /api/users/access?ids=<the row's user>` answers for that user, when it's a
+/// 200 (`Access::visible`): only for one's own account (as a session or an `admin` key),
+/// or anyone's with the Users ability (`users::self_or_admin`). Everyone else gets `{}`.
+pub fn lists_user(p: &P) -> bool {
+    p.own_account()
+        || Caller::of(*p).is_some_and(|c| match c {
+            Caller::Key(scope, _) if scope != "admin" => false,
+            c => c.has(|(users, _)| users).is_ok(),
+        })
 }
 
 /// The routes the matrix covers so far (step 21): the auth area.
