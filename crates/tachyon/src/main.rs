@@ -220,6 +220,7 @@ async fn main() -> anyhow::Result<()> {
                 trash_empty_after_days: config
                     .trash_empty_after_days()
                     .map_err(anyhow::Error::msg)?,
+                limits: config.limits_config().map_err(anyhow::Error::msg)?,
             };
             let app = tachyon_api::router_with(pool.clone(), options).await?;
             let listener = tokio::net::TcpListener::bind(config.listen).await?;

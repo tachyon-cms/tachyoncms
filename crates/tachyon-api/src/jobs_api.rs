@@ -546,6 +546,7 @@ mod tests {
 
     fn app_state(pool: &PgPool, schemas: Schemas) -> AppState {
         AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(schemas),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),

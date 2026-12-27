@@ -446,6 +446,7 @@ mod tests {
 
     fn app_state(pool: &PgPool, schemas: crate::schemas::Schemas) -> AppState {
         AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: std::sync::Arc::new(schemas),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -653,6 +654,7 @@ mod tests {
         let lease = Duration::from_millis(600);
         add(&pool, "test", db_now(&pool).await).await;
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: std::sync::Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -706,6 +708,7 @@ mod tests {
         let other = PgPool::connect_with(connect).await.unwrap();
         add(&pool, "test", db_now(&pool).await).await;
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: std::sync::Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -754,6 +757,7 @@ mod tests {
         let other = PgPool::connect_with(connect).await.unwrap();
         add(&pool, "test", db_now(&pool).await).await;
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: std::sync::Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -794,6 +798,7 @@ mod tests {
     async fn a_dropped_run_leaves_its_handler_listed(pool: PgPool) {
         let id = add(&pool, "test-hang", db_now(&pool).await).await;
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: std::sync::Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),

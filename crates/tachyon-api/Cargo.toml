@@ -11,6 +11,7 @@ publish.workspace = true
 argon2.workspace = true
 base64.workspace = true
 futures-util.workspace = true
+http-body.workspace = true
 httpdate.workspace = true
 hex.workspace = true
 ipnet.workspace = true
@@ -46,6 +47,7 @@ image.workspace = true
 img-parts.workspace = true
 rustix.workspace = true
 tower.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

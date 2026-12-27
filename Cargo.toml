@@ -53,6 +53,7 @@ arc-swap = "1.9.2"
 axum = "0.8.9"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
+http-body = "1.1.0"
 http-body-util = "0.1.5"
 httpdate = "1.0.3"
 # Pinned: a new release could rename every unlabelled schema. Bump it on purpose, and

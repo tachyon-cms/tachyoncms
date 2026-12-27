@@ -12,6 +12,7 @@ mod globals;
 mod jobs;
 mod jobs_api;
 mod joins;
+mod limits;
 mod media_jobs;
 #[cfg(test)]
 mod multipart_fuzz;
@@ -51,6 +52,7 @@ pub use collections::check_upload;
 pub use documents::{Pause, pause_next_create, pause_next_update};
 pub use error::ApiError;
 pub use jobs::{JobsConfig, RunningJobs};
+pub use limits::{LimitsConfig, Rate, parse_rate};
 #[doc(hidden)]
 pub use media_jobs::{keep_requeuing_hashes, requeue_hashes};
 pub use preview::LivePreviewConfig;
@@ -79,6 +81,7 @@ pub(crate) struct AppState {
     pub admin: Arc<admin::AdminState>,
     /// See `Options::trash_empty_after_days`.
     pub trash_empty_after_days: u32,
+    pub limits: Arc<limits::Limiter>,
 }
 
 /// `[uploads]` and the `[storage.*]` they go to.
@@ -164,6 +167,8 @@ pub struct Options {
     /// Days a document stays in the trash before the hourly sweep purges it; 0, the
     /// default, keeps it until someone empties the trash.
     pub trash_empty_after_days: u32,
+    /// Rate and in-flight limits; `Default` is the production limits.
+    pub limits: LimitsConfig,
 }
 
 /// Why the API couldn't start.
@@ -248,6 +253,13 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     tokio::spawn(media_jobs::keep_requeuing_hashes(
         pool.clone(),
         media_jobs::REQUEUE_HASHES_EVERY,
+    ));
+    let limiter = Arc::new(limits::Limiter::new(options.limits.clone()));
+    let all = limiter.permits.all.clone();
+    tokio::spawn(limits::keep_sweeping(
+        pool.clone(),
+        Duration::from_secs(300),
+        limiter.sweep_after(),
     ));
     schemas::spawn_listener(pool.clone(), schemas.clone());
     let routes = Router::new()
@@ -413,6 +425,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             admin::AdminState::new(options.admin, origins).map_err(StartError::Config)?,
         ),
         trash_empty_after_days: options.trash_empty_after_days,
+        limits: limiter,
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
@@ -427,6 +440,11 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             folders::retry_stale,
         ))
         .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait))
+        // Directly inside `resolve`, which it reads the caller from (P1).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            limits::guard,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::principal::resolve,
@@ -438,7 +456,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     // Over https, browsers keep to https from then on.
     let hsts = state.auth.config.public_url.starts_with("https://");
     let site = preview::site_origin(&state.live_preview);
-    let app = layers(routes, limits, hsts, site);
+    let app = layers(routes, limits, hsts, site, all);
     Ok(app.with_state(state))
 }
 
@@ -501,6 +519,7 @@ fn layers<S: Clone + Send + Sync + 'static>(
     limit: TimeLimits,
     hsts: bool,
     site: Option<HeaderValue>,
+    all: Option<Arc<tokio::sync::Semaphore>>,
 ) -> Router<S> {
     routes
         .fallback(|| async { ApiError::NotFound })
@@ -518,6 +537,9 @@ fn layers<S: Clone + Send + Sync + 'static>(
         // time limit's or panic's too; inside the request ID and security headers, so its
         // preflight gets them.
         .layer(axum::middleware::from_fn_with_state(site, preview::cors))
+        // Outside everything a request's work runs in, so a full cap turns it away before
+        // any; inside the request ID and security headers, so its 503 gets them.
+        .layer(axum::middleware::from_fn_with_state(all, limits::in_flight))
         .layer(axum::middleware::from_fn(request_id::middleware))
         // Outermost: also decorate responses created by panic/timeout guards.
         .layer(axum::middleware::map_response_with_state(
@@ -738,7 +760,7 @@ mod tests {
         };
         // No `resolve` here, so every caller is signed out.
         let routes = routes.layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        layers(routes, limits, false, None)
+        layers(routes, limits, false, None, None)
     }
 
     #[tokio::test]
@@ -828,7 +850,7 @@ mod tests {
                     async move { req }
                 },
             ));
-        let app = layers(routes, limits, false, None);
+        let app = layers(routes, limits, false, None, None);
         for (uri, status) in [
             ("/api/images?wait=true", StatusCode::OK),
             ("/api/images", StatusCode::SERVICE_UNAVAILABLE),
@@ -855,7 +877,7 @@ mod tests {
         let routes = Router::new()
             .route("/api/{collection}", post(left))
             .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        let app = layers(routes, limits, false, None);
+        let app = layers(routes, limits, false, None, None);
         for (uri, most) in [("/api/images?wait=true", 50), ("/api/images", 5_000)] {
             let req = Request::builder()
                 .method("POST")
@@ -893,6 +915,7 @@ mod tests {
             uploads: Duration::from_millis(2_000),
         };
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(auth::AuthState::new(Default::default()).unwrap()),
@@ -960,7 +983,7 @@ mod tests {
             .route("/api/{collection}", post(pasted.clone()))
             .route("/api/{collection}/{id}", axum::routing::patch(pasted))
             .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        let app = layers(routes, limits, false, None);
+        let app = layers(routes, limits, false, None, None);
         let json =
             |addr: std::net::SocketAddr| format!(r#"{{"file": {{"url": "http://{addr}/a.txt"}}}}"#);
         let named_part = |name: &str, addr| {
