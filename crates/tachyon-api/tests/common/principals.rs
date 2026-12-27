@@ -128,6 +128,14 @@ impl P {
         matches!(self, P::Viewer | P::AuthorOwn | P::Editor)
     }
 
+    /// Whether it holds no live credential: signed out, a stale cookie, a dead token.
+    pub fn unauthenticated(self) -> bool {
+        matches!(
+            self,
+            P::Anonymous | P::ExpiredSession | P::DeletedUser | P::RevokedKey
+        )
+    }
+
     /// Who writes the documents a row makes for this principal: an Author's own, another
     /// Author's, else the Admin's (so a bearer Author's are someone else's too).
     fn doc_writer(self) -> &'static str {
@@ -1180,8 +1188,106 @@ fn content(info: &RouteInfo, p: &P, caller: &Caller) -> Option<u16> {
                 ok
             }
         }
+        // A route whose collection or global decides must have its rules written above:
+        // `Who::Rules` names no identity, so falling through would expect every caller,
+        // signed out included, to succeed (Fable review C1).
+        _ if decided_by_rules(info) => panic!(
+            "{} {}: no rules written for this route in `principals::content`",
+            info.method, info.path
+        ),
         _ => return None,
     })
+}
+
+/// Whether a route's answer turns on a collection's or global's rules: its `Who` says so,
+/// or its path names one. Each such row needs its own arm in `content`.
+pub fn decided_by_rules(info: &RouteInfo) -> bool {
+    info.who == Who::Rules
+        || info.path.contains("{collection}")
+        || info.path.starts_with("/api/globals/")
+}
+
+/// The only rows anyone without a live credential (signed out, a stale cookie, a dead
+/// token) may get a 2xx from, each with why. Every other 2xx such a caller gets fails the
+/// matrix, whatever `expected` says: a new row is open to visitors only once it's added
+/// here by hand, which is the review the route deserves (Fable review C1).
+pub const ANONYMOUS_MAY: &[(&str, &str, &str)] = &[
+    (
+        "GET",
+        "/api/setup",
+        "says whether setup is done, before any account exists",
+    ),
+    (
+        "POST",
+        "/api/auth/login",
+        "signing in is how a visitor stops being one",
+    ),
+    (
+        "GET",
+        "/api/access",
+        "what a visitor may do: the README's public answer",
+    ),
+    (
+        "GET",
+        "/api/users/access",
+        "profiles read as content; `{}` to a visitor (body checked)",
+    ),
+    (
+        "GET",
+        "/api/{collection}",
+        "anyone may read unless a rule says otherwise",
+    ),
+    (
+        "GET",
+        "/api/{collection}/{id}",
+        "anyone may read unless a rule says otherwise",
+    ),
+    (
+        "GET",
+        "/api/{collection}/{id}/references",
+        "a readable document's public links",
+    ),
+    (
+        "GET",
+        "/api/{collection}/{id}/access",
+        "a visitor's own answer on a readable document",
+    ),
+    (
+        "GET",
+        "/api/{collection}/access",
+        "a visitor's own answers, listing only what they read",
+    ),
+    (
+        "GET",
+        "/api/{collection}/file/{filename}",
+        "a readable document's file",
+    ),
+    (
+        "POST",
+        "/api/{collection}",
+        "a `create` rule may open a collection to visitors (a form)",
+    ),
+    (
+        "GET",
+        "/api/globals/{slug}",
+        "anyone may read unless a rule says otherwise",
+    ),
+    (
+        "GET",
+        "/api/globals/{slug}/access",
+        "a visitor's own answer on a global",
+    ),
+    ("GET", "/healthz", "probe, outside the session layer"),
+    ("HEAD", "/healthz", "probe, outside the session layer"),
+    ("GET", "/readyz", "probe, outside the session layer"),
+    ("HEAD", "/readyz", "probe, outside the session layer"),
+];
+
+/// Whether `ANONYMOUS_MAY` lets a caller without a live credential have a 2xx from `info`.
+pub fn anonymous_may(info: &RouteInfo) -> bool {
+    ANONYMOUS_MAY
+        .iter()
+        .any(|(m, path, _)| info.method == *m && info.path == *path)
 }
 
 /// Whether `GET /api/users/access?ids=<the row's user>` answers for that user, when it's a

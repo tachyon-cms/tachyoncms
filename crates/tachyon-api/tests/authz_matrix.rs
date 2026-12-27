@@ -17,8 +17,8 @@ use tachyon_api::{AuthConfig, AuthState, LimitRule, Need, Who, route_table};
 
 use needs::{PASSWORD, call, concrete, request_from};
 use principals::{
-    Area, P, POSTS, SUCCESS, World, answer, area, cookie, expected, holds_document_value,
-    lists_user, reads_document, world,
+    ANONYMOUS_MAY, Area, P, POSTS, SUCCESS, World, anonymous_may, answer, area, cookie,
+    decided_by_rules, expected, holds_document_value, lists_user, reads_document, world,
 };
 
 /// What a password change or the recovery sets.
@@ -51,6 +51,14 @@ async fn matrix(pool: PgPool, of: Area) {
                 .await;
             let line =
                 |what: String| format!("  {} {} as {p:?} ({uri}): {what}", row.method, row.path);
+            // The backstop needs no expectation: a 2xx to a caller with no live credential
+            // is wrong on any row not listed as open, even where `expected` agrees.
+            if p.unauthenticated() && res.status.is_success() && !anonymous_may(row) {
+                wrong.push(line(format!(
+                    "a caller with no live credential got {} (not in ANONYMOUS_MAY) {}",
+                    res.status, res.json
+                )));
+            }
             if res.status.as_u16() != want {
                 wrong.push(line(format!(
                     "expected {want}, got {} {}",
@@ -751,11 +759,22 @@ async fn a_route_without_a_matrix_row_fails(pool: PgPool) {
             .filter(|(m, path, _)| row.method == *m && row.path == *path)
             .count();
         assert_eq!(rows, 1, "{} {} in SUCCESS", row.method, row.path);
+        // A row its rules decide has them written (`expected` panics where not), for
+        // every principal, or it's expected to let everyone in (Fable review C1).
+        if decided_by_rules(row) {
+            for p in P::all() {
+                expected(row, &p);
+            }
+        }
     }
-    for (method, path, _) in SUCCESS {
+    for (method, path, _) in SUCCESS
+        .iter()
+        .map(|(m, p, s)| (m, p, s))
+        .chain(ANONYMOUS_MAY.iter().map(|(m, p, _)| (m, p, &0)))
+    {
         assert!(
             table.iter().any(|r| r.method == *method && r.path == *path),
-            "SUCCESS names {method} {path}, which isn't a row"
+            "SUCCESS or ANONYMOUS_MAY names {method} {path}, which isn't a row"
         );
     }
 }
