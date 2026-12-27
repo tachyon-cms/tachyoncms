@@ -21,6 +21,7 @@ mod params;
 mod populate;
 mod preview;
 mod request_id;
+mod routes;
 mod schedule;
 mod schemas;
 mod share;
@@ -41,7 +42,6 @@ use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::{HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
 use sqlx::PgPool;
 use tachyon_db::DbError;
 use tachyon_media::storage::Storages;
@@ -58,6 +58,8 @@ pub use limits::{LimitsConfig, Rate, parse_rate};
 #[doc(hidden)]
 pub use media_jobs::{keep_requeuing_hashes, requeue_hashes};
 pub use preview::LivePreviewConfig;
+use routes::Routes;
+pub use routes::{LimitRule, Need, RouteInfo, Sample, Who, route_table};
 #[doc(hidden)]
 pub use schedule::pause_next_scheduled;
 use schemas::Schemas;
@@ -274,151 +276,8 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .unwrap_or_else(|| health::Health::new((*pool.connect_options()).clone()));
     health.watch_listener(schemas::spawn_listener(pool.clone(), schemas.clone()));
     let probes = health::router(health.clone());
-    let routes = Router::new()
-        .route(
-            "/api/admin/collections",
-            get(collections::list).post(collections::create),
-        )
-        .route(
-            "/api/admin/collections/{slug}",
-            get(collections::get_one)
-                .put(collections::update)
-                .delete(collections::delete),
-        )
-        .route(
-            "/api/admin/collections/{slug}/preview",
-            post(collections::preview),
-        )
-        .route(
-            "/api/admin/collections/{slug}/delete-preview",
-            post(collections::delete_preview),
-        )
-        .route("/api/admin/jobs", get(jobs_api::list))
-        .route("/api/admin/jobs/{id}", get(jobs_api::get_one))
-        .route("/api/admin/jobs/{id}/retry", post(jobs_api::retry))
-        .route("/api/admin/jobs/{id}/cancel", post(jobs_api::cancel))
-        .route("/api/admin/uploads", get(collections::upload_limits))
-        .route("/api/access", get(access::report))
-        .route(
-            "/api/globals/{slug}",
-            get(globals::get).patch(globals::update),
-        )
-        .route(
-            "/api/globals/{slug}/publish",
-            post(versions::publish_global),
-        )
-        .route(
-            "/api/globals/{slug}/unpublish",
-            post(versions::unpublish_global),
-        )
-        .route("/api/globals/{slug}/versions", get(versions::list_global))
-        .route(
-            "/api/globals/{slug}/versions/{vid}",
-            get(versions::get_global),
-        )
-        .route(
-            "/api/globals/{slug}/versions/{vid}/restore",
-            post(versions::restore_global),
-        )
-        .route("/api/globals/{slug}/diff", get(versions::diff_global))
-        .route("/api/globals/{slug}/access", get(access::global_report))
-        .route("/api/globals/{slug}/preview", post(preview::global))
-        .route(
-            "/api/globals/{slug}/share",
-            post(share::mint_global)
-                .delete(share::revoke_global)
-                .get(share::list_global),
-        )
-        .route(
-            "/api/globals/{slug}/share/{share}",
-            delete(share::revoke_global_one),
-        )
-        .route(
-            "/api/auth/shares",
-            get(share::list_mine).delete(share::revoke_mine),
-        )
-        .route("/api/auth/shares/{share}", delete(share::revoke_mine_one))
-        .route(
-            "/api/globals/{slug}/live-preview",
-            post(preview::live_global),
-        )
-        .route(
-            "/api/globals/{slug}/schedule",
-            put(schedule::put_global)
-                .get(schedule::get_global)
-                .delete(schedule::delete_global),
-        )
-        .route(
-            "/api/{collection}",
-            get(documents::list).post(documents::create),
-        )
-        .route("/api/publish-batch", post(versions::publish_batch))
-        .route(
-            "/api/upload-instructions",
-            post(uploads::upload_instructions),
-        )
-        .route(
-            "/api/{collection}/upload-instructions",
-            post(uploads::instructions_for),
-        )
-        .route(
-            "/api/{collection}/trash",
-            get(trash::list).delete(trash::empty),
-        )
-        .route("/api/{collection}/trash/{id}", delete(trash::purge))
-        .route("/api/{collection}/access", get(access::documents_report))
-        // `GET` answers `HEAD` too.
-        .route("/api/{collection}/file/{filename}", get(files::serve))
-        .route("/api/{collection}/trash/{id}/restore", post(trash::restore))
-        .route(
-            "/api/{collection}/{id}",
-            get(documents::get)
-                .patch(documents::update)
-                .delete(documents::delete),
-        )
-        .route(
-            "/api/{collection}/{id}/references",
-            get(documents::references),
-        )
-        .route("/api/{collection}/{id}/publish", post(versions::publish))
-        .route(
-            "/api/{collection}/{id}/unpublish",
-            post(versions::unpublish),
-        )
-        .route("/api/{collection}/{id}/versions", get(versions::list))
-        .route("/api/{collection}/{id}/versions/{vid}", get(versions::get))
-        .route(
-            "/api/{collection}/{id}/versions/{vid}/restore",
-            post(versions::restore),
-        )
-        .route("/api/{collection}/{id}/diff", get(versions::diff))
-        .route(
-            "/api/{collection}/{id}/access",
-            get(access::document_report),
-        )
-        .route("/api/{collection}/{id}/preview", post(preview::document))
-        .route(
-            "/api/{collection}/{id}/share",
-            post(share::mint_document)
-                .delete(share::revoke_document)
-                .get(share::list_document),
-        )
-        .route(
-            "/api/{collection}/{id}/share/{share}",
-            delete(share::revoke_document_one),
-        )
-        .route(
-            "/api/{collection}/{id}/live-preview",
-            post(preview::live_document),
-        )
-        .route(
-            "/api/{collection}/{id}/schedule",
-            put(schedule::put)
-                .get(schedule::get)
-                .delete(schedule::delete),
-        )
-        .merge(auth::routes())
-        .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed });
+    let (routes, table) = api_routes();
+    let routes = routes.method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed });
     // Fixed at startup, as the storages are.
     let origins = options.uploads.storages.browser_origins();
     let state = AppState {
@@ -461,6 +320,11 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             state.clone(),
             auth::principal::resolve,
         ))
+        // Outside `guard`, which reads the row it puts on the request.
+        .layer(axum::middleware::from_fn_with_state(
+            routes::by_path(table),
+            routes::tag,
+        ))
         // After `resolve`, so admin files and probes skip the session and its limits; before
         // `layers`, so they still get the request ID and security headers. In the binary,
         // `startup::Switch` answers the probes itself, so these serve tests and embedders
@@ -477,6 +341,86 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         health.finish_starting();
     }
     Ok(app.with_state(state))
+}
+
+/// The API's routes, each with its row in the route table; `router_with` adds the layers.
+fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
+    use Method as M;
+    use routes::{Info, Need::*, Who};
+    const SCHEMA: &str = r#"{"schema": {"slug": "{collection}", "fields": []}}"#;
+    const DOC: &str = r#"{"title": "hi"}"#;
+    const LIVE: &str = r#"{"data": {"title": "hi"}}"#;
+    const SCHEDULE: &str = r#"{"publishAt": "2099-01-01T00:00:00Z"}"#;
+    Routes::new()
+        .add(M::GET, "/api/admin/collections", collections::list, Info::read(Who::SignedIn))
+        .add(M::POST, "/api/admin/collections", collections::create, Info::write(Who::Schemas).body(SCHEMA))
+        .add(M::GET, "/api/admin/collections/{slug}", collections::get_one, Info::read(Who::SignedIn).needs(&[Collection]))
+        .add(M::PUT, "/api/admin/collections/{slug}", collections::update, Info::write(Who::Schemas).needs(&[Collection]).body(SCHEMA))
+        .add(M::DELETE, "/api/admin/collections/{slug}", collections::delete, Info::write(Who::Schemas).needs(&[Collection]))
+        .add(M::POST, "/api/admin/collections/{slug}/preview", collections::preview, Info::write(Who::Schemas).needs(&[Collection]).body(SCHEMA))
+        .add(M::POST, "/api/admin/collections/{slug}/delete-preview", collections::delete_preview, Info::write(Who::Schemas).needs(&[Collection]))
+        .add(M::GET, "/api/admin/jobs", jobs_api::list, Info::read(Who::Users).docs())
+        // The Schemas ability also reads one job, to follow a schema change it started.
+        .add(M::GET, "/api/admin/jobs/{id}", jobs_api::get_one, Info::read(Who::Users).docs().needs(&[Job]))
+        .add(M::POST, "/api/admin/jobs/{id}/retry", jobs_api::retry, Info::write(Who::Users).docs().needs(&[Job]))
+        .add(M::POST, "/api/admin/jobs/{id}/cancel", jobs_api::cancel, Info::write(Who::Users).docs().needs(&[Job]))
+        .add(M::GET, "/api/admin/uploads", collections::upload_limits, Info::read(Who::Schemas))
+        .add(M::GET, "/api/access", access::report, Info::read(Who::Rules))
+        .add(M::GET, "/api/globals/{slug}", globals::get, Info::read(Who::Rules).docs().needs(&[Global]))
+        .add(M::PATCH, "/api/globals/{slug}", globals::update, Info::write(Who::Rules).docs().needs(&[Global]).body(DOC))
+        .add(M::POST, "/api/globals/{slug}/publish", versions::publish_global, Info::write(Who::Rules).docs().needs(&[Global]))
+        .add(M::POST, "/api/globals/{slug}/unpublish", versions::unpublish_global, Info::write(Who::Rules).docs().needs(&[Global]))
+        .add(M::GET, "/api/globals/{slug}/versions", versions::list_global, Info::read(Who::Rules).docs().needs(&[Global]))
+        .add(M::GET, "/api/globals/{slug}/versions/{vid}", versions::get_global, Info::read(Who::Rules).docs().needs(&[Global, Version]))
+        .add(M::POST, "/api/globals/{slug}/versions/{vid}/restore", versions::restore_global, Info::write(Who::Rules).docs().needs(&[Global, Version]))
+        .add(M::GET, "/api/globals/{slug}/diff", versions::diff_global, Info::read(Who::Rules).docs().needs(&[Global]))
+        .add(M::GET, "/api/globals/{slug}/access", access::global_report, Info::read(Who::Rules).needs(&[Global]))
+        .add(M::POST, "/api/globals/{slug}/preview", preview::global, Info::write(Who::SignedIn).needs(&[Global]))
+        .add(M::POST, "/api/globals/{slug}/share", share::mint_global, Info::write(Who::SignedIn).needs(&[Global]))
+        .add(M::DELETE, "/api/globals/{slug}/share", share::revoke_global, Info::write(Who::SignedIn).needs(&[Global]))
+        .add(M::GET, "/api/globals/{slug}/share", share::list_global, Info::read(Who::SignedIn).needs(&[Global]))
+        .add(M::DELETE, "/api/globals/{slug}/share/{share}", share::revoke_global_one, Info::write(Who::SignedIn).needs(&[Global, Share]))
+        .add(M::GET, "/api/auth/shares", share::list_mine, Info::read(Who::SignedIn))
+        .add(M::DELETE, "/api/auth/shares", share::revoke_mine, Info::write(Who::SignedIn))
+        .add(M::DELETE, "/api/auth/shares/{share}", share::revoke_mine_one, Info::write(Who::SignedIn).needs(&[Share]))
+        .add(M::POST, "/api/globals/{slug}/live-preview", preview::live_global, Info::write(Who::SignedIn).docs().needs(&[Global]).body(LIVE))
+        .add(M::PUT, "/api/globals/{slug}/schedule", schedule::put_global, Info::write(Who::Rules).needs(&[Global]).body(SCHEDULE))
+        .add(M::GET, "/api/globals/{slug}/schedule", schedule::get_global, Info::read(Who::Rules).needs(&[Global]))
+        .add(M::DELETE, "/api/globals/{slug}/schedule", schedule::delete_global, Info::write(Who::Rules).needs(&[Global]))
+        .add(M::GET, "/api/{collection}", documents::list, Info::read(Who::Rules).docs().needs(&[Collection]))
+        .add(M::POST, "/api/{collection}", documents::create, Info::write(Who::Rules).docs().needs(&[Collection]).body(DOC))
+        .add(M::POST, "/api/publish-batch", versions::publish_batch, Info::write(Who::Rules).needs(&[Document]).body(r#"{"documents": [{"collection": "{collection}", "id": "{id}"}]}"#))
+        .add(M::POST, "/api/upload-instructions", uploads::upload_instructions, Info::write(Who::Rules).needs(&[Collection]).body(r#"{"collectionSlug": "{collection}", "filename": "a.png", "mimeType": "image/png", "filesize": 1}"#))
+        .add(M::POST, "/api/{collection}/upload-instructions", uploads::instructions_for, Info::write(Who::Rules).needs(&[Collection]).body(r#"{"filename": "a.png", "mimeType": "image/png", "filesize": 1}"#))
+        .add(M::GET, "/api/{collection}/trash", trash::list, Info::read(Who::Rules).docs().needs(&[Collection]))
+        .add(M::DELETE, "/api/{collection}/trash", trash::empty, Info::write(Who::Rules).needs(&[Collection]))
+        .add(M::DELETE, "/api/{collection}/trash/{id}", trash::purge, Info::write(Who::Rules).needs(&[Trashed]))
+        .add(M::GET, "/api/{collection}/access", access::documents_report, Info::read(Who::Rules).needs(&[Collection]))
+        // `GET` answers `HEAD` too.
+        .add(M::GET, "/api/{collection}/file/{filename}", files::serve, Info::read(Who::Rules).docs().needs(&[File]))
+        .add(M::POST, "/api/{collection}/trash/{id}/restore", trash::restore, Info::write(Who::Rules).docs().needs(&[Trashed]))
+        .add(M::GET, "/api/{collection}/{id}", documents::get, Info::read(Who::Rules).docs().needs(&[Document]))
+        .add(M::PATCH, "/api/{collection}/{id}", documents::update, Info::write(Who::Rules).docs().needs(&[Document]).body(DOC))
+        .add(M::DELETE, "/api/{collection}/{id}", documents::delete, Info::write(Who::Rules).needs(&[Document]))
+        .add(M::GET, "/api/{collection}/{id}/references", documents::references, Info::read(Who::Rules).docs().needs(&[Document]))
+        .add(M::POST, "/api/{collection}/{id}/publish", versions::publish, Info::write(Who::Rules).docs().needs(&[Document]))
+        .add(M::POST, "/api/{collection}/{id}/unpublish", versions::unpublish, Info::write(Who::Rules).docs().needs(&[Document]))
+        .add(M::GET, "/api/{collection}/{id}/versions", versions::list, Info::read(Who::Rules).docs().needs(&[Document]))
+        .add(M::GET, "/api/{collection}/{id}/versions/{vid}", versions::get, Info::read(Who::Rules).docs().needs(&[Document, Version]))
+        .add(M::POST, "/api/{collection}/{id}/versions/{vid}/restore", versions::restore, Info::write(Who::Rules).docs().needs(&[Document, Version]))
+        .add(M::GET, "/api/{collection}/{id}/diff", versions::diff, Info::read(Who::Rules).docs().needs(&[Document]))
+        .add(M::GET, "/api/{collection}/{id}/access", access::document_report, Info::read(Who::Rules).needs(&[Document]))
+        .add(M::POST, "/api/{collection}/{id}/preview", preview::document, Info::write(Who::SignedIn).needs(&[Document]))
+        .add(M::POST, "/api/{collection}/{id}/share", share::mint_document, Info::write(Who::SignedIn).needs(&[Document]))
+        .add(M::DELETE, "/api/{collection}/{id}/share", share::revoke_document, Info::write(Who::SignedIn).needs(&[Document]))
+        .add(M::GET, "/api/{collection}/{id}/share", share::list_document, Info::read(Who::SignedIn).needs(&[Document]))
+        .add(M::DELETE, "/api/{collection}/{id}/share/{share}", share::revoke_document_one, Info::write(Who::SignedIn).needs(&[Document, Share]))
+        .add(M::POST, "/api/{collection}/{id}/live-preview", preview::live_document, Info::write(Who::SignedIn).docs().needs(&[Document]).body(LIVE))
+        .add(M::PUT, "/api/{collection}/{id}/schedule", schedule::put, Info::write(Who::Rules).needs(&[Document]).body(SCHEDULE))
+        .add(M::GET, "/api/{collection}/{id}/schedule", schedule::get, Info::read(Who::Rules).needs(&[Document]))
+        .add(M::DELETE, "/api/{collection}/{id}/schedule", schedule::delete, Info::write(Who::Rules).needs(&[Document]))
+        .merge(auth::routes())
+        .finish()
 }
 
 /// How long a request may take: `uploads` for one that may carry a file or waits for its
@@ -727,6 +671,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use axum::http::StatusCode;
+    use axum::routing::{get, post};
     use http_body_util::BodyExt;
     use serde_json::Value;
     use tower::ServiceExt;

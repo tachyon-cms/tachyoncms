@@ -5,9 +5,8 @@ use axum::Router;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, SET_COOKIE, USER_AGENT};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tachyon_core::access::{Caller, strip_unreadable};
@@ -26,43 +25,40 @@ use super::{new_session_token, token_hash};
 use crate::access::{caller_of, signed_in_as};
 use crate::documents::json_body;
 use crate::populate::to_value;
+use crate::routes::{RouteInfo, Routes};
 use crate::{ApiError, AppState};
 
-pub(crate) fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/api/setup", get(setup_needed).post(setup))
-        .route("/api/auth/login", post(login))
-        .route("/api/auth/logout", post(logout))
-        .route("/api/auth/me", get(me))
-        .route("/api/auth/sessions", get(sessions))
-        .route("/api/auth/sessions/{id}", delete(end_session))
-        .route("/api/auth/password", post(change_password))
-        .route(
-            "/api/auth/keys",
-            get(super::keys::list).post(super::keys::create),
-        )
-        .route("/api/auth/keys/{id}", delete(super::keys::revoke))
-        .route("/api/auth/keys/{id}/rotate", post(super::keys::rotate))
-        .route(
-            "/api/users",
-            get(super::users::list).post(super::users::create),
-        )
+/// These routes, each with its row in the route table.
+pub(crate) fn routes() -> (Router<AppState>, Vec<RouteInfo>) {
+    use crate::routes::{Info, Need::*, Who};
+    use Method as M;
+    const SIGN_IN: &str = r#"{"email": "ada@example.com", "password": "correct horse battery"}"#;
+    Routes::new()
+        .add(M::GET, "/api/setup", setup_needed, Info::read(Who::Public))
+        .add(M::POST, "/api/setup", setup, Info::exempt(Who::Public).docs().body(r#"{"email": "ada@example.com", "name": "Ada", "password": "correct horse battery"}"#))
+        .add(M::POST, "/api/auth/login", login, Info::exempt(Who::Public).docs().body(SIGN_IN))
+        .add(M::POST, "/api/auth/logout", logout, Info::exempt(Who::SignedIn))
+        .add(M::GET, "/api/auth/me", me, Info::read(Who::SignedIn).docs())
+        .add(M::GET, "/api/auth/sessions", sessions, Info::read(Who::SignedIn))
+        .add(M::DELETE, "/api/auth/sessions/{id}", end_session, Info::write(Who::SignedIn).needs(&[Session]))
+        .add(M::POST, "/api/auth/password", change_password, Info::write(Who::SignedIn).body(r#"{"current": "correct horse battery", "new": "another horse battery"}"#))
+        .add(M::GET, "/api/auth/keys", super::keys::list, Info::read(Who::SignedIn))
+        .add(M::POST, "/api/auth/keys", super::keys::create, Info::write(Who::SignedIn).body(r#"{"name": "site", "scopes": ["{collection}:read"]}"#))
+        .add(M::DELETE, "/api/auth/keys/{id}", super::keys::revoke, Info::write(Who::SignedIn).needs(&[Key]))
+        .add(M::POST, "/api/auth/keys/{id}/rotate", super::keys::rotate, Info::write(Who::SignedIn).needs(&[Key]))
+        .add(M::GET, "/api/users", super::users::list, Info::read(Who::Users).docs())
+        .add(M::POST, "/api/users", super::users::create, Info::write(Who::Users).docs().body(r#"{"email": "ed@example.com", "name": "Ed", "password": "correct horse battery", "role": "editor"}"#))
         // Before `/api/users/{id}`'s fallback could read "access" as an id.
-        .route("/api/users/access", get(crate::access::users_report))
-        .route(
-            "/api/users/{id}",
-            get(super::users::get)
-                .patch(super::users::update)
-                .delete(super::users::delete),
-        )
-        .route(
-            "/api/admin/roles",
-            get(super::roles::list).post(super::roles::create),
-        )
-        .route(
-            "/api/admin/roles/{slug}",
-            axum::routing::put(super::roles::update).delete(super::roles::delete),
-        )
+        .add(M::GET, "/api/users/access", crate::access::users_report, Info::read(Who::Rules))
+        // Your own account; any account with the Users ability.
+        .add(M::GET, "/api/users/{id}", super::users::get, Info::read(Who::SignedIn).docs().needs(&[User]))
+        .add(M::PATCH, "/api/users/{id}", super::users::update, Info::write(Who::SignedIn).docs().needs(&[User]).body(r#"{"name": "Ed"}"#))
+        .add(M::DELETE, "/api/users/{id}", super::users::delete, Info::write(Who::Users).needs(&[User]))
+        .add(M::GET, "/api/admin/roles", super::roles::list, Info::read(Who::SignedIn))
+        .add(M::POST, "/api/admin/roles", super::roles::create, Info::write(Who::Users).body(r#"{"slug": "writer", "name": "Writer", "abilities": {"content": "own", "schemas": false, "users": false}}"#))
+        .add(M::PUT, "/api/admin/roles/{slug}", super::roles::update, Info::write(Who::Users).needs(&[Role]).body(r#"{"name": "Writer", "abilities": {"content": "own", "schemas": false, "users": false}}"#))
+        .add(M::DELETE, "/api/admin/roles/{slug}", super::roles::delete, Info::write(Who::Users).needs(&[Role]))
+        .finish()
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(
