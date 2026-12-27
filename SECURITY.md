@@ -34,6 +34,15 @@ listed address can claim to be any client.
 The [security model](https://docs.tachyoncms.com/security-model) covers the
 rest, including what you're responsible for when you deploy it.
 
+## Threat model and route inventory
+
+The [threat model](security/threat-model.md) maps every trust boundary and
+entry point to the threats against it, and names the file and test that
+guard each one, or says why there isn't one yet. The
+[route inventory](security/routes.md) lists every route with who may call
+it, the rate limit it falls under, and whether it can return document data.
+[security/README.md](security/README.md) says what else the folder holds.
+
 ## Reporting a vulnerability
 
 Please don't report security issues in public issues, discussions or pull requests.
