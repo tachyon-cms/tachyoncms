@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from "@testing-library/svelte";
 import { flushSync } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import Page from "./+page.svelte";
+import { forgetSetupToken, setupToken, takeSetupToken } from "#lib/setup/token.ts";
 
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
 // The templates arrive by import() on Finish; `chunk.fails` makes that load fail, as an old tab's
@@ -37,6 +38,64 @@ afterEach(() => {
   fetchMock.mockReset();
   vi.mocked(goto).mockReset();
   vi.unstubAllGlobals();
+  forgetSetupToken();
+  history.replaceState(null, "", "/");
+});
+
+const sent = (i = 0) => JSON.parse(String(fetchMock.mock.calls[i][1]?.body));
+
+test("the screen takes ?token= from the setup link, drops it from the address, and sends it", async () => {
+  history.replaceState({ kept: 1 }, "", "/admin/setup?token=abc-_9&other=1#top");
+  takeSetupToken();
+  expect(location.pathname + location.search + location.hash).toBe("/admin/setup?other=1#top");
+  expect(history.state).toEqual({ kept: 1 });
+  expect(localStorage.length + sessionStorage.length).toBe(0);
+  render(Page);
+  // The link carried it, so there's nothing to paste.
+  expect(screen.queryByLabelText("Setup token")).toBeNull();
+  fetchMock.mockResolvedValueOnce(answer(409, { title: "Conflict" }));
+  await fill();
+  await vi.waitFor(() => expect(calls()).toEqual(["POST /api/setup"]));
+  expect(sent()).toEqual({ name: "Ann", email: "ann@example.com", password: "a long password", token: "abc-_9" });
+});
+
+test("only a setup address gives up a token", () => {
+  history.replaceState(null, "", "/admin/sign-in/?token=abc");
+  takeSetupToken();
+  expect(location.search).toBe("?token=abc");
+  expect(setupToken()).toBe("");
+});
+
+test("without a link, a Setup token field says where to find it", async () => {
+  render(Page);
+  const field = screen.getByLabelText("Setup token");
+  expect(field.getAttribute("autocomplete")).toBe("off");
+  const hint = document.getElementById(field.getAttribute("aria-describedby") ?? "");
+  expect(hint?.textContent).toBe("It's in the server log, in the line that starts with setup needed.");
+  await fireEvent.input(field, { target: { value: " pasted " } });
+  fetchMock.mockResolvedValueOnce(answer(409, { title: "Conflict" }));
+  await fill();
+  await vi.waitFor(() => expect(calls()).toEqual(["POST /api/setup"]));
+  expect(sent().token).toBe("pasted");
+});
+
+test("403 setup_token shows the hint as the token field's error", async () => {
+  history.replaceState(null, "", "/admin/setup/?token=stale");
+  takeSetupToken();
+  render(Page);
+  fetchMock.mockResolvedValueOnce(
+    answer(403, { title: "Forbidden", code: "setup_token", detail: "The setup token is missing or wrong." }),
+  );
+  await fill();
+  const field = await screen.findByLabelText("Setup token");
+  await vi.waitFor(() => expect(document.activeElement).toBe(field));
+  // The link's token isn't shown; the owner pastes the one from the log.
+  expect((field as HTMLInputElement).value).toBe("");
+  expect(setupToken()).toBe("");
+  expect(field.getAttribute("aria-invalid")).toBe("true");
+  const error = document.getElementById(field.getAttribute("aria-describedby") ?? "");
+  expect(error?.textContent).toBe("It's in the server log, in the line that starts with setup needed.");
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 async function fill() {

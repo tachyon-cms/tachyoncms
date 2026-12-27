@@ -18,7 +18,9 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
-use common::{ADMIN, PASSWORD, Res, add_user, assert_problem, png, send, signed_in, upload};
+use common::{
+    ADMIN, PASSWORD, Res, add_user, assert_problem, png, send, setup_json, signed_in, upload,
+};
 use http_body_util::BodyExt;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as Key;
@@ -151,7 +153,7 @@ async fn router(pool: &PgPool, d: &Dirs) -> Router {
 
 async fn admin(pool: &PgPool, d: &Dirs) -> Router {
     let app = router(pool, d).await;
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     signed_in(app, ADMIN).await
@@ -1218,7 +1220,7 @@ async fn the_stored_file_carries_its_sniffed_type(pool: PgPool) {
     all.insert("typed".into(), Arc::new(typed));
     o.uploads.storages = Arc::new(Storages(all));
     let app = tachyon_api::router_with(pool.clone(), o).await.unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = setup_json(&pool, ADMIN, PASSWORD).await;
     assert_eq!(
         send(&app, "POST", "/api/setup", Some(&body.to_string()))
             .await
@@ -1973,7 +1975,7 @@ async fn an_upload_gone_mid_claim_is_unclaimable(pool: PgPool) {
     all.insert("vanishing".into(), Arc::new(vanishing));
     o.uploads.storages = Arc::new(Storages(all));
     let app = tachyon_api::router_with(pool.clone(), o).await.unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201);
     let app = signed_in(app, ADMIN).await;
@@ -2006,7 +2008,7 @@ async fn azure_instructions_carry_blob_type(pool: PgPool) {
     all.insert("azure".into(), Arc::new(azure));
     o.uploads.storages = Arc::new(Storages(all));
     let app = tachyon_api::router_with(pool.clone(), o).await.unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     let app = signed_in(app, ADMIN).await;
@@ -2065,7 +2067,7 @@ async fn a_signing_failure_is_unavailable(pool: PgPool) {
     all.insert("revoked".into(), Arc::new(revoked));
     o.uploads.storages = Arc::new(Storages(all));
     let app = tachyon_api::router_with(pool.clone(), o).await.unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     let app = signed_in(app, ADMIN).await;
@@ -2435,7 +2437,7 @@ async fn a_claimed_upload_with_a_taken_id_is_given_up(pool: PgPool) {
     let app = tachyon_api::router_with(pool.clone(), options)
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     let app = signed_in(app, ADMIN).await;

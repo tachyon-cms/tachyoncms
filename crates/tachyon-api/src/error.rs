@@ -132,6 +132,7 @@ impl From<DbError> for ApiError {
                 Self::Forbidden("An access rule doesn't let you change this document.".into())
             }
             DbError::IdTaken => Self::Conflict(ID_TAKEN.into()),
+            DbError::SetupToken => Self::setup_token(),
             DbError::SchemaInUse(why) => Self::Conflict(why).coded("referenced"),
             DbError::Stale { label } => Self::Conflict(format!(
                 "{label} changed since you opened it. Reload it and try again."
@@ -160,6 +161,15 @@ impl From<DbError> for ApiError {
 }
 
 impl ApiError {
+    /// A setup whose token is missing or wrong.
+    pub(crate) fn setup_token() -> Self {
+        Self::Forbidden(
+            "The setup token is missing or wrong. It's in the server log, or run tachyon setup-token on the host."
+                .into(),
+        )
+        .coded("setup_token")
+    }
+
     /// This error answered with `code`.
     pub(crate) fn coded(self, code: &'static str) -> Self {
         Self::Coded {

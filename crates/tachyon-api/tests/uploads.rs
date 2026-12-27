@@ -78,7 +78,7 @@ async fn router(pool: &PgPool, d: &Dirs) -> Router {
 /// The API over `d`, set up and signed in as its first Admin.
 async fn admin(pool: &PgPool, d: &Dirs) -> Router {
     let app = router(pool, d).await;
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     signed_in(app, ADMIN).await
@@ -1092,7 +1092,7 @@ async fn the_server_limit_applies_without_a_collection_one(pool: PgPool) {
     let mut o = options(&d, 0);
     o.uploads.max_file_size = 1000;
     let app = tachyon_api::router_with(pool.clone(), o).await.unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     assert_eq!(
         send(&app, "POST", "/api/setup", Some(&body.to_string()))
             .await
@@ -2045,7 +2045,7 @@ async fn upload_limits_list_storages_and_limits(pool: PgPool) {
     let app = tachyon_api::router_with(pool.clone(), two_storages(&d))
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     let app = signed_in(app, ADMIN).await;
     let got = ok(&app, "GET", "/api/admin/uploads", None).await;
@@ -2126,7 +2126,7 @@ async fn upload_limits_name_a_remote_storage_without_leaking_it(pool: PgPool) {
     let mut o = options(&d, 0);
     o.uploads.storages = Arc::new(storages);
     let app = tachyon_api::router_with(pool.clone(), o).await.unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     let app = signed_in(app, ADMIN).await;
     let got = ok(&app, "GET", "/api/admin/uploads", None).await;

@@ -228,6 +228,66 @@ pub async fn ensure_users_collection(pool: &PgPool) -> Result<Collection, DbErro
     }
 }
 
+/// Takes the one lock every setup attempt and token change shares, and refuses with
+/// `Conflict` once any account exists.
+async fn lock_setup(tx: &mut PgConnection) -> Result<(), DbError> {
+    // An arbitrary constant.
+    sqlx::query!("SELECT pg_advisory_xact_lock(7311001)")
+        .fetch_one(&mut *tx)
+        .await?;
+    let any = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM accounts WHERE tenant_id = $1) AS "any!""#,
+        DEFAULT_TENANT,
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if any {
+        return Err(DbError::Conflict("an account".into()));
+    }
+    Ok(())
+}
+
+/// Stores `hash` as the setup token, unless one is stored already or an account exists:
+/// true when this call stored it. Servers starting together store one between them.
+pub async fn insert_setup_token(pool: &PgPool, hash: &[u8]) -> Result<bool, DbError> {
+    let done = sqlx::query!(
+        r#"INSERT INTO setup_tokens (hash)
+           SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE tenant_id = $2)
+           ON CONFLICT (id) DO NOTHING"#,
+        hash,
+        DEFAULT_TENANT,
+    )
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Stores `hash` as the setup token in place of any other; refused with `Conflict` once an
+/// account exists.
+pub async fn replace_setup_token(pool: &PgPool, hash: &[u8]) -> Result<(), DbError> {
+    in_tx(pool, async |tx| {
+        lock_setup(tx).await?;
+        sqlx::query!(
+            r#"INSERT INTO setup_tokens (hash) VALUES ($1)
+               ON CONFLICT (id) DO UPDATE SET hash = EXCLUDED.hash, created_at = now()"#,
+            hash,
+        )
+        .execute(&mut *tx)
+        .await?;
+        Ok(End::Commit(()))
+    })
+    .await
+}
+
+/// The stored setup token's hash, if there is one.
+pub async fn setup_token_hash(pool: &PgPool) -> Result<Option<Vec<u8>>, DbError> {
+    Ok(
+        sqlx::query_scalar!("SELECT hash FROM setup_tokens WHERE id = 1")
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
 /// Whether anyone has an account yet (so setup has run).
 pub async fn has_accounts(pool: &PgPool) -> Result<bool, DbError> {
     Ok(sqlx::query_scalar!(
@@ -241,13 +301,14 @@ pub async fn has_accounts(pool: &PgPool) -> Result<bool, DbError> {
     .await?)
 }
 
-/// Creates a user document and its account together. With `setup`, only while no account
-/// exists: concurrent setups are serialised by a lock, so exactly one wins.
+/// Creates a user document and its account together. With `setup`, the setup token's hash,
+/// only while no account exists and that token is stored: concurrent setups are serialised by
+/// a lock, so exactly one wins, and it deletes the token.
 pub async fn create_account(
     pool: &PgPool,
     users: &Collection,
     new: &NewAccount<'_>,
-    setup: bool,
+    setup: Option<&[u8]>,
 ) -> Result<Uuid, DbError> {
     // The profile holds a name when the users collection has that field.
     let profile = if users.schema.data().iter().any(|f| f.name == "name") {
@@ -267,7 +328,7 @@ pub async fn create_account_with(
     users: &Collection,
     new: &NewAccount<'_>,
     profile: &crate::documents::Prepared,
-    setup: bool,
+    setup: Option<&[u8]>,
     actor: Option<Uuid>,
 ) -> Result<Uuid, DbError> {
     in_tx(pool, async |tx| {
@@ -285,23 +346,19 @@ pub async fn create_account_in(
     users: &Collection,
     new: &NewAccount<'_>,
     profile: &crate::documents::Prepared,
-    setup: bool,
+    setup: Option<&[u8]>,
     actor: Option<Uuid>,
     sent: Option<Uuid>,
 ) -> Result<Uuid, DbError> {
-    if setup {
-        // An arbitrary constant: the one lock every setup attempt shares.
-        sqlx::query!("SELECT pg_advisory_xact_lock(7311001)")
-            .fetch_one(&mut *tx)
-            .await?;
-        let any = sqlx::query_scalar!(
-            r#"SELECT EXISTS (SELECT 1 FROM accounts WHERE tenant_id = $1) AS "any!""#,
-            DEFAULT_TENANT,
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if any {
-            return Err(DbError::Conflict("an account".into()));
+    if let Some(token_hash) = setup {
+        lock_setup(&mut *tx).await?;
+        // The caller checked the token already; this catches one replaced since.
+        let taken = sqlx::query!("DELETE FROM setup_tokens WHERE hash = $1", token_hash)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if taken == 0 {
+            return Err(DbError::SetupToken);
         }
     }
     if let Some(id) = sent {

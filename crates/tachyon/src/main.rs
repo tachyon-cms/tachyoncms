@@ -38,6 +38,8 @@ enum Command {
         #[command(subcommand)]
         command: SchemaCommand,
     },
+    /// Print a new link to the admin's setup, replacing any earlier one. Only before setup.
+    SetupToken,
     /// Keep a server's content as a folder of Markdown and JSON files. Uses TACHYON_API_KEY.
     Content {
         #[command(subcommand)]
@@ -193,8 +195,15 @@ async fn main() -> anyhow::Result<()> {
                 tracing::info!(count, "wiped the logins of users an older server deleted");
             }
             tracing::info!(addr = %config.listen, "listening");
+            let has_accounts = tachyon_db::auth::has_accounts(&pool).await?;
+            let token = if has_accounts {
+                None
+            } else {
+                tachyon_api::auth::setup_token::on_start(&pool).await?
+            };
+            // The only place the token is logged, and only by the server that stored it.
             if let Some(warning) =
-                config::setup_warning(tachyon_db::auth::has_accounts(&pool).await?, &public_url)
+                config::setup_warning(has_accounts, &public_url, token.as_deref())
             {
                 tracing::warn!("{warning}");
             }
@@ -217,6 +226,13 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Command::Migrate => {}
+        Command::SetupToken => match tachyon_api::auth::setup_token::replace(&pool).await {
+            Ok(token) => println!("{}", config::setup_link(&config.cms_url(), &token)),
+            Err(tachyon_db::DbError::Conflict(_)) => {
+                anyhow::bail!("setup is done already: sign in, or ask an Admin for an account")
+            }
+            Err(e) => return Err(e.into()),
+        },
         Command::Content { .. } => unreachable!("client commands return before Config::load"),
         Command::Schema { command } => match command {
             SchemaCommand::Export { out } => {

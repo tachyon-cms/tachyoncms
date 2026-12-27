@@ -102,20 +102,21 @@ The `npm` line builds the admin, which then goes into the binary. Skip it and ev
 
 `SQLX_OFFLINE=true` builds against the query data checked into the repo. Without it, sqlx checks every query against the database you just started, which stays empty until the server's first run migrates it, so the build fails.
 
-The server listens on `127.0.0.1:3000`. Until someone runs setup it logs `setup needed`, and nothing can be changed.
+The server listens on `127.0.0.1:3000`. Until someone runs setup it logs `setup needed`, and nothing can be changed. On the first start that line holds a link with a one-time setup token, so only someone who can read the log can make the first Admin. Lost it, or restarted? `tachyon setup-token` prints a new link and retires the old one.
 
 Every request gets one log line with its method, path, status, time in milliseconds and `requestId`, the same ID an error answer carries, so a `403` someone pastes you can be found. The query string is left out, since it can hold what someone searched for. `RUST_LOG=info,tachyon_api::request_id=warn` turns the lines off.
 
 ### First run
 
-Open [localhost:3000/admin/](http://localhost:3000/admin/). The setup wizard makes your Admin account, then offers to start you with a Blog, a Business site or Docs. Or start with nothing and build your own content types under Content types, or over the API, as below.
+Open the link from the `setup needed` line. The setup wizard makes your Admin account, then offers to start you with a Blog, a Business site or Docs. Or start with nothing and build your own content types under Content types, or over the API, as below.
 
-Setting up from a script? Over the API, create the first Admin. This works once; after that, setup refuses.
+Setting up from a script? Get a token on the host, then create the first Admin over the API. This works once; after that, setup refuses.
 
 ```bash
+SETUP_TOKEN="$(SQLX_OFFLINE=true cargo run -q -p tachyon -- setup-token | sed 's/.*token=//')"
 curl -X POST localhost:3000/api/setup \
   -H 'content-type: application/json' \
-  -d '{"email": "you@example.com", "name": "You", "password": "a long passphrase you will remember"}'
+  -d '{"email": "you@example.com", "name": "You", "password": "a long passphrase you will remember", "token": "'"$SETUP_TOKEN"'"}'
 ```
 
 Sign in. A browser gets a session cookie; from the command line, ask for a bearer token instead and keep it:

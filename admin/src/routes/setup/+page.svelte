@@ -10,11 +10,17 @@
   import Password from "#lib/ui/Password.svelte";
   import Starter from "#lib/setup/Starter.svelte";
   import { ownsNothing } from "#lib/setup/starter.ts";
+  import { forgetSetupToken, setupToken } from "#lib/setup/token.ts";
   import type { Template } from "#lib/setup/templates.ts";
 
   const fields = ["name", "email", "password"] as const;
   let tryAnyway = $state(false);
   let values = $state({ name: "", email: "", password: "" });
+  // From the link the server logs; without one, or when it's refused, the owner pastes it.
+  let token = $state(setupToken());
+  let askToken = $state(!setupToken());
+  let tokenError = $state("");
+  let tokenInput = $state<HTMLInputElement>();
   let errors = $state<{ path: string; message: string }[]>([]);
   let error = $state<Problem>();
   let done = $state(false);
@@ -67,9 +73,10 @@
     busy = true;
     error = undefined;
     errors = [];
+    tokenError = "";
     const email = values.email.trim();
     try {
-      await request("POST", "/api/setup", { json: { ...values, email } });
+      await request("POST", "/api/setup", { json: { ...values, email, token: token.trim() } });
     } catch (err) {
       busy = false;
       if (err instanceof ApiError && err.status === 409) {
@@ -77,6 +84,15 @@
         session.setup.needed = false;
         done = true;
         values.password = "";
+        forgetSetupToken();
+      } else if (err instanceof ApiError && err.status === 403 && err.code === "setup_token") {
+        // A link's token isn't shown: the field starts empty for the one from the log.
+        if (!askToken) token = "";
+        forgetSetupToken();
+        askToken = true;
+        tokenError = t("setup.tokenHint");
+        await tick();
+        tokenInput?.focus();
       } else if (err instanceof ApiError && err.status === 422 && err.errors.length) {
         errors = err.errors;
         // Focus the summary once it's drawn, so the errors are read out first.
@@ -89,6 +105,8 @@
     }
     // Setup doesn't sign in, so sign in with what was just typed.
     session.setup.needed = false;
+    token = "";
+    forgetSetupToken();
     try {
       if ((await signIn(email, values.password)) === "ok") {
         values.password = "";
@@ -169,6 +187,27 @@
         </div>
       {/if}
       <form method="post" onsubmit={submit} novalidate>
+        {#if askToken}
+          <label for="token">{t("setup.token")}</label>
+          <input
+            id="token"
+            type="text"
+            bind:this={tokenInput}
+            bind:value={token}
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            required
+            aria-invalid={!!tokenError}
+            aria-describedby={tokenError ? "token-error" : "token-hint"}
+          />
+          {#if tokenError}
+            <p class="field-error" id="token-error">{tokenError}</p>
+          {:else}
+            <p class="hint" id="token-hint">{t("setup.tokenHint")}</p>
+          {/if}
+        {/if}
+
         <label for="name">{t("setup.name")}</label>
         <input
           id="name"

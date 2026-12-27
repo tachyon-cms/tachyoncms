@@ -32,18 +32,44 @@ async fn setup_creates_an_account_only_when_there_are_none(pool: PgPool) {
         password_hash: "h",
         role: "admin",
     };
-    auth::create_account(&pool, &users, &new, true)
+    // Without the stored token, refused.
+    assert!(matches!(
+        auth::create_account(&pool, &users, &new, Some(b"token hash")).await,
+        Err(DbError::SetupToken)
+    ));
+    assert!(
+        auth::insert_setup_token(&pool, b"token hash")
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        auth::create_account(&pool, &users, &new, Some(b"another hash")).await,
+        Err(DbError::SetupToken)
+    ));
+    auth::create_account(&pool, &users, &new, Some(b"token hash"))
         .await
         .unwrap();
+    assert_eq!(auth::setup_token_hash(&pool).await.unwrap(), None);
     assert!(auth::has_accounts(&pool).await.unwrap());
     let again = NewAccount {
         email: "c@d.co",
         ..new
     };
     assert!(matches!(
-        auth::create_account(&pool, &users, &again, true).await,
+        auth::create_account(&pool, &users, &again, Some(b"token hash")).await,
         Err(DbError::Conflict(_))
     ));
+    // Once an account exists, no token is stored or replaced.
+    assert!(
+        !auth::insert_setup_token(&pool, b"token hash")
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        auth::replace_setup_token(&pool, b"token hash").await,
+        Err(DbError::Conflict(_))
+    ));
+    assert_eq!(auth::setup_token_hash(&pool).await.unwrap(), None);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -57,7 +83,7 @@ async fn accounts_are_unique_by_lowercased_email(pool: PgPool) {
         role: "viewer",
     };
     assert!(matches!(
-        auth::create_account(&pool, &users, &dup, false).await,
+        auth::create_account(&pool, &users, &dup, None).await,
         Err(DbError::Conflict(_))
     ));
     let found = auth::account_by_email(&pool, "ANN@example.com")

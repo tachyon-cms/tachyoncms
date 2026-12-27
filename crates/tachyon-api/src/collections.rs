@@ -1405,8 +1405,9 @@ mod tests {
     /// An Admin, `posts` with a title, and a queued rename of it to `headline`.
     async fn queued(pool: &PgPool) -> (AppState, Uuid) {
         let app = crate::router(pool.clone()).await.unwrap();
-        let setup =
-            json!({"email": "a@example.com", "name": "A", "password": "a long enough passphrase"});
+        let token = crate::auth::setup_token::replace(pool).await.unwrap();
+        let setup = json!({"email": "a@example.com", "name": "A",
+                           "password": "a long enough passphrase", "token": token});
         let res = app
             .oneshot(
                 Request::post("/api/setup")

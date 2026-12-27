@@ -2452,7 +2452,7 @@ mod tests {
             password_hash: "x",
             role: "viewer",
         };
-        let me = create_account(&pool, &users, &new, false).await.unwrap();
+        let me = create_account(&pool, &users, &new, None).await.unwrap();
         let schema = |v: Value| -> CollectionSchema { serde_json::from_value(v).unwrap() };
         for s in [
             json!({"slug": "boards", "access": {"read": {"title": "$user.name"}},
@@ -2528,7 +2528,7 @@ mod tests {
             password_hash: "x",
             role: "viewer",
         };
-        let me = create_account(&pool, &users, &new, false).await.unwrap();
+        let me = create_account(&pool, &users, &new, None).await.unwrap();
         // Only an update rule reads the profile, which references never need.
         let tasks = json!({"slug": "tasks", "access": {"update": {"title": "$user.name"}},
                            "fields": [{"name": "title", "type": "text"}]});

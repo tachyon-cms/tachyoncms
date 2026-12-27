@@ -16,8 +16,14 @@ use sqlx::PgPool;
 const PASSWORD: &str = "a long enough passphrase";
 const ORIGIN: &str = "http://localhost:3000";
 
-async fn setup(app: &Router) -> Res {
-    let body = json!({"email": "Admin@Example.com", "name": "Ada", "password": PASSWORD});
+async fn setup(app: &Router, pool: &PgPool) -> Res {
+    setup_with(app, &common::setup_token(pool).await).await
+}
+
+/// Setup with `token`, which may be wrong.
+async fn setup_with(app: &Router, token: &str) -> Res {
+    let body = json!({"email": "Admin@Example.com", "name": "Ada", "password": PASSWORD,
+                      "token": token});
     send_with(
         app,
         Request::builder().method("POST").uri("/api/setup"),
@@ -59,15 +65,18 @@ async fn as_cookie(
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn setup_creates_the_first_admin_once(pool: PgPool) {
-    let app = tachyon_api::router(pool).await.unwrap();
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
     assert_eq!(
         send(&app, "GET", "/api/setup", None).await.json,
-        json!({"needed": true, "publicUrl": "http://localhost:3000"})
+        json!({"needed": true, "publicUrl": "http://localhost:3000", "tokenRequired": true})
     );
-    let (a, b) = tokio::join!(setup(&app), setup(&app));
+    // Both with the one token, as two tabs opened from the same link would send it.
+    let token = common::setup_token(&pool).await;
+    let (a, b) = tokio::join!(setup_with(&app, &token), setup_with(&app, &token));
     let mut statuses = [a.status.as_u16(), b.status.as_u16()];
     statuses.sort_unstable();
     assert_eq!(statuses, [201, 409], "exactly one setup wins");
+    assert_eq!(count_admins(&pool).await, 1);
     let winner = if a.status == 201 { a } else { b };
     assert_eq!(winner.json["email"], "admin@example.com");
     assert_eq!(winner.json["role"], "admin");
@@ -77,8 +86,148 @@ async fn setup_creates_the_first_admin_once(pool: PgPool) {
     );
     assert_eq!(
         send(&app, "GET", "/api/setup", None).await.json,
-        json!({"needed": false, "publicUrl": "http://localhost:3000"})
+        json!({"needed": false, "publicUrl": "http://localhost:3000", "tokenRequired": true})
     );
+}
+
+async fn count_admins(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM accounts WHERE role = 'admin'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn stored_tokens(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM setup_tokens")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+const SETUP_TOKEN_DETAIL: &str = "The setup token is missing or wrong. It's in the server log, \
+                                  or run tachyon setup-token on the host.";
+
+fn assert_setup_token_refused(res: &Res) {
+    assert_problem(res, 403);
+    assert_eq!(res.json["code"], "setup_token");
+    assert_eq!(res.json["detail"], SETUP_TOKEN_DETAIL);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn setup_needs_the_token(pool: PgPool) {
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    // Before any token is stored, every token is wrong.
+    assert_setup_token_refused(&setup_with(&app, "").await);
+    let token = common::setup_token(&pool).await;
+    let body = json!({"email": "a@b.co", "name": "A", "password": PASSWORD});
+    let missing = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
+    assert_setup_token_refused(&missing);
+    for wrong in [
+        "",
+        "x",
+        &token[1..],
+        &format!("{token}x"),
+        &token.to_uppercase(),
+    ] {
+        assert_setup_token_refused(&setup_with(&app, wrong).await);
+    }
+    assert_eq!(count_admins(&pool).await, 0);
+    assert_eq!(setup_with(&app, &token).await.status, 201);
+    // The token is never sent back.
+    let after = send(&app, "GET", "/api/setup", None).await;
+    assert!(!after.json.to_string().contains(&token));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_wrong_token_is_refused_before_hashing(pool: PgPool) {
+    // A breach service that never answers, which every password goes to before it's hashed:
+    // a wrong token must reach neither it nor the password rules.
+    let options = tachyon_api::Options {
+        auth: tachyon_api::auth::AuthConfig {
+            breach_check: true,
+            breach_check_url: "http://192.0.2.1:9".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    common::setup_token(&pool).await;
+    let start = std::time::Instant::now();
+    for password in ["short", PASSWORD] {
+        let body = json!({"email": "a@b.co", "name": "A", "password": password,
+                          "token": "wrong"});
+        let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
+        assert_setup_token_refused(&res);
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        stored_tokens(&pool).await,
+        1,
+        "a wrong token leaves the right one"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn setup_deletes_the_token(pool: PgPool) {
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let token = common::setup_token(&pool).await;
+    // A refused setup keeps it, for the owner to try again.
+    let body = json!({"email": "nope", "name": "A", "password": PASSWORD, "token": token});
+    assert_problem(
+        &send(&app, "POST", "/api/setup", Some(&body.to_string())).await,
+        422,
+    );
+    assert_eq!(stored_tokens(&pool).await, 1);
+    assert_eq!(setup_with(&app, &token).await.status, 201);
+    assert_eq!(stored_tokens(&pool).await, 0);
+    // Used once: setup is done, so the same token now meets a 409, and no new token can be
+    // made.
+    assert_problem(&setup_with(&app, &token).await, 409);
+    assert!(matches!(
+        tachyon_api::auth::setup_token::replace(&pool).await,
+        Err(tachyon_db::DbError::Conflict(_))
+    ));
+    assert_eq!(
+        tachyon_api::auth::setup_token::on_start(&pool)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(stored_tokens(&pool).await, 0);
+    assert_eq!(count_admins(&pool).await, 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_replaced_token_no_longer_works(pool: PgPool) {
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let old = common::setup_token(&pool).await;
+    let new = common::setup_token(&pool).await;
+    assert_ne!(old, new);
+    assert_setup_token_refused(&setup_with(&app, &old).await);
+    assert_eq!(setup_with(&app, &new).await.status, 201);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn two_servers_starting_make_one_token(pool: PgPool) {
+    use tachyon_api::auth::setup_token::on_start;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let started = futures_util::future::join_all((0..8).map(|_| on_start(&pool))).await;
+    let tokens: Vec<String> = started.into_iter().filter_map(|t| t.unwrap()).collect();
+    assert_eq!(
+        tokens.len(),
+        1,
+        "only one server stores, and so knows, the token"
+    );
+    assert_eq!(stored_tokens(&pool).await, 1);
+    // A later start leaves it be, and it's the one that works.
+    assert_eq!(on_start(&pool).await.unwrap(), None);
+    assert_eq!(setup_with(&app, &tokens[0]).await.status, 201);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -90,12 +239,14 @@ async fn setup_answers_public_url_before_and_after_setup(pool: PgPool) {
         },
         ..Default::default()
     };
-    let app = tachyon_api::router_with(pool, options).await.unwrap();
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
     // Only the origin goes out: never the path, never userinfo.
     let before = send(&app, "GET", "/api/setup", None).await.json;
     assert_eq!(before["publicUrl"], "https://cms.example.com");
     assert_eq!(before["needed"], true);
-    assert_eq!(setup(&app).await.status, 201);
+    assert_eq!(setup(&app, &pool).await.status, 201);
     let after = send(&app, "GET", "/api/setup", None).await.json;
     assert_eq!(after["publicUrl"], "https://cms.example.com");
     assert_eq!(after["needed"], false);
@@ -103,8 +254,8 @@ async fn setup_answers_public_url_before_and_after_setup(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn login_sets_a_secure_host_cookie_and_can_return_a_bearer_token(pool: PgPool) {
-    let app = tachyon_api::router(pool).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app, &pool).await;
     let res = login(&app, "admin@EXAMPLE.com", PASSWORD, false).await;
     assert_eq!(res.status, 200, "{}", res.json);
     assert_eq!(res.headers["cache-control"], "no-store");
@@ -140,8 +291,8 @@ async fn wrong_password_unknown_email_and_lockout_look_the_same(pool: PgPool) {
     // That each also takes as long, one Argon2 check, is counted in the login's unit test,
     // `every_login_runs_one_argon2_check`. Three wrong passwords stay under the
     // lockout of five.
-    let app = tachyon_api::router(pool).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app, &pool).await;
     for (email, password) in [
         ("nobody@example.com", PASSWORD),
         ("admin@example.com", "not the right password"),
@@ -184,7 +335,7 @@ async fn failed_logins(pool: &PgPool, email: &str) -> i32 {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn parallel_logins_get_no_more_checks_than_the_lockout_allows(pool: PgPool) {
     let app = tachyon_api::router(pool.clone()).await.unwrap();
-    setup(&app).await;
+    setup(&app, &pool).await;
     let tries = (0..20).map(|i| {
         let app = app.clone();
         async move {
@@ -222,7 +373,7 @@ async fn parallel_logins_get_no_more_checks_than_the_lockout_allows(pool: PgPool
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn wrong_current_passwords_count_toward_the_lockout(pool: PgPool) {
     let app = tachyon_api::router(pool.clone()).await.unwrap();
-    setup(&app).await;
+    setup(&app, &pool).await;
     common::add_user(&pool, "ed@example.com", "editor").await;
     let session = cookie(&login(&app, "ed@example.com", PASSWORD, false).await);
     let me = as_cookie(&app, &session, "GET", "/api/auth/me", None)
@@ -253,8 +404,8 @@ async fn wrong_current_passwords_count_toward_the_lockout(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn logout_and_session_revocation_end_access(pool: PgPool) {
-    let app = tachyon_api::router(pool).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app, &pool).await;
     let first = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
     let second = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
     let sessions = as_cookie(&app, &first, "GET", "/api/auth/sessions", None).await;
@@ -311,8 +462,8 @@ async fn logout_and_session_revocation_end_access(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn changing_password_signs_out_other_sessions(pool: PgPool) {
-    let app = tachyon_api::router(pool).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app, &pool).await;
     let here = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
     let there = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
     let wrong = as_cookie(
@@ -353,8 +504,9 @@ async fn changing_password_signs_out_other_sessions(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn short_passwords_and_bad_emails_are_refused(pool: PgPool) {
-    let app = tachyon_api::router(pool).await.unwrap();
-    for (body, path, message) in [
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let token = common::setup_token(&pool).await;
+    for (mut body, path, message) in [
         (
             json!({"email": "a@b.co", "name": "A", "password": "short"}),
             "password",
@@ -376,6 +528,7 @@ async fn short_passwords_and_bad_emails_are_refused(pool: PgPool) {
             "is required",
         ),
     ] {
+        body["token"] = json!(token);
         let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
         assert_problem(&res, 422);
         assert_eq!(res.json["errors"][0]["path"], path);
@@ -417,15 +570,19 @@ async fn breached_passwords_are_refused_at_setup_and_change(pool: PgPool) {
         },
         ..Default::default()
     };
-    let app = tachyon_api::router_with(pool, options).await.unwrap();
-    let body = json!({"email": "a@b.co", "name": "A", "password": "password1234567"});
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    let token = common::setup_token(&pool).await;
+    let body = json!({"email": "a@b.co", "name": "A", "password": "password1234567",
+                      "token": token});
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_problem(&res, 422);
     assert_eq!(
         res.json["errors"][0]["message"],
         "This password has appeared in a data breach. Choose another."
     );
-    assert_eq!(setup(&app).await.status, 201);
+    assert_eq!(setup(&app, &pool).await.status, 201);
     let session = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
     let res = as_cookie(
         &app,
@@ -441,8 +598,8 @@ async fn breached_passwords_are_refused_at_setup_and_change(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn cookie_writes_need_a_matching_origin(pool: PgPool) {
-    let app = tachyon_api::router(pool).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app, &pool).await;
     let session = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
     // Deeply nested `blob:` origins once overflowed the stack in the URL parser.
     let nested = format!("{}http://localhost:3000", "blob:".repeat(100_000));
@@ -473,8 +630,8 @@ async fn cookie_writes_need_a_matching_origin(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn bearer_tokens_skip_the_origin_check(pool: PgPool) {
-    let app = tachyon_api::router(pool).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app, &pool).await;
     let token = login(&app, "admin@example.com", PASSWORD, true).await.json["token"]
         .as_str()
         .unwrap()
@@ -489,8 +646,8 @@ async fn bearer_tokens_skip_the_origin_check(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_cross_site_write_carries_code_origin(pool: PgPool) {
-    let app = tachyon_api::router(pool).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app, &pool).await;
     let session = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
     let req = Request::builder()
         .method("POST")
@@ -506,8 +663,8 @@ async fn a_cross_site_write_carries_code_origin(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn bad_or_revoked_credentials_are_401_not_anonymous(pool: PgPool) {
-    let app = tachyon_api::router(pool).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app, &pool).await;
     for header in [
         "Bearer tcs_nope",
         "Bearer tcy_abcd1234_nope",
@@ -536,8 +693,10 @@ async fn public_urls_with_a_path_and_extra_origins_match(pool: PgPool) {
         },
         ..Default::default()
     };
-    let app = tachyon_api::router_with(pool, options).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    setup(&app, &pool).await;
     for (origin, status) in [
         ("https://cms.example.com", 204),
         ("https://www.example.com", 204),
@@ -560,8 +719,8 @@ async fn public_urls_with_a_path_and_extra_origins_match(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn signed_in_answers_are_never_cached(pool: PgPool) {
-    let app = tachyon_api::router(pool).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app, &pool).await;
     let session = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
     let me = as_cookie(&app, &session, "GET", "/api/auth/me", None).await;
     assert_eq!(me.headers["cache-control"], "no-store");
@@ -640,7 +799,9 @@ async fn with_attempts(pool: PgPool, attempts: i32) -> Router {
         },
         ..Default::default()
     };
-    tachyon_api::router_with(pool, options).await.unwrap()
+    tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap()
 }
 
 const ADMIN: &str = "admin@example.com";
@@ -648,8 +809,8 @@ const WRONG: &str = "not the right password";
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_lockout_from_one_address_doesnt_lock_out_the_owner_elsewhere(pool: PgPool) {
-    let app = tachyon_api::router(pool).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app, &pool).await;
     for _ in 0..5 {
         assert_problem(
             &login_from(&app, "203.0.113.1", None, ADMIN, WRONG).await,
@@ -685,8 +846,8 @@ async fn a_lockout_from_one_address_doesnt_lock_out_the_owner_elsewhere(pool: Pg
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn wrong_passwords_from_many_addresses_lock_the_account_for_everyone(pool: PgPool) {
-    let app = with_attempts(pool, 1).await;
-    setup(&app).await;
+    let app = with_attempts(pool.clone(), 1).await;
+    setup(&app, &pool).await;
     // The ceiling is ten times lockout_attempts, across every address.
     for i in 0..9 {
         login_from(&app, &format!("203.0.113.{i}"), None, ADMIN, WRONG).await;
@@ -707,8 +868,8 @@ async fn wrong_passwords_from_many_addresses_lock_the_account_for_everyone(pool:
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn one_address_failing_on_many_accounts_is_told_to_wait(pool: PgPool) {
-    let app = with_attempts(pool, 1).await;
-    setup(&app).await;
+    let app = with_attempts(pool.clone(), 1).await;
+    setup(&app, &pool).await;
     let session = cookie(&login_from(&app, "198.51.100.1", None, ADMIN, PASSWORD).await);
     // Twenty times lockout_attempts from one address, unknown emails counted too.
     for i in 0..20 {
@@ -753,8 +914,8 @@ async fn one_address_failing_on_many_accounts_is_told_to_wait(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_locked_account_and_an_unknown_email_reach_the_429_together(pool: PgPool) {
-    let app = with_attempts(pool, 1).await;
-    setup(&app).await;
+    let app = with_attempts(pool.clone(), 1).await;
+    setup(&app, &pool).await;
     // How many wrong passwords on `email` from `ip` until the client is told to wait.
     let until_429 = |ip: &'static str, email: &'static str| {
         let app = app.clone();
@@ -779,7 +940,7 @@ async fn a_locked_account_and_an_unknown_email_reach_the_429_together(pool: PgPo
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_owner_signs_in_through_an_account_wide_lock_from_a_signed_in_client(pool: PgPool) {
     let app = tachyon_api::router(pool.clone()).await.unwrap();
-    setup(&app).await;
+    setup(&app, &pool).await;
     // The owner is signed in at home (a /64), and on a network written as IPv4-mapped.
     let home = login_from(&app, "2001:db8:aa:ff::7", None, ADMIN, PASSWORD).await;
     assert_eq!(home.status, 200, "{}", home.json);
@@ -816,7 +977,10 @@ async fn the_owner_signs_in_through_an_account_wide_lock_from_a_signed_in_client
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn only_the_accounts_own_live_sessions_pass_its_lock_for_everyone(pool: PgPool) {
     let app = with_attempts(pool.clone(), 1).await;
-    let admin = setup(&app).await.json["id"].as_str().unwrap().to_owned();
+    let admin = setup(&app, &pool).await.json["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     common::add_user(&pool, "ed@example.com", "editor").await;
     // Someone else signed in at one address; the owner idle too long at another, and
     // signed in at a third.
@@ -861,8 +1025,8 @@ async fn only_the_accounts_own_live_sessions_pass_its_lock_for_everyone(pool: Pg
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_forwarded_for_from_an_untrusted_peer_is_ignored(pool: PgPool) {
-    let app = tachyon_api::router(pool).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app, &pool).await;
     for i in 0..5 {
         let spoof = format!("198.51.100.{i}");
         login_from(&app, "203.0.113.1", Some(&spoof), ADMIN, WRONG).await;
@@ -886,8 +1050,10 @@ async fn behind_a_trusted_proxy_the_client_is_the_hop_it_heard_from(pool: PgPool
         },
         ..Default::default()
     };
-    let app = tachyon_api::router_with(pool, options).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    setup(&app, &pool).await;
     // Whatever the client wrote on the left, the proxy appended the address it heard from.
     for _ in 0..5 {
         let xff = Some("6.6.6.6, 203.0.113.9");
@@ -954,7 +1120,10 @@ async fn failures(pool: &PgPool, user_id: &str, client: &str) -> i32 {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn parallel_logins_get_no_more_checks_than_the_ceilings_allow(pool: PgPool) {
     let app = with_attempts(pool.clone(), 1).await;
-    let admin = setup(&app).await.json["id"].as_str().unwrap().to_owned();
+    let admin = setup(&app, &pool).await.json["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     // On one account from thirty addresses: at most ten counted, the ceiling.
     let peers: Vec<String> = (0..30).map(|i| format!("203.0.113.{i}")).collect();
     let refused = all_at_once(&app, &peers, &vec![ADMIN.to_owned(); 30]).await;
@@ -1058,8 +1227,8 @@ async fn other_user_reads_have_no_abilities(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_wrong_current_password_on_a_password_change_is_coded(pool: PgPool) {
-    let app = tachyon_api::router(pool).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app, &pool).await;
     let session = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
     let body = json!({"current": "wrong passphrase here", "new": "another long passphrase"});
     let res = as_cookie(&app, &session, "POST", "/api/auth/password", Some(body)).await;
@@ -1070,8 +1239,8 @@ async fn a_wrong_current_password_on_a_password_change_is_coded(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_key_changing_a_password_carries_no_code(pool: PgPool) {
-    let app = tachyon_api::router(pool).await.unwrap();
-    setup(&app).await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app, &pool).await;
     let session = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
     let made = as_cookie(
         &app,
