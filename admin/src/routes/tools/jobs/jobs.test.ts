@@ -550,11 +550,16 @@ test("a Retry that lands after the view changed says nothing there", async () =>
   page.url = new URL("https://cms.test/admin/tools/jobs/?state=done");
   await vi.waitFor(() => screen.getByText("No jobs in this view."));
   const focused = document.activeElement;
+  const reads = () => lists().filter((u) => !u.includes("/retry")).length;
+  const [listed, counted] = [reads(), counts()];
   land!();
   await vi.advanceTimersByTimeAsync(0);
   expect(screen.queryByRole("alert")).toBeNull();
   expect(document.activeElement).toBe(focused);
   expect(screen.getByRole("status").textContent).toBe("");
+  // The new view and its counts are read again, after whatever the POST changed.
+  await vi.waitFor(() => expect(counts()).toBe(counted + 6));
+  expect(reads()).toBe(listed + 1);
 });
 
 test("what an action said goes with the view", async () => {
@@ -578,4 +583,46 @@ test("a Retry on another row works while one is on its way; the same one twice s
   await pressRetry("Scheduled unpublish Hello");
   await vi.waitFor(() => expect(posts()).toEqual(["/api/admin/jobs/j1/retry", "/api/admin/jobs/j9/retry"]));
   waiting.forEach((f) => f());
+});
+
+test("a row that leaves the view hands focus to the next row, else the one before", async () => {
+  const a = { ...failedPublish, id: "ja", kind: "image_sizes", document: null };
+  const b = { ...failedPublish, id: "jb", kind: "hash_files", document: null };
+  const c = { ...failedPublish, id: "jc", kind: "file_attributes", document: null };
+  const jobs = [a, b, c];
+  serveActions(jobs, (url) => {
+    const i = jobs.findIndex((j) => url.includes(`/${j.id}/`));
+    jobs[i] = { ...jobs[i], state: "queued", canRetry: false };
+    return answer(jobs[i]);
+  });
+  render(Jobs);
+  const header = (name: string) => screen.getByRole("rowheader", { name: new RegExp(`^${name}`) });
+  // The middle one goes: the next one takes focus, and the result is still read out.
+  await pressRetry("File fingerprints");
+  await vi.waitFor(() => expect(screen.queryByRole("rowheader", { name: /^File fingerprints/ })).toBeNull());
+  expect(document.activeElement).toBe(header("File details"));
+  expect(screen.getByRole("status").textContent).toBe("Retried. It runs next.");
+  // The last one goes: the one before it.
+  await pressRetry("File details");
+  await vi.waitFor(() => expect(screen.queryByRole("rowheader", { name: /^File details/ })).toBeNull());
+  expect(document.activeElement).toBe(header("Image sizes"));
+});
+
+test("a poll that takes the focused row's details away moves focus to the next row", async () => {
+  const one = { ...queued, id: "q1", kind: "image_sizes", document: null };
+  const two = { ...queued, id: "q2", kind: "hash_files", document: null };
+  const jobs = [one, two];
+  serve(jobs);
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=queued");
+  render(Jobs);
+  const details = await vi.waitFor(() => screen.getByRole("button", { name: "Details Image sizes" }));
+  await fireEvent.click(details);
+  const panel = document.getElementById(details.getAttribute("aria-controls")!)!;
+  // Focus in the detail line, which goes with its job.
+  panel.tabIndex = -1;
+  panel.focus();
+  jobs.splice(0, 1);
+  await vi.advanceTimersByTimeAsync(5000);
+  await vi.waitFor(() => expect(screen.queryByRole("rowheader", { name: /^Image sizes/ })).toBeNull());
+  expect(document.activeElement).toBe(screen.getByRole("rowheader", { name: /^File fingerprints/ }));
 });

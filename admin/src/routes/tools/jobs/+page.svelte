@@ -116,9 +116,9 @@
         // Overtaken (an action's re-read aborts a poll that left before it): its rows are older.
         if (ctl.signal.aborted) return;
         const had = document.activeElement;
+        const ids = data?.docs.map((j) => j.id) ?? [];
         [data, failed, shown] = [p, undefined, k];
-        // A row that left the view (retried out of Failed) took focus with it: the heading gets it.
-        if (had?.closest("tbody")) void tick().then(() => !had.isConnected && document.activeElement === document.body && heading?.focus());
+        if (had?.closest("tbody")) void tick().then(() => refocus(had, ids));
         // Past the end (jobs finished while polling): the last page that has rows.
         const last = Math.max(1, Math.ceil(p.totalDocs / limit));
         if (!p.docs.length && at > last) void goto(go({ page: last }), { replaceState: true });
@@ -151,6 +151,18 @@
     had = allowed;
   });
 
+  /** A row that left the view (retried out of Failed) took focus with it: the next row that's
+   * still here gets it, else the one before, else the heading. `ids` are the rows it was among. */
+  function refocus(had: Element, ids: string[]) {
+    if (had.isConnected || document.activeElement !== document.body) return;
+    const row = (id: string) => document.getElementById(`job-${id}`);
+    // Gone with it, its line still holds the cell that names the job: the row header, or the detail.
+    const line = had.closest("tr")?.querySelector("[id^='job-']")?.id;
+    const at = ids.findIndex((id) => line === `job-${id}` || line === `job-${id}-details`);
+    const near = [...ids.slice(at + 1), ...ids.slice(0, Math.max(at, 0)).reverse()].map(row).find(Boolean);
+    (near ?? heading)?.focus();
+  }
+
   /** Puts the row the server answered where the job's old one was. */
   function swap(j: Job) {
     const i = data?.docs.findIndex((d) => d.id === j.id) ?? -1;
@@ -180,12 +192,12 @@
     [said, refusal] = ["", undefined];
     try {
       const j = await retryJob(job.id);
-      if (k !== key) return; // the Admin moved on; the new view reads its own rows
+      if (k !== key) return void reads++; // the Admin moved on: the new view and counts, read after the change
       acted(j);
       said = t("jobs.done.retried");
       await keep(job.id);
     } catch (e) {
-      if (k !== key) return;
+      if (k !== key) return void reads++;
       if (gone(e)) {
         said = t("jobs.gone");
         reads++;
@@ -212,14 +224,14 @@
     try {
       const j = await cancelJob(job.id);
       asking = undefined;
-      if (k !== key) return;
+      if (k !== key) return void reads++;
       acted(j);
       said = t("jobs.done.cancelled");
       await keep(job.id);
     } catch (e) {
       if (gone(e)) {
         asking = undefined;
-        if (k !== key) return;
+        if (k !== key) return void reads++;
         said = t("jobs.gone");
         reads++;
         await keep(job.id);

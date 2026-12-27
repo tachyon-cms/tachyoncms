@@ -96,9 +96,9 @@
   .detail {
     background: var(--c-accent-soft);
   }
-  /* Row actions show on hover and on focus within the row, and always on a narrow screen.
-     Hidden, they take no tap: on a touchscreen laptop a first tap only shows them. */
-  @media (min-width: 960px) and (hover: hover) {
+  /* Row actions show on hover and on focus within the row. Hidden, they take no click. With any
+     touch screen, or on a narrow one, they always show: a tap's :hover can land before its hit test. */
+  @media (min-width: 960px) and (hover: hover) and (not (any-pointer: coarse)) {
     :global(tr):not(:hover):not(:focus-within) .row-actions {
       opacity: 0;
       pointer-events: none;

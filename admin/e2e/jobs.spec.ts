@@ -85,26 +85,26 @@ test.describe("Tools › Jobs", { tag: "@cross" }, () => {
     };
     const row = (table: string, name: RegExp) => page.getByRole("table", { name: table }).getByRole("row").filter({ has: page.getByRole("rowheader", { name }) });
     await signIn(page, { email: ADMIN.email }, base);
-    // All, not Failed: the re-read after a Retry would take the row out of Failed, focus with it.
-    await page.goto(`${base}/admin/tools/jobs/?state=all`);
-    const fingerprints = row("All jobs", /^File fingerprints/);
+    await page.goto(`${base}/admin/tools/jobs/?state=failed`);
+    const fingerprints = row("Failed jobs", /^File fingerprints/);
     const retry = fingerprints.getByRole("button", { name: /^Retry/ });
     const actions = fingerprints.locator(".row-actions");
     // At 1280 px with a mouse, a row's actions hide until it's hovered or focused, and take no click.
     await page.mouse.move(0, 0);
     await expect(actions).toHaveCSS("opacity", "0");
     await expect(actions).toHaveCSS("pointer-events", "none");
-    await page.getByRole("link", { name: /^All \(\d+\)$/ }).focus();
+    await page.getByRole("link", { name: /^Failed \(\d+\)$/ }).focus();
     await tabTo(retry);
     await expect(actions).toHaveCSS("opacity", "1");
     await expect(actions).toHaveCSS("pointer-events", "auto");
     await page.keyboard.press("Enter");
     await expect(page.getByRole("main").getByRole("status")).toHaveText("Retried. It runs next.");
-    // The button went with the failure; focus stayed in its row.
-    await expect(fingerprints.getByRole("rowheader")).toBeFocused();
-    await expect(retry).toHaveCount(0);
+    // Queued now, it leaves Failed on the re-read: focus goes to the row beside it.
+    await expect(fingerprints).toHaveCount(0);
+    await expect(killed(page).getByRole("rowheader")).toBeFocused();
+    await expect(page.getByRole("main").getByRole("status")).toHaveText("Retried. It runs next.");
 
-    await page.reload();
+    await page.goto(`${base}/admin/tools/jobs/?state=all`);
     const preview = row("All jobs", /^Content type preview/);
     const cancel = preview.getByRole("button", { name: /^Cancel/ });
     await page.getByRole("link", { name: /^All \(\d+\)$/ }).focus();
