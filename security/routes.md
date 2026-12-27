@@ -6,7 +6,19 @@ Every route the server answers, generated from the route table in `crates/tachyo
 TACHYON_WRITE_INVENTORY=1 SQLX_OFFLINE=true cargo test -p tachyon-api --test inventory security_routes_md_matches_the_table
 ```
 
-- **Who** is what the handler enforces. `Public` needs no identity. `Rules` leaves it to the collection's access rules, so an anonymous caller may get through. `SignedIn` needs an identity, and the handler may narrow it further, such as to a session. `Users` and `Schemas` need that ability.
+While it migrates at startup, the server answers every other path with a 503 from a separate router (`startup::Switch`); it holds no routes of its own, so it isn't listed.
+
+- **Who** is exactly what the handler enforces:
+  - `Public`: no identity checked.
+  - `Rules`: the collection's access rules decide, anonymous callers included; a read or share token also reaches the read of its one document or global.
+  - `SignedIn`: anyone but anonymous: a session or an API key with any scopes.
+  - `Session`: a signed-in session only; API keys and preview tokens are refused.
+  - `SessionOrAdminKey`: a session, or an API key with the `admin` scope.
+  - `OwnOrUsers`: a session or `admin`-scoped key acting on its own account; another account needs the Users ability.
+  - `SessionOrShareKey`: a session, or an API key with a `share` scope (for that collection, or any on `/api/auth/shares`).
+  - `SessionOrPopulate`: a session, or a live-preview token for this document or global.
+  - `Users`, `Schemas`: that ability, through a session or a key whose scopes allow it.
+  - `UsersOrSchemas`: either ability; with Schemas alone, only schema jobs.
 - **Limit** is the per-address rate rule. `AnonymousWrites`: counted by `anonymous_writes` when the caller isn't signed in. `Exempt`: a write `anonymous_writes` never counts. `CredentialOnly`: only `credential_failures` can refuse it. `None`: outside the session layer, so no rate rule sees it. Every route but `/healthz` and `/readyz` also takes an in-flight slot, and any route behind the session layer counts a credential that doesn't resolve.
 - **Document data** says whether a response can carry document content.
 - **Needs** is what must exist before a sample request gets past validation.
@@ -17,46 +29,46 @@ TACHYON_WRITE_INVENTORY=1 SQLX_OFFLINE=true cargo test -p tachyon-api --test inv
 | GET | `/api/admin/collections` | SignedIn | CredentialOnly | no |  |
 | POST | `/api/admin/collections` | Schemas | AnonymousWrites | no |  |
 | GET | `/api/admin/collections/{slug}` | SignedIn | CredentialOnly | no | Collection |
-| PUT | `/api/admin/collections/{slug}` | Schemas | AnonymousWrites | no | Collection |
+| PUT | `/api/admin/collections/{slug}` | Schemas | AnonymousWrites | yes | Collection |
 | DELETE | `/api/admin/collections/{slug}` | Schemas | AnonymousWrites | no | Collection |
-| POST | `/api/admin/collections/{slug}/preview` | Schemas | AnonymousWrites | no | Collection |
+| POST | `/api/admin/collections/{slug}/preview` | Schemas | AnonymousWrites | yes | Collection |
 | POST | `/api/admin/collections/{slug}/delete-preview` | Schemas | AnonymousWrites | no | Collection |
 | GET | `/api/admin/jobs` | Users | CredentialOnly | yes |  |
-| GET | `/api/admin/jobs/{id}` | Users | CredentialOnly | yes | Job |
-| POST | `/api/admin/jobs/{id}/retry` | Users | AnonymousWrites | yes | Job |
-| POST | `/api/admin/jobs/{id}/cancel` | Users | AnonymousWrites | yes | Job |
+| GET | `/api/admin/jobs/{id}` | UsersOrSchemas | CredentialOnly | yes | FailedJob |
+| POST | `/api/admin/jobs/{id}/retry` | Users | AnonymousWrites | yes | FailedJob |
+| POST | `/api/admin/jobs/{id}/cancel` | Users | AnonymousWrites | yes | QueuedJob |
 | GET | `/api/admin/uploads` | Schemas | CredentialOnly | no |  |
 | GET | `/api/access` | Rules | CredentialOnly | no |  |
 | GET | `/api/globals/{slug}` | Rules | CredentialOnly | yes | Global |
 | PATCH | `/api/globals/{slug}` | Rules | AnonymousWrites | yes | Global |
 | POST | `/api/globals/{slug}/publish` | Rules | AnonymousWrites | yes | Global |
-| POST | `/api/globals/{slug}/unpublish` | Rules | AnonymousWrites | yes | Global |
+| POST | `/api/globals/{slug}/unpublish` | Rules | AnonymousWrites | yes | Global, Published |
 | GET | `/api/globals/{slug}/versions` | Rules | CredentialOnly | yes | Global |
 | GET | `/api/globals/{slug}/versions/{vid}` | Rules | CredentialOnly | yes | Global, Version |
 | POST | `/api/globals/{slug}/versions/{vid}/restore` | Rules | AnonymousWrites | yes | Global, Version |
-| GET | `/api/globals/{slug}/diff` | Rules | CredentialOnly | yes | Global |
+| GET | `/api/globals/{slug}/diff` | Rules | CredentialOnly | yes | Global, Version |
 | GET | `/api/globals/{slug}/access` | Rules | CredentialOnly | no | Global |
-| POST | `/api/globals/{slug}/preview` | SignedIn | AnonymousWrites | no | Global |
-| POST | `/api/globals/{slug}/share` | SignedIn | AnonymousWrites | no | Global |
-| DELETE | `/api/globals/{slug}/share` | SignedIn | AnonymousWrites | no | Global |
-| GET | `/api/globals/{slug}/share` | SignedIn | CredentialOnly | no | Global |
-| DELETE | `/api/globals/{slug}/share/{share}` | SignedIn | AnonymousWrites | no | Global, Share |
-| GET | `/api/auth/shares` | SignedIn | CredentialOnly | no |  |
-| DELETE | `/api/auth/shares` | SignedIn | AnonymousWrites | no |  |
-| DELETE | `/api/auth/shares/{share}` | SignedIn | AnonymousWrites | no | Share |
-| POST | `/api/globals/{slug}/live-preview` | SignedIn | AnonymousWrites | yes | Global |
+| POST | `/api/globals/{slug}/preview` | Session | AnonymousWrites | no | Global, PreviewUrl |
+| POST | `/api/globals/{slug}/share` | SessionOrShareKey | AnonymousWrites | no | Global |
+| DELETE | `/api/globals/{slug}/share` | SessionOrShareKey | AnonymousWrites | no | Global |
+| GET | `/api/globals/{slug}/share` | SessionOrShareKey | CredentialOnly | no | Global |
+| DELETE | `/api/globals/{slug}/share/{share}` | SessionOrShareKey | AnonymousWrites | no | Global, Share |
+| GET | `/api/auth/shares` | SessionOrShareKey | CredentialOnly | no |  |
+| DELETE | `/api/auth/shares` | SessionOrShareKey | AnonymousWrites | no |  |
+| DELETE | `/api/auth/shares/{share}` | SessionOrShareKey | AnonymousWrites | no | Share |
+| POST | `/api/globals/{slug}/live-preview` | SessionOrPopulate | AnonymousWrites | yes | Global, PreviewUrl |
 | PUT | `/api/globals/{slug}/schedule` | Rules | AnonymousWrites | no | Global |
 | GET | `/api/globals/{slug}/schedule` | Rules | CredentialOnly | no | Global |
 | DELETE | `/api/globals/{slug}/schedule` | Rules | AnonymousWrites | no | Global |
 | GET | `/api/{collection}` | Rules | CredentialOnly | yes | Collection |
 | POST | `/api/{collection}` | Rules | AnonymousWrites | yes | Collection |
 | POST | `/api/publish-batch` | Rules | AnonymousWrites | no | Document |
-| POST | `/api/upload-instructions` | Rules | AnonymousWrites | no | Collection |
-| POST | `/api/{collection}/upload-instructions` | Rules | AnonymousWrites | no | Collection |
+| POST | `/api/upload-instructions` | Rules | AnonymousWrites | no | UploadCollection |
+| POST | `/api/{collection}/upload-instructions` | Rules | AnonymousWrites | no | UploadCollection |
 | GET | `/api/{collection}/trash` | Rules | CredentialOnly | yes | Collection |
 | DELETE | `/api/{collection}/trash` | Rules | AnonymousWrites | no | Collection |
 | DELETE | `/api/{collection}/trash/{id}` | Rules | AnonymousWrites | no | Trashed |
-| GET | `/api/{collection}/access` | Rules | CredentialOnly | no | Collection |
+| GET | `/api/{collection}/access` | Rules | CredentialOnly | no | Document |
 | GET | `/api/{collection}/file/{filename}` | Rules | CredentialOnly | yes | File |
 | POST | `/api/{collection}/trash/{id}/restore` | Rules | AnonymousWrites | yes | Trashed |
 | GET | `/api/{collection}/{id}` | Rules | CredentialOnly | yes | Document |
@@ -64,40 +76,40 @@ TACHYON_WRITE_INVENTORY=1 SQLX_OFFLINE=true cargo test -p tachyon-api --test inv
 | DELETE | `/api/{collection}/{id}` | Rules | AnonymousWrites | no | Document |
 | GET | `/api/{collection}/{id}/references` | Rules | CredentialOnly | yes | Document |
 | POST | `/api/{collection}/{id}/publish` | Rules | AnonymousWrites | yes | Document |
-| POST | `/api/{collection}/{id}/unpublish` | Rules | AnonymousWrites | yes | Document |
+| POST | `/api/{collection}/{id}/unpublish` | Rules | AnonymousWrites | yes | Document, Published |
 | GET | `/api/{collection}/{id}/versions` | Rules | CredentialOnly | yes | Document |
 | GET | `/api/{collection}/{id}/versions/{vid}` | Rules | CredentialOnly | yes | Document, Version |
 | POST | `/api/{collection}/{id}/versions/{vid}/restore` | Rules | AnonymousWrites | yes | Document, Version |
-| GET | `/api/{collection}/{id}/diff` | Rules | CredentialOnly | yes | Document |
+| GET | `/api/{collection}/{id}/diff` | Rules | CredentialOnly | yes | Document, Version |
 | GET | `/api/{collection}/{id}/access` | Rules | CredentialOnly | no | Document |
-| POST | `/api/{collection}/{id}/preview` | SignedIn | AnonymousWrites | no | Document |
-| POST | `/api/{collection}/{id}/share` | SignedIn | AnonymousWrites | no | Document |
-| DELETE | `/api/{collection}/{id}/share` | SignedIn | AnonymousWrites | no | Document |
-| GET | `/api/{collection}/{id}/share` | SignedIn | CredentialOnly | no | Document |
-| DELETE | `/api/{collection}/{id}/share/{share}` | SignedIn | AnonymousWrites | no | Document, Share |
-| POST | `/api/{collection}/{id}/live-preview` | SignedIn | AnonymousWrites | yes | Document |
+| POST | `/api/{collection}/{id}/preview` | Session | AnonymousWrites | no | Document, PreviewUrl |
+| POST | `/api/{collection}/{id}/share` | SessionOrShareKey | AnonymousWrites | no | Document |
+| DELETE | `/api/{collection}/{id}/share` | SessionOrShareKey | AnonymousWrites | no | Document |
+| GET | `/api/{collection}/{id}/share` | SessionOrShareKey | CredentialOnly | no | Document |
+| DELETE | `/api/{collection}/{id}/share/{share}` | SessionOrShareKey | AnonymousWrites | no | Document, Share |
+| POST | `/api/{collection}/{id}/live-preview` | SessionOrPopulate | AnonymousWrites | yes | Document, PreviewUrl |
 | PUT | `/api/{collection}/{id}/schedule` | Rules | AnonymousWrites | no | Document |
 | GET | `/api/{collection}/{id}/schedule` | Rules | CredentialOnly | no | Document |
 | DELETE | `/api/{collection}/{id}/schedule` | Rules | AnonymousWrites | no | Document |
 | GET | `/api/setup` | Public | CredentialOnly | no |  |
 | POST | `/api/setup` | Public | Exempt | yes |  |
 | POST | `/api/auth/login` | Public | Exempt | yes |  |
-| POST | `/api/auth/logout` | SignedIn | Exempt | no |  |
-| GET | `/api/auth/me` | SignedIn | CredentialOnly | yes |  |
-| GET | `/api/auth/sessions` | SignedIn | CredentialOnly | no |  |
-| DELETE | `/api/auth/sessions/{id}` | SignedIn | AnonymousWrites | no | Session |
-| POST | `/api/auth/password` | SignedIn | AnonymousWrites | no |  |
-| GET | `/api/auth/keys` | SignedIn | CredentialOnly | no |  |
-| POST | `/api/auth/keys` | SignedIn | AnonymousWrites | no |  |
-| DELETE | `/api/auth/keys/{id}` | SignedIn | AnonymousWrites | no | Key |
-| POST | `/api/auth/keys/{id}/rotate` | SignedIn | AnonymousWrites | no | Key |
+| POST | `/api/auth/logout` | Session | Exempt | no |  |
+| GET | `/api/auth/me` | SessionOrAdminKey | CredentialOnly | yes |  |
+| GET | `/api/auth/sessions` | SessionOrAdminKey | CredentialOnly | no |  |
+| DELETE | `/api/auth/sessions/{id}` | SessionOrAdminKey | AnonymousWrites | no | Session |
+| POST | `/api/auth/password` | Session | AnonymousWrites | no |  |
+| GET | `/api/auth/keys` | Session | CredentialOnly | no |  |
+| POST | `/api/auth/keys` | Session | AnonymousWrites | no | Collection |
+| DELETE | `/api/auth/keys/{id}` | Session | AnonymousWrites | no | Key |
+| POST | `/api/auth/keys/{id}/rotate` | Session | AnonymousWrites | no | Key |
 | GET | `/api/users` | Users | CredentialOnly | yes |  |
 | POST | `/api/users` | Users | AnonymousWrites | yes |  |
-| GET | `/api/users/access` | Rules | CredentialOnly | no |  |
-| GET | `/api/users/{id}` | SignedIn | CredentialOnly | yes | User |
-| PATCH | `/api/users/{id}` | SignedIn | AnonymousWrites | yes | User |
+| GET | `/api/users/access` | Rules | CredentialOnly | no | User |
+| GET | `/api/users/{id}` | OwnOrUsers | CredentialOnly | yes | User |
+| PATCH | `/api/users/{id}` | OwnOrUsers | AnonymousWrites | yes | User |
 | DELETE | `/api/users/{id}` | Users | AnonymousWrites | no | User |
-| GET | `/api/admin/roles` | SignedIn | CredentialOnly | no |  |
+| GET | `/api/admin/roles` | SessionOrAdminKey | CredentialOnly | no |  |
 | POST | `/api/admin/roles` | Users | AnonymousWrites | no |  |
 | PUT | `/api/admin/roles/{slug}` | Users | AnonymousWrites | no | Role |
 | DELETE | `/api/admin/roles/{slug}` | Users | AnonymousWrites | no | Role |

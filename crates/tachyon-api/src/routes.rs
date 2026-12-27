@@ -1,7 +1,8 @@
 //! The route table (P9): every route the server answers, with who may call it, the rate
 //! rule it falls under, whether it can return document data, and a sample request. Routes
-//! are added only through [`Routes`], so a route can't ship without its row; the router and
-//! the tests, and `security/routes.md`, all read the same table.
+//! are added only through [`Routes`], so a route can't ship without its row
+//! (`tests/inventory.rs` fails on any other router call); the router, the tests and
+//! `security/routes.md` all read the same table.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,25 +17,47 @@ use axum::routing::{MethodFilter, on};
 
 use crate::AppState;
 
-/// Who may call a route, by what its handler enforces.
+/// Who may call a route: exactly what its handler, and `resolve` before it, enforce. A
+/// preview token reaches only the routes `principal::preview_allows` lets it: the read of one
+/// document or global (`Rules` rows) and live preview (`SessionOrPopulate`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Who {
-    /// No identity needed: health, setup, sign-in and the admin app's files.
+    /// No identity checked: health, setup, sign-in and the admin app's files.
     Public,
-    /// The collection's access rules decide; anonymous callers may get through.
+    /// The `Access` extractor and the collection's access rules decide, anonymous callers
+    /// included; a read or share token also reaches the read of its one document or global.
     Rules,
-    /// Any identity; the handler may narrow it further, such as to a session.
+    /// Any principal but anonymous: a session or an API key with any scopes
+    /// (`collections::shown`).
     SignedIn,
-    /// The Users ability.
+    /// A signed-in session only (`Principal::User`); API keys and preview tokens refused.
+    Session,
+    /// A session, or an API key with the `admin` scope (`Principal::require`).
+    SessionOrAdminKey,
+    /// `Principal::require` acting on its own account; another account needs the Users
+    /// ability (`users::self_or_admin`).
+    OwnOrUsers,
+    /// A session, or an API key with a `share` scope: for that collection on a document's or
+    /// global's share routes (`share::minter`), any share scope on `/api/auth/shares`
+    /// (`share::sharer`).
+    SessionOrShareKey,
+    /// A session, or a `populate` preview token for this document or global
+    /// (`preview::live_caller`); API keys refused.
+    SessionOrPopulate,
+    /// The Users ability (`authorize(Action::Users)`): a session whose role has it, or a key
+    /// whose scopes allow it; never a preview token.
     Users,
-    /// The Schemas ability.
+    /// The Schemas ability (`authorize(Action::Schemas)`), as `Users` is checked.
     Schemas,
+    /// Either the Users or the Schemas ability; what Schemas alone may see is narrowed by
+    /// the handler (`jobs_api::get_one`: schema jobs only).
+    UsersOrSchemas,
     /// Never over HTTP; listed for the threat model only.
     Host,
 }
 
-/// The per-address rate rule a route falls under (S6). Every route also takes an in-flight
-/// slot (S7), except `/healthz` and `/readyz`.
+/// The per-address rate rule a route falls under. Every route also takes an in-flight slot,
+/// except `/healthz` and `/readyz`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitRule {
     /// A write under `/api/`: counted by `anonymous_writes` when the caller isn't signed
@@ -52,39 +75,52 @@ pub enum LimitRule {
 }
 
 /// What the authorization matrix must create before a route's sample request can get past
-/// validation (B6a).
+/// validation (B6a). Each is made fresh for the row, by an Admin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
-    /// A collection, for `{collection}` or a schema's `{slug}`.
+    /// A collection with drafts and a text `title`, for `{collection}` or a schema's `{slug}`.
     Collection,
-    /// A global, for a global's `{slug}`.
+    /// An upload collection whose storage takes files straight from clients
+    /// (`client_uploads`), for `{collection}` on the upload-instruction routes.
+    UploadCollection,
+    /// The collection or global has `admin.preview` and `admin.livePreview` URLs, and the
+    /// server a `live_preview.site_url`.
+    PreviewUrl,
+    /// A global with drafts and a text `title`, saved once, for a global's `{slug}`.
     Global,
-    /// A document, for `{id}`.
+    /// A document in the collection, for `{id}`.
     Document,
-    /// A past version, for `{vid}`.
+    /// A past version of the document or global, for `{vid}`.
     Version,
+    /// The document or global is published.
+    Published,
     /// A document in the trash, for `{id}`.
     Trashed,
-    /// An uploaded file, for `{filename}`.
+    /// A file uploaded to an upload collection, for `{collection}` and `{filename}`.
     File,
-    /// A share link, for `{share}`.
+    /// A share link of the document or global (any of the caller's own on
+    /// `/api/auth/shares`), for `{share}`.
     Share,
-    /// A job, for `{id}`.
-    Job,
-    /// A session, for `{id}`.
+    /// A failed job that may be retried, for `{id}`.
+    FailedJob,
+    /// A queued job that may be cancelled, for `{id}`.
+    QueuedJob,
+    /// Another session of the caller, for `{id}`.
     Session,
-    /// An API key, for `{id}`.
+    /// An API key of the caller, for `{id}`.
     Key,
-    /// A user, for `{id}`.
+    /// Another user, for `{id}`.
     User,
     /// A custom role, for `{slug}`.
     Role,
 }
 
-/// A request that gets past a route's validation: its JSON body, with `{collection}` and
-/// `{id}` filled in as in the path, and what must exist first.
+/// A request that gets past a route's validation, sent by a caller the row allows once its
+/// `needs` exist: its query string and JSON body, with `{collection}`, `{id}` and `{vid}`
+/// filled in as in the path, and `{soon}` as a time a day from now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sample {
+    pub query: Option<&'static str>,
     pub body: Option<&'static str>,
     pub needs: &'static [Need],
 }
@@ -116,6 +152,7 @@ impl Info {
             limit,
             document_data: false,
             sample: Sample {
+                query: None,
                 body: None,
                 needs: &[],
             },
@@ -155,6 +192,11 @@ impl Info {
 
     pub(crate) const fn body(mut self, body: &'static str) -> Self {
         self.sample.body = Some(body);
+        self
+    }
+
+    pub(crate) const fn query(mut self, query: &'static str) -> Self {
+        self.sample.query = Some(query);
         self
     }
 }
@@ -198,6 +240,35 @@ impl Routes {
         self
     }
 
+    /// Mounts `service` whole at `path`, recording a row for each of `methods`.
+    pub(crate) fn service<T>(
+        mut self,
+        path: &'static str,
+        service: T,
+        methods: &[Method],
+        info: Info,
+    ) -> Self
+    where
+        T: tower::Service<Request, Error = std::convert::Infallible>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        T::Response: axum::response::IntoResponse,
+        T::Future: Send + 'static,
+    {
+        self.router = self.router.route_service(path, service);
+        self.table.extend(methods.iter().map(|method| RouteInfo {
+            method: method.clone(),
+            path,
+            who: info.who,
+            limit: info.limit,
+            document_data: info.document_data,
+            sample: info.sample,
+        }));
+        self
+    }
+
     pub(crate) fn merge(mut self, (router, table): (Router<AppState>, Vec<RouteInfo>)) -> Self {
         self.router = self.router.merge(router);
         self.table.extend(table);
@@ -209,32 +280,27 @@ impl Routes {
     }
 }
 
-/// `/healthz` and `/readyz`, mounted as a service (`health::router`), so recorded here.
-fn probes() -> Vec<RouteInfo> {
-    let row = |method, path| RouteInfo {
-        method,
-        path,
-        who: Who::Public,
-        limit: LimitRule::None,
-        document_data: false,
-        sample: Sample {
-            body: None,
-            needs: &[],
-        },
-    };
-    vec![
-        row(Method::GET, "/healthz"),
-        row(Method::HEAD, "/healthz"),
-        row(Method::GET, "/readyz"),
-        row(Method::HEAD, "/readyz"),
-    ]
+/// `/healthz` and `/readyz`, both served by `probes` (`health::router`), for `GET` and `HEAD`.
+pub(crate) fn probe_routes<T>(probes: T) -> (Router<AppState>, Vec<RouteInfo>)
+where
+    T: tower::Service<Request, Error = std::convert::Infallible> + Clone + Send + Sync + 'static,
+    T::Response: axum::response::IntoResponse,
+    T::Future: Send + 'static,
+{
+    let methods = [Method::GET, Method::HEAD];
+    let public = Info::outside(Who::Public);
+    Routes::new()
+        .service("/healthz", probes.clone(), &methods, public)
+        .service("/readyz", probes, &methods, public)
+        .finish()
 }
 
 /// Every route the API router answers, built without a database.
 pub fn route_table() -> Vec<RouteInfo> {
     let mut table = crate::api_routes().1;
     table.extend(crate::admin::file_routes().1);
-    table.extend(probes());
+    // Any service will do: only the rows are kept.
+    table.extend(probe_routes(Router::new()).1);
     table
 }
 
