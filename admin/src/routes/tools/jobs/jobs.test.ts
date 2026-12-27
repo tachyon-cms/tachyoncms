@@ -62,6 +62,13 @@ beforeEach(() => {
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
   page.url = new URL("https://cms.test/admin/tools/jobs/");
   session.access = { collections: {}, globals: {}, schemas: false, users: true };
+  // jsdom has no modal dialogs.
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
 });
 afterEach(() => {
   cleanup();
@@ -79,7 +86,7 @@ test("opens on Failed when something failed this week", async () => {
   expect(within(table).getAllByRole("row")).toHaveLength(2);
   const [, row] = within(table).getAllByRole("row");
   expect([...row.children].map((c) => c.textContent!.replace(/\s+/g, " ").trim())).toEqual([
-    "Scheduled publish Hello Details Scheduled publish Hello",
+    "Scheduled publish Hello Retry Scheduled publish Hello Details Scheduled publish Hello",
     "Failed",
     "Failed 2h ago",
     "2 of 5",
@@ -172,7 +179,7 @@ test("a polled refresh keeps focus where it was", async () => {
   // The queued line says when it tries again; no live region reads the table out.
   const panel = document.getElementById(details.getAttribute("aria-controls")!)!;
   expect(panel.textContent).toMatch(/Attempt 1 failed\. Trying again at .+\./);
-  expect(document.querySelector("[role=status], [aria-live]")).toBeNull();
+  expect(screen.getByRole("status").textContent).toBe("");
 });
 
 test("the empty state and the refused screen", async () => {
@@ -322,4 +329,117 @@ test("leaving the screen aborts its reads and stops the poll", async () => {
   await vi.waitFor(() => expect(signals.length).toBeGreaterThan(0));
   cleanup();
   expect(signals.every((s) => s.aborted)).toBe(true);
+});
+
+/** As `serve`, with each POST (a Retry or a Cancel) answered by `post`. */
+const serveActions = (jobs: Job[], post: (url: string) => Response) => {
+  serve(jobs);
+  const read = vi.mocked(fetch).getMockImplementation()!;
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => (init?.method === "POST" ? post(url) : read(url, init))));
+};
+const posts = () => vi.mocked(fetch).mock.calls.filter((c) => c[1]?.method === "POST").map((c) => String(c[0]));
+const conflict = (code: string, detail: string) =>
+  new Response(JSON.stringify({ title: "Conflict", status: 409, code, detail }), { status: 409, headers: { "content-type": "application/problem+json" } });
+const rowOf = (name: string) => screen.getByRole("rowheader", { name: new RegExp(`^${name}`) }).closest("tr")!;
+
+test("Retry announces and keeps focus on the row", async () => {
+  serveActions([failedPublish], () => answer({ ...failedPublish, state: "queued", finishedAt: null, error: null, canRetry: false, canCancel: true }));
+  render(Jobs);
+  const retry = await vi.waitFor(() => screen.getByRole("button", { name: "Retry Scheduled publish Hello" }));
+  retry.focus();
+  await fireEvent.click(retry);
+  await vi.waitFor(() => expect(screen.getByRole("status").textContent).toBe("Retried. It runs next."));
+  expect(posts()).toEqual(["/api/admin/jobs/j1/retry"]);
+  const row = rowOf("Scheduled publish Hello");
+  expect(row.children[1].textContent).toBe("Queued");
+  // The button it pressed is gone with the failure; the row it was in keeps focus.
+  expect(within(row).queryByRole("button", { name: /^Retry/ })).toBeNull();
+  expect(within(row).getByRole("button", { name: "Cancel Scheduled publish Hello" })).toBeTruthy();
+  expect(document.activeElement).toBe(within(row).getByRole("rowheader"));
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("changed_since shows the Banner with a link and focuses it", async () => {
+  serveActions([failedPublish], () => conflict("changed_since", "it's out of date: what it works on changed since it failed"));
+  render(Jobs);
+  const retry = await vi.waitFor(() => screen.getByRole("button", { name: "Retry Scheduled publish Hello" }));
+  retry.focus();
+  await fireEvent.click(retry);
+  const alert = await vi.waitFor(() => screen.getByRole("alert"));
+  expect(alert.textContent).toContain("This post changed after the job failed, so retrying could publish an older version. Schedule it again from the post.");
+  expect(within(alert).getByRole("link", { name: "Open the post" }).getAttribute("href")).toBe("/admin/collections/posts/p1/");
+  await vi.waitFor(() => expect(document.activeElement?.contains(alert)).toBe(true));
+  expect(screen.getByRole("status").textContent).toBe("");
+  // Any other refusal says what the server said, and replaces the one before.
+  vi.mocked(fetch).mockImplementationOnce(async () => conflict("newer_pending", "a newer job for the same thing is pending"));
+  await fireEvent.click(retry);
+  await vi.waitFor(() => expect(screen.getByRole("alert").textContent).toContain("a newer job for the same thing is pending"));
+  expect(screen.getByRole("alert").textContent).not.toContain("This post changed");
+  expect(within(screen.getByRole("alert")).queryByRole("link")).toBeNull();
+});
+
+test("Cancel asks first, with the safe button focused", async () => {
+  serveActions([queued], () => answer({ ...queued, state: "cancelled", finishedAt: "2026-12-26T10:59:00Z", canCancel: false }));
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=all");
+  render(Jobs);
+  const cancel = await vi.waitFor(() => screen.getByRole("button", { name: "Cancel Scheduled publish Hello" }));
+  cancel.focus();
+  await fireEvent.click(cancel);
+  const dialog = await vi.waitFor(() => screen.getByRole("dialog", { name: "Cancel this job?" }));
+  expect(dialog.textContent).toContain("It won't run. A scheduled publish is unscheduled.");
+  const keep = within(dialog).getByRole("button", { name: "Keep it" });
+  expect(document.activeElement).toBe(keep);
+  expect(within(dialog).getByRole("button", { name: "Cancel job" }).classList.contains("danger")).toBe(true);
+  // Keeping it sends nothing and hands focus back.
+  await fireEvent.click(keep);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(posts()).toEqual([]);
+  expect(document.activeElement).toBe(cancel);
+  await fireEvent.click(cancel);
+  await fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel job" }));
+  await vi.waitFor(() => expect(screen.getByRole("status").textContent).toBe("Cancelled."));
+  expect(posts()).toEqual(["/api/admin/jobs/j3/cancel"]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  const row = rowOf("Scheduled publish Hello");
+  expect(row.children[1].textContent).toBe("Cancelled");
+  expect(document.activeElement).toBe(within(row).getByRole("rowheader"));
+});
+
+test("a refused Cancel says why in the dialog", async () => {
+  serveActions([queued], () => conflict("running", "Can't stop a running job."));
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=all");
+  render(Jobs);
+  await fireEvent.click(await vi.waitFor(() => screen.getByRole("button", { name: "Cancel Scheduled publish Hello" })));
+  await fireEvent.click(screen.getByRole("button", { name: "Cancel job" }));
+  const dialog = screen.getByRole("dialog");
+  await vi.waitFor(() => expect(within(dialog).getByRole("alert").textContent).toContain("Can't stop a running job."));
+  expect(screen.getByRole("status").textContent).toBe("");
+});
+
+test("no button the row's canRetry/canCancel forbids", async () => {
+  serve([
+    { ...failedPublish, canRetry: false },
+    { ...queued, canCancel: false },
+    // A flag that doesn't fit the state offers nothing either.
+    job({ id: "j6", kind: "image_sizes", state: "done", canRetry: true, canCancel: true }),
+  ]);
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=all");
+  render(Jobs);
+  await vi.waitFor(() => screen.getByRole("table", { name: "All jobs" }));
+  expect(screen.queryAllByRole("button", { name: /^(Retry|Cancel)/ })).toEqual([]);
+});
+
+test("a retried row that leaves Failed on the next poll hands focus to the heading", async () => {
+  const jobs = [failedPublish];
+  const now = { ...failedPublish, state: "queued" as const, finishedAt: null, error: null, canRetry: false };
+  serveActions(jobs, () => ((jobs[0] = now), answer(now)));
+  render(Jobs);
+  const retry = await vi.waitFor(() => screen.getByRole("button", { name: "Retry Scheduled publish Hello" }));
+  retry.focus();
+  await fireEvent.click(retry);
+  await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("rowheader")));
+  await vi.advanceTimersByTimeAsync(5000);
+  await vi.waitFor(() => screen.getByText("No jobs in this view."));
+  expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1, name: "Jobs" }));
+  expect(screen.getByRole("status").textContent).toBe("Retried. It runs next.");
 });

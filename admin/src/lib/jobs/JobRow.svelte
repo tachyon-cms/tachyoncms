@@ -1,6 +1,7 @@
 <script lang="ts">
   // One job's cells in the Tools › Jobs table (spec D2), or with `detail` its disclosure row:
-  // why it failed, the field errors the viewer may see, and its attempts.
+  // why it failed, the field errors the viewer may see, and its attempts. Retry and Cancel only
+  // say they were pressed; the page does the rest.
   import "./text.ts";
   import { ago } from "#lib/i18n/ago.ts";
   import { LOCALE, t } from "#lib/i18n/t.ts";
@@ -8,11 +9,21 @@
   import type { Job } from "./api.ts";
   import { jobErrorText, kindLabel } from "./labels.ts";
 
-  let { job, detail = false, open = false, ontoggle }: { job: Job; detail?: boolean; open?: boolean; ontoggle?: () => void } = $props();
+  let {
+    job,
+    detail = false,
+    open = false,
+    ontoggle,
+    onretry,
+    oncancel,
+  }: { job: Job; detail?: boolean; open?: boolean; ontoggle?: () => void; onretry?: () => void; oncancel?: (b: HTMLElement) => void } = $props();
 
   // The cleanup sweep's never-give-up job carries i32::MAX attempts: no ceiling worth showing.
   const ENDLESS = 2147483647;
   const id = $derived(`job-${job.id}-details`);
+  // The server's flags, and only in the state each is for.
+  const retry = $derived(job.canRetry && job.state === "failed");
+  const cancel = $derived(job.canCancel && job.state === "queued");
   const name = $derived([kindLabel(job.kind), job.document?.title].filter(Boolean).join(" "));
 
   /** "9:00 AM" today, "Dec 24, 9:00 AM" any other day. */
@@ -58,12 +69,15 @@
     {/if}
   </td>
 {:else}
-  <th scope="row">
+  <!-- Focusable by script: after Retry or Cancel the button pressed is gone, and focus stays in the row. -->
+  <th scope="row" id="job-{job.id}" tabindex="-1">
     <div>{kindLabel(job.kind)}</div>
     {#if job.document?.title}<a href={docHref(job.document.collection, job.document.id)}>{job.document.title}</a>{/if}
-    {#if job.error}
+    {#if job.error || retry || cancel}
       <div class="row-actions">
-        <button type="button" aria-expanded={open} aria-controls={id} onclick={ontoggle}>{t("jobs.details")} <span class="vh">{name}</span></button>
+        {#if retry}<button type="button" onclick={onretry}>{t("jobs.retry")} <span class="vh">{name}</span></button>{/if}
+        {#if cancel}<button type="button" onclick={(e) => oncancel?.(e.currentTarget)}>{t("jobs.cancel")} <span class="vh">{name}</span></button>{/if}
+        {#if job.error}<button type="button" aria-expanded={open} aria-controls={id} onclick={ontoggle}>{t("jobs.details")} <span class="vh">{name}</span></button>{/if}
       </div>
     {/if}
   </th>

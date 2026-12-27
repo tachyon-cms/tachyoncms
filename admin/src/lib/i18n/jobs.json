@@ -55,5 +55,15 @@
   "jobs.attempt.gaveUp": "Gave up after attempt {attempts}.",
   "jobs.empty": "No jobs yet. Scheduled publishing, image sizes and large content type changes run here.",
   "jobs.noneHere": "No jobs in this view.",
-  "jobs.noPermission": "You need permission to manage users to see jobs."
+  "jobs.noPermission": "You need permission to manage users to see jobs.",
+  "jobs.retry": "Retry",
+  "jobs.cancel": "Cancel",
+  "jobs.done.retried": "Retried. It runs next.",
+  "jobs.done.cancelled": "Cancelled.",
+  "jobs.changedSince": "This post changed after the job failed, so retrying could publish an older version. Schedule it again from the post.",
+  "jobs.openPost": "Open the post",
+  "jobs.cancelTitle": "Cancel this job?",
+  "jobs.cancelBody": "It won't run. A scheduled publish is unscheduled.",
+  "jobs.cancelJob": "Cancel job",
+  "jobs.keep": "Keep it"
 }

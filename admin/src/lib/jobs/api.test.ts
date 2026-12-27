@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { countJobs, listJobs } from "./api.ts";
+import { cancelJob, countJobs, listJobs, retryJob } from "./api.ts";
 import { jobErrorText, kindLabel } from "./labels.ts";
 
 const fetchMock = vi.fn<typeof fetch>();
@@ -30,4 +30,15 @@ test("an unknown kind shows its raw name, an unknown code the fallback", () => {
   expect(kindLabel("toString")).toBe("toString");
   expect(jobErrorText("lease_lost")).toBe("The server stopped while it ran.");
   expect(jobErrorText("from_a_newer_server")).toBe("It failed for a reason this admin doesn't know yet.");
+});
+
+test("retryJob and cancelJob post to the job and answer its row", async () => {
+  const row = { id: "j1", state: "queued" };
+  fetchMock.mockResolvedValueOnce(answer(row)).mockResolvedValueOnce(answer(row));
+  expect(await retryJob("j1")).toEqual(row);
+  expect(await cancelJob("j/1")).toEqual(row);
+  expect(fetchMock.mock.calls.map(([url, init]) => [String(url), init?.method])).toEqual([
+    ["/api/admin/jobs/j1/retry", "POST"],
+    ["/api/admin/jobs/j%2F1/cancel", "POST"],
+  ]);
 });
