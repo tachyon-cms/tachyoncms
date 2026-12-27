@@ -90,7 +90,8 @@
     if (!allowed || !view) return;
     void reads;
     const key = `${view} ${kind} ${at} ${limit}`;
-    if (key !== shown) data = undefined;
+    // Another view's rows, or its error, never show over this one's skeleton.
+    if (key !== shown) [data, failed] = [undefined, undefined];
     const ctl = new AbortController();
     listJobs({ state: view === "all" ? undefined : view, kind, page: at, limit }, ctl.signal).then(
       (p) => {
@@ -235,8 +236,12 @@
   }
   /* Narrow: the header row goes and each row stacks, its cells named by column (spec D5). */
   @media (max-width: 40rem) {
+    /* As .vh: clip-path alone leaves its overflow scrollable, and the page scrolls sideways. */
     .jobs :global(thead) {
       position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
       clip-path: inset(50%);
     }
     .jobs :global(tbody :is(tr, th, td)) {

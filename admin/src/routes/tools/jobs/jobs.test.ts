@@ -225,9 +225,21 @@ test("a failed poll keeps the rows and focus, and says so above them", async () 
   expect(screen.getByRole("alert").textContent).toContain("r2");
   expect(screen.getByRole("table", { name: "All jobs" })).toBeTruthy();
   expect(document.activeElement).toBe(details);
-  // No more polls while it says it failed; Try again reads again.
+  // No more polls while it says it failed, even when the tab is hidden and shown again.
+  await vi.advanceTimersByTimeAsync(20_000);
+  visibility = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  visibility = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
   await vi.advanceTimersByTimeAsync(20_000);
   expect(fetch).toHaveBeenCalledTimes(7);
+  // A new view drops the old error with the old rows, before its own read lands.
+  const { release } = hold();
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=queued");
+  await vi.waitFor(() => expect(document.querySelector("[aria-busy=true]")).toBeTruthy());
+  expect(screen.queryByRole("alert")).toBeNull();
+  release();
+  await vi.waitFor(() => screen.getByRole("table", { name: "Queued jobs" }));
 });
 
 test("a deferred job waits; it never claims attempt 0 failed", async () => {
