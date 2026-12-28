@@ -819,3 +819,48 @@ async fn an_update_keeps_a_link_in_a_subfield_the_caller_cant_see(pool: PgPool) 
         .await;
     }
 }
+
+/// What an update keeps is read under its lock: a hidden link changed after the update
+/// read the document, to one that then stops matching `filterOptions`, is kept as the
+/// locked copy holds it, not judged because the earlier read didn't hold it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_link_changed_before_the_lock_is_kept(pool: PgPool) {
+    let (admin, editor, _) = memos(&pool).await;
+    let (first, second) = (
+        note(&admin, "post", true).await,
+        note(&admin, "post", true).await,
+    );
+    let body = json!({"title": "M", "meta": {"topic": "t", "mb": first}});
+    let m = id_of(&ok(&admin, "POST", "/api/memos", Some(body)).await);
+    let one = format!("/api/memos/{m}");
+    let pause = tachyon_api::pause_next_update(m.parse().unwrap());
+    let editing = tokio::spawn({
+        let (editor, one) = (editor.clone(), one.clone());
+        async move {
+            call(
+                &editor,
+                "PATCH",
+                &one,
+                Some(json!({"meta": {"topic": "u"}})),
+            )
+            .await
+        }
+    });
+    pause.reached().await;
+    let body = json!({"meta": {"topic": "t", "mb": second}});
+    ok(&admin, "PATCH", &one, Some(body)).await;
+    let page = Some(json!({"kind": "page"}));
+    ok(&admin, "PATCH", &format!("/api/notes/{second}"), page).await;
+    ok(
+        &admin,
+        "POST",
+        &format!("/api/notes/{second}/publish"),
+        None,
+    )
+    .await;
+    pause.resume();
+    let res = editing.await.unwrap();
+    assert_eq!(res.status, 200, "{}", res.json);
+    let kept = ok(&admin, "GET", &format!("{one}?draft=true&depth=0"), None).await;
+    assert_eq!(kept["meta"]["mb"], json!(second), "{kept}");
+}
