@@ -36,8 +36,9 @@ const SHOWN: [&str; 4] = ["type", "title", "status", "code"];
 /// What `viewer` may see of a job's failure: `None` without a code, else the code, and for
 /// a refusal (`invalid`, `refused`) of a job on `c` the problem kept in `result`, cut down
 /// to `SHOWN` and its `errors`. An error about a field of `c` they can't read through every
-/// field on its way, or one `c` doesn't have, is left out and counted in `hiddenErrors`,
-/// when there are any; one with no path is left out uncounted. A job on no collection shows
+/// field on its way, or one `c` doesn't have, is left out, and `hiddenErrors: true` says
+/// some were, uncounted, as a refused publish says it (`OutsideFields`); one with no path is
+/// left out unflagged. A job on no collection shows
 /// its code alone. `last_error` is free text for operators: never pass it.
 ///
 /// `c` comes only from the job's `collection_id`, and only when `viewer` can read the job's
@@ -69,22 +70,22 @@ pub(crate) fn error_json(
         .collect();
     if let Some(errors) = kept.get("errors").and_then(Value::as_array) {
         let caller = viewer.caller();
-        let mut hidden = 0;
+        let mut hidden = false;
         let shown: Vec<Value> = errors
             .iter()
             .filter(|e| match e.get("path").and_then(Value::as_str) {
                 None | Some("") => false,
                 Some(path) if path_readable(c.schema.data(), path, &caller) => true,
                 Some(_) => {
-                    hidden += 1;
+                    hidden = true;
                     false
                 }
             })
             .cloned()
             .collect();
         problem.insert("errors".into(), shown.into());
-        if hidden > 0 {
-            problem.insert("hiddenErrors".into(), hidden.into());
+        if hidden {
+            problem.insert("hiddenErrors".into(), true.into());
         }
     }
     out["problem"] = problem.into();
@@ -659,7 +660,7 @@ mod tests {
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-    async fn a_hidden_fields_error_is_dropped_and_counted(pool: PgPool) {
+    async fn a_hidden_fields_error_is_dropped_and_flagged(pool: PgPool) {
         let (state, id) = failed_publish(&pool).await;
         let c = state.schemas.get("posts").unwrap();
         let (code, result) = stored(&pool, id).await;
@@ -670,7 +671,7 @@ mod tests {
 
         let manager = error(&viewer(&state, &c, "manager").await);
         assert_eq!(manager["code"], "invalid", "{manager}");
-        assert_eq!(manager["problem"]["hiddenErrors"], 1, "{manager}");
+        assert_eq!(manager["problem"]["hiddenErrors"], true, "{manager}");
         assert_eq!(manager["problem"]["errors"], json!([]), "{manager}");
         assert_eq!(manager["problem"]["status"], 422, "{manager}");
         assert!(!manager.to_string().contains("secret"), "{manager}");
@@ -749,8 +750,9 @@ mod tests {
             .map(|e| e["path"].as_str().unwrap())
             .collect();
         assert_eq!(paths, ["title", "seo.shown", "rows.0.shown"], "{out}");
-        // The two with no path are left out, but only fields they can't read count.
-        assert_eq!(problem["hiddenErrors"], 4, "{out}");
+        // The two with no path are left out, but only fields they can't read are flagged,
+        // and four say no more than one would.
+        assert_eq!(problem["hiddenErrors"], true, "{out}");
         for key in ["title", "status", "type", "code"] {
             assert_eq!(problem[key], result["problem"][key], "{key}");
         }
