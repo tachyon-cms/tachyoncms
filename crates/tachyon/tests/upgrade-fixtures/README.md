@@ -2,6 +2,8 @@
 
 Each folder here is a database a released version really wrote, so an upgrade test can start from what users have rather than from what today's code would make. `scripts/upgrade-fixture.sh <tag>` builds one: it pulls that release's image, checks its cosign signature as the Docker docs tell users to, runs it by digest on Postgres 16 (the oldest we support, so the dump restores into 16 and later), seeds it with `security/test-instance/seed.sh`, and saves what it ends up with.
 
+CI's upgrade drill restores every folder here on Postgres 16 and 19, migrates it with the current build and smoke-tests it (`scripts/upgrade-drill.sh upgrade <folder>`, which runs the same by hand). A fixture added here is drilled with no change to the workflow.
+
 ## What's in a folder
 
 - `dump.sql.gz`: `pg_dump --format=plain --no-owner --no-unlogged-table-data` of the whole database, gzipped without a timestamp. Restore it with `gzip -dc dump.sql.gz | psql -v ON_ERROR_STOP=1 <database>`.

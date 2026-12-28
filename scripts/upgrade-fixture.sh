@@ -17,9 +17,6 @@ TAG=${1:-}
 for tool in docker cosign curl jq; do
   command -v "$tool" >/dev/null || { echo "upgrade-fixture: $tool is needed" >&2; exit 2; }
 done
-if command -v sha256sum >/dev/null; then sha() { sha256sum | cut -d' ' -f1; }
-elif command -v shasum >/dev/null; then sha() { shasum -a 256 | cut -d' ' -f1; }
-else echo "upgrade-fixture: sha256sum or shasum is needed" >&2; exit 2; fi
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT="$ROOT/crates/tachyon/tests/upgrade-fixtures/$TAG"
@@ -81,47 +78,9 @@ say "seeding $URL"
 TACHYON_URL=$URL SEED_VERSION=${TAG#v} SEED_SITE_URL=$SITE_URL \
   "$ROOT/security/test-instance/seed.sh" >"$WORK/creds.json" ||
   { echo "upgrade-fixture: seed.sh failed; the server said:" >&2; docker logs --tail 50 "$NAME-cms" >&2; exit 1; }
-TOKEN=$(jq -r .admin.token "$WORK/creds.json")
-get() { curl -sSf -H "Authorization: Bearer $TOKEN" "$URL$1"; }
-
-# Every collection's documents as the old server answers them to the Admin's
-# session, drafts where it has them. Each hash is of the JSON with its keys sorted;
-# the second also has PUBLIC_URL cut out of every string, for a server on another URL.
 say "recording what $TAG answers"
-# Listed first, not through a process substitution, so a failed listing stops the run.
-list=$(get /api/admin/collections |
-  jq -er '.docs[].schema | select(.kind == "collection")
-    | "\(.slug) \(.versions.drafts // false | . != false)"')
-{ grep -q '^kitchen true$' <<<"$list" && grep -q '^users ' <<<"$list"; } ||
-  { echo "upgrade-fixture: the collection list lacks kitchen or users: $list" >&2; exit 1; }
-collections='{}'
-while read -r slug drafts; do
-  q=; [ "$drafts" = true ] && q='&draft=true'
-  page=$(get "/api/$slug?limit=100$q")
-  [ "$(jq -r .hasNextPage <<<"$page")" = false ] || { echo "upgrade-fixture: $slug has over 100 documents" >&2; exit 1; }
-  docs='{}' cut='{}'
-  for id in $(jq -r '.docs[].id' <<<"$page"); do
-    get "/api/$slug/$id${q:+?draft=true}" >"$WORK/doc.json"
-    sum=$(jq -cS . "$WORK/doc.json" | sha)
-    sum_cut=$(jq -cS --arg u "$PUBLIC_URL" \
-      'walk(if type == "string" then split($u) | join("") else . end)' "$WORK/doc.json" | sha)
-    docs=$(jq -c --arg i "$id" --arg s "$sum" '. + {($i): $s}' <<<"$docs")
-    cut=$(jq -c --arg i "$id" --arg s "$sum_cut" '. + {($i): $s}' <<<"$cut")
-  done
-  trash='[]'
-  [ "$slug" != users ] && trash=$(get "/api/$slug/trash?limit=100" | jq -c '[.docs[].id] | sort')
-  collections=$(jq -c --arg c "$slug" --argjson d "$docs" --argjson u "$cut" --argjson t "$trash" \
-    --argjson dr "$drafts" '. + {($c): {count: ($d|length), ids: ($d|keys), sha256: $d,
-      sha256WithoutPublicUrl: $u, drafts: $dr, trash: $t}}' <<<"$collections")
-done <<<"$list"
-[ "$(jq -r '.kitchen.count' <<<"$collections")" -gt 0 ] ||
-  { echo "upgrade-fixture: no kitchen documents were recorded" >&2; exit 1; }
-
-DOC=$(jq -r .schedule.document "$WORK/creds.json")
-JOB=$(docker exec "$NAME-pg" psql -U tachyon -d tachyon -tA -F ' ' -c \
-  "select id, to_char(run_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') from jobs
-   where kind = 'publish' and document_id = '$DOC' and state = 'queued'")
-[ "$(grep -c . <<<"$JOB")" = 1 ] || { echo "upgrade-fixture: expected one scheduled job, got: $JOB" >&2; exit 1; }
+URL=$URL CREDS="$WORK/creds.json" PG="$NAME-pg" PUBLIC_URL=$PUBLIC_URL SITE_URL=$SITE_URL \
+  TAG=$TAG IMAGE="$IMAGE@$DIGEST" "$ROOT/scripts/record-expect.sh" >"$WORK/expect.json"
 
 # Stopped before the dump, so nothing writes while it runs.
 docker stop -t 10 "$NAME-cms" >/dev/null
@@ -133,18 +92,6 @@ docker cp "$NAME-cms:/home/nonroot/uploads" "$WORK/" >/dev/null
 docker run --rm -v "$WORK:/w" -w /w postgres:16 sh -c \
   'tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - uploads | gzip -n' \
   >"$WORK/uploads.tar.gz"
-
-jq -n --arg tag "$TAG" --arg image "$IMAGE@$DIGEST" --argjson c "$collections" \
-  --slurpfile creds "$WORK/creds.json" --arg job "${JOB% *}" --arg at "${JOB#* }" \
-  --arg pub "$PUBLIC_URL" --arg site "$SITE_URL" '{
-  tag: $tag, image: $image, publicUrl: $pub, siteUrl: $site,
-  admin: {email: $creds[0].admin.email, password: $creds[0].admin.password},
-  readAs: {role: "admin", email: $creds[0].admin.email,
-    via: "session: POST /api/auth/login with bearer true, then Authorization: Bearer"},
-  scheduledJob: {id: $job, kind: "publish", collection: $creds[0].schedule.collection,
-    document: $creds[0].schedule.document, runAt: $at},
-  collections: $c
-}' >"$WORK/expect.json"
 
 for f in dump.sql.gz uploads.tar.gz expect.json; do
   size=$(wc -c <"$WORK/$f")
