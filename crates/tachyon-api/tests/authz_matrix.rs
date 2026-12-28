@@ -282,8 +282,15 @@ async fn rules_decide_what_each_principal_reads(pool: PgPool) {
                 uri: format!("/api/ruled/access?ids={public},{member},{draft}"),
                 body: None,
                 collection: "ruled",
-                // Left out only by a key whose scopes name another collection.
-                status: unless(!scope.is_some_and(|s| s.starts_with("elsewhere:")), 404),
+                // A 404 only when every answer is false (`access::many_report`): reading,
+                // creating (role defaults, Author up), or publishing (Editor up; a key's
+                // owner's rights).
+                status: unless(
+                    scoped(Act::Read)
+                        || (scoped(Act::Create) && role.is_some_and(|r| r != "viewer"))
+                        || (scoped(Act::Publish) && editor),
+                    404,
+                ),
                 shows: match scoped(Act::Read) {
                     false => vec![],
                     true if reads_drafts && scoped(Act::ReadDrafts) => {
@@ -1052,9 +1059,9 @@ async fn a_key_cant_create_a_wider_key(pool: PgPool) {
     let world = world(pool).await;
     let admin = world.ids["admin"];
     for scope in principals::KEY_SCOPES {
-        let scope = scope.replace("{collection}", POSTS);
-        let (id, key) = world.key(admin, std::slice::from_ref(&scope)).await;
-        for scopes in [json!(["admin"]), json!([scope])] {
+        let scope = principals::key_scopes(scope, POSTS);
+        let (id, key) = world.key(admin, &scope).await;
+        for scopes in [json!(["admin"]), json!(scope)] {
             let body = json!({"name": "wider", "scopes": scopes}).to_string();
             let mut req = request_from(
                 "198.51.100.3".parse().unwrap(),
@@ -1065,11 +1072,11 @@ async fn a_key_cant_create_a_wider_key(pool: PgPool) {
             let bearer = HeaderValue::from_str(&format!("Bearer {key}")).unwrap();
             req.headers_mut().insert("authorization", bearer);
             let res = answer(call(&world.site.app, req).await).await;
-            assert_eq!(res.status, 403, "{scope} makes {scopes}: {}", res.json);
+            assert_eq!(res.status, 403, "{scope:?} makes {scopes}: {}", res.json);
         }
         let rotate = format!("/api/auth/keys/{id}/rotate");
         let res = world.as_bearer(&key, Method::POST, &rotate).await;
-        assert_eq!(res.status, 403, "{scope} rotates itself: {}", res.json);
+        assert_eq!(res.status, 403, "{scope:?} rotates itself: {}", res.json);
     }
     let body = json!({"name": "wider", "scopes": ["admin"]});
     for (name, want) in [

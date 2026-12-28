@@ -50,10 +50,14 @@ pub enum P {
     /// bearer token, as a front end does: no cookie, no `Origin`. Acts on another user on a
     /// user's row, so with the cookie forms both sides of `OwnOrUsers` are tried per role.
     Bearer(&'static str),
-    /// An API key of the Admin with this one scope, `{collection}` filled with the row's
-    /// collection or global (`posts` when the row makes neither), sent as a bearer token.
-    /// Owned by an Admin, so only the scope narrows it.
+    /// An API key of the Admin with these scopes (space-separated), `{collection}` filled
+    /// with the row's collection or global (`posts` when the row makes neither), sent as a
+    /// bearer token. Owned by an Admin, so only the scope narrows it.
     Key(&'static str),
+    /// An API key of this account (`viewer` or `author`, see `USER_KEYS`) with this scope,
+    /// sent as a bearer token: its owner's role still bounds it, so a scope can't widen it
+    /// (Fable review I3). An Author's acts on the Author's own documents.
+    UserKey(&'static str, &'static str),
     /// An `admin`-scoped key of an Editor (`keyowner`), made through the keys route while
     /// they were an Admin: the scope reaches `Users` routes, the owner's role doesn't.
     EditorAdminKey,
@@ -73,18 +77,36 @@ pub enum P {
 /// The roles whose sessions are also sent as bearer tokens.
 pub const BEARER_ROLES: [&str; 4] = ["viewer", "author", "editor", "admin"];
 
-/// Every scope a key can have, each a principal of its own, and two for a collection that
-/// isn't the row's (`elsewhere`, which needn't exist): a key's scopes reach only what they
-/// name.
-pub const KEY_SCOPES: [&str; 8] = [
+/// Every scope an Admin's key can have, each a principal of its own; each verb again for a
+/// collection that isn't the row's (`elsewhere`, which needn't exist), as a key's scopes
+/// reach only what they name; `*`, which names every collection; and a key with two scopes,
+/// which may do what either does.
+pub const KEY_SCOPES: [&str; 13] = [
     "admin",
     "{collection}:read",
     "{collection}:read:drafts",
     "{collection}:write",
     "{collection}:publish",
     "{collection}:share",
+    "elsewhere:read",
+    "elsewhere:read:drafts",
     "elsewhere:write",
+    "elsewhere:publish",
     "elsewhere:share",
+    "*:read",
+    "{collection}:read:drafts {collection}:publish",
+];
+
+/// Keys of non-Admins, (owner, scope), every content scope: a Viewer's and an Author's.
+pub const USER_KEYS: [(&str, &str); 8] = [
+    ("viewer", "{collection}:write"),
+    ("viewer", "{collection}:publish"),
+    ("viewer", "{collection}:read:drafts"),
+    ("viewer", "{collection}:share"),
+    ("author", "{collection}:write"),
+    ("author", "{collection}:publish"),
+    ("author", "{collection}:read:drafts"),
+    ("author", "{collection}:share"),
 ];
 
 impl P {
@@ -100,6 +122,7 @@ impl P {
         ];
         all.extend(BEARER_ROLES.map(P::Bearer));
         all.extend(KEY_SCOPES.map(P::Key));
+        all.extend(USER_KEYS.map(|(owner, scope)| P::UserKey(owner, scope)));
         all.extend([
             P::EditorAdminKey,
             P::ShareLink,
@@ -128,6 +151,12 @@ impl P {
         matches!(self, P::Viewer | P::AuthorOwn | P::Editor)
     }
 
+    /// Whether the documents a row makes for it are its own (an Author's own-only rights
+    /// reach them).
+    pub fn owns_docs(self) -> bool {
+        self.doc_writer() == "author"
+    }
+
     /// Whether it holds no live credential: signed out, a stale cookie, a dead token.
     pub fn unauthenticated(self) -> bool {
         matches!(
@@ -140,7 +169,7 @@ impl P {
     /// Author's, else the Admin's (so a bearer Author's are someone else's too).
     fn doc_writer(self) -> &'static str {
         match self {
-            P::AuthorOwn => "author",
+            P::AuthorOwn | P::UserKey("author", _) => "author",
             P::AuthorOther => "author2",
             _ => "admin",
         }
@@ -151,6 +180,7 @@ impl P {
         match self {
             P::AuthorOther => "author2",
             P::EditorAdminKey => "keyowner",
+            P::UserKey(owner, _) => owner,
             p => p.account().unwrap_or("admin"),
         }
     }
@@ -597,8 +627,12 @@ impl World {
             // No `Origin`: a bearer token is never held to it.
             P::Bearer(role) => bearer = Some(self.session(self.ids[role]).await.1),
             P::Key(scope) => {
-                let scopes = [scope.replace("{collection}", collection)];
+                let scopes = key_scopes(scope, collection);
                 bearer = Some(self.key(self.ids["admin"], &scopes).await.1);
+            }
+            P::UserKey(owner, scope) => {
+                let scopes = key_scopes(scope, collection);
+                bearer = Some(self.key(self.ids[owner], &scopes).await.1);
             }
             P::EditorAdminKey => bearer = Some(self.editor_admin_key.clone()),
             P::ShareLink => {
@@ -679,6 +713,14 @@ impl World {
     }
 }
 
+/// A key principal's scopes, `{collection}` filled with `collection`.
+pub fn key_scopes(scope: &str, collection: &str) -> Vec<String> {
+    scope
+        .split_whitespace()
+        .map(|s| s.replace("{collection}", collection))
+        .collect()
+}
+
 pub async fn answer(res: axum::http::Response<axum::body::Body>) -> Answer {
     let status = res.status();
     let headers = res.headers().clone();
@@ -705,6 +747,7 @@ impl Caller {
         Some(match p {
             P::Anonymous | P::ExpiredSession | P::DeletedUser => Caller::Nobody,
             P::Key(scope) => Caller::Key(scope, "admin"),
+            P::UserKey(owner, scope) => Caller::Key(scope, owner),
             P::EditorAdminKey => Caller::Key("admin", "editor"),
             P::Viewer => Caller::Session("viewer"),
             P::AuthorOwn | P::AuthorOther => Caller::Session("author"),
@@ -809,17 +852,25 @@ fn role_grant(role: Option<&str>, act: Act) -> Grant {
 /// reading drafts and versions too, but never publishes; `publish` publishes and nothing
 /// else; `share` reads drafts and shares; `admin` anything. A scope naming another
 /// collection reaches nothing here.
+/// `*` covers every collection, the row's included. A key with several scopes may do what
+/// any one of them does.
 pub fn scope_allows(scope: &str, act: Act) -> bool {
     use Act::*;
-    match scope {
-        "admin" => true,
-        "{collection}:read" => act == Read,
-        "{collection}:read:drafts" | "{collection}:share" => matches!(act, Read | ReadDrafts),
-        "{collection}:write" => act != Publish,
-        "{collection}:publish" => act == Publish,
-        s if s.starts_with("elsewhere:") => false,
-        s => panic!("no scope {s}"),
-    }
+    scope.split_whitespace().any(|one| {
+        let one = match one.strip_prefix("*:") {
+            Some(verb) => format!("{{collection}}:{verb}"),
+            None => one.to_owned(),
+        };
+        match one.as_str() {
+            "admin" => true,
+            "{collection}:read" => act == Read,
+            "{collection}:read:drafts" | "{collection}:share" => matches!(act, Read | ReadDrafts),
+            "{collection}:write" => act != Publish,
+            "{collection}:publish" => act == Publish,
+            s if s.starts_with("elsewhere:") => false,
+            s => panic!("no scope {s}"),
+        }
+    })
 }
 
 /// What `p` should get from `info`'s sample, its needs made for `p`:
@@ -929,7 +980,7 @@ fn content(info: &RouteInfo, p: &P, caller: &Caller) -> Option<u16> {
     use Act::*;
     let global = info.path.starts_with("/api/globals/");
     let published = info.sample.needs.contains(&Need::Published);
-    let own = *p == P::AuthorOwn && !global;
+    let own = p.owns_docs() && !global;
     let refuse = caller.refuse();
     let scoped = |a| caller.scoped(a);
     let reach = |g: Grant| match g {
@@ -1011,10 +1062,11 @@ fn content(info: &RouteInfo, p: &P, caller: &Caller) -> Option<u16> {
         ("GET", "/api/access") => 200,
         // A 404 only when the caller may do nothing at all with users
         // (`access::many_report`). Everyone may read profiles by role, as content
-        // (`Access::allows_in`), so only a key's scopes take that away, and only `admin`
-        // stretches to `users`. Which ids it then answers is narrower: `lists_user`.
+        // (`Access::allows_in`), so only a key's scopes take that away: only `admin` and a
+        // `*` scope cover `users` (README, "Who can do what": a key needs a scope that
+        // covers `users`). Which ids it then answers is narrower: `lists_user`.
         ("GET", "/api/users/access") => match caller {
-            Caller::Key(scope, _) if *scope != "admin" => 404,
+            Caller::Key(scope, _) if !covers_users(scope) => 404,
             _ => 200,
         },
         // A key reaches only the links of collections its scopes may share in.
@@ -1290,6 +1342,13 @@ pub fn anonymous_may(info: &RouteInfo) -> bool {
         .any(|(m, path, _)| info.method == *m && info.path == *path)
 }
 
+/// Whether a key's scopes name `users`: `admin`, or one for every collection (`*`).
+fn covers_users(scope: &str) -> bool {
+    scope
+        .split_whitespace()
+        .any(|s| s == "admin" || s.starts_with("*:"))
+}
+
 /// Whether `GET /api/users/access?ids=<the row's user>` answers for that user, when it's a
 /// 200 (`Access::visible`): only for one's own account (as a session or an `admin` key),
 /// or anyone's with the Users ability (`users::self_or_admin`). Everyone else gets `{}`.
@@ -1354,7 +1413,7 @@ pub fn reads_document(info: &RouteInfo, p: &P) -> bool {
     };
     let may = |a| match caller.grant(a) {
         Grant::Yes => true,
-        Grant::Own => *p == P::AuthorOwn,
+        Grant::Own => p.owns_docs(),
         Grant::No => false,
     };
     let published = info.sample.needs.contains(&Need::Published);
