@@ -164,6 +164,10 @@ fn saved(
     }
     let world = state.schemas.with_saved(schema).map_err(schema_error)?;
     world[0].check_as(builtin).map_err(schema_error)?;
+    let stored = state.schemas.get(&schema.slug).filter(|_| !new);
+    world[0]
+        .check_slug_sources(stored.as_ref().map(|c| &c.schema.0))
+        .map_err(schema_error)?;
     check_upload(&state.media.limits(), schema).map_err(|e| ApiError::Validation(vec![e]))?;
     Ok(world)
 }

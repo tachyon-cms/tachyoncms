@@ -940,6 +940,35 @@ mod tests {
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn schema_apply_refuses_a_slug_from_a_ruled_field(pool: PgPool) {
+        let file = |read: Value| {
+            json!({"collections": [{"slug": "posts", "fields": [
+                {"name": "secret", "type": "text", "access": {"read": read}},
+                {"name": "slug", "type": "slug", "from": "secret"}
+            ]}]})
+            .to_string()
+        };
+        let apply = |read: Value| {
+            let pool = pool.clone();
+            async move { run(&pool, &limits(), &file(read), &BTreeMap::new(), Some(false)).await }
+        };
+        let refused = "posts: fields.1.from: This slug can't be made from secret, which some \
+                       people can't read: its value would show in the slug.";
+        let err = apply(json!({"role": ["admin"]})).await.unwrap_err();
+        assert_eq!(format!("{err:#}"), refused);
+        assert!(collections::get_by_slug(&pool, "posts").await.is_err());
+        // A rule everyone passes hides nothing.
+        apply(json!(true)).await.unwrap();
+        // A rule added to the source is refused at the rule.
+        let err = apply(json!({"signedIn": true})).await.unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "posts: fields.0.access.read: This slug can't be made from secret, which some \
+             people can't read: its value would show in the slug."
+        );
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn joins_must_read_a_field_that_links_here(pool: PgPool) {
         let file = |on: &str| {
             json!({"collections": [

@@ -675,6 +675,54 @@ async fn internal_links_use_the_collection_url(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_link_targets_title_from_a_field_they_cant_read_shows_nothing(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    // The target's title is its first text field, which only editors read.
+    let ed = json!({"read": {"role": ["editor", "admin"]}});
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "memos", "fields": [
+            {"name": "codename", "type": "text", "access": ed}, {"name": "note", "type": "text"}
+        ]}),
+    )
+    .await;
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "pages", "fields": [
+            {"name": "body", "type": "richText", "relationTo": ["memos"]}
+        ]}),
+    )
+    .await;
+    let memo = id(&create(
+        &admin,
+        "/api/memos",
+        json!({"codename": "BLUEFIN", "note": "SPARE"}),
+    )
+    .await);
+    let body = text(json!([
+        {"type": "relationship", "attrs": {"relationTo": "memos", "value": memo}}
+    ]));
+    let page = id(&create(&admin, "/api/pages", json!({"body": body})).await);
+    let viewer = app_as(&pool, "viewer@example.com", "viewer").await;
+    for format in ["html", "markdown", "text"] {
+        for depth in 0..=1 {
+            let url = format!("/api/pages/{page}?format={format}&depth={depth}");
+            let shown = get(&viewer, &url).await.json.to_string();
+            assert!(!shown.contains("BLUEFIN"), "{url}: {shown}");
+            // Not the next text field in its place either.
+            assert!(!shown.contains("SPARE"), "{url}: {shown}");
+        }
+    }
+    let html = get(&admin, &format!("/api/pages/{page}?format=html"))
+        .await
+        .json["body"]
+        .clone();
+    assert_eq!(html, "<div data-relationship>BLUEFIN</div>");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_single_user_read_takes_format(pool: PgPool) {
     let admin = admin_app(pool.clone()).await;
     create(

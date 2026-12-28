@@ -611,3 +611,169 @@ async fn a_virtual_title_that_cant_reach_is_pruned(pool: PgPool) {
     let shown = entry(&editor, "posts").await;
     assert!(!shown.to_string().contains("authorName"), "{shown}");
 }
+
+/// What a slug made from `secret`, a field with a read rule, is refused with.
+const FROM_RULED: &str = "This slug can't be made from secret, which some people can't read: \
+                          its value would show in the slug.";
+
+/// `posts`: `secret`, with `read` as its read rule when given, then `title` and a slug made
+/// `from` one of them.
+fn slugged(read: Option<Value>, from: &str) -> Value {
+    let mut secret = json!({"name": "secret", "type": "text"});
+    if let Some(read) = read {
+        secret["access"] = json!({"read": read});
+    }
+    json!({"slug": "posts", "fields": [secret, {"name": "title", "type": "text"},
+                                       {"name": "slug", "type": "slug", "from": from}]})
+}
+
+/// Sends `schema` as a create, a preview and a save of `posts` (`new` for the create alone),
+/// and checks each is refused with `FROM_RULED` at `path`.
+async fn refused_at(app: &axum::Router, schema: &Value, new: bool, path: &str) {
+    let base = "/api/admin/collections";
+    let sends: Vec<(&str, String, Value)> = match new {
+        true => vec![("POST", base.into(), schema.clone())],
+        false => vec![
+            (
+                "POST",
+                format!("{base}/posts/preview"),
+                json!({"schema": schema}),
+            ),
+            ("PUT", format!("{base}/posts"), json!({"schema": schema})),
+        ],
+    };
+    for (method, uri, body) in sends {
+        let res = send(app, method, &uri, Some(&body.to_string())).await;
+        common::assert_problem(&res, 422);
+        assert_eq!(
+            res.json["errors"],
+            json!([{"path": path, "message": FROM_RULED}]),
+            "{method} {uri}"
+        );
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_slug_from_a_ruled_field_is_refused(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let editors = json!({"role": ["editor", "admin"]});
+    // New, with any rule some callers fail.
+    for read in [editors.clone(), json!(false), json!({"signedIn": true})] {
+        refused_at(&app, &slugged(Some(read), "secret"), true, "fields.2.from").await;
+    }
+    // Inside a row, at the slug's own place.
+    let mut rowed = slugged(Some(editors.clone()), "secret");
+    rowed["fields"] = json!([{"type": "row", "fields": rowed["fields"].clone()}]);
+    refused_at(&app, &rowed, true, "fields.0.fields.2.from").await;
+    // Changed to come from the ruled field.
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        slugged(Some(editors.clone()), "title"),
+    )
+    .await;
+    refused_at(
+        &app,
+        &slugged(Some(editors), "secret"),
+        false,
+        "fields.2.from",
+    )
+    .await;
+    // A rule everyone passes hides nothing.
+    let open = json!({"schema": slugged(Some(json!(true)), "secret")});
+    ok(&app, "PUT", "/api/admin/collections/posts", open).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rule_on_a_slugs_source_is_refused(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        slugged(None, "secret"),
+    )
+    .await;
+    let ruled = slugged(Some(json!({"role": ["admin"]})), "secret");
+    refused_at(&app, &ruled, false, "fields.0.access.read").await;
+    // With the slug made from another field in the same change, the rule is fine.
+    let moved = json!({"schema": slugged(Some(json!({"role": ["admin"]})), "title")});
+    ok(&app, "PUT", "/api/admin/collections/posts", moved).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stored_slug_from_a_ruled_field_still_loads_and_warns(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        slugged(None, "title"),
+    )
+    .await;
+    // Stored before the refusal: written past the checks, as an older server could.
+    let stored = slugged(Some(json!({"role": ["admin"]})), "secret");
+    sqlx::query("UPDATE collections SET schema = $1 WHERE slug = 'posts'")
+        .bind(&stored)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let app = common::signed_in(app, common::ADMIN).await;
+    let all = tachyon_db::collections::list(&pool).await.unwrap();
+    assert_eq!(
+        tachyon_api::slug_source_warnings(all.iter().map(|c| &c.schema.0)),
+        ["slug posts.slug is made from secret, which has a read rule: its value shows in the slug"]
+    );
+    // Its slugs still generate.
+    let doc = ok(&app, "POST", "/api/posts", json!({"secret": "Top Secret"})).await;
+    assert_eq!(doc["slug"], "top-secret");
+    // Saved unchanged, it's refused at the slug; made from another field, it saves.
+    refused_at(&app, &stored, false, "fields.2.from").await;
+    let fixed = json!({"schema": slugged(Some(json!({"role": ["admin"]})), "title")});
+    ok(&app, "PUT", "/api/admin/collections/posts", fixed).await;
+    let all = tachyon_db::collections::list(&pool).await.unwrap();
+    assert!(tachyon_api::slug_source_warnings(all.iter().map(|c| &c.schema.0)).is_empty());
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_title_field_they_cant_read_titles_nothing_for_them(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let posts = json!({"slug": "posts", "admin": {"useAsTitle": "secret"}, "fields": [
+        {"name": "secret", "type": "text", "access": {"read": {"role": ["admin"]}}},
+        {"name": "title", "type": "text"},
+    ]});
+    ok(&app, "POST", "/api/admin/collections", posts).await;
+    let notes = json!({"slug": "notes", "fields": [
+        {"name": "post", "type": "relationship", "relationTo": "posts"},
+    ]});
+    ok(&app, "POST", "/api/admin/collections", notes).await;
+    let post = ok(
+        &app,
+        "POST",
+        "/api/posts",
+        json!({"secret": "BLUEFIN", "title": "t"}),
+    )
+    .await;
+    let note = ok(&app, "POST", "/api/notes", json!({"post": post["id"]})).await;
+    // The admin names a document by its useAsTitle field, read from the document as the
+    // caller reads it: an Editor is told of no such title, and is sent no value for it.
+    let editor = common::app_as(&pool, "e@example.com", "editor").await;
+    let shown = entry(&editor, "posts").await;
+    assert!(
+        shown["schema"]["admin"].get("useAsTitle").is_none(),
+        "{shown}"
+    );
+    for uri in [
+        "/api/posts".to_owned(),
+        format!("/api/notes/{}?depth=1", note["id"].as_str().unwrap()),
+    ] {
+        let read = ok(&editor, "GET", &uri, Value::Null).await;
+        assert!(!read.to_string().contains("BLUEFIN"), "{uri}: {read}");
+    }
+    assert_eq!(
+        entry(&app, "posts").await["schema"]["admin"]["useAsTitle"],
+        "secret"
+    );
+}
