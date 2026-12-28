@@ -626,6 +626,24 @@ impl Access {
         error_visible(c.schema.data(), path, &self.caller(), doc)
     }
 
+    /// Whether the field at `path` of `c`'s document `doc` is one the caller can neither
+    /// read nor update. A link there wasn't put there by them, and judging it would answer
+    /// by what it holds; one they write but can't read may hold a link they added.
+    pub(crate) fn blind_to(
+        &self,
+        c: &Collection,
+        path: &str,
+        doc: Option<&Map<String, Value>>,
+    ) -> bool {
+        let update = match c.schema.kind {
+            CollectionKind::Global => Action::UpdateGlobal,
+            _ => Action::Update,
+        };
+        let (fields, caller) = (c.schema.data(), self.caller());
+        !error_visible(fields, path, &caller, doc)
+            && !tachyon_core::access::path_writable(fields, path, update, &caller, doc)
+    }
+
     /// A 403 naming each field in `input` the caller may not write with `action`, over
     /// `existing` (the stored document) when it's known.
     pub(crate) fn writes(
