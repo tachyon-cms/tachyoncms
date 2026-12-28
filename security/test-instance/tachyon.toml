@@ -1,0 +1,23 @@
+# The test instance's server settings. compose.yml sets the rest from the environment:
+# the database, public_url and the bucket's endpoint, which follow the host port, and
+# the bucket's keys, which the server reads only from the environment.
+
+# Only Caddy's network, `edge` in compose.yml, may name the client. A request from
+# anywhere else is its own client, whatever header it sends.
+trusted_proxies = ["10.220.20.0/24"]
+client_ip_header = "x-forwarded-for"
+
+[auth]
+# The seed's accounts have throwaway passwords, and the review runs offline.
+breach_check = false
+
+[live_preview]
+# Share links and preview tokens need it; seed.sh checks for it before it writes.
+site_url = "http://localhost:4321"
+
+[storage.default]
+adapter = "s3"
+bucket = "tachyon"
+region = "us-east-1"
+client_uploads = true
+signed_downloads = true

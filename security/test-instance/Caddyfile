@@ -1,0 +1,27 @@
+# TLS in front of the CMS and the bucket, from Caddy's own local CA, so `__Host-`
+# cookies, HSTS and signed links behave as they do in production.
+{
+	local_certs
+	# The root stays in the container; reset.sh copies it out for curl.
+	skip_install_trust
+	https_port {$HTTPS_PORT:443}
+	http_port {$HTTP_PORT:80}
+	admin off
+}
+
+# Caddy has no trusted_proxies of its own, so it replaces any X-Forwarded-For a client
+# sends with the address it saw, as a production proxy should.
+localhost {
+	reverse_proxy cms:3000
+}
+
+# Caddy's own redirect would drop a port other than 443.
+http://localhost {
+	redir https://localhost:{$HTTPS_PORT:443}{uri} 308
+}
+
+# The bucket, on the host name its signed links carry. The Host header passes through
+# unchanged, so RustFS checks each signature against the name it was made for.
+s3.localhost {
+	reverse_proxy rustfs:9000
+}
