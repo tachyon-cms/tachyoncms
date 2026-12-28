@@ -583,17 +583,48 @@ async fn a_deadlock_is_409_naming_no_entry(pool: PgPool) {
     assert!(live(&admin, &x).await.is_none());
 }
 
-/// One entry's missing link beside another's hidden error: no `missing-link`, since the
-/// hidden one may be anything. Here it's a required field only Admins read, left empty,
-/// which validation finds before any link is judged, so it alone is named; a hidden link
-/// on its own isn't an error (above).
+/// One entry's missing link beside another's hidden error: both named, and no
+/// `missing-link`, since the hidden one may be anything. The hidden error is a link too,
+/// in a field the key's owner writes but can't read: such a link may be theirs, so it's
+/// judged, and its draft isn't live.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_hidden_error_beside_a_missing_link_gives_no_code(pool: PgPool) {
     let admin = blog(&pool).await;
     let key = publish_key(&pool).await;
+    let mut schema = ok(&admin, "GET", "/api/admin/collections/posts", None).await["schema"].take();
+    let wo = json!({"name": "wo", "type": "relationship", "relationTo": "posts",
+                    "access": {"read": {"role": "admin"}, "update": true}});
+    schema["fields"].as_array_mut().unwrap().push(wo);
+    let body = json!({"schema": schema, "confirm": true});
+    ok(&admin, "PUT", "/api/admin/collections/posts", Some(body)).await;
     let outsider = draft(&admin, json!({})).await;
     let a = draft(&admin, json!({"next": outsider})).await;
-    let b = draft(&admin, json!({"hid": outsider})).await;
+    let b = draft(&admin, json!({"wo": outsider})).await;
+    let res = batch(&key, vec![entry(&a), entry(&b)]).await;
+    assert_problem(&res, 422);
+    assert_eq!(res.json["documents"], json!([0, 1]));
+    assert_eq!(res.json["code"], json!(null));
+    assert_eq!(
+        errors(&res),
+        [
+            ("documents.0.next".to_owned(), MISSING_LINK.to_owned()),
+            (
+                "documents.1".to_owned(),
+                tachyon_core::validate::HIDDEN_ERRORS.to_owned()
+            ),
+        ]
+    );
+}
+
+/// A required field only Admins read, left empty, holds its entry back with the generic
+/// notice and no code: the key learns it's empty, never which field (A28). Validation
+/// finds it before any link is judged, so the entry beside it isn't reached.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_required_field_left_empty_holds_its_entry_back(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let key = publish_key(&pool).await;
+    let a = draft(&admin, json!({})).await;
+    let b = draft(&admin, json!({})).await;
     let mut schema = ok(&admin, "GET", "/api/admin/collections/posts", None).await["schema"].take();
     let must = json!({"name": "must", "type": "text", "required": true,
                       "access": {"read": {"role": "admin"}}});
@@ -612,6 +643,9 @@ async fn a_hidden_error_beside_a_missing_link_gives_no_code(pool: PgPool) {
             tachyon_core::validate::HIDDEN_ERRORS.to_owned()
         )]
     );
+    edit(&admin, &b, json!({"must": "m"})).await;
+    let res = batch(&key, vec![entry(&a), entry(&b)]).await;
+    assert_eq!(res.status, 200, "{}", res.json);
 }
 
 /// A draft trashed after its rights passed is missing at its lock, and the batch with it.
