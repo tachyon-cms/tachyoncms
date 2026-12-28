@@ -10,7 +10,8 @@
 }
 
 # Caddy has no trusted_proxies of its own, so it replaces any X-Forwarded-For a client
-# sends with the address it saw, as a production proxy should.
+# sends with the address it saw, as a production proxy should. The CMS believes that
+# header from Caddy's address alone (tachyon.toml).
 localhost {
 	reverse_proxy cms:3000
 }

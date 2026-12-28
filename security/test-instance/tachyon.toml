@@ -2,9 +2,10 @@
 # the database, public_url and the bucket's endpoint, which follow the host port, and
 # the bucket's keys, which the server reads only from the environment.
 
-# Only Caddy's network, `edge` in compose.yml, may name the client. A request from
-# anywhere else is its own client, whatever header it sends.
-trusted_proxies = ["10.220.20.0/24"]
+# Only Caddy, at its fixed address on `edge` in compose.yml, may name the client. A
+# request from anywhere else, the host and other containers included, is its own
+# client, whatever header it sends.
+trusted_proxies = ["10.220.20.2/32"]
 client_ip_header = "x-forwarded-for"
 
 [auth]
@@ -13,6 +14,8 @@ breach_check = false
 
 [live_preview]
 # Share links and preview tokens need it; seed.sh checks for it before it writes.
+# The same origin is in compose.yml's bucket CORS rule and seed.sh's SEED_SITE_URL
+# default: change all three together.
 site_url = "http://localhost:4321"
 
 [storage.default]

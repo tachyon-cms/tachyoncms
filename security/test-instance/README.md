@@ -2,7 +2,7 @@
 
 A TachyonCMS server you can attack on your own laptop. It runs behind TLS, holds one account per role and one of everything else, and goes back to that seeded state in under a minute, so you can break it as often as you like. It's the instance the [review scope](../review-scope.md) says to test, and the only one.
 
-Everything listens on 127.0.0.1 alone. Don't change that: the seeded passwords are in a public repository.
+Everything listens on 127.0.0.1 alone. Don't change that: the seeded passwords are in a public repository. On Linux, use Docker Engine 28.0 or later. Before 28.0, a machine on your network could add a route to the containers' addresses and reach the CMS directly, past Caddy, with those passwords. Docker Desktop on macOS and Windows keeps the containers inside its own VM.
 
 ## What runs
 
@@ -19,15 +19,15 @@ Real TLS matters here. Over plain HTTP, the session cookie couldn't carry its `_
 
 The server's own settings are in [`tachyon.toml`](tachyon.toml); [`compose.yml`](compose.yml) adds the ones that follow the port. In short:
 
-- `trusted_proxies` is Caddy's network, `10.220.20.0/24`, and nothing else. Caddy replaces any `X-Forwarded-For` you send with the address it saw, as a production proxy should. So spoofing your client address means getting past Caddy, or reaching the CMS some other way.
+- `trusted_proxies` is Caddy's own fixed address, `10.220.20.2`, and nothing else. Caddy replaces any `X-Forwarded-For` you send with the address it saw, as a production proxy should. Anything else that reaches the CMS, such as a process on a Linux host talking to the container's address or a container you attach to its network, is its own client, whatever header it sends. A direct connection like that is a path only this test instance has, not one a production setup should.
 - Uploads go to the bucket, with `signed_downloads` and `client_uploads` on. Files come back as short-lived signed links on `https://s3.localhost`, and a client can ask `POST /api/{collection}/upload-instructions` for a signed `PUT` straight into the bucket. The bucket's CORS rule lets a browser page on `http://localhost:4321`, the `site_url` origin, send that `PUT`.
 - `breach_check` is off, since the seed's passwords are throwaway and the review runs offline.
-- `[live_preview] site_url` is `http://localhost:4321`, so share links and preview tokens work.
+- `[live_preview] site_url` is `http://localhost:4321`, so share links and preview tokens work. That origin is in three places: `site_url` in `tachyon.toml`, the bucket's CORS rule in `compose.yml`, and `SEED_SITE_URL`'s default in `seed.sh`. Change one and you have to change all three.
 - Health: the CMS container runs `tachyon health`, which asks its own `/readyz`. Caddy's health check fetches `/readyz` through TLS, so Caddy is healthy only when the whole path works.
 
 ## You need
 
-- Docker with Compose v2.
+- Docker with Compose v2; on Linux, Docker Engine 28.0 or later.
 - `curl` and `jq`.
 - Ports 443 and 80 free on 127.0.0.1, or [two others](#if-443-is-taken).
 - Until a release is pinned, a CMS image you build yourself. See the next section.
@@ -36,11 +36,11 @@ The server's own settings are in [`tachyon.toml`](tachyon.toml); [`compose.yml`]
 
 `compose.yml` runs the CMS by digest, so you test exactly the image we ship. No published release has the health checks this setup depends on yet, so for now the digest is a placeholder: sixty-four zeros, marked `PLACEHOLDER`. We pin it at the first release that has them. Until then, `reset.sh` refuses to start unless `TACHYON_IMAGE` names an image.
 
-To build one from a checkout, from the repository root (about ten minutes the first time):
+To build one from a checkout, from the repository root (about ten minutes the first time). The admin needs the Node version in `admin/.nvmrc`; `nvm use` picks it:
 
 ```sh
-npm --prefix admin ci && npm --prefix admin run build
-docker run --rm -v "$PWD:/src" -w /src -e SQLX_OFFLINE=true -e CARGO_TARGET_DIR=/src/target/linux \
+(cd admin && nvm use && npm ci && npm run build)
+docker run --rm -v "$PWD:/src" -w /src -e SQLX_OFFLINE=true -e TACHYON_REQUIRE_ADMIN=1 -e CARGO_TARGET_DIR=/src/target/linux \
   rust:1-alpine sh -c 'apk add -q build-base cmake perl clang linux-headers && cargo build --release --locked -p tachyon'
 arch=$(docker version --format '{{.Server.Arch}}')
 ctx=$(mktemp -d) && mkdir -p "$ctx/linux/$arch"
@@ -50,7 +50,7 @@ docker build -f release.Containerfile -t tachyon-review:local "$ctx"
 export TACHYON_IMAGE=tachyon-review:local
 ```
 
-That's the release's own `release.Containerfile`, with the same static binary inside. Two things differ from a release: the license notices file is empty, and there's no signature to check.
+That's the release's own `release.Containerfile`, around a static binary built from the same source for the same target. `TACHYON_REQUIRE_ADMIN=1` makes the build fail if the admin is missing, as the release's does. What differs from a release: the Rust toolchain image (`rust:1-alpine` here, not the release runners), an empty license notices file, and no signature to check.
 
 ## Start it and seed it
 
@@ -79,10 +79,10 @@ security/test-instance/reset.sh
 
 It stops the CMS and the bucket, drops the database, restores the seeded dump and the bucket's files, and starts everything again. It prints the time it took, which should be well under a minute. Sessions, keys, the share link and the preview token in `state/credentials.json` all work again afterwards.
 
-To seed from scratch instead, delete everything, then run it once more:
+To seed from scratch instead, delete everything, then run it once more. Do the same if a first run stops partway: the next run sees the volumes it left without any saved state, and refuses until you do.
 
 ```sh
-docker compose -f security/test-instance/compose.yml down -v
+docker compose -p tachyon-review -f security/test-instance/compose.yml down -v
 rm -rf security/test-instance/state
 security/test-instance/reset.sh
 ```
@@ -108,14 +108,14 @@ security/test-instance/reset.sh
 
 The instance is then at `https://localhost:8443`. The server's `public_url`, the bucket's address in its signed links, and the redirect all follow the port.
 
-If `10.220.20.0/24` clashes with a network you already have, change it in both `compose.yml` and `tachyon.toml`.
+If `10.220.20.0/24` clashes with a network you already have, change it everywhere it appears: the `edge` network's `subnet`, `gateway` and `ip_range` and Caddy's `ipv4_address` in `compose.yml`, and `trusted_proxies` in `tachyon.toml`, which must stay Caddy's one address.
 
 ## Looking inside
 
 ```sh
-docker compose -f security/test-instance/compose.yml ps
-docker compose -f security/test-instance/compose.yml logs -f cms
-docker compose -f security/test-instance/compose.yml exec postgres psql -U tachyon
+docker compose -p tachyon-review -f security/test-instance/compose.yml ps
+docker compose -p tachyon-review -f security/test-instance/compose.yml logs -f cms
+docker compose -p tachyon-review -f security/test-instance/compose.yml exec postgres psql -U tachyon
 ```
 
-The CMS image has no shell. Postgres and the bucket have no port on your machine, so look at them through `docker compose exec`.
+Every command names the project with `-p tachyon-review`, as `reset.sh` does, so a `COMPOSE_PROJECT_NAME` left in your shell for another project can't point it somewhere else. The CMS image has no shell. Postgres and the bucket have no port on your machine, so look at them through `docker compose exec`.

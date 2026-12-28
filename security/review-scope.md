@@ -8,7 +8,7 @@ No reviewer has been chosen and no budget is set. The [selection criteria](#choo
 
 Everything a request from outside can reach, and everything that decides what it's allowed to do.
 
-**Authentication.** Passwords and their hashing, lockout, sessions and the `__Host-` cookie, the CSRF and `Origin` check, API keys and their scopes, preview tokens, share links, and the recovery CLI, `tachyon users`, which sets a password from the host, ending that account's sessions, or makes an account an Admin.
+**Authentication.** Passwords and their hashing, lockout, sessions and the `__Host-` cookie, the CSRF and `Origin` check, API keys and their scopes, preview tokens, share links, and the recovery CLI, `tachyon users`. From the host it sets a password, which ends that account's sessions and clears its lockout, or makes an account an Admin.
 
 **Authorization.** Roles, abilities and custom roles; per-collection actions; `OwnOnly`; field read and write rules; how those rules become SQL in `crates/tachyon-db/src/query.rs` and its filters; drafts and versions; joins and `populate`; the Trash; document locks; and the jobs API. A document or field a caller can't read should behave exactly as if it didn't exist. Finding a way to tell the difference is a finding.
 
@@ -70,7 +70,7 @@ A fix for something you found is a change too, and it comes with the same note.
 
 The owner sets the budget later. Whoever does the review, we'll look for:
 
-- experience reviewing Rust and web applications, both;
+- experience reviewing both Rust and web applications;
 - a methodology they've published, so we know what we're buying before we buy it;
 - a retest of the fixes, included in the price;
 - permission for us to publish a summary.

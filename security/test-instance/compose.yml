@@ -21,6 +21,8 @@ services:
       - caddy:/data
     networks:
       edge:
+        # The one address tachyon.toml trusts to name the client.
+        ipv4_address: 10.220.20.2
         # The CMS reaches the bucket through Caddy, by the name in its signed links.
         aliases: [s3.localhost]
       store: {}
@@ -143,12 +145,16 @@ services:
     entrypoint: ["sh", "-c"]
 
 networks:
-  # Caddy and the CMS only. tachyon.toml trusts this range, and nothing else, to name
-  # the client. Change both if 10.220.20.0/24 is taken on your machine.
+  # Caddy and the CMS. tachyon.toml trusts Caddy's fixed address alone to name the
+  # client: not the gateway (10.220.20.1, the host), not any other container. Others
+  # get addresses from ip_range, so none takes Caddy's. Change all of them, here and
+  # in tachyon.toml, if 10.220.20.0/24 is taken on your machine.
   edge:
     ipam:
       config:
         - subnet: 10.220.20.0/24
+          gateway: 10.220.20.1
+          ip_range: 10.220.20.128/25
   store:
     internal: true
   db:
