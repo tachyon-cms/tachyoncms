@@ -6,10 +6,11 @@ is the record: for each check, what we tried, what we found, the test that prove
 result today, and every finding with its issue, pull request or accepted-risk number.
 
 Every check landed as tests in the repository, so each result holds for the code it's
-committed with. Every test named in a `Test` column below is checked by
-`every_cited_test_exists` (`crates/tachyon-api/tests/inventory.rs`), which reads this file
-as it reads the [threat model](../threat-model.md), so a renamed or deleted test fails CI.
-Two pieces of item 8 are proved on a branch this file isn't on yet. They sit in a table of
+committed with, except the admin markup check in item 8, which is proved on another branch
+(below). Every test named in a `Test` column below is checked by `every_cited_test_exists`
+(`crates/tachyon-api/tests/inventory.rs`), which reads this file as it reads the [threat
+model](../threat-model.md), so a renamed or deleted test fails CI. That part of item 8, and
+one more CSP test, are proved on a branch this file isn't on yet. They sit in a table of
 their own under [Tests on another branch](#tests-on-another-branch), and the guard checks
 them once that branch merges and they move into a `Test` column.
 
@@ -41,23 +42,23 @@ Row IDs such as `E3-2` and `A24` are the threat model's. The route inventory is
 |---|---|---|
 | 1. Authorization matrix | Every route answers every principal as the route table says. One status-code mismatch found and fixed | `content_routes_answer_each_principal_as_the_table_says` |
 | 2. Hidden-field canary sweep | No hidden value in any body or header, except a slug made from a hidden field: open, PR #703 | `a_viewer_never_sees_the_canary_on_any_data_route` |
-| 3. Oracles | No read oracle beyond the documented unique clash. Two write-side channels found and fixed, others accepted with reasons | `filters_on_a_hidden_field_are_refused_or_ignored` |
+| 3. Oracles | No read oracle beyond the documented unique clash. Five write-side faults found and fixed, other one-bit channels accepted with reasons | `filters_on_a_hidden_field_are_refused_or_ignored` |
 | 4. Session and key lifecycle | Every end of a session or key takes effect on the next request; no key can make a key | `a_deleted_users_session_and_keys_stop_at_once` |
-| 5. Cross-site | Every cookie write refuses a foreign or missing `Origin`; only the two preview routes send CORS headers | `every_cookie_write_refuses_a_foreign_or_missing_origin` |
-| 6. Limits | No way around a rate rule. A credential flood that could crowd out signed-in callers was found and fixed | `path_case_and_trailing_slashes_dont_escape_a_rule` |
+| 5. Cross-site | Every cookie write refuses a foreign or missing `Origin`; only the two live-preview routes send CORS headers | `every_cookie_write_refuses_a_foreign_or_missing_origin` |
+| 6. Limits | No way around a rate rule. Two ways to crowd out signed-in callers found and fixed; stalled clients still hold slots (PR #688) | `path_case_and_trailing_slashes_dont_escape_a_rule` |
 | 7. SQL construction | No site builds SQL from request text | `every_built_sql_site_is_listed` |
-| 8. Admin | No markup runs in any view; no inline or eval script is allowed | `the_nonce_differs_per_response_and_matches_every_script` |
-| 9. Uploads and fetch | Every suite mapped to its rows; gaps closed with tests; no vulnerability | `double_extensions_go_by_the_bytes_and_the_last_one` |
+| 8. Admin | No inline or eval script is allowed. No markup ran in any view: proved on another branch | `the_nonce_differs_per_response_and_matches_every_script` |
+| 9. Uploads and fetch | Every suite mapped to its rows; gaps closed with tests; no new vulnerability beyond three rows with product fixes or reasons | `double_extensions_go_by_the_bytes_and_the_last_one` |
 
 ## How the suites were checked
 
-A test that passes proves nothing until it's been seen to fail. For every suite below we
-broke the product on purpose, one change at a time (a gate loosened, a field left
-unstripped, a header trusted), ran the suite, and put the code back. A suite went in only
-when it caught each of those changes itself, with a failure line that names the route,
-the caller and what went wrong. Over the nine checks that came to more than a hundred
-deliberate breakages; the ones a suite first missed are why several of the tests below
-exist.
+A test that passes proves nothing until it's been seen to fail. While each suite was
+written we broke the product on purpose, one change at a time (a gate loosened, a field
+left unstripped, a header trusted), ran the suite, and put the code back. Where a suite
+missed a change, it gained the test that catches it; several tests below exist for that
+reason. That record isn't in the repository. What you can check here is the failure
+messages: each names the route, the caller and what went wrong, so breaking a gate yourself
+shows what the suite sees.
 
 Every check ran against a real Postgres, through the same router the server builds, as the
 callers the server knows: no credential, each built-in role by cookie and by bearer token,
@@ -86,7 +87,7 @@ For every route in the inventory and every kind of caller, the exact status the 
 
 **Result.** Every pair answers as expected. One mismatch: `POST /api/auth/logout` answered an
 API key 401 "Sign in first." where its sibling session-only routes answer 403. Nobody gained
-access; the message was wrong. Fixed here, with its own test.
+access; the message was wrong. Fixed with its own test (#705).
 
 The anonymous `200` on `GET /api/users/access` was carried here to be checked against the
 known leaks. It isn't one: a caller who may not see a user gets exactly `{}`, and the matrix
@@ -110,10 +111,14 @@ item E4-3.
 A field hidden from the caller holds a random string, unique in every 8-letter window, and
 every answer is searched for it raw, lowercased, percent-encoded, base64, hex and in part.
 
-- Swept: all 95 routes, each with an Admin control that must see the canary, so a sweep that
-  can't find it fails rather than passes. Every error path (validation, unique, link, stale,
-  bad request, failed jobs), every version, diff, trash and history answer, populate and joins
-  at depths 0 to 5, rich text as HTML, Markdown and text, and every header.
+- Swept: all 95 routes. On the routes `routes.md` marks as carrying document data, the Admin
+  is a control that must see the canary, so a sweep that can't find it fails rather than
+  passes; seven of those are exempt by name, each with its reason (the two versions lists,
+  `references`, the file route, the schema save and its preview, and setup, which has run
+  already). On the routes marked as carrying none, nobody may see a canary, the Admin
+  included. Every error path (validation, unique, link, stale, bad request, failed jobs),
+  every version, diff, trash and history answer, populate and joins at depths 0 to 5, rich
+  text as HTML, Markdown and text, and every header.
 - Callers: signed out, Viewer, Author by cookie, bearer and key, a custom role with its keys,
   share links and a preview token it minted, and an Author reading another Author's document.
 - Hidden fields of many shapes: text, numbers, dates, selects, rich text, fields in groups,
@@ -141,9 +146,12 @@ No ETag or other header moves with a hidden value.
 A caller who can't read a field shouldn't learn its value by asking questions about it.
 
 - Filters: every operator the parser has (equals, not equals, in, not in, the four
-  comparisons, like, contains, exists, near) on every field type that takes it, at every depth,
-  through links, inside `and` and `or`, on lists, drafts, the trash and joins. About 9,000
-  requests.
+  comparisons, like, contains, exists, near). Text, number, checkbox, date, point, list, link
+  list and rich text fields get every operator their kind takes; selects and emails, which
+  filter as text, get a few each. They're tried at the
+  top level, in groups, arrays, blocks and named tabs, two groups down, behind a hidden group
+  or array, and through one or two links, inside `and` and `or`, on lists, drafts, the trash
+  and joins. About 30,800 requests.
 - Sorting, cursors, `select`, `populate`, `linkedFrom`, counts and `totalDocs`.
 - Each probe is sent with two different guesses and must answer byte for byte the same, and
   the same as a probe naming a field that doesn't exist. A control caller who may read the
@@ -151,17 +159,26 @@ A caller who can't read a field shouldn't learn its value by asking questions ab
 - A blind caller's whole battery of answers is compared with a database whose schemas don't
   have the hidden fields at all.
 - Writes: updates, publishes, `onlyFields`, trash and version restores, scheduled publishes and
-  deletes, each asked as sessions, a custom role, keys and share links.
+  deletes, asked as the Author, the Editor, a custom role that changes any document, and an
+  Author's `write` key. A share link can't write at all: it reaches its one document's read
+  and nothing else (`tokens_reach_only_their_document`).
 
 **Result.** Reading, filtering, sorting and counting give nothing away. A hidden field is
-refused exactly as a missing one is, before any query runs. On the write side two channels
-were found and fixed here:
+refused exactly as a missing one is. By reading the code, that refusal comes while the
+request is parsed, before any query (threat model E3-3); no test counts queries. On the
+write side five faults were found and fixed on `test/hidden-field-oracles`:
 
 - A refused `onlyFields` publish counted how many hidden fields had changed. It now says only
   whether nothing readable holds the publish back.
 - A trash restore, publish, batch publish, scheduled publish or version restore could be
   refused because of what a link in a hidden field pointed at. A link the caller can neither
   read nor write is now kept as it is, as an update already kept it.
+- That rule at first kept links in write-only fields too, so a link a caller added there went
+  live unjudged (#708). Write-only fields are judged in full now; what's left is A29.
+- A change to a readable subfield of a group with a hidden subfield was reported as hidden
+  (#706). It's named by its path now.
+- A failed job's problem counted the errors its viewer can't see (#707). It now says only
+  that there are some.
 
 Some one-bit channels stay, each because closing it would break something worth more. They are
 accepted with reasons: A18 (unique values, below), A24 (timestamps move on every save), A25
@@ -182,11 +199,12 @@ matches it. The website's access-rules page owes that sentence.
 | Writes don't confirm a hidden value | `writes_dont_confirm_a_hidden_value` |
 | `select` and `populate` read as a missing field | `selecting_or_populating_a_hidden_field_is_refused_like_a_missing_one` |
 | Only timestamps move on a hidden-only change (A24) | `a_hidden_only_change_moves_only_updated_at` |
-| `onlyFields` refusals carry no count | `a_refusal_is_the_same_however_many_hidden_fields_changed`, `a_readable_subfield_change_isnt_reported_as_hidden` |
+| `onlyFields` refusals carry no count, and name a readable subfield | `a_refusal_is_the_same_however_many_hidden_fields_changed`, `a_readable_subfield_change_isnt_reported_as_hidden` |
+| A failed job flags hidden errors without counting them | `a_hidden_fields_error_is_dropped_and_flagged`, `error_paths_never_carry_the_canary` |
 | Whole-copy writes keep a link the caller can't see | `a_link_in_a_field_the_caller_cant_see_is_kept_by_whole_copy_writes`, `a_hidden_link_doesnt_hold_the_batch_back`, `a_scheduled_publish_judges_links_with_the_schedulers_rights`, `an_update_keeps_a_link_in_a_subfield_the_caller_cant_see`, `a_hidden_link_changed_before_the_lock_is_kept` |
 | A write-only link is judged in full (A29) | `a_link_added_to_a_write_only_field_is_judged_on_publish`, `a_guess_at_a_write_only_link_gets_one_answer`, `a_hidden_error_beside_a_missing_link_gives_no_code` |
 | A hidden required field left empty (A28) | `a_hidden_required_field_left_empty_holds_its_entry_back` |
-| Unique values (A18) | `unique_values_are_field_errors` |
+| A unique clash with a document the caller can't read says only that it clashes (A18) | `a_unique_clash_with_a_document_the_caller_cant_read_says_only_that_it_clashes` |
 
 ## 4. Session and key lifecycle
 
@@ -199,19 +217,19 @@ else ends with it. No finding.
   them, so the operator decides (A14).
 - A role change reaches live sessions and keys on their next request, in both directions.
 - Deleting a user stops their cookie sessions, bearer sessions, keys and share links at once.
-- No key of any scope can make or rotate a key, and no session can make a key wider than its
-  role allows. Key scopes narrow every route: the matrix in item 1 runs each of its 22 keys on
-  all 95 routes.
+- No key of any scope can make or rotate a key, and only an Admin's session makes an `admin`
+  key. No key does more than its owner's role allows. Key scopes narrow every route: the
+  matrix in item 1 runs each of its 22 keys on all 95 routes.
 - An Admin ends only their own sessions, keys and links through these routes.
 
 | What it proves | Test |
 |---|---|
 | Logout | `logout_ends_the_session` |
 | Password change | `a_password_change_ends_other_sessions` |
-| Recovery CLI | `the_recovery_cli_ends_every_session` |
+| Recovery CLI | `the_recovery_cli_ends_every_session`, `set_password_ends_every_session` |
 | Role change | `a_role_change_applies_on_the_next_request` |
 | Deleted user | `a_deleted_users_session_and_keys_stop_at_once` |
-| No key wider than its maker | `a_key_cant_create_a_wider_key` |
+| No key wider than its maker | `a_key_cant_create_a_wider_key`, `rules_decide_what_each_principal_reads` |
 | An Admin's reach over others' credentials | `an_admin_ends_only_their_own_sessions_keys_and_links` |
 
 ## 5. Cross-site
@@ -235,8 +253,8 @@ else ends with it. No finding.
 We tried to get around the rate rules and the in-flight caps, then tried to turn them against
 a signed-in editor.
 
-- Spoofed forwarding headers from untrusted peers: six header names, every value form, repeated
-  and upper-cased, from public, loopback and private peers.
+- Spoofed forwarding headers from untrusted peers: six header names, five value forms (four for
+  `Forwarded`), repeated and upper-cased, from public, loopback and private peers.
 - IPv6 rotation inside one /64, and IPv4-mapped IPv6.
 - Path case, trailing slashes, dot segments, encoded bytes and absolute-form URIs on every
   limited route.
@@ -248,21 +266,27 @@ a signed-in editor.
 **Result.** No request got around a rate rule: each spelling either reaches its route's own
 row and is counted, or reaches no route at all.
 
-One finding, fixed here: a flood of requests carrying junk credentials skipped the cap meant
-for anonymous callers and could fill every in-flight slot, keeping signed-in callers from
-being verified. Admission now treats a credential that hasn't verified on this server as no
-one. At the defaults, everything unverified shares at most 448 of the 512 slots (the 384
-anonymous share and a 64-slot reserve, of which one client holds at most 8), so verified
-callers always keep 64. A follow-up found the admin's own
-files and the 404 for an unknown path were outside that share; they're inside it now.
+Two findings, fixed on `test/limit-bypass`. A flood of requests carrying junk credentials
+skipped the cap meant for anonymous callers and could fill every in-flight slot, keeping
+signed-in callers from being verified (#709). Admission now treats a credential that hasn't
+verified on this server as no one. At the defaults, everything unverified shares at most 448
+of the 512 slots (the 384 anonymous share and a 64-slot reserve, of which one client holds
+at most 8), so verified callers always keep 64. Then the admin's own files and the 404 for
+an unknown path turned out to be outside that share (#710); they're inside it now.
 
-Accepted as A31: a signed-in editor behind an address an attacker has locked out can still be
-refused where a password is checked (sign-in, password change, and an email change, which asks
-for the current password), so that a stolen session can't be used to guess the password. The
-lockout is keyed by account and address, never by session, so it can't tell the owner from
-someone holding their session. Their session keeps working everywhere else: the editor test
-allows refusals on sign-in and password change only, and nothing else. Rotation across a /48 is accepted as A2; a range in
-`trusted_proxies` wide enough to include clients is A22.
+Still open: a client that stops reading a response, or sends a request head slowly, holds its
+slot and its socket for as long as it likes (B1-5). Enough of them crowd out signed-in callers
+as the flood did. PR #688 fixes it and isn't merged.
+
+Accepted as A31: a signed-in owner's own password checks (sign-in, password change, and an
+email change, which asks for the current password) can be refused from an address locked out
+for failing on too many accounts, and, while their account is locked for everyone, from an
+address they have no live session from. Every password check counts against the lockout, so a
+stolen session can't be used to guess the password. The lockout is keyed by account and
+address, by account from every address, and by address on any account, never by session, so
+it can't tell the owner from someone holding their session. Their session keeps working
+everywhere else. Rotation across a /48 is accepted as A2; a range in `trusted_proxies` wide
+enough to include clients is A22.
 
 | What it proves | Test |
 |---|---|
@@ -272,7 +296,7 @@ allows refusals on sign-in and password change only, and nothing else. Rotation 
 | Methods and overrides | `head_and_options_dont_count_or_bypass`, `method_override_headers_are_ignored` |
 | Unknown and bad credentials | `an_unknown_token_format_is_a_credential_failure`, `a_bad_credential_of_every_kind_is_counted_on_every_route` |
 | Every request counts | `pipelined_requests_on_one_connection_are_each_counted`, `n_parallel_failures_count_n`, `a_refusal_lapses_at_its_edge_and_postgres_decides_after` |
-| The lockout and a signed-in editor | `the_lockout_follows_the_account_across_addresses`, `another_addresss_failures_never_refuse_a_signed_in_editor` |
+| The lockout and a signed-in owner (A31) | `the_lockout_follows_the_account_across_addresses`, `another_addresss_failures_never_refuse_a_signed_in_editor`, `wrong_current_passwords_count_toward_the_lockout`, `the_owner_signs_in_through_an_account_wide_lock_from_a_signed_in_client` |
 | Junk credentials can't crowd out verified callers | `a_bad_key_flood_holds_the_anonymous_share_and_eight_more`, `a_stale_cookie_flood_is_held_the_same_way_and_never_counted`, `a_proven_credential_passes_a_flood_from_its_own_refused_address`, `anonymous_readers_and_a_full_reserve_leave_signed_in_callers_room`, `the_reserve_is_counted_by_client_not_by_address`, `admission_holds_for_every_method`, `admin_files_and_404s_cant_refuse_a_proven_key` |
 | Admission gives back what it takes | `a_cancelled_or_refused_lookup_gives_everything_back`, `a_reserve_slot_given_back_frees_one_turn_not_all`, `a_failed_credential_holds_its_slot_until_its_answer_is_read`, `the_reserve_map_is_empty_when_nothing_is_held` |
 | A credential is trusted only after it verifies | `a_failed_or_stale_credential_is_never_proven`, `a_revoked_credential_is_refused_at_once_and_forgotten`, `a_bearer_beside_a_proven_cookie_is_judged_by_the_bearer`, `a_share_link_and_a_preview_token_are_proven_once_they_work`, `proven_stays_under_ten_thousand_and_the_least_recent_goes_first` |
@@ -285,8 +309,11 @@ from a fixed list, a schema identifier validated at save and checked again befor
 UUID, or a number the code generates. Request values are always bound parameters. The list
 lands with PR #683.
 
-**Result.** No site takes text from a request. A test fails when a new site appears that isn't
-listed, or when a listed one is gone.
+**Result.** No site takes text from a request. A test fails when a new site of the kinds it
+detects appears unlisted, or when a listed one is gone. It can't see everything: helpers that
+return a `String`, new text pushed inside a listed function, and the others in the list's
+"What the test can't see" section, which is why the list's second table is kept by hand. The
+list was reviewed against an earlier commit, which it names; the test runs on this one.
 
 One hardening note, not a vulnerability: the identifier check panics on a bad segment rather
 than returning an error. Schema validation runs first, so no request should reach it, and if
@@ -311,21 +338,22 @@ syntax, a closing `</style>` and a CSS expression) into every field kind's value
 option, and into user names, role names, user agents and lock holders. It checks the list,
 edit, history, diff, Trash, dashboard, sidebar, account, sessions, users, roles and lock
 views on Chromium, Firefox and WebKit, at 1280 pixels wide and, for the list, account and
-sessions, at 320 too. A positive control first shows each payload running on a page without
-the CSP, so the scan is known to see it. The admin source has no `{@html}` and no
-`innerHTML`, and a lint rule refuses `{@html}`.
+sessions, at 320 too. A positive control first shows the payloads running on a page without
+the CSP, by seven signs the scan looks for, so the scan is known to see them; template
+syntax can't run on a plain page, so it has no sign of its own there. The admin source has
+no `{@html}` and no `innerHTML`, and a lint rule refuses `{@html}`.
 
 The suite is a new file, `admin/e2e/markup.spec.ts`, rather than an extension of
 `review.spec.ts`, which covers the schema builder's save dialog and had no markup check to
 extend.
 
-**Result.** No payload ran in any view on any engine. One defence-in-depth gap, CSS only and not
-reachable through the server: a field width that got past the server's size check could have
-added style declarations to a field's wrapper. The admin now drops any width that isn't a size,
-with the server's own check. A test that states the whole script policy outright, every
-directive and every admin answer, was added beside the nonce test. The suite, the width fix
-and that test are on the branch listed under
-[Tests on another branch](#tests-on-another-branch).
+**Result.** No payload ran in any view on any engine. One defence-in-depth gap, CSS only and
+not reachable through the server: a field width that got past the server's size check could
+have added style declarations to a field's wrapper. The admin now drops any width that isn't
+a size, with the server's own check (#711). A test that states the whole script policy
+outright, on every directive and on each of eleven kinds of admin answer, was added beside
+the nonce test. The suite, the width fix and that test are on the branch listed under [Tests
+on another branch](#tests-on-another-branch).
 
 | What it proves | Test |
 |---|---|
@@ -339,13 +367,15 @@ The upload, file and fetch suites (`uploads_leaks.rs`, `drafts_leaks.rs`, `harde
 the rest) are mapped test by test to threat-model rows in
 [`uploads-and-fetch.md`](uploads-and-fetch.md), with the 14 attacks tried and their results.
 
-**Result.** No vulnerability. Six gap tests added and one strengthened: a streamed upload
-without a length, names with paths in both upload routes, double extensions, GPS in pasted
-images and in every size, and EXIF in a claimed client upload. Three rows need product changes, not tests:
+**Result.** No new vulnerability beyond the three rows below. Six gap tests added and one
+strengthened: a streamed upload without a length, names with paths in both upload routes,
+double extensions, GPS in pasted images and in every size, and EXIF in a claimed client
+upload. Three rows need product changes or reasons, not tests:
 
 - One stolen Schemas password could turn off the SSRF guard (B4-4): PR #702.
-- Client uploads to S3 and Azure aren't size-bound until claimed (A9): PR #704, which also
-  serves active file types as downloads.
+- A client upload could exceed its size limit until claimed (A9): PR #704 holds an S3 upload to
+  its exact size. Azure can't sign a size, so there an oversize upload is stored until it's
+  claimed, then deleted and refused; A9 stays accepted for Azure.
 - PDFs are served inline without a sandbox: accepted (A19).
 
 | What it proves | Test |
@@ -358,22 +388,25 @@ images and in every size, and EXIF in a claimed client upload. Three rows need p
 ## Findings
 
 Every finding from the nine checks, and those the threat model turned up while it was being
-written for them. "Fixed here" means the fix and its test are in the same commit as this
-report. Fixes on pull requests that haven't merged are described by effect only.
+written for them. A fix "on" a branch is in that branch's commits, which this report's
+branch merges; none is on `main` or in a release yet. Fixes on pull requests that haven't
+merged are described by effect only.
 
 | Finding | Check | Status | Number |
 |---|---|---|---|
-| Logout told an API key holder to sign in (401, not 403) | 1 | Fixed here | None: no access gained |
+| Logout told an API key holder to sign in (401, not 403) | 1 | Fixed on `test/authz-matrix` | #705 |
 | A slug made from a hidden field showed its value to everyone | 2 | Fix approved, not merged | #701, PR #703 |
-| A refused `onlyFields` publish counted the hidden fields that changed | 3 | Fixed here | None |
-| A whole-copy write answered by what a link in a hidden field held | 3 | Fixed here | None |
-| A write-only link went live unjudged | 3 | Fixed here; what's left is A29 | None |
-| A readable subfield change was reported as hidden; a failed job counted errors its viewer can't see | 3 | Fixed here | None |
+| A refused `onlyFields` publish counted the hidden fields that changed | 3 | Fixed on `test/hidden-field-oracles` | Not yet filed |
+| A whole-copy write answered by what a link in a hidden field held | 3 | Fixed on `test/hidden-field-oracles` | Not yet filed |
+| A link added to a write-only field went live unjudged | 3 | Fixed on `test/hidden-field-oracles`; what's left is A29 | #708 |
+| A readable subfield change was reported as hidden | 3 | Fixed on `test/hidden-field-oracles` | #706 |
+| A failed job counted the errors its viewer can't see | 3 | Fixed on `test/hidden-field-oracles` | #707 |
 | A trash restore of a hidden link to a trashed or purged document is refused | 3 | Accepted | A30 |
-| A junk-credential flood could fill every in-flight slot and keep editors from being verified | 6 | Fixed here | None |
-| Admin files and 404s sat outside the anonymous share | 6 | Fixed here | None |
+| A junk-credential flood could fill every in-flight slot and keep editors from being verified | 6 | Fixed on `test/limit-bypass` | #709 |
+| Admin files and 404s sat outside the anonymous share | 6 | Fixed on `test/limit-bypass` | #710 |
+| A stalled client holds its slot and socket indefinitely (B1-5) | 6 | Fix open, not merged | PR #688 |
 | A locked-out address can refuse a signed-in owner's password checks | 6 | Accepted | A31 |
-| A field width past the server's check could add style declarations in the admin | 8 | Fixed on another branch | None: not reachable through the server |
+| A field width past the server's check could add style declarations in the admin | 8 | Fixed on `test/admin-markup-xss`; not reachable through the server | #711 |
 | One stolen Schemas password could turn off the SSRF guard | 9 | Fix approved, not merged | PR #702 |
 | A client upload could exceed its size limit until claimed | 9 | Fix approved, not merged | PR #704 |
 | A stranger could claim a fresh server before its owner | Threat model | Fix approved, not merged | PR #697 |
@@ -393,13 +426,15 @@ is where each came from.
 | ID | Risk, in short | Check |
 |---|---|---|
 | A2 | IPv6 /48 rotation gives many rate-limit keys | 6 |
-| A9 | Client uploads aren't size-bound until claimed (PR #704 closes it) | 9 |
+| A8 | A signed download link works until it expires | 9 |
+| A9 | Client uploads aren't size-bound until claimed (PR #704 closes it on S3; Azure stays) | 9 |
 | A12 | The admin CSP allows inline style attributes | 8 |
 | A14 | `set-password` leaves API keys working | 4 |
 | A18 | Unique fields show that a hidden document holds a value | 3 |
 | A19 | PDFs are served inline without a sandbox | 9 |
 | A20 | Hiding `filename` doesn't hide `sizes` | 9 |
 | A22 | A too-wide `trusted_proxies` range | 6 |
+| A23 | Request smuggling rests on hyper's parser | 9 |
 | A24 | Timestamps and versions move on every save | 3 |
 | A25 | A delete refused with `linked` | 3 |
 | A26 | A write-only list answers by what it holds | 3 |
@@ -419,12 +454,16 @@ item 3 lists it rather than finding it again.
 We keep it. Refusing the write is the only thing that keeps the value unique; any answer that
 hid the clash would let two documents hold it. So the advice stands: don't make a field
 unique if its values must stay secret from people who can write to the collection. Threat
-model row E3-4, accepted risk A18, proved by `unique_values_are_field_errors`.
+model row E3-4, accepted risk A18. The test has an Author write a value held by a document
+they can't read: the answer is 422 with one error, `code: must be unique`, and nothing of
+the holder (its ID, title or state); a value nobody holds is accepted. That's
+`a_unique_clash_with_a_document_the_caller_cant_read_says_only_that_it_clashes`.
 
 ## Still open
 
 - PRs #697, #702, #703 and #704 are approved and wait to merge. When #703 lands, the canary
   sweep's one exemption goes and E3-2 drops its open note.
+- PR #688, the stalled-client fix for B1-5 (item 6).
 - #698, #699 and #700, above.
 - E4-3, the `users` collection under collection rules, belongs to the next milestone.
 - The website's access-rules page owes the sentence on read rules that filter on hidden
@@ -432,7 +471,8 @@ model row E3-4, accepted risk A18, proved by `unique_values_are_field_errors`.
 
 ## Tests on another branch
 
-These prove part of item 8 and live on branch `test/admin-markup-xss`, which builds on the
+These prove the markup half of item 8, and the full script policy, and live on branch
+`test/admin-markup-xss`, which builds on the
 admin views (history, diff, Trash) that haven't merged yet. When it merges, this table's rows
 move into item 8's table, where the guard checks them.
 
@@ -444,5 +484,5 @@ move into item 8's table, where the guard checks them.
 | Values the server refuses, injected anyway | `admin/e2e/markup.spec.ts` | "a value the server refuses stays text when it reaches the admin anyway" |
 | A width that isn't a size adds no style | `admin/e2e/markup.spec.ts` | "a field width the server would refuse adds nothing to the style" |
 | The admin keeps only a size | `admin/src/lib/schema/width.test.ts` | "only a size is kept" |
-| No directive lets an inline or foreign script run, on any admin answer | `crates/tachyon-api/tests/admin_serving.rs` | `no_admin_response_lets_an_inline_or_foreign_script_run` |
+| No directive lets an inline or foreign script run, on each kind of admin answer | `crates/tachyon-api/tests/admin_serving.rs` | `no_admin_response_lets_an_inline_or_foreign_script_run` |
 | The policy check catches each loose source | `crates/tachyon-api/tests/admin_serving.rs` | `the_script_rule_catches_each_loose_source` |

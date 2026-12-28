@@ -206,9 +206,10 @@ No vulnerability was found. Three rows stay open, and each needs a change to the
 rather than a test:
 
 - **B4-4**: `skipSafeFetch` is a schema option, so any Schemas holder can turn the SSRF
-  guard off. Planned as a server setting.
+  guard off. Planned as a server setting: PR #702.
 - **B3-8 (A9)**: a client upload to S3 or Azure isn't size-bound until claimed, because
-  their signed upload URLs can't carry a limit. A bucket-side limit is the mitigation.
+  their signed upload URLs can't carry a limit. A bucket-side limit is the mitigation. PR #704
+  signs the exact size on S3; Azure can't sign one, so there the claim stays the control.
 - **E3-12 (A19)**: PDFs are served inline without a sandbox.
 
 One observation, not a gap: types the route sandboxes (SVG, HTML, XML, text) are served
