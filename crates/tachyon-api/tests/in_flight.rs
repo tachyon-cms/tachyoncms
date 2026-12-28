@@ -155,12 +155,20 @@ async fn health_answers_at_the_cap(pool: PgPool) {
     let d = dirs();
     let _ = setup(&pool, &d).await;
     let (app, admin) = capped(&pool, options(&d, 2, 1)).await;
-    // A full cap, anonymous or outer, never turns them away.
+    // A full cap, anonymous or outer, never turns them away, and what they carry is never
+    // admitted or looked up: a guessed bearer and a made-up cookie are no one there.
     let probes = |app: Router| async move {
         for path in ["/healthz", "/readyz"] {
-            let res = send(&app, "GET", path, None).await;
-            assert_ne!(res.json["detail"], BUSY, "{path}");
-            assert_eq!(res.status, 200, "{path}: {}", res.json);
+            for (name, value) in [
+                ("x-none", "none"),
+                ("authorization", "Bearer tcy_nope_0123456789abcdef"),
+                ("cookie", "__Host-tachyon_session=tcs_made_up"),
+            ] {
+                let req = Request::get(path).header(name, value);
+                let res = send_with(&app, req, None).await;
+                assert_ne!(res.json["detail"], BUSY, "{path} {name}");
+                assert_eq!(res.status, 200, "{path} {name}: {}", res.json);
+            }
         }
     };
     let mut held = vec![hold(&app).await];
@@ -172,6 +180,15 @@ async fn health_answers_at_the_cap(pool: PgPool) {
     assert_busy(&list(&admin).await);
     probes(app.clone()).await;
     finish(held).await;
+    // With every lookup's table locked, they still answer.
+    #[allow(clippy::disallowed_methods)]
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE sessions, api_keys IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    within("the probes behind the locks", probes(app.clone())).await;
+    tx.rollback().await.unwrap();
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

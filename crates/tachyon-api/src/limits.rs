@@ -1255,25 +1255,15 @@ mod tests {
         use tokio::sync::Notify;
         use tower::ServiceExt;
         let temp = tempfile::tempdir().unwrap();
-        let state = AppState {
-            limits: Arc::new(Limiter::new(LimitsConfig {
+        let state = app_state(
+            &pool,
+            &temp,
+            LimitsConfig {
                 anonymous_in_flight: 1,
                 ..LimitsConfig::default()
-            })),
-            pool: pool.clone(),
-            schemas: Arc::new(crate::Schemas::load(&pool).await.unwrap()),
-            auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
-            inline_rows: crate::collections::INLINE_ROWS,
-            media: Arc::new(crate::UploadsConfig {
-                temp_dir: temp.path().to_path_buf(),
-                ..crate::UploadsConfig::default()
-            }),
-            fetch: tachyon_media::fetch::SafeFetch::new(Duration::from_secs(5)).unwrap(),
-            live_preview: Default::default(),
-            allow_id_on_create: false,
-            trash_empty_after_days: 0,
-            admin: crate::admin::AdminState::unbuilt(),
-        };
+            },
+        )
+        .await;
         let (reached, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let held = {
             let (reached, go) = (reached.clone(), go.clone());
@@ -1308,5 +1298,149 @@ mod tests {
         assert_eq!(status("/readyz").await, 200);
         go.notify_one();
         assert_eq!(holding.await.unwrap(), 200);
+    }
+
+    /// An `AppState` on `pool` with `config`'s limits, its spool in `temp`.
+    async fn app_state(pool: &PgPool, temp: &tempfile::TempDir, config: LimitsConfig) -> AppState {
+        AppState {
+            limits: Arc::new(Limiter::new(config)),
+            pool: pool.clone(),
+            schemas: Arc::new(crate::Schemas::load(pool).await.unwrap()),
+            auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
+            inline_rows: crate::collections::INLINE_ROWS,
+            media: Arc::new(crate::UploadsConfig {
+                temp_dir: temp.path().to_path_buf(),
+                ..crate::UploadsConfig::default()
+            }),
+            fetch: tachyon_media::fetch::SafeFetch::new(Duration::from_secs(5)).unwrap(),
+            live_preview: Default::default(),
+            allow_id_on_create: false,
+            trash_empty_after_days: 0,
+            admin: crate::admin::AdminState::unbuilt(),
+        }
+    }
+
+    #[test]
+    fn proven_stays_under_ten_thousand_and_the_least_recent_goes_first() {
+        let limits = Limiter::default();
+        let hash = |i: usize| {
+            let mut h = [0u8; 32];
+            h[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            h
+        };
+        let len = |l: &Limiter| l.proven.lock().unwrap().ticks.len();
+        for i in 0..PROVEN_MAX {
+            limits.prove(hash(i));
+        }
+        // The first one keeps verifying, as a credential in use does; the rest never again.
+        for i in PROVEN_MAX..3 * PROVEN_MAX {
+            if i % (PROVEN_MAX / 2) == 0 {
+                limits.prove(hash(0));
+            }
+            limits.prove(hash(i));
+            assert!(len(&limits) <= PROVEN_MAX);
+        }
+        assert_eq!(len(&limits), PROVEN_MAX);
+        assert!(limits.is_proven(&hash(0)), "bumped, kept");
+        assert!(!limits.is_proven(&hash(1)), "never bumped, gone");
+        assert!(
+            limits.is_proven(&hash(3 * PROVEN_MAX - 1)),
+            "the newest is kept"
+        );
+        // The lowest tick goes, and nothing else.
+        let lowest = {
+            let proven = limits.proven.lock().unwrap();
+            let (h, _) = proven.ticks.iter().min_by_key(|(_, t)| **t).unwrap();
+            *h
+        };
+        limits.prove(hash(3 * PROVEN_MAX));
+        assert!(!limits.is_proven(&lowest));
+        assert_eq!(len(&limits), PROVEN_MAX);
+        assert!(limits.is_proven(&hash(0)));
+        limits.forget(&hash(0));
+        assert!(!limits.is_proven(&hash(0)));
+    }
+
+    #[test]
+    fn the_reserve_follows_the_two_caps() {
+        assert_eq!(reserve_size(512, 384), Some(64));
+        assert_eq!(reserve_size(2, 1), Some(1));
+        assert_eq!(reserve_size(3, 1), Some(1));
+        assert_eq!(reserve_size(10, 10), Some(0));
+        assert_eq!(reserve_size(0, 600), Some(64));
+        assert_eq!(reserve_size(512, 0), None);
+        assert_eq!(reserve_size(0, 0), None);
+        let caps = Permits::new(&LimitsConfig::default());
+        assert_eq!(caps.reserve.unwrap().available_permits(), 64);
+    }
+
+    /// The shapes of the flood tests in `tests/limits_bypass.rs`, with `before_lookup`
+    /// called directly: once every slot is dropped, aborted or refused, no client has a
+    /// reserve entry left.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn the_reserve_map_is_empty_when_nothing_is_held(pool: PgPool) {
+        let temp = tempfile::tempdir().unwrap();
+        let config = LimitsConfig {
+            max_in_flight: 40,
+            anonymous_in_flight: 4,
+            ..LimitsConfig::default()
+        };
+        let state = app_state(&pool, &temp, config).await;
+        let parts = |peer: [u8; 4]| {
+            let addr = std::net::SocketAddr::from((peer, 40_000));
+            let req = Request::get("/api/messages")
+                .extension(axum::extract::ConnectInfo(addr))
+                .body(())
+                .unwrap();
+            req.into_parts().0
+        };
+        let guess = crate::auth::token_hash("tcy_nope_0123456789abcdef");
+        let flood = |peer: [u8; 4], n: usize| {
+            let parts = parts(peer);
+            let mut held = Vec::new();
+            let mut busy = 0;
+            for _ in 0..n {
+                match before_lookup(&state, &parts, Some(&guess)) {
+                    Lookup::Go(Some(admitted)) => held.push(admitted),
+                    Lookup::Go(None) => panic!("a guess was proven"),
+                    Lookup::Answered(res) => {
+                        assert_eq!(res.status(), 503);
+                        busy += 1;
+                    }
+                }
+            }
+            (held, busy)
+        };
+        let reserved = || state.limits.reserved.lock().unwrap().len();
+        let a = [203, 0, 113, 1];
+        for _ in 0..3 {
+            let (held, busy) = flood(a, 30);
+            assert_eq!((held.len(), busy), (12, 18));
+            assert_eq!(reserved(), 1);
+            drop(held);
+            assert_eq!(reserved(), 0);
+        }
+        // Three others fill the reserve; the first is turned away at it.
+        let mut all = Vec::new();
+        for (n, expect) in [(2, 12), (3, 8), (4, 2)] {
+            let (held, _) = flood([203, 0, 113, n], 30);
+            assert_eq!(held.len(), expect, "address {n}");
+            all.extend(held);
+        }
+        let (held, busy) = flood(a, 30);
+        assert_eq!((held.len(), busy), (0, 30));
+        assert_eq!(reserved(), 3);
+        drop(all);
+        assert_eq!(reserved(), 0);
+        let (held, _) = flood(a, 30);
+        assert_eq!(held.len(), 12);
+        drop(held);
+        assert_eq!(reserved(), 0);
+        // A proven credential takes nothing.
+        state.limits.prove(guess);
+        assert!(matches!(
+            before_lookup(&state, &parts(a), Some(&guess)),
+            Lookup::Go(None)
+        ));
     }
 }
