@@ -722,7 +722,7 @@ async fn images(pool: &PgPool, base: &std::path::Path) -> (Router, String, Route
     let app = tachyon_api::router_with(pool.clone(), options)
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     let admin = signed_in(app.clone(), ADMIN).await;

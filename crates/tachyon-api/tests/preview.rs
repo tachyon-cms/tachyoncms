@@ -2043,7 +2043,7 @@ async fn an_uploads_built_ins_come_from_storage(pool: PgPool) {
     let setup = tachyon_api::router_with(pool.clone(), options.clone())
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&setup, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "{}", res.json);
     let admin = signed_in(setup, ADMIN).await;

@@ -10,7 +10,7 @@ for (const [name, done, labels] of [
     test.setTimeout(90_000);
     const own = await ownInstall();
     try {
-      await page.goto(`${own.base}/admin/`);
+      await page.goto(own.setupLink);
       await createAccount(page);
       await expect(page.getByRole("heading", { name: "Start with" })).toBeFocused();
       await page.getByRole("radio", { name: new RegExp(`^${name}`) }).check();
@@ -25,6 +25,8 @@ for (const [name, done, labels] of [
       const sidebar = page.getByRole("navigation", { name: "Main" });
       for (const label of name === "Business" ? ["Services", "Pages", "Media"] : ["Docs", "Sections", "Media"])
         await expect(sidebar.getByRole("link", { name: label, exact: true })).toBeVisible();
+      // The dashboard of a new install, with its starter's content.
+      await expectAccessible(page);
     } finally {
       await own.stop();
     }

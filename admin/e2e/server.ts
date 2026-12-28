@@ -32,7 +32,17 @@ export function freePort(): Promise<number> {
 
 const psql = (sql: string) => execFileSync("psql", [POSTGRES, "-q", "-v", "ON_ERROR_STOP=1", "-c", sql], { stdio: "pipe" });
 
-export type Server = { url: string; db: string; uploads: string; stop: () => Promise<void> };
+/** `setupToken` is what `POST /api/setup` needs until the first Admin exists. */
+export type Server = { url: string; db: string; uploads: string; setupToken: string; stop: () => Promise<void> };
+
+/** A setup token for the install `env` names, from `tachyon setup-token`, as its owner would
+ * get one: the link it prints ends in the token. */
+function setupToken(cwd: string, env: NodeJS.ProcessEnv): string {
+  const out = execFileSync(BIN, ["setup-token"], { cwd, env, stdio: ["ignore", "pipe", "pipe"] }).toString();
+  const token = /\/admin\/setup#token=([A-Za-z0-9_-]{43})\s*$/.exec(out)?.[1];
+  if (!token) throw new Error(`tachyon setup-token printed no setup link: ${out}`);
+  return token;
+}
 
 /** Makes a fresh database, migrates it, and serves it on `port` (a free one by default).
  * Every request comes from 127.0.0.1, so the per-client lockout is 1000 wrong passwords
@@ -64,6 +74,7 @@ export async function startServer(
     ...opts.env,
   };
   let child: ReturnType<typeof spawn> | undefined;
+  let token: string;
   let exited: Promise<void> = Promise.resolve();
   const stop = async () => {
     if (child && child.exitCode === null) {
@@ -76,6 +87,8 @@ export async function startServer(
   try {
     // In the temp folder, so no tachyon.toml nearby is read.
     execFileSync(BIN, ["migrate"], { cwd: dir, env, stdio: "pipe" });
+    // Before serve, so the server finds a token stored and logs none of its own.
+    token = setupToken(dir, env);
     const server = spawn(BIN, ["serve"], { cwd: dir, env, stdio: ["ignore", "ignore", "inherit"] });
     child = server;
     exited = new Promise<void>((done) => server.once("exit", () => done()));
@@ -95,5 +108,5 @@ export async function startServer(
     await stop();
     throw e;
   }
-  return { url, db, uploads: join(dir, "uploads"), stop };
+  return { url, db, uploads: join(dir, "uploads"), setupToken: token, stop };
 }

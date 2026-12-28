@@ -472,7 +472,7 @@ async fn row_exists(pool: &PgPool, file: Uuid) -> bool {
 async fn a_refused_upload_storage_wont_delete_is_cleaned_up_by_its_job(pool: PgPool) {
     let (storage, root) = named("default", 1);
     let app = serve(&pool, storage).await;
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "{}", res.json);
     let app = signed_in(app, ADMIN).await;
@@ -1122,7 +1122,7 @@ async fn the_sweep_requeues_only_what_still_waits(pool: PgPool) {
 async fn the_sweep_deletes_ended_sessions(pool: PgPool) {
     let (storage, _root) = storage(0);
     let app = serve(&pool, storage).await;
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     // Two sessions; one is about to end.
     let _first = signed_in(app.clone(), ADMIN).await;
@@ -1272,7 +1272,7 @@ async fn api_with(pool: &PgPool, d: &Dirs, inline_rows: Option<i64>) -> Router {
     let app = tachyon_api::router_with(pool.clone(), api_options(d, 0, inline_rows))
         .await
         .unwrap();
-    let setup = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let setup = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&setup.to_string())).await;
     if res.status != 201 {
         assert_eq!(res.status, 403, "setup: {}", res.json);
@@ -1291,7 +1291,7 @@ async fn api_on(pool: &PgPool, d: &Dirs, store: Arc<dyn ObjectStore>) -> Router 
     let app = tachyon_api::router_with(pool.clone(), options_on(d, storages, 0, None))
         .await
         .unwrap();
-    let setup = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let setup = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&setup.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     signed_in(app, ADMIN).await

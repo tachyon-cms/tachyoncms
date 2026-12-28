@@ -164,6 +164,25 @@ pub struct Options {
 }
 
 /// Why the API couldn't start.
+/// One warning per slug made from a field with a read rule, saved before that was refused:
+/// it loads, but makes no slug from that field, and slugs it made already still show it.
+/// Logged each time the schemas are read: at startup and on every reload.
+pub fn slug_source_warnings<'a>(
+    schemas: impl IntoIterator<Item = &'a tachyon_core::CollectionSchema>,
+) -> Vec<String> {
+    schemas
+        .into_iter()
+        .flat_map(|s| {
+            s.slugs_from_ruled_fields().into_iter().map(|(slug, from)| {
+                format!(
+                    "slug {}.{slug} is made from {from}, which has a read rule: its value shows in the slug, so no slug is made from it until `from` changes",
+                    s.slug
+                )
+            })
+        })
+        .collect()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
     #[error(transparent)]
