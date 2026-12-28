@@ -24,6 +24,7 @@
     from,
     chosen,
     many,
+    opener,
     onpick,
     onclose,
   }: {
@@ -35,6 +36,9 @@
     chosen: string[];
     /** Stays open after a pick, for another. */
     many: boolean;
+    /** What gets focus back on close. A click doesn't focus a button in Safari, so the caller
+     * passes the one clicked; else whatever had focus when the dialog opened. */
+    opener?: HTMLElement;
     onpick: (doc: Doc) => void;
     onclose: () => void;
   } = $props();
@@ -73,7 +77,7 @@
   let gen = 0;
 
   $effect(() => {
-    const back = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const back = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     el.showModal();
     return () => {
       el.close();

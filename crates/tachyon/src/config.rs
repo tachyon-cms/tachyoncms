@@ -116,6 +116,9 @@ pub struct UploadsSettings {
     pub decodes: usize,
     /// Of those, the most size jobs may hold, so uploads keep one of their own.
     pub job_decodes: usize,
+    /// Whether a collection's `skipSafeFetch` may turn off the private-address guard on URL
+    /// pastes. Host-only, so a schema writer alone can't open an SSRF.
+    pub allow_skip_safe_fetch: bool,
 }
 
 impl Default for UploadsSettings {
@@ -127,6 +130,7 @@ impl Default for UploadsSettings {
             timeout: "10m".into(),
             decodes: UploadsConfig::DECODES,
             job_decodes: UploadsConfig::JOB_DECODES,
+            allow_skip_safe_fetch: false,
         }
     }
 }
@@ -603,16 +607,27 @@ fn check_origin(origin: &str) -> Result<(), String> {
     }
 }
 
+/// The admin's setup screen with `token` filled in. Only the origin: the admin is served at
+/// its root, and userinfo has no place in a log. The token goes in the fragment, which the
+/// browser never sends: no server, proxy access log or Referer ever sees it.
+pub fn setup_link(public_url: &str, token: &str) -> String {
+    let origin = url::Url::parse(public_url)
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|_| public_url.to_owned());
+    let base = origin.trim_end_matches('/');
+    format!("{base}/admin/setup#token={token}")
+}
+
 /// While no account exists the API is waiting for its first Admin; point the owner at the
-/// admin's setup, so they get there before anyone else does. Only the origin: the admin is
-/// served at its root, and userinfo has no place in a log.
-pub fn setup_warning(has_accounts: bool, public_url: &str) -> Option<String> {
-    (!has_accounts).then(|| {
-        let origin = url::Url::parse(public_url)
-            .map(|u| u.origin().ascii_serialization())
-            .unwrap_or_else(|_| public_url.to_owned());
-        let base = origin.trim_end_matches('/');
-        format!("setup needed: open {base}/admin/ to create the first Admin")
+/// admin's setup. `token` is the setup token when this server stored it, the one time it's
+/// logged; another server's is never known here, so the owner is sent to the CLI for it.
+pub fn setup_warning(has_accounts: bool, public_url: &str, token: Option<&str>) -> Option<String> {
+    (!has_accounts).then(|| match token {
+        Some(token) => format!(
+            "setup needed: open {} to create the first Admin",
+            setup_link(public_url, token)
+        ),
+        None => "setup needed: run tachyon setup-token on the host for the link".to_owned(),
     })
 }
 
@@ -728,7 +743,7 @@ impl Config {
     }
 
     /// Where people reach the CMS: `public_url`, else this machine on the listening port.
-    fn cms_url(&self) -> String {
+    pub fn cms_url(&self) -> String {
         self.public_url
             .clone()
             .unwrap_or_else(|| format!("http://localhost:{}", self.listen.port()))
@@ -836,6 +851,7 @@ impl Config {
         Ok(UploadLimits {
             storages,
             max_pixels: self.uploads.max_pixels,
+            allow_skip_safe_fetch: self.uploads.allow_skip_safe_fetch,
         })
     }
 
@@ -892,6 +908,7 @@ impl Config {
             timeout,
             decodes: u.decodes,
             job_decodes: u.job_decodes,
+            allow_skip_safe_fetch: u.allow_skip_safe_fetch,
             storages: Arc::new(Storages::open(&configs)?),
         })
     }
@@ -1278,16 +1295,32 @@ mod tests {
     }
 
     #[test]
-    fn setup_warning_points_at_the_admin() {
-        let want = "setup needed: open http://localhost:3000/admin/ to create the first Admin";
+    fn setup_warning_links_the_token() {
+        let want = "setup needed: open http://localhost:3000/admin/setup#token=abc-_9 to create the first Admin";
         for url in ["http://localhost:3000/", "http://localhost:3000"] {
-            assert_eq!(super::setup_warning(false, url).as_deref(), Some(want));
+            assert_eq!(
+                super::setup_warning(false, url, Some("abc-_9")).as_deref(),
+                Some(want)
+            );
         }
         assert_eq!(
-            super::setup_warning(false, "https://user:secret@cms.example.com/base/").as_deref(),
-            Some("setup needed: open https://cms.example.com/admin/ to create the first Admin")
+            super::setup_warning(
+                false,
+                "https://user:secret@cms.example.com/base/",
+                Some("t")
+            )
+            .as_deref(),
+            Some(
+                "setup needed: open https://cms.example.com/admin/setup#token=t to create the first Admin"
+            )
         );
-        assert!(super::setup_warning(true, "http://localhost:3000").is_none());
+        // Another server stored the token, so this one can only point at the CLI.
+        assert_eq!(
+            super::setup_warning(false, "http://localhost:3000", None).as_deref(),
+            Some("setup needed: run tachyon setup-token on the host for the link")
+        );
+        assert!(super::setup_warning(true, "http://localhost:3000", Some("t")).is_none());
+        assert!(super::setup_warning(true, "http://localhost:3000", None).is_none());
     }
 
     #[test]
@@ -1585,6 +1618,27 @@ mod tests {
             Ok(())
         });
         out.unwrap()
+    }
+
+    /// `[uploads] allow_skip_safe_fetch` is off unless the file or the environment sets it,
+    /// and `tachyon schema` checks against the same value.
+    #[test]
+    fn allow_skip_safe_fetch_is_off_by_default() {
+        assert!(!uploads("").unwrap().allow_skip_safe_fetch);
+        assert!(
+            uploads("[uploads]\nallow_skip_safe_fetch = true")
+                .unwrap()
+                .allow_skip_safe_fetch
+        );
+        let env = [("TACHYON_UPLOADS__ALLOW_SKIP_SAFE_FETCH", "true")];
+        assert!(uploads_with("", &env).unwrap().allow_skip_safe_fetch);
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            assert!(!Config::load(None)?.upload_limits()?.allow_skip_safe_fetch);
+            jail.set_env("TACHYON_UPLOADS__ALLOW_SKIP_SAFE_FETCH", "true");
+            assert!(Config::load(None)?.upload_limits()?.allow_skip_safe_fetch);
+            Ok(())
+        });
     }
 
     #[test]

@@ -8,6 +8,9 @@
 //! written into the URL is checked the same way. Redirects are followed by hand, at most
 //! `MAX_REDIRECTS`, each one a new hop. Proxies from the environment are ignored, bodies
 //! aren't decompressed, and the whole fetch is bounded by one timeout.
+//!
+//! A collection's `skipSafeFetch` turns the address check off only when the host allows
+//! it (`allowing_skip`, from `[uploads] allow_skip_safe_fetch`); otherwise it's ignored.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -79,6 +82,8 @@ pub struct SafeFetch {
     /// For URLs `skipSafeFetch` names.
     open: Client,
     timeout: Duration,
+    /// Whether `skipSafeFetch` is honoured; off, every hop goes through the guard.
+    allow_skip: bool,
 }
 
 impl SafeFetch {
@@ -108,7 +113,15 @@ impl SafeFetch {
             guarded: client(Arc::new(Guard(resolver.clone())))?,
             open: client(resolver)?,
             timeout,
+            allow_skip: false,
         })
+    }
+
+    /// Honours a collection's `skipSafeFetch` when `allow` is set, as `[uploads]
+    /// allow_skip_safe_fetch` says. Off by default: a schema alone can't turn the guard off.
+    pub fn allowing_skip(mut self, allow: bool) -> Self {
+        self.allow_skip = allow;
+        self
     }
 
     /// Fetches `url` for upload collection `u` into a new spool file in `dir`, named by
@@ -127,6 +140,12 @@ impl SafeFetch {
             .map_err(|_| FetchError::Timeout)?
     }
 
+    /// Whether `u`'s `skipSafeFetch` would skip the guard for `url`, which passes every other
+    /// check, but is ignored because the host doesn't allow it. Nothing is fetched.
+    pub fn skip_ignored(&self, url: &Url, u: &Upload) -> bool {
+        !self.allow_skip && matches!(guarded(url, u, true), Ok(false))
+    }
+
     async fn fetch(
         &self,
         url: &Url,
@@ -136,7 +155,7 @@ impl SafeFetch {
     ) -> Result<Spool, FetchError> {
         let (mut at, mut hops) = (url.clone(), 0);
         let mut res = loop {
-            let client = if guarded(&at, u)? {
+            let client = if guarded(&at, u, self.allow_skip)? {
                 &self.guarded
             } else {
                 &self.open
@@ -194,8 +213,8 @@ impl SafeFetch {
 }
 
 /// Whether `url` may be fetched for `u`, and whether through the guard: `false` when
-/// `skipSafeFetch` names it.
-fn guarded(url: &Url, u: &Upload) -> Result<bool, FetchError> {
+/// `skipSafeFetch` names it and `allow_skip` honours it.
+fn guarded(url: &Url, u: &Upload, allow_skip: bool) -> Result<bool, FetchError> {
     let refused = |m: &str| Err(FetchError::Refused(m.into()));
     if url.as_str().len() > MAX_URL {
         return refused("this URL is too long");
@@ -217,11 +236,12 @@ fn guarded(url: &Url, u: &Upload) -> Result<bool, FetchError> {
         }
         _ => {}
     }
-    let skip = match &u.skip_safe_fetch {
-        SkipSafeFetch::No => false,
-        SkipSafeFetch::All => true,
-        SkipSafeFetch::AllowList(list) => pattern_allows(list, url),
-    };
+    let skip = allow_skip
+        && match &u.skip_safe_fetch {
+            SkipSafeFetch::No => false,
+            SkipSafeFetch::All => true,
+            SkipSafeFetch::AllowList(list) => pattern_allows(list, url),
+        };
     // A name is checked as it's resolved; an address written in the URL, here.
     let ip = match host {
         Host::Ipv4(ip) => Some(ip.into()),
@@ -605,7 +625,7 @@ mod tests {
     #[test]
     fn hops_are_checked_before_they_are_sent() {
         let u = Upload::default();
-        let refusal = |url: &str| match guarded(&Url::parse(url).unwrap(), &u) {
+        let refusal = |url: &str| match guarded(&Url::parse(url).unwrap(), &u, true) {
             Err(FetchError::Refused(m)) => m,
             other => panic!("{url}: {other:?}"),
         };
@@ -627,7 +647,7 @@ mod tests {
             assert_eq!(refusal(private), PRIVATE, "{private}");
         }
         assert!(matches!(
-            guarded(&Url::parse("https://example.com/").unwrap(), &u),
+            guarded(&Url::parse("https://example.com/").unwrap(), &u, true),
             Ok(true)
         ));
         let skip = Upload {
@@ -635,8 +655,13 @@ mod tests {
             ..Upload::default()
         };
         assert!(matches!(
-            guarded(&Url::parse("http://127.0.0.1/").unwrap(), &skip),
+            guarded(&Url::parse("http://127.0.0.1/").unwrap(), &skip, true),
             Ok(false)
+        ));
+        // Without the host's consent the schema's skipSafeFetch is ignored.
+        assert!(matches!(
+            guarded(&Url::parse("http://127.0.0.1/").unwrap(), &skip, false),
+            Err(FetchError::Refused(m)) if m == PRIVATE
         ));
         // skipSafeFetch reads its patterns the same way: no port, the default port only.
         let skip_one = Upload {
@@ -646,10 +671,23 @@ mod tests {
             ..Upload::default()
         };
         assert!(matches!(
-            guarded(&Url::parse("http://127.0.0.1/").unwrap(), &skip_one),
+            guarded(&Url::parse("http://127.0.0.1/").unwrap(), &skip_one, true),
             Ok(false)
         ));
         assert_eq!(refusal_for("http://127.0.0.1:8080/", &skip_one), PRIVATE);
+        // The list form too is ignored without the host's consent, for the host it lists.
+        assert!(matches!(
+            guarded(&Url::parse("http://127.0.0.1/").unwrap(), &skip_one, false),
+            Err(FetchError::Refused(m)) if m == PRIVATE
+        ));
+        let strict = SafeFetch::new(Duration::from_secs(1)).unwrap();
+        let open = strict.clone().allowing_skip(true);
+        let listed = Url::parse("http://127.0.0.1/").unwrap();
+        assert!(strict.skip_ignored(&listed, &skip_one));
+        assert!(strict.skip_ignored(&listed, &skip));
+        assert!(!open.skip_ignored(&listed, &skip_one));
+        assert!(!strict.skip_ignored(&Url::parse("http://127.0.0.1:8080/").unwrap(), &skip_one));
+        assert!(!strict.skip_ignored(&listed, &Upload::default()));
         // Skipping the guard never skips the allowList.
         let listed = Upload {
             paste_url: PasteUrl::AllowList(pattern(serde_json::json!({"hostname": "example.com"}))),
@@ -659,13 +697,13 @@ mod tests {
         assert!(refusal_for("http://127.0.0.1/", &listed).contains("allowList"));
         assert!(refusal_for("https://other.com/", &listed).contains("allowList"));
         assert!(matches!(
-            guarded(&Url::parse("https://example.com/").unwrap(), &listed),
+            guarded(&Url::parse("https://example.com/").unwrap(), &listed, true),
             Ok(false)
         ));
     }
 
     fn refusal_for(url: &str, u: &Upload) -> String {
-        match guarded(&Url::parse(url).unwrap(), u) {
+        match guarded(&Url::parse(url).unwrap(), u, true) {
             Err(FetchError::Refused(m)) => m,
             other => panic!("{url}: {other:?}"),
         }

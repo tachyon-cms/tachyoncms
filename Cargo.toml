@@ -24,6 +24,7 @@ async-trait = "0.1.92"
 base64 = "0.23.1"
 futures-util = "0.3.34"
 hex = "0.4.3"
+hmac = "0.13.0"
 infer = "0.22.0"
 ipnet = "2.12.2"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "tiff", "bmp", "ico", "avif"] }

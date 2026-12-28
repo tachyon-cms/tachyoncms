@@ -326,6 +326,8 @@ async fn delete_schedule(
 fn why(e: ApiError) -> JobError {
     JobError::Permanent(match e {
         ApiError::Internal(cause) => return JobError::Retry(cause),
+        // The code is for clients; a job keeps the words.
+        ApiError::Coded { inner, .. } => return why(*inner),
         ApiError::Validation(errors) => crate::error::capped(errors)
             .iter()
             .map(|e| format!("{}: {}", e.path, e.message))
@@ -611,6 +613,21 @@ mod tests {
         assert!(matches!(
             refused(ApiError::NotFound),
             JobError::Permanent(d) if d.contains("can no longer read it")
+        ));
+    }
+
+    #[test]
+    fn a_coded_refusal_keeps_its_words() {
+        let e = DbError::Stale {
+            label: "Post".into(),
+        };
+        assert!(matches!(
+            db(e),
+            JobError::Permanent(d) if d == "Post changed since you opened it. Reload it and try again."
+        ));
+        assert!(matches!(
+            why(ApiError::Internal("boom".into()).coded("x")),
+            JobError::Retry(d) if d == "boom"
         ));
     }
 

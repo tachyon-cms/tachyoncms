@@ -134,6 +134,18 @@ pub(crate) fn prepare(
 /// same-named fields of different block types stay apart.
 pub(crate) type Held = HashSet<(String, Uuid)>;
 
+/// The links `next` holds in fields the caller can neither read, create nor update
+/// (`Access::blind_to`). A write that writes a whole stored copy (a restore, a publish)
+/// keeps them as they are, as an update keeps what it can't see: judging them would answer
+/// by what a hidden field holds, and the caller can't have put them there. A field they
+/// write but can't read is judged in full, since a link in it may be theirs.
+pub(crate) fn unseen_fields(access: &Access, c: &Collection, next: &Prepared) -> Held {
+    (next.relations.iter())
+        .filter(|r| access.blind_to(c, &r.at, Some(&next.data)))
+        .map(|r| (r.field.clone(), r.id))
+        .collect()
+}
+
 /// The links `data` of `c` holds (see `Held`).
 pub(crate) fn link_ids(c: &Collection, data: &Map<String, Value>) -> Held {
     relations(c.schema.data(), data)
@@ -401,8 +413,11 @@ impl Sent<'_> {
 /// Refuses each link that `data`, as written in `conn`'s transaction, holds in a field
 /// the write sends whose `filterOptions` the linked document doesn't match, in the
 /// copy `read` reads it in. Every link in a sent field is checked, the stored ones too,
-/// except those the caller can't read: checking them would say something about a document
-/// the caller can't see. A user is the exception: any existing one may be linked, so a
+/// except those the caller can't read, and those in `kept` (links already there) in a
+/// field the caller can neither read, create nor update (`Access::blind_to`): checking them would
+/// say something about a document, or a field, the caller can't see. A link in a field they
+/// write but can't read is checked, kept or not, so the answer is the same whether a link
+/// they send is the one stored. A user is the exception: any existing one may be linked, so a
 /// link to one is checked against the published profile whoever writes. `vouched_links` has already refused every such link that the
 /// locked document didn't hold in the same field, so those left stay where they were. The error is a missing link's, so nothing leaks.
 ///
@@ -411,6 +426,7 @@ impl Sent<'_> {
 /// or this write sees it. Two writes that lock each other's documents can deadlock;
 /// Postgres breaks it and the loser gets a 409 (T8-5). `filterOptions` is the schema's
 /// condition, so it may test fields the caller can't read, as a join's `where` does.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn filtered_links(
     conn: &mut PgConnection,
     state: &AppState,
@@ -418,9 +434,10 @@ pub(crate) async fn filtered_links(
     c: &Collection,
     data: &Map<String, Value>,
     sent: Sent<'_>,
+    kept: &Held,
     read: &HashMap<Uuid, Readable>,
 ) -> Result<(), ApiError> {
-    filtered_links_with(conn, state, access, c, data, sent, read, true).await
+    filtered_links_with(conn, state, access, c, data, sent, kept, read, true).await
 }
 
 /// `filtered_links`, locking only when `lock`. A read, which writes nothing, passes false:
@@ -434,6 +451,7 @@ pub(crate) async fn filtered_links_with(
     c: &Collection,
     data: &Map<String, Value>,
     sent: Sent<'_>,
+    kept: &Held,
     read: &HashMap<Uuid, Readable>,
     lock: bool,
 ) -> Result<(), ApiError> {
@@ -452,7 +470,8 @@ pub(crate) async fn filtered_links_with(
         let Some(filter) = r.filter_options else {
             continue;
         };
-        if !sent.has(&r.path) {
+        let unseen = || access.blind_to(c, &r.at, Some(data));
+        if !sent.has(&r.path) || (kept.contains(&(r.field.clone(), r.id)) && unseen()) {
             continue;
         }
         let Some(target) = state.schemas.get(&r.relation_to) else {
@@ -672,6 +691,13 @@ fn resolve_linked_from(
 /// the caller can't read at all stays, as `unseen_links` says. Then `filtered_links`,
 /// every field sent.
 ///
+/// The exception is a link in a field the caller can neither read nor write
+/// (`unseen_fields`): it stays whatever its target, unjudged by `filterOptions` too, since
+/// refusing it would tell them what the field holds, and they can't have put it there. A
+/// published copy may then hold a draft's ID there. Only those the field's rule lets read
+/// it see the bare ID, as when a target is unpublished after the link went live; populate
+/// still serves each reader only what they may read.
+///
 /// Whether a target is readable isn't held by a lock. A target trashed meanwhile can't
 /// slip through: `sync_relations` re-checks every target under `FOR KEY SHARE`, which
 /// blocks a delete. A target unpublished, or hidden by a rule change, meanwhile leaves what
@@ -701,9 +727,23 @@ pub(crate) async fn published_links(
         .into_iter()
         .map(|(collection_id, doc)| (doc.id, collection_id))
         .collect();
-    let kept = unseen_links(conn, state, access, next, &vouched).await?;
+    // A link in a field the publisher can't see stays as it is, whatever its target: refusing
+    // it would tell them what the field holds.
+    let unseen = unseen_fields(access, c, next);
+    let mut kept = unseen_links(conn, state, access, next, &vouched).await?;
+    kept.extend(unseen.iter().cloned());
     vouched_links(access, c, next, &kept, &vouched)?;
-    filtered_links(conn, state, access, c, &next.data, Sent::All, &linkable).await
+    filtered_links(
+        conn,
+        state,
+        access,
+        c,
+        &next.data,
+        Sent::All,
+        &unseen,
+        &linkable,
+    )
+    .await
 }
 
 /// The links in `next`, a stored draft about to be published, that `vouched` left out,
@@ -715,10 +755,13 @@ pub(crate) async fn published_links(
 /// live, whoever publishes. Nor are kept links judged by `filterOptions`, as on a save.
 ///
 /// That refusal tells the publisher one thing about a document they can't read: whether
-/// it's live. It's accepted. Keeping such a link whatever its target would put links to
-/// unpublished drafts in published copies, showing anyone their IDs, and with a UUIDv7
-/// the time each was made. The publisher already sees the ID in their own read of the
-/// draft, and can't test IDs of their choosing, since a link they add is checked in full.
+/// it's live. It's accepted where they read the field. Keeping such a link whatever its
+/// target would put links to unpublished drafts in published copies, showing everyone who
+/// reads the field their IDs, and with a UUIDv7 the time each was made. The publisher
+/// already sees the ID in their own read of the draft, and can't test IDs of their
+/// choosing, since a link they add is checked in full. In a field they can neither read
+/// nor write, the refusal would tell them what the field holds instead, so
+/// `published_links` keeps the link whatever its target, and this isn't asked.
 /// For a scheduled publish, "already there" is "in the draft when it was scheduled": the
 /// job publishes that snapshot.
 async fn unseen_links(

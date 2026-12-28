@@ -90,7 +90,7 @@ test.describe("content types", { tag: "@cross" }, () => {
     const own = await ownInstall();
     try {
       const anon = await request.newContext({ baseURL: own.base, ignoreHTTPSErrors: true, extraHTTPHeaders: { origin: own.base } });
-      const made = await anon.post("/api/setup", { data: { ...ADMIN, password: PASSWORD } });
+      const made = await anon.post("/api/setup", { data: { ...ADMIN, password: PASSWORD, token: own.setupToken } });
       expect(made.status(), await made.text()).toBe(201);
       await anon.dispose();
 
@@ -118,7 +118,7 @@ test.describe("content types", { tag: "@cross" }, () => {
     const own = await ownInstall();
     try {
       const anon = await request.newContext({ baseURL: own.base, ignoreHTTPSErrors: true, extraHTTPHeaders: { origin: own.base } });
-      const made = await anon.post("/api/setup", { data: { ...ADMIN, password: PASSWORD } });
+      const made = await anon.post("/api/setup", { data: { ...ADMIN, password: PASSWORD, token: own.setupToken } });
       expect(made.status(), await made.text()).toBe(201);
       await anon.dispose();
 

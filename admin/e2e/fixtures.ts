@@ -188,6 +188,9 @@ export async function ownInstall(opts: { lockoutAttempts?: number | null; env?: 
     base,
     /** Its database's URL. */
     db: server.db,
+    /** What `POST /api/setup` needs, and the link to setup with it, as the server would log. */
+    setupToken: server.setupToken,
+    setupLink: `${base}/admin/setup#token=${server.setupToken}`,
     async stop() {
       await proxy.stop();
       await server.stop();
@@ -195,8 +198,13 @@ export async function ownInstall(opts: { lockoutAttempts?: number | null; env?: 
   };
 }
 
-/** Fills in and sends step 1 of the setup wizard. */
-export async function createAccount(page: Page): Promise<void> {
+/** The shared install's setup token, from global-setup.ts. */
+export const sharedSetupToken = (): string => process.env.TACHYON_E2E_SETUP_TOKEN ?? "";
+
+/** Fills in and sends step 1 of the setup wizard: `token` goes in the Setup token field, which
+ * a screen opened from the setup link doesn't show. */
+export async function createAccount(page: Page, token?: string): Promise<void> {
+  if (token !== undefined) await page.getByLabel("Setup token").fill(token);
   await page.getByLabel("Name").fill(ADMIN.name);
   await page.getByLabel("Email").fill(ADMIN.email);
   await page.getByLabel("Password", { exact: true }).fill(PASSWORD);

@@ -58,8 +58,8 @@ test("offers Select all N items once the page is full and there are more", async
 test("over 1000 matching says to narrow the list, and selects nothing more", async () => {
   const p = props({ total: 1001 });
   render(BulkBar, p);
-  await fireEvent.click(screen.getByRole("button", { name: "Select all 1001 items" }));
-  expect(screen.getByText("Narrow the list to 1000 items or fewer")).toBeTruthy();
+  await fireEvent.click(screen.getByRole("button", { name: "Select all 1,001 items" }));
+  expect(screen.getByText("Narrow the list to 1,000 items or fewer")).toBeTruthy();
   expect(p.onselectall).not.toHaveBeenCalled();
 });
 

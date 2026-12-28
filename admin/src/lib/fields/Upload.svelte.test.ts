@@ -169,6 +169,14 @@ test("Escape closes the dialog without choosing", async () => {
   expect(emitted()).toBeNull();
 });
 
+test("closing the library gives focus back to its button after a click that didn't focus it (Safari)", async () => {
+  renderField("upload", { relationTo: "pics" }, null);
+  (document.activeElement as HTMLElement).blur();
+  await fireEvent.click(screen.getByRole("button", { name: "Choose from library" }));
+  await fireEvent(await screen.findByRole("dialog"), new Event("cancel", { cancelable: true }));
+  await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Choose from library" })));
+});
+
 test("read-only: the files as links, no library", () => {
   renderField("upload", { relationTo: "pics" }, P1, { readOnly: true, links: links() });
   expect(screen.getByRole("link", { name: "cat.png" })).toBeTruthy();
