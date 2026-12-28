@@ -76,7 +76,7 @@ async fn app(pool: &PgPool, d: &Dirs) -> Router {
 /// `app`, set up and signed in as its first Admin.
 async fn admin(pool: &PgPool, d: &Dirs) -> Router {
     let app = app(pool, d).await;
-    let setup = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let setup = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&setup.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     signed_in(app, ADMIN).await
