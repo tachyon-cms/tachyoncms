@@ -20,4 +20,6 @@ Without `TACHYON_WRITE_INVENTORY`, the same test fails when the file and the tab
 
 ## Changing these files
 
-`/security/` has code owners, so a change here needs a review from a maintainer who didn't write it. Update `threat-model.md` in the same pull request as any change to a trust boundary, an identity gate, a limit, or a test it names.
+The `Protect main` ruleset requires a code owner's approval on every pull request, from someone other than whoever pushed last, and a new push dismisses it. `.github/CODEOWNERS` names both maintainers on `/security/`, so a change here needs a review from the maintainer who didn't write it. Update `threat-model.md` in the same pull request as any change to a trust boundary, an identity gate, a limit, or a test it names: `every_cited_test_exists` fails when a test it names is renamed or gone.
+
+A middleware that answers a request by itself, as the live-preview CORS preflight and the in-flight cap's 503 do, is a way in that the route table can't list and `every_route_is_added_through_the_builder` can't see. A new one needs its own section in `threat-model.md`.
