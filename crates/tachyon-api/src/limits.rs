@@ -154,10 +154,12 @@ const WARN_EVERY: Duration = Duration::from_secs(60);
 /// How often a limiter warns of the proxy trap, per client.
 const PROXY_WARN_EVERY: Duration = Duration::from_secs(3_600);
 
-/// How many credential lookups one client (an IPv4 address or IPv6 /64) may have running on
-/// this server at once: enough for a browser's parallel requests, or a few behind one NAT.
-/// Past it a request is answered from memory, 503 with `Retry-After: 1`, with no slot and no
-/// query, so a flood of guesses from one address holds at most this many slots.
+/// How many credential lookups a suspect client (an IPv4 address or IPv6 /64 with a credential
+/// failure in the current window) may have running on this server at once. Past it a request
+/// is answered from memory, 503 with `Retry-After: 1`, with no slot and no query, so a flood of
+/// guesses from one address holds at most this many slots once its first guess has failed. A
+/// client with no failure is bounded only by the unverified share: a site build's parallel
+/// fetches, or an office behind one NAT, are never held back by it.
 const LOOKUPS_PER_CLIENT: usize = 8;
 
 /// The same, for a client `credential_failures` refuses: one, so its guesses cost at most one
@@ -185,6 +187,9 @@ pub(crate) struct Limiter {
     proxy_warned: Mutex<HashMap<String, Instant>>,
     /// The credential lookups running, per client; gone at none.
     lookups: Mutex<HashMap<String, usize>>,
+    /// Clients with a failed credential lookup, until the window it fell in ends; at most
+    /// `DENIED_MAX`.
+    suspects: Mutex<HashMap<String, Instant>>,
     #[cfg(test)]
     hits_now: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -275,6 +280,49 @@ impl Limiter {
         match self.refused(&(rule, client.to_owned()))? {
             Verdict::Refused { retry_after } => Some(retry_after),
             _ => None,
+        }
+    }
+
+    /// Marks `client` suspect for a window of `credential_failures` (or a minute with the
+    /// rule off): a lookup of its credential just failed. When full, lapsed marks go first,
+    /// then the one that lapses soonest.
+    pub(crate) fn suspect(&self, client: &str) {
+        let window = self
+            .config
+            .credential_failures
+            .map_or(Duration::from_secs(60), |r| r.window);
+        let now = Instant::now();
+        let mut suspects = self.suspects.lock().unwrap_or_else(PoisonError::into_inner);
+        if suspects.len() >= DENIED_MAX && !suspects.contains_key(client) {
+            let mut soonest: Option<(String, Instant)> = None;
+            suspects.retain(|k, t| {
+                if *t <= now {
+                    return false;
+                }
+                if soonest.as_ref().is_none_or(|(_, s)| *t < *s) {
+                    soonest = Some((k.clone(), *t));
+                }
+                true
+            });
+            if suspects.len() >= DENIED_MAX
+                && let Some((soonest, _)) = soonest
+            {
+                suspects.remove(&soonest);
+            }
+        }
+        suspects.insert(client.to_owned(), now + window);
+    }
+
+    /// Whether `client` has a live mark from `suspect`. A lapsed one is dropped.
+    fn is_suspect(&self, client: &str) -> bool {
+        let mut suspects = self.suspects.lock().unwrap_or_else(PoisonError::into_inner);
+        match suspects.get(client) {
+            Some(until) if *until > Instant::now() => true,
+            Some(_) => {
+                suspects.remove(client);
+                false
+            }
+            None => false,
         }
     }
 
@@ -390,11 +438,18 @@ impl Drop for LookupTurn<'_> {
 /// What a request carrying a credential holds while it's looked up: the client's turn, and
 /// a slot of the unverified share, since until it's verified it's no one [S7 amendment].
 pub(crate) struct Unverified<'a> {
-    _turn: LookupTurn<'a>,
+    turn: LookupTurn<'a>,
     slot: Option<OwnedSemaphorePermit>,
+    limits: &'a Limiter,
 }
 
 impl Unverified<'_> {
+    /// The credential didn't resolve: its client is suspect from now, before the 401 goes
+    /// out, so a burst's later requests already meet the per-client limit.
+    pub(crate) fn failed(&self) {
+        self.limits.suspect(&self.turn.client);
+    }
+
     /// The lookup is over: the turn goes back, and the slot is the caller's, to hold while a
     /// failed credential is answered, or to drop.
     pub(crate) fn done(self) -> Option<OwnedSemaphorePermit> {
@@ -421,7 +476,8 @@ pub(crate) fn before_lookup<'a>(state: &'a AppState, parts: &Parts) -> Lookup<'a
     let refused = limits.cached(Rule::CredentialFailures, &counted.key);
     let most = match refused {
         Some(_) => LOOKUPS_WHEN_REFUSED,
-        None => LOOKUPS_PER_CLIENT,
+        None if limits.is_suspect(&counted.key) => LOOKUPS_PER_CLIENT,
+        None => usize::MAX,
     };
     let turn = {
         let mut lookups = limits
@@ -442,7 +498,7 @@ pub(crate) fn before_lookup<'a>(state: &'a AppState, parts: &Parts) -> Lookup<'a
         }
     };
     match take(limits.permits.unverified.as_ref()) {
-        Ok(slot) => Lookup::Go(Unverified { _turn: turn, slot }),
+        Ok(slot) => Lookup::Go(Unverified { turn, slot, limits }),
         Err(_) => Lookup::Answered(busy()),
     }
 }
@@ -937,6 +993,33 @@ mod tests {
             after(config(LimitsConfig::default().anonymous_writes, hourly)),
             7_200
         );
+    }
+
+    #[test]
+    fn suspects_stay_under_ten_thousand_and_lapsed_ones_go_first() {
+        let limits = Limiter::default();
+        let client = |i: usize| format!("10.1.{}.{}", i / 256, i % 256);
+        for i in 0..DENIED_MAX {
+            limits.suspect(&client(i));
+        }
+        // Many more addresses than that: the map never grows past its cap.
+        for i in DENIED_MAX..3 * DENIED_MAX {
+            limits.suspect(&client(i));
+            assert!(limits.suspects.lock().unwrap().len() <= DENIED_MAX);
+        }
+        assert!(limits.is_suspect(&client(3 * DENIED_MAX - 1)));
+        // A lapsed mark goes before any live one.
+        let now = Instant::now();
+        {
+            let mut suspects = limits.suspects.lock().unwrap();
+            suspects.insert(client(3 * DENIED_MAX - 2), now);
+        }
+        limits.suspect("10.9.9.9");
+        let suspects = limits.suspects.lock().unwrap();
+        assert_eq!(suspects.len(), DENIED_MAX);
+        assert!(!suspects.contains_key(&client(3 * DENIED_MAX - 2)));
+        assert!(suspects.contains_key("10.9.9.9"));
+        assert!(suspects.contains_key(&client(3 * DENIED_MAX - 1)));
     }
 
     #[test]

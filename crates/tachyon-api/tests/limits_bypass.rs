@@ -1557,9 +1557,10 @@ async fn settle(
 /// A well-formed key nobody has, so its lookup reads `api_keys`.
 const GUESS: &str = "Bearer tcy_nope_0123456789abcdef";
 
-/// A flood of guessed keys from one address holds at most eight lookups, and one once the
-/// address is refused; the rest are answered from memory (503 with `Retry-After: 1`, then the
-/// cached 429), and an editor on another address is served all the while.
+/// A flood of guessed keys from one address, once its first guess has failed, holds at most
+/// eight lookups, and one once the address is refused; the rest are answered from memory (503
+/// with `Retry-After: 1`, then the cached 429), and an editor on another address is served
+/// all the while.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_flood_of_bad_bearers_from_one_address_holds_one_lookup_once_refused(
     opts: PgPoolOptions,
@@ -1579,6 +1580,13 @@ async fn a_flood_of_bad_bearers_from_one_address_holds_one_lookup_once_refused(
         assert_eq!(out.status, 200, "the editor: {}", out.json);
     };
     let flooder = ["203.0.113.50".to_owned()];
+    let first = [("authorization", h(GUESS))];
+    let out = go(
+        &app,
+        req(&flooder[0], Method::GET, "/api/messages", &first, None),
+    )
+    .await;
+    assert_eq!(out.status, 401, "the first guess: {}", out.json);
     let held = lock(&pool, "api_keys").await;
     let mut set = flood(&app, &flooder, 30, GUESS);
     let (done, stuck) = settle(&mut set, &pool, 30).await;
@@ -1761,6 +1769,34 @@ async fn a_stale_cookie_is_anonymous_for_the_cap(opts: PgPoolOptions, connect: P
     );
     pause.resume();
     assert_eq!(creating.await.unwrap(), 201);
+    served.close().await;
+    pool.close().await;
+}
+
+/// A client with no failed credential is held back by nothing but the shares: 120 parallel
+/// requests signed in from one address all get through.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_clean_client_in_parallel_is_never_held_back(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let pool = heavy(opts, connect).await;
+    let served = wide(&pool).await;
+    let (_, admin) = site(&served, limits("off", "30/min")).await;
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..120 {
+        let admin = admin.clone();
+        set.spawn(async move {
+            go(
+                &admin,
+                req("203.0.113.80", Method::GET, "/api/messages", &[], None),
+            )
+            .await
+            .status
+        });
+    }
+    let got = set.join_all().await;
+    assert!(got.iter().all(|s| *s == 200), "{got:?}");
     served.close().await;
     pool.close().await;
 }

@@ -190,6 +190,11 @@ pub(crate) async fn resolve(
         None
     };
     let found = principal(state, req.headers()).await;
+    if let (Err(ApiError::Unauthorized(_)), Some(unverified)) = (&found, &unverified)
+        && req.headers().contains_key(AUTHORIZATION)
+    {
+        unverified.failed();
+    }
     let slot = unverified.and_then(crate::limits::Unverified::done);
     let p = match found {
         Ok(p) => p,
