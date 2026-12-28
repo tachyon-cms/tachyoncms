@@ -438,8 +438,7 @@ async fn the_seeded_schedule_is_still_queued() {
 #[tokio::test]
 #[ignore]
 async fn tachyon_users_set_password_works_on_the_restored_database() {
-    // An account the fixture recorded, but not an Admin, whose sessions the other
-    // tests use.
+    // An account the fixture recorded, but not the one the other tests are signed in as.
     let expect = expect();
     let drill = Drill::new(&expect).await;
     let mut email = None;
@@ -447,12 +446,13 @@ async fn tachyon_users_set_password_works_on_the_restored_database() {
         let user = drill
             .get(&format!("/api/users/{}", id.as_str().unwrap()))
             .await;
-        if user["role"] != "admin" {
-            email = user["email"].as_str().map(str::to_owned);
+        let found = user["email"].as_str().expect("an account with no email");
+        if found != expect["admin"]["email"] {
+            email = Some(found.to_owned());
             break;
         }
     }
-    let email = email.expect("expect.json records no account but Admins");
+    let email = email.expect("expect.json records no account but the signed-in Admin");
     let password = "a drill passphrase, long enough";
     let mut cmd = Command::new(
         std::env::var("TACHYON_DRILL_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_tachyon").into()),
