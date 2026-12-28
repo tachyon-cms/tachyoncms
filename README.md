@@ -407,7 +407,7 @@ Publishing makes the whole draft live, including an edit someone else made after
 - `onlyFields`: the fields you changed. If the draft differs from the live copy anywhere else, you get a `409` whose `fields` lists those fields. A field you can't read, or one that holds a subfield you can't read, is counted in the message, never named, and always blocks. A file replaced in the draft counts as a change to its built-in fields. Inside a group, name one subfield by its path, `seo.title`, and the rest of the group is checked one field at a time.
 - `skipUnchanged`: `true` publishes nothing when the draft and the live copy already match. It never skips for a caller who can't read every field, since a skip would tell them a hidden field matches.
 
-With no body, publishing works as it always has. Collections and globals both take it. Each refusal a script can act on carries a `code`, so you never match on the message: `stale`, `outside` (with `hidden`, the count of fields you can't read) and `missing-link`.
+With no body, publishing works as it always has. Collections and globals both take it. Each refusal a script can act on carries a `code`, so you never match on the message: `stale`, `outside` (with `hidden`, true when only fields you can't read hold it back; never a count) and `missing-link`.
 
 #### Writing a draft
 
