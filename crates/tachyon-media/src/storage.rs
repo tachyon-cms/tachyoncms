@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3Builder, AwsCredential, AwsCredentialProvider};
 use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
 use object_store::buffered::BufWriter;
 use object_store::gcp::GoogleCloudStorageBuilder;
@@ -119,6 +119,8 @@ pub struct Storage {
     name: String,
     store: Arc<dyn ObjectStore>,
     signer: Option<Arc<dyn Signer>>,
+    /// An S3 bucket's credentials, which sign a client's `PUT` again with its length.
+    s3_credentials: Option<AwsCredentialProvider>,
     config: StorageConfig,
     /// For the requests the store makes no call for (an Azure staging key's delete).
     http: reqwest::Client,
@@ -180,6 +182,7 @@ impl Storage {
                 ));
             }
         }
+        let mut s3_credentials = None;
         // Whether the credentials sign, and why not: an `Err` refuses `client_uploads` and
         // `signed_downloads` at startup rather than failing each request. Checked in each
         // arm before its build, which may read the machine's own credentials.
@@ -234,6 +237,7 @@ impl Storage {
                     b = b.with_token(token);
                 }
                 let s3 = Arc::new(b.build().map_err(|e| format!("storage.{name}: {e}"))?);
+                s3_credentials = Some(s3.credentials().clone());
                 (s3.clone(), Some(s3))
             }
             Adapter::Azure {
@@ -389,7 +393,9 @@ impl Storage {
                 (gcs.clone(), signs.ok().map(|()| gcs as Arc<dyn Signer>))
             }
         };
-        Ok(Self::with_store(name, store, signer, c.clone()))
+        let mut storage = Self::with_store(name, store, signer, c.clone());
+        storage.s3_credentials = s3_credentials;
+        Ok(storage)
     }
 
     /// `self` signing URLs with `s`: how a test stands a local store in for a bucket. No
@@ -411,6 +417,7 @@ impl Storage {
             name: name.to_owned(),
             store,
             signer,
+            s3_credentials: None,
             config,
             // Unlike `SafeFetch`, this reaches the operator's own store, as object_store's
             // client does, proxies included.
@@ -505,7 +512,8 @@ impl Storage {
 
     /// A URL a client `PUT`s a file of type `mime`, `size` bytes, to at `key`, for
     /// `expires`. What `put_headers` gives, Azure's aside, is signed: a `PUT` without it,
-    /// or of another type, is refused by the bucket.
+    /// or of another type, is refused by the bucket. On S3 the length is signed as well, so
+    /// the bucket refuses a body of any other size; GCS holds it to at most `size`.
     pub async fn presign_put(
         &self,
         key: &str,
@@ -524,7 +532,8 @@ impl Storage {
                 .await?);
         }
         let mut options = SignedUrlOptions::default();
-        for (name, value) in self.put_headers(mime, size) {
+        let headers = self.put_headers(mime, size);
+        for (name, value) in &headers {
             let value = value.as_str().unwrap_or_default();
             let value = HeaderValue::from_str(value)
                 .map_err(|_| StorageError::BadKey(format!("`{value}` isn't a header value")))?;
@@ -532,9 +541,24 @@ impl Storage {
                 .map_err(|_| StorageError::BadKey(format!("`{name}` isn't a header name")))?;
             options = options.with_signed_header(name, value);
         }
-        Ok(signer
+        let url = signer
             .signed_url_opts(Method::PUT, &self.key(key)?, expires, &options)
-            .await?)
+            .await?;
+        if !matches!(self.config.adapter, Adapter::S3 { .. }) {
+            return Ok(url);
+        }
+        // object_store won't sign `content-length`, so the URL is signed again with it.
+        let credentials = self
+            .s3_credentials
+            .as_ref()
+            .ok_or_else(|| StorageError::Unsigned(self.name.clone()))?;
+        let credential = credentials.get_credential().await?;
+        let mut signed: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned()))
+            .collect();
+        signed.push(("content-length".into(), size.to_string()));
+        Ok(sigv4_presigned("PUT", url, signed, &credential))
     }
 
     /// A URL that fetches `key` for `expires`.
@@ -552,15 +576,15 @@ impl Storage {
         headers.insert("content-type".into(), mime.into());
         // Azure's Put Blob refuses a request that doesn't say which kind of blob it makes.
         if matches!(self.config.adapter, Adapter::Azure { .. }) {
-            // shortcut: a SAS signs no headers, so the type, a download-only staging object
-            // and the size rest on the server's checks after the put, until Azure signs them.
+            // shortcut: a SAS signs no headers and caps no size, so the type, a download-only
+            // staging object and the size rest on the claim's checks (an oversize blob is
+            // deleted and refused there), until Azure signs them.
             headers.insert("x-ms-blob-type".into(), "BlockBlob".into());
             return headers;
         }
         // A public bucket never serves what a client put inline, whatever its type.
         headers.insert("content-disposition".into(), "attachment".into());
-        // shortcut: on S3 the size rests on the server's check after the put, as
-        // `object_store` won't sign `content-length`; sign it once that's allowed.
+        // S3 signs the length in `presign_put`; a client's own HTTP stack sends it.
         if matches!(self.config.adapter, Adapter::Gcs { .. }) {
             headers.insert(
                 "x-goog-content-length-range".into(),
@@ -1013,6 +1037,106 @@ pub fn check_prefix(prefix: &str) -> Result<(), String> {
     }
 }
 
+/// `url`, an S3 query-signed (SigV4) URL for `method`, signed again by `credential` over
+/// `headers` (lowercase names; `host` is added), keeping its date, expiry and scope: what
+/// AWS's "authenticating requests using query parameters" describes, for headers
+/// object_store won't sign.
+fn sigv4_presigned(
+    method: &str,
+    mut url: Url,
+    mut headers: Vec<(String, String)>,
+    credential: &AwsCredential,
+) -> Url {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::{Digest, Sha256};
+    let hmac = |key: &[u8], data: &[u8]| {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key length");
+        mac.update(data);
+        mac.finalize().into_bytes().to_vec()
+    };
+    // RFC 3986's unreserved characters stay; every other byte is `%XX`.
+    let encode = |s: &str| {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect::<String>()
+    };
+    let host = url[url::Position::BeforeHost..url::Position::AfterPort].to_owned();
+    headers.push(("host".into(), host));
+    headers.sort();
+    let signed = headers
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default()
+    };
+    let date = param("X-Amz-Date");
+    let credential_param = param("X-Amz-Credential");
+    let scope = credential_param.split_once('/').map_or("", |(_, s)| s);
+    let mut pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_ref(),
+                "X-Amz-Credential"
+                    | "X-Amz-SignedHeaders"
+                    | "X-Amz-Security-Token"
+                    | "X-Amz-Signature"
+            )
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    pairs.push((
+        "X-Amz-Credential".into(),
+        format!("{}/{scope}", credential.key_id),
+    ));
+    pairs.push(("X-Amz-SignedHeaders".into(), signed.clone()));
+    if let Some(token) = &credential.token {
+        pairs.push(("X-Amz-Security-Token".into(), token.clone()));
+    }
+    let mut query: Vec<(String, String)> =
+        pairs.iter().map(|(k, v)| (encode(k), encode(v))).collect();
+    query.sort();
+    let query = query
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let canonical_headers: String = headers
+        .iter()
+        .map(|(k, v)| format!("{k}:{}\n", v.trim()))
+        .collect();
+    // S3's path is encoded once, as the URL already has it.
+    let request = format!(
+        "{method}\n{}\n{query}\n{canonical_headers}\n{signed}\nUNSIGNED-PAYLOAD",
+        url.path()
+    );
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
+        hex::encode(Sha256::digest(request.as_bytes()))
+    );
+    // The scope is date/region/service/aws4_request: the key's derivation, in order.
+    let key = scope.split('/').fold(
+        format!("AWS4{}", credential.secret_key).into_bytes(),
+        |key, part| hmac(&key, part.as_bytes()),
+    );
+    let signature = hex::encode(hmac(&key, to_sign.as_bytes()));
+    url.query_pairs_mut()
+        .clear()
+        .extend_pairs(&pairs)
+        .append_pair("X-Amz-Signature", &signature);
+    url
+}
+
 /// `key` as a store path, refused unless every segment is a plain name.
 fn checked(key: &str) -> Result<Key, StorageError> {
     let bad = || StorageError::BadKey(format!("`{key}` isn't a safe storage key"));
@@ -1134,6 +1258,79 @@ impl Default for Storages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AWS's own worked example of a presigned `GET` ("Authenticating Requests: Using Query
+    /// Parameters"), re-signed from a URL with a wrong signature and key: the derivation,
+    /// canonical request and encoding are SigV4's.
+    #[test]
+    fn sigv4_matches_aws_example() {
+        let credential = AwsCredential {
+            key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            token: None,
+        };
+        let url = Url::parse(
+            "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+             &X-Amz-Credential=OTHER%2F20130524%2Fus-east-1%2Fs3%2Faws4_request\
+             &X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host\
+             &X-Amz-Signature=00",
+        )
+        .unwrap();
+        let signed = sigv4_presigned("GET", url, Vec::new(), &credential);
+        let q = |name: &str| {
+            signed
+                .query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+        };
+        assert_eq!(
+            q("X-Amz-Signature").as_deref(),
+            Some("aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404")
+        );
+        assert_eq!(
+            q("X-Amz-Credential").as_deref(),
+            Some("AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request")
+        );
+        assert_eq!(
+            signed
+                .query_pairs()
+                .filter(|(k, _)| k == "X-Amz-Signature")
+                .count(),
+            1
+        );
+    }
+
+    /// A put's length is among the signed headers, with a session token carried.
+    #[test]
+    fn the_length_is_signed() {
+        let credential = AwsCredential {
+            key_id: "id".into(),
+            secret_key: "secret".into(),
+            token: Some("token".into()),
+        };
+        let url = Url::parse(
+            "http://127.0.0.1:9000/b/k?X-Amz-Credential=id%2F20260101%2Fus-east-1%2Fs3%2Faws4_request\
+             &X-Amz-Date=20260101T000000Z&X-Amz-SignedHeaders=host&X-Amz-Signature=00",
+        )
+        .unwrap();
+        let headers = vec![
+            ("content-type".into(), "image/png".into()),
+            ("content-length".into(), "10".into()),
+        ];
+        let signed = sigv4_presigned("PUT", url, headers, &credential);
+        let q = |name: &str| {
+            signed
+                .query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+        };
+        assert_eq!(
+            q("X-Amz-SignedHeaders").as_deref(),
+            Some("content-length;content-type;host")
+        );
+        assert_eq!(q("X-Amz-Security-Token").as_deref(), Some("token"));
+        assert_eq!(q("X-Amz-Signature").map(|s| s.len()), Some(64));
+    }
 
     #[test]
     fn active_types_are_stored_as_downloads() {
