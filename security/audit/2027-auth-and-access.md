@@ -400,8 +400,8 @@ Fixes on pull requests that haven't merged are described by effect only.
 |---|---|---|---|
 | Logout told an API key holder to sign in (401, not 403) | 1 | Fixed on `test/authz-matrix` | #705 |
 | A slug made from a hidden field showed its value to everyone | 2 | Ships in v0.7.0 | #701, PR #703, [GHSA-hjxh-j455-q77h](https://github.com/tachyon-cms/tachyoncms/security/advisories/GHSA-hjxh-j455-q77h) |
-| A refused `onlyFields` publish counted the hidden fields that changed | 3 | Fixed on `test/hidden-field-oracles`; fix in review for v0.7.0 (PR to follow) | Not yet filed |
-| A whole-copy write answered by what a link in a hidden field held | 3 | Fixed on `test/hidden-field-oracles`; fix in review for v0.7.0 (PR to follow) | Not yet filed |
+| A refused `onlyFields` publish counted the hidden fields that changed | 3 | Fixed on `test/hidden-field-oracles`; fix in review for v0.7.0 | PR #712 |
+| A whole-copy write answered by what a link in a hidden field held | 3 | Fixed on `test/hidden-field-oracles`; fix in review for v0.7.0 | PR #713 |
 | A link added to a write-only field went live unjudged | 3 | Fixed on `test/hidden-field-oracles`; what's left is A29 | #708 |
 | A readable subfield change was reported as hidden | 3 | Fixed on `test/hidden-field-oracles` | #706 |
 | A failed job counted the errors its viewer can't see | 3 | Fixed on `test/hidden-field-oracles` | #707 |
@@ -432,8 +432,9 @@ advisory IDs are in the table, and their pages open once they're published. If y
 v0.6.0 or earlier, upgrade to v0.7.0 when it's out.
 
 Two one-bit leaks found here, the `onlyFields` count and a whole-copy write refused over a
-hidden link, are in v0.6.0 too. Their fixes are in review for v0.7.0 and get their own pull
-requests. The logout status (#705) is in released versions as well; it gives nothing away.
+hidden link, are in v0.6.0 too. Their fixes are in review for v0.7.0, in PRs #712 and #713,
+and each gets a published advisory after the tag. The logout status (#705) is in released
+versions as well; it gives nothing away.
 
 ## Accepted risks this audit relies on
 
@@ -481,7 +482,8 @@ the holder (its ID, title or state); a value nobody holds is accepted. That's
 - PRs #697, #703 and #704 ship in v0.7.0 with #702, which is on `main`; their advisories are
   published after the tag. When #703 lands, the canary sweep's one exemption goes and E3-2
   drops its open note.
-- The fixes for the `onlyFields` count and the whole-copy link refusal, in review for v0.7.0.
+- PRs #712 (the `onlyFields` count) and #713 (the whole-copy link refusal), in review for
+  v0.7.0. A30 stays accepted; #713 doesn't change it.
 - PR #688, the stalled-client fix for B1-5 (item 6).
 - #698, #699 and #700, above.
 - E4-3, the `users` collection under collection rules, belongs to the next milestone.
