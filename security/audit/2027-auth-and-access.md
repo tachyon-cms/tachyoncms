@@ -127,7 +127,7 @@ every answer is searched for it raw, lowercased, percent-encoded, base64, hex an
 
 **Result.** No hidden value appears anywhere, with one exception: a slug generated from a
 hidden field showed that field's value to everyone who could read the document. That is
-issue #701, fixed by PR #703, which isn't merged yet. Until it is, the sweep records that one
+issue #701, fixed by PR #703, which ships in v0.7.0. Until it is, the sweep records that one
 place without failing, and fails if the value appears anywhere else or in its stored form.
 No ETag or other header moves with a hidden value.
 
@@ -395,9 +395,9 @@ merged are described by effect only.
 | Finding | Check | Status | Number |
 |---|---|---|---|
 | Logout told an API key holder to sign in (401, not 403) | 1 | Fixed on `test/authz-matrix` | #705 |
-| A slug made from a hidden field showed its value to everyone | 2 | Fix approved, not merged | #701, PR #703 |
-| A refused `onlyFields` publish counted the hidden fields that changed | 3 | Fixed on `test/hidden-field-oracles` | Not yet filed |
-| A whole-copy write answered by what a link in a hidden field held | 3 | Fixed on `test/hidden-field-oracles` | Not yet filed |
+| A slug made from a hidden field showed its value to everyone | 2 | Ships in v0.7.0 | #701, PR #703, [GHSA-hjxh-j455-q77h](https://github.com/tachyon-cms/tachyoncms/security/advisories/GHSA-hjxh-j455-q77h) |
+| A refused `onlyFields` publish counted the hidden fields that changed | 3 | Fixed on `test/hidden-field-oracles`; fix in review for v0.7.0 (PR to follow) | Not yet filed |
+| A whole-copy write answered by what a link in a hidden field held | 3 | Fixed on `test/hidden-field-oracles`; fix in review for v0.7.0 (PR to follow) | Not yet filed |
 | A link added to a write-only field went live unjudged | 3 | Fixed on `test/hidden-field-oracles`; what's left is A29 | #708 |
 | A readable subfield change was reported as hidden | 3 | Fixed on `test/hidden-field-oracles` | #706 |
 | A failed job counted the errors its viewer can't see | 3 | Fixed on `test/hidden-field-oracles` | #707 |
@@ -407,16 +407,29 @@ merged are described by effect only.
 | A stalled client holds its slot and socket indefinitely (B1-5) | 6 | Fix open, not merged | PR #688 |
 | A locked-out address can refuse a signed-in owner's password checks | 6 | Accepted | A31 |
 | A field width past the server's check could add style declarations in the admin | 8 | Fixed on `test/admin-markup-xss`; not reachable through the server | #711 |
-| One stolen Schemas password could turn off the SSRF guard | 9 | Fix approved, not merged | PR #702 |
-| A client upload could exceed its size limit until claimed | 9 | Fix approved, not merged | PR #704 |
-| A stranger could claim a fresh server before its owner | Threat model | Fix approved, not merged | PR #697 |
+| One stolen Schemas password could turn off the SSRF guard | 9 | Merged to `main`; ships in v0.7.0 | PR #702, [GHSA-f66c-5m4w-grp6](https://github.com/tachyon-cms/tachyoncms/security/advisories/GHSA-f66c-5m4w-grp6) |
+| A client upload could exceed its size limit until claimed | 9 | Ships in v0.7.0 | PR #704, [GHSA-v4jq-jr9h-8f95](https://github.com/tachyon-cms/tachyoncms/security/advisories/GHSA-v4jq-jr9h-8f95) |
+| A stranger could claim a fresh server before its owner | Threat model | Ships in v0.7.0 | PR #697, [GHSA-pcrj-mpw4-4m7f](https://github.com/tachyon-cms/tachyoncms/security/advisories/GHSA-pcrj-mpw4-4m7f) |
 | The admin's npm tree has no advisory gate or update PRs | Threat model | Open | #698 |
 | Nothing tests what the per-request log line may contain | Threat model | Open | #699 |
 | Audit rows keep client addresses forever | Threat model | Open | #700 |
 
-No finding has a private advisory. Each one that could be used against a released version
-has a public issue or pull request that names only its effect, and an approved fix. This
-report gives no more detail than those titles until the fixes merge.
+Four of these affected released versions:
+
+- A stranger could claim a fresh server (PR #697): v0.1.0 to v0.6.0, high.
+- One stolen Schemas password could turn off the SSRF guard (PR #702): v0.3.0 to v0.6.0,
+  medium.
+- A slug made from a hidden field showed its value (PR #703): v0.1.0 to v0.6.0, medium.
+- A client upload could exceed its size limit until claimed (PR #704): v0.3.0 to v0.6.0, low.
+
+Each was fixed in a public pull request, and all four fixes ship in v0.7.0. After that
+release is tagged, each gets a published GitHub security advisory, with a CVE requested; the
+advisory IDs are in the table, and their pages open once they're published. If you run
+v0.6.0 or earlier, upgrade to v0.7.0 when it's out.
+
+Two one-bit leaks found here, the `onlyFields` count and a whole-copy write refused over a
+hidden link, are in v0.6.0 too. Their fixes are in review for v0.7.0 and get their own pull
+requests.
 
 ## Accepted risks this audit relies on
 
@@ -461,8 +474,10 @@ the holder (its ID, title or state); a value nobody holds is accepted. That's
 
 ## Still open
 
-- PRs #697, #702, #703 and #704 are approved and wait to merge. When #703 lands, the canary
-  sweep's one exemption goes and E3-2 drops its open note.
+- PRs #697, #703 and #704 ship in v0.7.0 with #702, which is on `main`; their advisories are
+  published after the tag. When #703 lands, the canary sweep's one exemption goes and E3-2
+  drops its open note.
+- The fixes for the `onlyFields` count and the whole-copy link refusal, in review for v0.7.0.
 - PR #688, the stalled-client fix for B1-5 (item 6).
 - #698, #699 and #700, above.
 - E4-3, the `users` collection under collection rules, belongs to the next milestone.
