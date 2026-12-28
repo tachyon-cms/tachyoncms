@@ -1844,6 +1844,9 @@ async fn every_cookie_write_refuses_a_foreign_or_missing_origin(pool: PgPool) {
         let uri = concrete(row.path);
         for origin in [
             Some("https://evil.example"),
+            // Our host on another port or scheme is another origin.
+            Some("http://localhost:3001"),
+            Some("https://localhost:3000"),
             Some("null"),
             None,
             Some(common::ORIGIN),
@@ -1939,4 +1942,44 @@ async fn only_the_preview_routes_send_cors_headers(pool: PgPool) {
         }
     }
     assert!(wrong.is_empty(), "CORS answers:\n{}", wrong.join("\n"));
+}
+
+/// Login takes JSON only, so a cross-site form can't sign a browser in to the attacker's
+/// account: the right email and password as a form or plain text are refused, and no cookie
+/// is set.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn login_refuses_a_body_that_isnt_json(pool: PgPool) {
+    let world = world(pool).await;
+    let json = json!({"email": "editor@example.com", "password": PASSWORD}).to_string();
+    let form = format!(
+        "email=editor%40example.com&password={}",
+        PASSWORD.replace(' ', "+")
+    );
+    for (kind, body) in [
+        ("application/x-www-form-urlencoded", form.as_str()),
+        ("text/plain", json.as_str()),
+        ("multipart/form-data; boundary=x", json.as_str()),
+    ] {
+        let mut req = request_from(
+            "198.51.100.6".parse().unwrap(),
+            Method::POST,
+            "/api/auth/login",
+            Some(body),
+        );
+        req.headers_mut()
+            .insert("content-type", HeaderValue::from_static(kind));
+        let res = answer(call(&world.site.app, req).await).await;
+        assert!(
+            res.status.is_client_error() && res.status != 429,
+            "{kind}: {} {}",
+            res.status,
+            res.json
+        );
+        assert!(
+            !res.headers.contains_key("set-cookie"),
+            "{kind} set a cookie"
+        );
+    }
+    // The same account signs in with JSON, so the refusals were the body's kind.
+    assert_eq!(login(&world, "editor@example.com", PASSWORD).await, 200);
 }
