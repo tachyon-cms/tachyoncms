@@ -59,6 +59,8 @@ export async function startServer(
     TACHYON_STORAGE__DEFAULT__ADAPTER: "local",
     TACHYON_STORAGE__DEFAULT__ROOT: join(dir, "uploads"),
     TACHYON_UPLOADS__TEMP_DIR: join(dir, "tmp"),
+    // The media spec pastes from a fixture on 127.0.0.1 through skipSafeFetch.
+    TACHYON_UPLOADS__ALLOW_SKIP_SAFE_FETCH: "true",
     ...opts.env,
   };
   let child: ReturnType<typeof spawn> | undefined;

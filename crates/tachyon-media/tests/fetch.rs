@@ -75,7 +75,9 @@ async fn fetch_with(
 }
 
 async fn fetch(url: &str, u: &Upload) -> Result<Spool, FetchError> {
-    let client = SafeFetch::new(Duration::from_secs(10)).unwrap();
+    let client = SafeFetch::new(Duration::from_secs(10))
+        .unwrap()
+        .allowing_skip(true);
     fetch_with(&client, url, u, 1_000_000).await.0
 }
 
@@ -134,7 +136,9 @@ async fn fetches_through_redirects_as_sent() {
         _ => vec![response("404 Not Found", &[], b"")],
     })
     .await;
-    let client = SafeFetch::new(Duration::from_secs(10)).unwrap();
+    let client = SafeFetch::new(Duration::from_secs(10))
+        .unwrap()
+        .allowing_skip(true);
     let url = format!("http://{addr}/files/my%20cat.txt");
     let (spool, _dir) = fetch_with(&client, &url, &open(), 100).await;
     let spool = spool.unwrap();
@@ -196,7 +200,9 @@ async fn names_resolving_privately_are_refused() {
         ("mixed.test", vec!["8.8.8.8", "10.0.0.1"]),
         ("meta.test", vec!["::ffff:169.254.169.254"]),
     ]);
-    let client = SafeFetch::with_resolver(Duration::from_secs(10), resolver.clone()).unwrap();
+    let client = SafeFetch::with_resolver(Duration::from_secs(10), resolver.clone())
+        .unwrap()
+        .allowing_skip(true);
     for name in ["evil.test", "mixed.test", "meta.test"] {
         let (out, _dir) = fetch_with(
             &client,
@@ -218,13 +224,19 @@ async fn names_resolving_privately_are_refused() {
 async fn connects_to_the_resolved_address() {
     let addr = serve(|_| ok(b"reached")).await;
     let resolver = stub(vec![("site.test", vec!["127.0.0.1"])]);
-    let client = SafeFetch::with_resolver(Duration::from_secs(10), resolver.clone()).unwrap();
+    let client = SafeFetch::with_resolver(Duration::from_secs(10), resolver.clone())
+        .unwrap()
+        .allowing_skip(true);
     let url = format!("http://site.test:{}/a.txt", addr.port());
     let (out, _dir) = fetch_with(&client, &url, &open(), 100).await;
     assert_eq!(out.unwrap().head, b"reached");
     assert_eq!(resolver.lookups.load(Ordering::Relaxed), 1);
     // Guarded, the same name is refused before anything is sent.
     let (out, _dir) = fetch_with(&client, &url, &Upload::default(), 100).await;
+    assert_eq!(refusal(out), PRIVATE);
+    // So is one whose skipSafeFetch the host doesn't allow.
+    let strict = SafeFetch::with_resolver(Duration::from_secs(10), resolver).unwrap();
+    let (out, _dir) = fetch_with(&strict, &url, &open(), 100).await;
     assert_eq!(refusal(out), PRIVATE);
 }
 
@@ -270,7 +282,9 @@ async fn the_cap_holds_with_and_without_a_length() {
         _ => ok(&[b'a'; 100]),
     })
     .await;
-    let client = SafeFetch::new(Duration::from_secs(10)).unwrap();
+    let client = SafeFetch::new(Duration::from_secs(10))
+        .unwrap()
+        .allowing_skip(true);
     for path in ["/said", "/unsaid"] {
         let (out, _dir) = fetch_with(&client, &format!("http://{addr}{path}"), &open(), 100).await;
         assert!(
@@ -291,7 +305,9 @@ async fn a_slow_body_times_out() {
         pieces
     })
     .await;
-    let client = SafeFetch::new(Duration::from_millis(500)).unwrap();
+    let client = SafeFetch::new(Duration::from_millis(500))
+        .unwrap()
+        .allowing_skip(true);
     let (out, _dir) = fetch_with(&client, &format!("http://{addr}/"), &open(), 100).await;
     assert!(matches!(out, Err(FetchError::Timeout)), "{:?}", out.err());
 }
