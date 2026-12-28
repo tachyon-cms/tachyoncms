@@ -25,6 +25,10 @@ use tower::ServiceExt;
 
 pub const ID: &str = "0190f5d2-0000-7000-8000-000000000001";
 
+/// What `Site::make` writes into documents: created, edited, trashed. Unlikely anywhere
+/// else, so a body that holds one, inside any text, holds a document's value.
+pub const DOC_VALUES: [&str; 3] = ["zqhi", "zqedited", "zqgone"];
+
 /// `path` with each parameter filled with a value the router matches.
 pub fn concrete(path: &str) -> String {
     path.replace("{collection}", "posts")
@@ -315,13 +319,14 @@ impl Site {
                 .await;
             // Saved once: until then it has no document to read or share.
             let at = format!("/api/globals/{slug}");
-            self.ok(Method::PATCH, &at, json!({"title": "hi"})).await;
+            self.ok(Method::PATCH, &at, json!({"title": DOC_VALUES[0]}))
+                .await;
             made.global = Some(slug);
         }
         let docs = made.collection.as_ref().map(|c| format!("/api/{c}"));
         if in_collection && (has(Need::Document) || has(Need::Version) || has(Need::Share)) {
             let docs = docs.as_ref().unwrap();
-            let body = json!({"title": "hi"});
+            let body = json!({"title": DOC_VALUES[0]});
             made.document = Some(self.id_as(writer, Method::POST, docs, body).await);
         }
         if has(Need::Version) {
@@ -330,7 +335,7 @@ impl Site {
                 (None, Some(d)) => (format!("{}/{d}", docs.as_ref().unwrap()), writer),
                 (None, None) => unreachable!(),
             };
-            self.ok_as(by, Method::PATCH, &at, json!({"title": "edited"}))
+            self.ok_as(by, Method::PATCH, &at, json!({"title": DOC_VALUES[1]}))
                 .await;
             let list = self
                 .ok(Method::GET, &format!("{at}/versions"), Value::Null)
@@ -347,7 +352,7 @@ impl Site {
         }
         if has(Need::Trashed) {
             let docs = docs.as_ref().unwrap();
-            let body = json!({"title": "gone"});
+            let body = json!({"title": DOC_VALUES[2]});
             let id = self.id_as(writer, Method::POST, docs, body).await;
             let (status, json) = self
                 .send(&Method::DELETE, &format!("{docs}/{id}"), None, Some(writer))

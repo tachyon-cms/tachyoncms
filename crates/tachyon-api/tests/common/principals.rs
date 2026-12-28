@@ -31,7 +31,7 @@ use crate::common::ORIGIN;
 use crate::needs::{EMAIL, Made, Schemas, Site, call, request_from, sample_options};
 
 /// A caller of the matrix, with how it presents itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum P {
     /// No credentials at all.
     Anonymous,
@@ -61,10 +61,16 @@ pub enum P {
     /// An `admin`-scoped key of an Editor (`keyowner`), made through the keys route while
     /// they were an Admin: the scope reaches `Users` routes, the owner's role doesn't.
     EditorAdminKey,
-    /// A share link to a draft, minted by an Editor, sent with its `Tachyon-Share: 1`.
+    /// A session of `manager`, a custom role that reads content and manages users
+    /// (Fable review M3): the `Users` routes open, content stays a Viewer's, and accounts
+    /// out of its reach stay closed.
+    Custom,
+    /// A share link to a draft, minted by an Editor, sent with its `Tachyon-Share: 1`. In
+    /// the matrix (`World::send_made`), minted for the row's own document or global, so a
+    /// 404 is the route refusing it, not a wrong document (Fable review M2).
     ShareLink,
     /// A `read` preview token, minted by an Editor for this request alone (they last
-    /// five minutes).
+    /// five minutes); in the matrix, for the row's own document or global, as `ShareLink`.
     PreviewToken,
     /// An Admin's session past its end, sent as a browser would: a stale cookie.
     ExpiredSession,
@@ -72,7 +78,25 @@ pub enum P {
     RevokedKey,
     /// The cookie of a session of an Admin since deleted.
     DeletedUser,
+    /// A credential that worked once, sent as a bearer token (a share link with its
+    /// header): see `DEAD` (Fable review M6). A 401 on every route behind the session
+    /// layer.
+    Dead(&'static str),
 }
+
+/// The dead credentials, each shown working before it died: an Admin's expired session and
+/// a deleted Admin's session as bearer tokens (as cookies they're `ExpiredSession` and
+/// `DeletedUser`), an Admin's expired `admin` key, share links revoked, expired, and minted
+/// by an Editor since demoted and promoted again, and an expired `read` preview token.
+pub const DEAD: [&str; 7] = [
+    "expired-session",
+    "deleted-session",
+    "expired-key",
+    "revoked-share",
+    "expired-share",
+    "demoted-share",
+    "expired-preview",
+];
 
 /// The roles whose sessions are also sent as bearer tokens.
 pub const BEARER_ROLES: [&str; 4] = ["viewer", "author", "editor", "admin"];
@@ -125,12 +149,14 @@ impl P {
         all.extend(USER_KEYS.map(|(owner, scope)| P::UserKey(owner, scope)));
         all.extend([
             P::EditorAdminKey,
+            P::Custom,
             P::ShareLink,
             P::PreviewToken,
             P::ExpiredSession,
             P::RevokedKey,
             P::DeletedUser,
         ]);
+        all.extend(DEAD.map(P::Dead));
         all
     }
 
@@ -141,6 +167,7 @@ impl P {
             P::AuthorOwn | P::AuthorOther => Some("author"),
             P::Editor => Some("editor"),
             P::Admin => Some("admin"),
+            P::Custom => Some("manager"),
             P::Bearer(role) => Some(role),
             _ => None,
         }
@@ -161,7 +188,7 @@ impl P {
     pub fn unauthenticated(self) -> bool {
         matches!(
             self,
-            P::Anonymous | P::ExpiredSession | P::DeletedUser | P::RevokedKey
+            P::Anonymous | P::ExpiredSession | P::DeletedUser | P::RevokedKey | P::Dead(_)
         )
     }
 
@@ -189,14 +216,17 @@ impl P {
 /// The world's accounts, by name: their emails are `<name>@example.com`, except the Admin's,
 /// which is the setup sample's. `minter` mints the share link and the preview token;
 /// no principal acts as it, so nothing a row does ends them.
-/// `keyowner` owns `EditorAdminKey`.
-const ACCOUNTS: [(&str, &str); 6] = [
+/// `keyowner` owns `EditorAdminKey`. `manager` is `P::Custom`'s, with the custom role of
+/// the same name; `demoted` mints the share link its demotion kills.
+const ACCOUNTS: [(&str, &str); 8] = [
     ("viewer", "viewer"),
     ("author", "author"),
     ("author2", "author"),
     ("editor", "editor"),
     ("minter", "editor"),
     ("keyowner", "editor"),
+    ("manager", "manager"),
+    ("demoted", "editor"),
 ];
 
 /// The world's collection: drafts, a text `title`, and preview URLs, so a share link and a
@@ -217,6 +247,8 @@ pub struct World {
     expired_cookie: String,
     revoked_key: String,
     deleted_cookie: String,
+    /// `P::Dead`'s credentials, by kind.
+    dead: HashMap<&'static str, String>,
     /// Counts requests and fixtures, for fresh names and client addresses.
     n: AtomicUsize,
     /// The collection and global each row's requests make their documents in, by row.
@@ -297,11 +329,19 @@ pub async fn world(pool: PgPool) -> World {
         expired_cookie: String::new(),
         revoked_key: String::new(),
         deleted_cookie: String::new(),
+        dead: HashMap::new(),
         n: AtomicUsize::new(0),
         schemas: Mutex::default(),
         _dir: dir,
     };
     world.site.admin = cookie(&world.session(admin).await.1);
+    // Reads content, manages users: a role that isn't one of the four.
+    let manager = json!({"slug": "manager", "name": "Manager",
+                         "abilities": {"content": "read", "schemas": false, "users": true}});
+    world
+        .site
+        .ok(Method::POST, "/api/admin/roles", manager)
+        .await;
     for (name, role) in ACCOUNTS {
         let id = world.account(&format!("{name}@example.com"), role).await;
         world.ids.insert(name, id);
@@ -315,7 +355,11 @@ pub async fn world(pool: PgPool) -> World {
         .await;
     world.doc = world
         .site
-        .id(Method::POST, "/api/posts", json!({"title": "hi"}))
+        .id(
+            Method::POST,
+            "/api/posts",
+            json!({"title": crate::needs::DOC_VALUES[0]}),
+        )
         .await;
 
     // The minter's share link, and a preview token like those `send_as` mints, each
@@ -386,6 +430,7 @@ pub async fn world(pool: PgPool) -> World {
     // The matrix sends it as a cookie, read as signed out; as a bearer it's refused.
     let res = world.as_bearer(&token, Method::GET, me).await;
     assert_eq!(res.status, 401, "expired, as a bearer: {}", res.json);
+    world.dead.insert("expired-session", token);
 
     let (key, token) = world.key(admin, &["admin".to_owned()]).await;
     world.revoked_key = token;
@@ -401,7 +446,9 @@ pub async fn world(pool: PgPool) -> World {
     assert_eq!(status, 204, "revoke: {json}");
 
     let gone = world.account("gone@example.com", "admin").await;
-    world.deleted_cookie = cookie(&world.session(gone).await.1);
+    let (_, token) = world.session(gone).await;
+    world.deleted_cookie = cookie(&token);
+    world.dead.insert("deleted-session", token);
     let res = world
         .send_as(P::DeletedUser, POSTS, Method::GET, me, None)
         .await;
@@ -416,12 +463,111 @@ pub async fn world(pool: PgPool) -> World {
         )
         .await;
     assert_eq!(status, 204, "delete: {json}");
+    world.kill(&doc).await;
     world
 }
 
 impl World {
     pub fn pool(&self) -> &PgPool {
         &self.site.pool
+    }
+
+    /// `DEAD`'s credentials past `expired-session` and `deleted-session`, each shown
+    /// reading `doc` of `posts` (or `/api/auth/me`) first.
+    async fn kill(&mut self, doc: &str) {
+        let pool = self.pool().clone();
+        let read = format!("/api/posts/{doc}?draft=true");
+        let alive = async |world: &World, token: &str, share: bool, uri: &str| {
+            let mut req = request_from(world.peer(), Method::GET, uri, None);
+            let value = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+            req.headers_mut().insert("authorization", value);
+            if share {
+                req.headers_mut()
+                    .insert("tachyon-share", HeaderValue::from_static("1"));
+            }
+            let res = answer(call(&world.site.app, req).await).await;
+            assert_eq!(res.status, 200, "{token} before it dies: {}", res.json);
+        };
+
+        let (key, token) = self.key(self.ids["admin"], &["admin".to_owned()]).await;
+        alive(self, &token, false, "/api/auth/me").await;
+        sqlx::query("UPDATE api_keys SET expires_at = now() - interval '1 second' WHERE id = $1")
+            .bind(key)
+            .execute(&pool)
+            .await
+            .unwrap();
+        self.dead.insert("expired-key", token);
+
+        let minter = self.ids["minter"];
+        let (id, token) = self.share_token(minter, POSTS, Some(doc)).await;
+        alive(self, &token, true, &read).await;
+        let browser = cookie(&self.session(minter).await.1);
+        let revoke = format!("/api/auth/shares/{id}");
+        let res = self
+            .as_cookie(&browser, Method::DELETE, &revoke, None)
+            .await;
+        assert_eq!(res.status, 204, "revoke a share link: {}", res.json);
+        self.dead.insert("revoked-share", token);
+
+        let (id, token) = self.share_token(minter, POSTS, Some(doc)).await;
+        alive(self, &token, true, &read).await;
+        sqlx::query(
+            "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE id = $1",
+        )
+        .bind(Uuid::parse_str(&id).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        self.dead.insert("expired-share", token);
+
+        // Demoted, then promoted back: the link stays dead.
+        let demoted = self.ids["demoted"];
+        let (_, token) = self.share_token(demoted, POSTS, Some(doc)).await;
+        alive(self, &token, true, &read).await;
+        let at = format!("/api/users/{demoted}");
+        for role in ["viewer", "editor"] {
+            self.site
+                .ok(Method::PATCH, &at, json!({ "role": role }))
+                .await;
+        }
+        self.dead.insert("demoted-share", token);
+
+        let token = self.preview(POSTS, doc).await;
+        alive(self, &token, false, &read).await;
+        let prefix = token.split('_').nth(1).unwrap().to_owned();
+        sqlx::query(
+            "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE prefix = $1",
+        )
+        .bind(prefix)
+        .execute(&pool)
+        .await
+        .unwrap();
+        self.dead.insert("expired-preview", token);
+    }
+
+    /// A fresh `read` preview token of `minter`'s on document `doc` of `slug` (the global
+    /// itself when `slug` is a global's), made as `preview::mint` makes one.
+    async fn preview(&self, slug: &str, doc: &str) -> String {
+        let c = tachyon_db::collections::get_by_slug(self.pool(), slug)
+            .await
+            .unwrap();
+        let minter = self.ids["minter"];
+        let (session, _) = self.session(minter).await;
+        let (prefix, secret) = (prefix(), secret());
+        auth::create_preview_token(
+            self.pool(),
+            session,
+            minter,
+            tachyon_db::auth::PreviewScope::Read,
+            c.id,
+            doc.parse().unwrap(),
+            &prefix,
+            &sha256(&secret),
+            std::time::Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+        format!("tcp_{prefix}_{secret}")
     }
 
     fn next(&self) -> usize {
@@ -495,6 +641,16 @@ impl World {
     /// A share link of `owner`'s, minted through a session of theirs, to document `doc` of
     /// `slug` (the global itself when `doc` is `None`): its ID.
     pub async fn share(&self, owner: Uuid, slug: &str, doc: Option<&str>) -> String {
+        self.share_token(owner, slug, doc).await.0
+    }
+
+    /// `share`, and the link's token.
+    pub async fn share_token(
+        &self,
+        owner: Uuid,
+        slug: &str,
+        doc: Option<&str>,
+    ) -> (String, String) {
         let c = tachyon_db::collections::get_by_slug(self.pool(), slug)
             .await
             .unwrap();
@@ -504,14 +660,15 @@ impl World {
             .await
             .unwrap();
         let (session, _) = self.session(owner).await;
+        let (prefix, secret) = (prefix(), secret());
         let new = NewShare {
             user_id: owner,
             role: &role,
             via: ShareVia::Session(session),
             collection_id: c.id,
             document_id: doc.map_or(c.id, |d| d.parse().unwrap()),
-            prefix: &prefix(),
-            token_hash: &sha256(&secret()),
+            prefix: &prefix,
+            token_hash: &sha256(&secret),
             expires_in: std::time::Duration::from_secs(3600),
             note: None,
         };
@@ -519,7 +676,7 @@ impl World {
             .await
             .unwrap()
         {
-            Minted::Made { id, .. } => id.to_string(),
+            Minted::Made { id, .. } => (id.to_string(), format!("tcl_{prefix}_{secret}")),
             other => panic!("share of {slug}: {other:?}"),
         }
     }
@@ -620,7 +777,7 @@ impl World {
         let mut browser = None;
         match p {
             P::Anonymous => {}
-            P::Viewer | P::AuthorOwn | P::AuthorOther | P::Editor | P::Admin => {
+            P::Viewer | P::AuthorOwn | P::AuthorOther | P::Editor | P::Admin | P::Custom => {
                 let id = self.ids[p.account().unwrap()];
                 browser = Some(cookie(&self.session(id).await.1));
             }
@@ -644,6 +801,13 @@ impl World {
             P::ExpiredSession => browser = Some(self.expired_cookie.clone()),
             P::RevokedKey => bearer = Some(self.revoked_key.clone()),
             P::DeletedUser => browser = Some(self.deleted_cookie.clone()),
+            P::Dead(kind) => {
+                bearer = Some(self.dead[kind].clone());
+                if kind.ends_with("-share") {
+                    req.headers_mut()
+                        .insert("tachyon-share", HeaderValue::from_static("1"));
+                }
+            }
         }
         let headers = req.headers_mut();
         if let Some(token) = bearer {
@@ -653,6 +817,47 @@ impl World {
         if let Some(cookie) = browser {
             headers.insert("cookie", cookie.parse().unwrap());
             headers.insert("origin", HeaderValue::from_static(ORIGIN));
+        }
+        answer(call(&self.site.app, req).await).await
+    }
+
+    /// `send_as`, with a share link or preview token minted for `made`'s own document (or
+    /// global) where it has one, so a 404 is the route refusing the token (M2).
+    pub async fn send_made(
+        &self,
+        p: P,
+        made: &Made,
+        method: Method,
+        uri: &str,
+        body: Option<&str>,
+    ) -> Answer {
+        let collection = (made.collection.as_deref())
+            .or(made.global.as_deref())
+            .unwrap_or(POSTS);
+        let target = match (&made.global, &made.collection, &made.document) {
+            (Some(g), _, _) => {
+                let c = tachyon_db::collections::get_by_slug(self.pool(), g)
+                    .await
+                    .unwrap();
+                Some((g.clone(), c.id.to_string()))
+            }
+            (None, Some(c), Some(d)) => Some((c.clone(), d.clone())),
+            _ => None,
+        };
+        let token = match (p, target) {
+            (P::ShareLink, Some((slug, doc))) => {
+                let doc = (made.global.is_none()).then_some(doc.as_str());
+                self.share_token(self.ids["minter"], &slug, doc).await.1
+            }
+            (P::PreviewToken, Some((slug, doc))) => self.preview(&slug, &doc).await,
+            _ => return self.send_as(p, collection, method, uri, body).await,
+        };
+        let mut req = request_from(self.peer(), method, uri, body);
+        let value = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+        req.headers_mut().insert("authorization", value);
+        if p == P::ShareLink {
+            req.headers_mut()
+                .insert("tachyon-share", HeaderValue::from_static("1"));
         }
         answer(call(&self.site.app, req).await).await
     }
@@ -753,8 +958,9 @@ impl Caller {
             P::AuthorOwn | P::AuthorOther => Caller::Session("author"),
             P::Editor => Caller::Session("editor"),
             P::Admin => Caller::Session("admin"),
+            P::Custom => Caller::Session("manager"),
             P::Bearer(role) => Caller::Session(role),
-            P::ShareLink | P::PreviewToken | P::RevokedKey => return None,
+            P::ShareLink | P::PreviewToken | P::RevokedKey | P::Dead(_) => return None,
         })
     }
 
@@ -803,9 +1009,10 @@ impl Caller {
     }
 }
 
-/// What `role` may do beyond content: (Users, Schemas). Only the built-in Admin has either.
+/// What `role` may do beyond content: (Users, Schemas). The built-in Admin has both,
+/// `manager` (the custom role) Users.
 fn abilities(role: &str) -> (bool, bool) {
-    (role == "admin", role == "admin")
+    (matches!(role, "admin" | "manager"), role == "admin")
 }
 
 /// Something a content route does (`tachyon_core::auth::Action`, content only).
@@ -834,11 +1041,19 @@ enum Grant {
 /// out included; a Viewer only reads; an Author creates, and changes, deletes and reads the
 /// drafts and history of only what they created, and never publishes or changes a global;
 /// an Editor and an Admin do everything.
+///
+/// The independent contract is the README, not the code's comments (Fable review M1):
+/// "Who can do what" (README.md lines 163-172: "anyone can read", Viewer "read", Author
+/// "create content, and change or delete what they created", Editor "change all content
+/// and globals") and "Who may do what" (lines 469-481: `readDrafts`, `readVersions` and
+/// `publish` by role, "An Author's 'own' means documents they created, which no global
+/// is", and a write needs `readDrafts` too).
 fn role_grant(role: Option<&str>, act: Act) -> Grant {
     use Act::*;
     match (role, act) {
         (_, Read) => Grant::Yes,
-        (None | Some("viewer"), _) => Grant::No,
+        // `manager` reads content and nothing more, as a Viewer.
+        (None | Some("viewer" | "manager"), _) => Grant::No,
         (Some("author"), Create) => Grant::Yes,
         (Some("author"), Update | Delete | ReadDrafts | ReadVersions) => Grant::Own,
         (Some("author"), UpdateGlobal | Publish) => Grant::No,
@@ -847,7 +1062,8 @@ fn role_grant(role: Option<&str>, act: Act) -> Grant {
     }
 }
 
-/// What a key's scope lets it do on the row's collection or global, as `Scope`'s docs say:
+/// What a key's scope lets it do on the row's collection or global, as the README says
+/// (README.md line 483, the independent contract beside `Scope`'s docs, Fable review M1):
 /// `read` reads; `read:drafts` reads drafts too; `write` creates, changes and deletes,
 /// reading drafts and versions too, but never publishes; `publish` publishes and nothing
 /// else; `share` reads drafts and shares; `admin` anything. A scope naming another
@@ -855,10 +1071,17 @@ fn role_grant(role: Option<&str>, act: Act) -> Grant {
 /// `*` covers every collection, the row's included. A key with several scopes may do what
 /// any one of them does.
 pub fn scope_allows(scope: &str, act: Act) -> bool {
+    scope_allows_in(scope, act, true)
+}
+
+/// `scope_allows` on the row's collection (`here`), or on another one, which only `admin`
+/// and a `*` scope reach.
+fn scope_allows_in(scope: &str, act: Act, here: bool) -> bool {
     use Act::*;
     scope.split_whitespace().any(|one| {
         let one = match one.strip_prefix("*:") {
             Some(verb) => format!("{{collection}}:{verb}"),
+            None if !here && one.starts_with("{collection}:") => return false,
             None => one.to_owned(),
         };
         match one.as_str() {
@@ -897,7 +1120,10 @@ pub fn expected(info: &RouteInfo, p: &P) -> u16 {
     }
     let Some(caller) = Caller::of(*p) else {
         return match p {
-            P::RevokedKey => 401,
+            P::RevokedKey | P::Dead(_) => 401,
+            // Minted for the row's own document or global: only a read of it gets past
+            // the token's allowlist (`principal::preview_allows`).
+            _ if token_reaches(info) => success(info),
             _ => 404,
         };
     };
@@ -951,6 +1177,21 @@ pub fn expected(info: &RouteInfo, p: &P) -> u16 {
     if let Err(status) = gate {
         return status;
     }
+    // A custom role with the Users ability can't make, change or delete an account whose
+    // role is out of its reach, nor give out a role able to do more than its own: "Each of
+    // those is a 403, and only an Admin may do them" (README, "Who can do what"). The rows'
+    // users, and the one a create makes, are Editors, and the role samples write `own`
+    // content: each out of a read-only role's reach.
+    let accounts = matches!(
+        (info.method.as_str(), info.path),
+        ("POST", "/api/users")
+            | ("PATCH" | "DELETE", "/api/users/{id}")
+            | ("POST", "/api/admin/roles")
+            | ("PUT", "/api/admin/roles/{slug}")
+    );
+    if accounts && matches!(caller, Caller::Session("manager")) {
+        return 403;
+    }
     if let Some(status) = content(info, p, &caller) {
         return status;
     }
@@ -959,6 +1200,19 @@ pub fn expected(info: &RouteInfo, p: &P) -> u16 {
         return 404;
     }
     success(info)
+}
+
+/// Whether a token minted for the row's own document or global gets past its allowlist on
+/// this row (`principal::preview_allows`): a read of it, with no parameter but `draft` and
+/// `depth`. A share link and a `read` token reach the same, the share link with its header.
+fn token_reaches(info: &RouteInfo) -> bool {
+    let params_ok = info.sample.query.is_none_or(|q| {
+        q.split('&')
+            .all(|kv| kv.starts_with("draft=") || kv.starts_with("depth="))
+    });
+    info.method == Method::GET
+        && matches!(info.path, "/api/{collection}/{id}" | "/api/globals/{slug}")
+        && params_ok
 }
 
 /// What a route's collection or global decides once `Who` has let `caller` through, or
@@ -1416,6 +1670,36 @@ pub fn scoped(p: &P, act: Act) -> bool {
     Caller::of(*p).is_some_and(|c| c.scoped(act))
 }
 
+/// Whether `p` may `act` on the document its row made for it under the role defaults (an
+/// own-only right on what's its own, never on a global), a key's scope narrowing it. `here`:
+/// whether that collection is the one a key's `{collection}` names, rather than another.
+pub fn may_act(p: &P, act: Act, global: bool, here: bool) -> bool {
+    let Some(caller) = Caller::of(*p) else {
+        return false;
+    };
+    let scoped = match caller {
+        Caller::Key(scope, _) => scope_allows_in(scope, act, here),
+        _ => true,
+    };
+    scoped
+        && match caller.by_role(act) {
+            Grant::Yes => true,
+            Grant::Own => p.owns_docs() && !global,
+            Grant::No => false,
+        }
+}
+
+/// Whether `p` may give someone else's account the `admin` role: only an Admin, by session
+/// or by an Admin's `admin` key. A custom role can't give out `admin`, and nobody but an
+/// Admin changes their own role (README, "Who can do what").
+pub fn promotes(p: &P) -> bool {
+    !p.own_account()
+        && matches!(
+            Caller::of(*p),
+            Some(Caller::Session("admin") | Caller::Key("admin", "admin"))
+        )
+}
+
 /// Whether `p` presents a key whose scopes may publish without `admin`: such a key judges
 /// what it publishes with its owner's rights, so it publishes what it can't read
 /// (README: "It checks what it publishes with its owner's rights, and its answers hold
@@ -1434,7 +1718,8 @@ pub fn publishing_key(p: &P) -> bool {
 /// `AuthorOwn`'s alone), or what's published where it is.
 pub fn reads_document(info: &RouteInfo, p: &P) -> bool {
     let Some(caller) = Caller::of(*p) else {
-        return false;
+        // A token minted for the row's own document reads it where its allowlist lets it.
+        return matches!(p, P::ShareLink | P::PreviewToken) && token_reaches(info);
     };
     let may = |a| match caller.grant(a) {
         Grant::Yes => true,
@@ -1445,15 +1730,12 @@ pub fn reads_document(info: &RouteInfo, p: &P) -> bool {
     may(Act::Read) && (may(Act::ReadDrafts) || published)
 }
 
-/// Whether `json` holds, anywhere, a value the rows' documents are written with
-/// (`needs::Site::make`): a refusal must carry none.
+/// Whether `json` holds, anywhere and inside any text (`"title \"zqhi\" is taken"`
+/// counts), a value the rows' documents are written with (`needs::DOC_VALUES`): a refusal
+/// must carry none, nor a success to a caller who can't read the document (M5).
 pub fn holds_document_value(json: &Value) -> bool {
-    match json {
-        Value::String(s) => ["hi", "edited", "gone"].contains(&s.as_str()),
-        Value::Array(items) => items.iter().any(holds_document_value),
-        Value::Object(map) => map.values().any(holds_document_value),
-        _ => false,
-    }
+    let body = json.to_string();
+    crate::needs::DOC_VALUES.iter().any(|v| body.contains(v))
 }
 
 /// What each row answers a caller it lets through, its needs made: a route's success, or

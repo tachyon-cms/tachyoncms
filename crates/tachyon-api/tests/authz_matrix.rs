@@ -10,14 +10,15 @@ mod principals;
 #[path = "common/ruled.rs"]
 mod ruled;
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use axum::http::{HeaderValue, Method};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use tachyon_api::{AuthConfig, AuthState, LimitRule, Need, Who, route_table};
+use tachyon_api::{AuthConfig, AuthState, LimitRule, Need, RouteInfo, Who, route_table};
 
-use needs::{PASSWORD, call, concrete, request_from};
+use needs::{Made, PASSWORD, call, concrete, request_from};
 use principals::{
     ANONYMOUS_MAY, Area, P, POSTS, SUCCESS, World, anonymous_may, answer, area, cookie,
     decided_by_rules, expected, holds_document_value, lists_user, reads_document, world,
@@ -26,31 +27,37 @@ use principals::{
 /// What a password change or the recovery sets.
 const NEW_PASSWORD: &str = "another horse battery";
 
-/// Every row of `area`, sent as every principal with its needs made for that principal,
-/// answers what `expected` reads off the row's `Who` and its collection's rules. Each
-/// (route, principal) that doesn't is one line of the failure. Where a 200 could still
-/// leak, its body is checked too; a refusal must carry no document value at all.
-async fn matrix(pool: PgPool, of: Area) {
+/// Every row of `area` (the `part`th of every `of` rows, so an area can run as parallel
+/// tests), sent as every principal with its needs made for that principal, answers what
+/// `expected` reads off the row's `Who` and its collection's rules. Each (route,
+/// principal) that doesn't is one line of the failure. Where a 200 could still leak, its
+/// body is checked too, and no answer may carry a document value the caller can't read.
+/// Then each row's input variants (`variants`), and the invariants across principals
+/// (`invariants`).
+async fn matrix(pool: PgPool, of: Area, (part, parts): (usize, usize)) {
     let started = Instant::now();
     let mut world = world(pool).await;
     let rows: Vec<_> = route_table()
         .into_iter()
         .filter(|r| area(r) == of)
+        .enumerate()
+        .filter(|(i, _)| i % parts == part)
+        .map(|(_, r)| r)
         .collect();
     let principals = P::all();
+    let extra = extra(&world).await;
+    let mut answers = HashMap::new();
+    let mut sent = 0;
     let mut wrong = Vec::new();
-    for row in &rows {
+    for (i, row) in rows.iter().enumerate() {
         for p in &principals {
             let want = expected(row, p);
             let (made, uri, body) = world.prepare(row, *p).await;
-            let collection = made
-                .collection
-                .as_deref()
-                .or(made.global.as_deref())
-                .unwrap_or(POSTS);
             let res = world
-                .send_as(*p, collection, row.method.clone(), &uri, body.as_deref())
+                .send_made(*p, &made, row.method.clone(), &uri, body.as_deref())
                 .await;
+            sent += 1;
+            answers.insert((i, *p), res.status.as_u16());
             let line =
                 |what: String| format!("  {} {} as {p:?} ({uri}): {what}", row.method, row.path);
             // The backstop needs no expectation: a 2xx to a caller with no live credential
@@ -68,6 +75,14 @@ async fn matrix(pool: PgPool, of: Area) {
                 )));
             } else if res.status.is_client_error() && holds_document_value(&res.json) {
                 wrong.push(line(format!("a refusal carries a document: {}", res.json)));
+            } else if res.status.is_success()
+                && !reads_document(row, p)
+                && holds_document_value(&res.json)
+            {
+                wrong.push(line(format!(
+                    "a success carries a document it can't read: {}",
+                    res.json
+                )));
             } else if row.path == "/api/users/access" && want == 200 {
                 // A 200 can still leak: the body answers for the user only when it may.
                 let user = made.user.as_deref().unwrap();
@@ -107,47 +122,405 @@ async fn matrix(pool: PgPool, of: Area) {
             if row.path == "/api/auth/password" {
                 world.restore().await;
             }
+            sent += variants(
+                &world,
+                &extra,
+                row,
+                *p,
+                &made,
+                res.status.is_success(),
+                &mut wrong,
+            )
+            .await;
         }
     }
+    invariants(&rows, &answers, &mut wrong);
     eprintln!(
-        "matrix ({of:?}): {} routes x {} principals = {} requests in {:?}",
+        "matrix ({of:?} {}/{parts}): {} routes x {} principals, {sent} requests in {:?}",
+        part + 1,
         rows.len(),
         principals.len(),
-        rows.len() * principals.len(),
         started.elapsed()
     );
     assert!(
         wrong.is_empty(),
-        "{} of {} answers aren't what the table says:\n{}",
+        "{} of {sent} answers aren't what the table says:\n{}",
         wrong.len(),
-        rows.len() * principals.len(),
         wrong.join("\n")
     );
+}
+
+/// What the variants swap in: another collection's document (with a version, a share link
+/// and a trashed one), another global's version and link, and a collection without drafts.
+struct Extra {
+    sibling: Made,
+    global: Made,
+    plain: &'static str,
+}
+
+async fn extra(world: &World) -> Extra {
+    let sibling = [
+        Need::Document,
+        Need::Version,
+        Need::Published,
+        Need::Trashed,
+        Need::Share,
+    ];
+    let plain = "plain";
+    let schema = json!({"slug": plain, "fields": [{"name": "title", "type": "text"}]});
+    world
+        .site
+        .ok(Method::POST, "/api/admin/collections", schema)
+        .await;
+    Extra {
+        sibling: world.site.make(90_001, &sibling).await,
+        global: world
+            .site
+            .make(90_002, &[Need::Global, Need::Version, Need::Share])
+            .await,
+        plain,
+    }
+}
+
+/// Paths a generic row would share with `users`'s own routes if its collection were
+/// `users`: those go to the users routes, not to the row.
+const USERS_ROUTES: [(&str, &str); 6] = [
+    ("GET", "/api/{collection}"),
+    ("POST", "/api/{collection}"),
+    ("GET", "/api/{collection}/access"),
+    ("GET", "/api/{collection}/{id}"),
+    ("PATCH", "/api/{collection}/{id}"),
+    ("DELETE", "/api/{collection}/{id}"),
+];
+
+/// A variant: what it changes, its inputs, its query and body (the sample's where `None`),
+/// and what it should get.
+type Variant = (&'static str, Made, Option<String>, Option<String>, Want);
+
+/// What a variant should get.
+enum Want {
+    /// No 2xx, for anyone: the input names something the row doesn't reach.
+    Never,
+    /// A 2xx exactly when this says so.
+    Allowed(bool),
+}
+
+/// A row's second samples, where the decision depends on the input (Fable review I4): kept
+/// here beside the matrix rather than in the route table, whose one sample per row is what
+/// the inventory sends and `routes.md` documents. Where `p` got a 2xx from the row's own
+/// sample, the same request with another collection's document ID (with its version and
+/// link) under this collection's path, another document's version or link, or `users` as
+/// the collection must get none. For every `p`: `diff` between what's published and the
+/// draft, a batch publish naming another collection, an own-account `role` change, and a
+/// create, change and delete on a collection without drafts (M4), each with its own
+/// expectation. Returns how many requests it sent.
+async fn variants(
+    world: &World,
+    extra: &Extra,
+    row: &RouteInfo,
+    p: P,
+    made: &Made,
+    main_ok: bool,
+    wrong: &mut Vec<String>,
+) -> usize {
+    use principals::{Act, may_act, promotes};
+    let global = row.path.starts_with("/api/globals/");
+    let content = matches!(area(row), Area::Content | Area::Global);
+    let text = format!(
+        "{}?{}{}",
+        row.path,
+        row.sample.query.unwrap_or_default(),
+        row.sample.body.unwrap_or_default()
+    );
+    let sib = match global {
+        true => &extra.global,
+        false => &extra.sibling,
+    };
+    let copy = |m: &Made| Made {
+        collection: m.collection.clone(),
+        global: m.global.clone(),
+        document: m.document.clone(),
+        version: m.version.clone(),
+        trashed: m.trashed.clone(),
+        filename: m.filename.clone(),
+        share: m.share.clone(),
+        job: m.job.clone(),
+        session: m.session.clone(),
+        key: m.key.clone(),
+        user: m.user.clone(),
+        role: m.role.clone(),
+    };
+    let mut tries: Vec<Variant> = Vec::new();
+    if main_ok && content && text.contains("{id}") && row.path.contains("{id}")
+        || main_ok && row.path == "/api/publish-batch"
+    {
+        let mut m = copy(made);
+        match made.trashed {
+            Some(_) => m.trashed = sib.trashed.clone(),
+            None => m.document = sib.document.clone(),
+        }
+        m.version = sib.version.clone();
+        m.share = sib.share.clone();
+        tries.push(("another collection's document", m, None, None, Want::Never));
+    }
+    if main_ok && content && text.contains("{vid}") {
+        let mut m = copy(made);
+        m.version = sib.version.clone();
+        tries.push(("another document's version", m, None, None, Want::Never));
+    }
+    if main_ok && content && row.path.contains("{share}") {
+        let mut m = copy(made);
+        m.share = sib.share.clone();
+        tries.push(("another document's share link", m, None, None, Want::Never));
+    }
+    let users_route = USERS_ROUTES.contains(&(row.method.as_str(), row.path));
+    if main_ok && content && !users_route {
+        let mut m = copy(made);
+        match global {
+            true if row.path.contains("{slug}") => m.global = Some("users".into()),
+            false if row.path.contains("{collection}") => m.collection = Some("users".into()),
+            _ => {}
+        }
+        if m.collection != made.collection || m.global != made.global {
+            tries.push(("`users` as the collection", m, None, None, Want::Never));
+        }
+    }
+    if row.path.ends_with("/diff") {
+        // What's published against the draft: `read` and `readDrafts`, no history
+        // (README line 483: `read:drafts` covers "the diff between it and what's
+        // published").
+        let at = match (&made.global, &made.document) {
+            (Some(g), _) => format!("/api/globals/{g}/publish"),
+            (None, Some(d)) => format!("/api/{}/{d}/publish", made.collection.as_ref().unwrap()),
+            _ => unreachable!(),
+        };
+        world.site.ok(Method::POST, &at, Value::Null).await;
+        let allowed =
+            may_act(&p, Act::Read, global, true) && may_act(&p, Act::ReadDrafts, global, true);
+        let query = Some("from=published&to=draft".to_owned());
+        tries.push((
+            "published to draft",
+            copy(made),
+            query,
+            None,
+            Want::Allowed(allowed),
+        ));
+    }
+    if row.path == "/api/publish-batch" {
+        // Each entry is judged in its own collection: a key scoped to this one can't
+        // publish in another.
+        let c = extra.sibling.collection.as_ref().unwrap();
+        let d = extra.sibling.document.as_ref().unwrap();
+        let body = json!({"documents": [{"collection": c, "id": d}]}).to_string();
+        let allowed = may_act(&p, Act::Publish, false, false);
+        tries.push((
+            "a batch naming another collection",
+            copy(made),
+            None,
+            Some(body),
+            Want::Allowed(allowed),
+        ));
+    }
+    if row.method == Method::PATCH && row.path == "/api/users/{id}" {
+        let body = json!({"role": "admin"}).to_string();
+        tries.push((
+            "`role: admin`",
+            copy(made),
+            None,
+            Some(body),
+            Want::Allowed(promotes(&p)),
+        ));
+    }
+    let mut sent = 0;
+    for (what, m, query, body, want) in tries {
+        let mut uri = m.fill(row.path, row.path);
+        let query = query.or(row.sample.query.map(|q| m.fill(row.path, q)));
+        if let Some(q) = query {
+            uri = format!("{uri}?{q}");
+        }
+        let body = body.or(row.sample.body.map(|b| m.fill(row.path, b)));
+        // A token is still minted for the row's own document: the variant's is another's.
+        let res = world
+            .send_made(p, made, row.method.clone(), &uri, body.as_deref())
+            .await;
+        sent += 1;
+        check_variant(row, p, what, &uri, &res, want, wrong);
+    }
+    // A collection without drafts: a write is live at once, and takes exactly its right.
+    let act = match (row.method.as_str(), row.path) {
+        ("POST", "/api/{collection}") => Some(Act::Create),
+        ("PATCH", "/api/{collection}/{id}") => Some(Act::Update),
+        ("DELETE", "/api/{collection}/{id}") => Some(Act::Delete),
+        _ => None,
+    };
+    if let Some(act) = act {
+        let at = format!("/api/{}", extra.plain);
+        let uri = match act {
+            Act::Create => at,
+            _ => {
+                let writer = cookie(&world.session(world.ids[p_writer(p)]).await.1);
+                let body = json!({"title": needs::DOC_VALUES[0]});
+                let id = world.site.id_as(&writer, Method::POST, &at, body).await;
+                format!("{at}/{id}")
+            }
+        };
+        let res = world
+            .send_as(p, extra.plain, row.method.clone(), &uri, row.sample.body)
+            .await;
+        sent += 1;
+        let allowed = may_act(&p, act, false, true);
+        check_variant(
+            row,
+            p,
+            "drafts off",
+            &uri,
+            &res,
+            Want::Allowed(allowed),
+            wrong,
+        );
+    }
+    sent
+}
+
+/// Who writes `p`'s documents (`P::doc_writer`, for the variants' own fixtures).
+fn p_writer(p: P) -> &'static str {
+    match p {
+        P::AuthorOwn | P::UserKey("author", _) => "author",
+        P::AuthorOther => "author2",
+        _ => "admin",
+    }
+}
+
+fn check_variant(
+    row: &RouteInfo,
+    p: P,
+    what: &str,
+    uri: &str,
+    res: &principals::Answer,
+    want: Want,
+    wrong: &mut Vec<String>,
+) {
+    let line = |w: String| {
+        format!(
+            "  {} {} as {p:?} ({uri}, {what}): {w}",
+            row.method, row.path
+        )
+    };
+    let ok = res.status.is_success();
+    match want {
+        Want::Never if ok => wrong.push(line(format!(
+            "should be refused, got {} {}",
+            res.status, res.json
+        ))),
+        Want::Allowed(allowed) if ok != allowed => wrong.push(line(format!(
+            "should {}be let in, got {} {}",
+            if allowed { "" } else { "not " },
+            res.status,
+            res.json
+        ))),
+        _ if !ok && holds_document_value(&res.json) => {
+            wrong.push(line(format!("a refusal carries a document: {}", res.json)))
+        }
+        _ => {}
+    }
+}
+
+/// Invariants across the matrix's own answers, which need no expectation table and none of
+/// the product's comments (Fable review M1), on each row:
+///
+/// - A key never gets a 2xx its owner's session doesn't: a scope only narrows (README line
+///   483). An Admin's keys against an Admin's bearer session, a Viewer's and an Editor's
+///   against theirs, an Author's (on their own documents) against `AuthorOwn`.
+/// - No role gets a 2xx the next role up doesn't, on the same fixtures: signed out, then
+///   Viewer, Author, Editor and Admin, each a bearer session acting on the Admin's documents
+///   and another user's account (README lines 163-172 and 473-477: each role does what the
+///   one below does and more).
+/// - A stale cookie (expired, or of a deleted user) answers exactly as no cookie at all.
+fn invariants(rows: &[RouteInfo], answers: &HashMap<(usize, P), u16>, wrong: &mut Vec<String>) {
+    let ok = |i: usize, p: P| (200..300).contains(&answers[&(i, p)]);
+    let ladder = [
+        P::Anonymous,
+        P::Bearer("viewer"),
+        P::Bearer("author"),
+        P::Bearer("editor"),
+        P::Bearer("admin"),
+    ];
+    for (i, row) in rows.iter().enumerate() {
+        let line = |w: String| format!("  {} {}: {w}", row.method, row.path);
+        for p in P::all() {
+            let owner = match p {
+                P::Key(_) => P::Bearer("admin"),
+                P::UserKey("viewer", _) => P::Bearer("viewer"),
+                P::UserKey("author", _) => P::AuthorOwn,
+                P::EditorAdminKey => P::Bearer("editor"),
+                _ => continue,
+            };
+            if ok(i, p) && !ok(i, owner) {
+                wrong.push(line(format!(
+                    "{p:?} got {}, its owner's session {owner:?} {}",
+                    answers[&(i, p)],
+                    answers[&(i, owner)]
+                )));
+            }
+        }
+        for step in ladder.windows(2) {
+            if ok(i, step[0]) && !ok(i, step[1]) {
+                wrong.push(line(format!(
+                    "{:?} got {}, the role above, {:?}, {}",
+                    step[0],
+                    answers[&(i, step[0])],
+                    step[1],
+                    answers[&(i, step[1])]
+                )));
+            }
+        }
+        for stale in [P::ExpiredSession, P::DeletedUser] {
+            if answers[&(i, stale)] != answers[&(i, P::Anonymous)] {
+                wrong.push(line(format!(
+                    "{stale:?} got {}, signed out {}",
+                    answers[&(i, stale)],
+                    answers[&(i, P::Anonymous)]
+                )));
+            }
+        }
+    }
 }
 
 /// The routes under `/api/auth`, `/api/setup`, `/api/users` and `/api/access`.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn auth_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
-    matrix(pool, Area::Auth).await;
+    matrix(pool, Area::Auth, (0, 1)).await;
 }
 
 /// A collection's document routes, the batch publish and the upload instructions, on
 /// fixtures with no access rules: the role defaults and a key's scope decide.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn content_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
-    matrix(pool, Area::Content).await;
+    matrix(pool, Area::Content, (0, 2)).await;
+}
+
+/// The other half of the Content rows, in parallel with the first.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn more_content_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
+    matrix(pool, Area::Content, (1, 2)).await;
 }
 
 /// A global's routes, on globals with no access rules.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn global_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
-    matrix(pool, Area::Global).await;
+    matrix(pool, Area::Global, (0, 2)).await;
+}
+
+/// The other half of the Global rows.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn more_global_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
+    matrix(pool, Area::Global, (1, 2)).await;
 }
 
 /// Schemas, jobs, upload limits, roles, the admin app's files and the probes.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn admin_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
-    matrix(pool, Area::Admin).await;
+    matrix(pool, Area::Admin, (0, 1)).await;
 }
 
 /// The ruled world (`ruled`'s comment) as each of `principals`, one after another on the
@@ -288,9 +661,13 @@ async fn rules_decide_what_each_principal_reads(pool: PgPool) {
     let mut wrong = Vec::new();
     for p in P::all() {
         let Some((role, scope)) = to_rules(&p) else {
-            // Refused before any rule: a token is for one other document, a revoked key
-            // is no credential.
-            let status = if p == P::RevokedKey { 401 } else { 404 };
+            // Refused before any rule: a token is for one other document, a revoked or
+            // dead credential is none.
+            let status = if matches!(p, P::RevokedKey | P::Dead(_)) {
+                401
+            } else {
+                404
+            };
             for uri in ["/api/ruled", "/api/members"] {
                 let res = world.send_as(p, "ruled", Method::GET, uri, None).await;
                 if res.status != status {
