@@ -566,7 +566,10 @@ async fn only_the_preview_routes_send_cors_headers(pool: PgPool) {
 async fn login_refuses_a_body_that_isnt_json(pool: PgPool) {
     let world = world(pool).await;
     let json = json!({"email": "editor@example.com", "password": PASSWORD}).to_string();
-    let form = format!("email=editor%40example.com&password={}", PASSWORD.replace(' ', "+"));
+    let form = format!(
+        "email=editor%40example.com&password={}",
+        PASSWORD.replace(' ', "+")
+    );
     for (kind, body) in [
         ("application/x-www-form-urlencoded", form.as_str()),
         ("text/plain", json.as_str()),
@@ -587,7 +590,10 @@ async fn login_refuses_a_body_that_isnt_json(pool: PgPool) {
             res.status,
             res.json
         );
-        assert!(!res.headers.contains_key("set-cookie"), "{kind} set a cookie");
+        assert!(
+            !res.headers.contains_key("set-cookie"),
+            "{kind} set a cookie"
+        );
     }
     // The same account signs in with JSON, so the refusals were the body's kind.
     assert_eq!(login(&world, "editor@example.com", PASSWORD).await, 200);
