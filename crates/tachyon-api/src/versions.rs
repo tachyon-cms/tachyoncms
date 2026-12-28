@@ -262,8 +262,11 @@ async fn judged(
             .filter(|(read, named, _)| !read || !named)
             .partition(|(read, _, _)| *read);
         if !fields.is_empty() || !hidden.is_empty() {
-            let fields = fields.into_iter().map(|(_, _, f)| f).collect();
-            let hidden = hidden.len();
+            let fields: Vec<String> = fields.into_iter().map(|(_, _, f)| f).collect();
+            // No count, and no word of them beside a readable field: the refusal mustn't
+            // say how many hidden fields changed, or whether any did when others hold it
+            // back anyway. With nothing readable left, refusing is the one bit it gives.
+            let hidden = fields.is_empty();
             return Err(ApiError::OutsideFields { fields, hidden });
         }
     }

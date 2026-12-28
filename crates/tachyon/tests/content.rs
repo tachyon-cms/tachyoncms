@@ -2132,7 +2132,7 @@ mod publish {
         assert_eq!(run.code, Some(0), "{run:?}");
         assert_eq!(
             run.stderr,
-            "! notes/a: not published; the draft has edits in fields this key can't read (1)\n",
+            "! notes/a: not published; the draft has edits in fields this key can't read\n",
             "{run:?}"
         );
         let note = live(&admin, "notes", "a").await.unwrap();
@@ -2755,7 +2755,7 @@ mod publish {
             assert_eq!(run.code, Some(0), "{run:?}");
             assert_eq!(
                 run.stderr,
-                "! notes/a: _published not restored; the draft differs from the published copy outside it (1 field you can't read)\n",
+                "! notes/a: _published not restored; the draft differs from the published copy outside it (fields you can't read)\n",
                 "{run:?}"
             );
             assert!(run.lines().contains(&"~ update notes/a: title"), "{run:?}");
