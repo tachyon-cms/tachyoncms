@@ -1080,8 +1080,11 @@ fn sigv4_presigned(
             .unwrap_or_default()
     };
     let date = param("X-Amz-Date");
+    // The scope is the credential's last four parts: a key id may itself hold `/`.
     let credential_param = param("X-Amz-Credential");
-    let scope = credential_param.split_once('/').map_or("", |(_, s)| s);
+    let mut parts: Vec<&str> = credential_param.rsplitn(5, '/').take(4).collect();
+    parts.reverse();
+    let scope = parts.join("/");
     let mut pairs: Vec<(String, String)> = url
         .query_pairs()
         .filter(|(k, _)| {
@@ -1113,7 +1116,13 @@ fn sigv4_presigned(
         .join("&");
     let canonical_headers: String = headers
         .iter()
-        .map(|(k, v)| format!("{k}:{}\n", v.trim()))
+        // Trimmed, with each inner run of whitespace one space, as SigV4 has it.
+        .map(|(k, v)| {
+            format!(
+                "{k}:{}\n",
+                v.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        })
         .collect();
     // S3's path is encoded once, as the URL already has it.
     let request = format!(
@@ -1125,7 +1134,7 @@ fn sigv4_presigned(
         hex::encode(Sha256::digest(request.as_bytes()))
     );
     // The scope is date/region/service/aws4_request: the key's derivation, in order.
-    let key = scope.split('/').fold(
+    let key = parts.iter().fold(
         format!("AWS4{}", credential.secret_key).into_bytes(),
         |key, part| hmac(&key, part.as_bytes()),
     );
@@ -1300,24 +1309,132 @@ mod tests {
         );
     }
 
-    /// A put's length is among the signed headers, with a session token carried.
-    #[test]
-    fn the_length_is_signed() {
+    /// `url` re-signed for `method` over `headers` by key `id`, `secret` and `token`: its
+    /// one signature.
+    fn signature(
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        (id, secret, token): (&str, &str, Option<&str>),
+    ) -> String {
         let credential = AwsCredential {
-            key_id: "id".into(),
-            secret_key: "secret".into(),
+            key_id: id.into(),
+            secret_key: secret.into(),
+            token: token.map(Into::into),
+        };
+        let headers = headers
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let signed = sigv4_presigned(method, Url::parse(url).unwrap(), headers, &credential);
+        let mut found = signed
+            .query_pairs()
+            .filter(|(k, _)| k == "X-Amz-Signature")
+            .map(|(_, v)| v.into_owned());
+        let sig = found.next().unwrap();
+        assert!(found.next().is_none(), "one signature");
+        sig
+    }
+
+    /// A query object_store would give for key `id` in `region` at `base`, signed wrongly.
+    fn presigned(base: &str, id: &str, region: &str) -> String {
+        format!(
+            "{base}?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+             &X-Amz-Credential={}%2F20261228%2F{region}%2Fs3%2Faws4_request\
+             &X-Amz-Date=20261228T094351Z&X-Amz-Expires=600\
+             &X-Amz-SignedHeaders=content-disposition%3Bcontent-length%3Bcontent-type%3Bhost\
+             &X-Amz-Signature=00",
+            id.replace('/', "%2F")
+        )
+    }
+
+    /// Known answers from AWS's own SDK signer (botocore's `S3SigV4QueryAuth`) for a put with
+    /// its length signed: plain keys, a session token (signed into the query), a path-style
+    /// host with its port, a key id holding `/`, and a value with inner runs of spaces.
+    #[test]
+    fn sigv4_matches_the_aws_sdk() {
+        let aws = (
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            None,
+        );
+        let png = [
+            ("content-type", "image/png"),
+            ("content-disposition", "attachment"),
+            ("content-length", "10"),
+        ];
+        let vhost = "https://examplebucket.s3.amazonaws.com/_staging/abc";
+        // Signed from a URL naming another key id: the credential is the one given.
+        assert_eq!(
+            signature("PUT", &presigned(vhost, "OTHER", "us-east-1"), &png, aws),
+            "e466c7b799d720e1226f533212ea56ed502456f4130370403260b53b5a760c3d"
+        );
+        let token = "IQoJb3JpZ2luX2Vj//////////wEaCXVzLWVhc3QtMSJHMEUCIQ+abc/def==";
+        assert_eq!(
+            signature(
+                "PUT",
+                &presigned(
+                    "https://b.s3.eu-west-2.amazonaws.com/p/_staging/x",
+                    "ASIAEXAMPLE",
+                    "eu-west-2"
+                ),
+                &[
+                    ("content-type", "application/vnd.foo+json"),
+                    ("content-disposition", "attachment"),
+                    ("content-length", "18446744073709551615"),
+                ],
+                ("ASIAEXAMPLE", "se/cr+et=", Some(token)),
+            ),
+            "8d4f49511957df749a90b1bcb27c778a78dd69c42f610103d940e0d18436dd52"
+        );
+        let mut empty = png;
+        empty[2].1 = "0";
+        assert_eq!(
+            signature(
+                "PUT",
+                &presigned(
+                    "http://127.0.0.1:9000/tachyon/_staging/abc",
+                    "tachyon",
+                    "us-east-1"
+                ),
+                &empty,
+                ("tachyon", "tachyon-secret", None),
+            ),
+            "b1bc99b5383e1bdc6c0488b993c3a304bdbd893cb6efb3854f88513f1d2efab1"
+        );
+        assert_eq!(
+            signature(
+                "PUT",
+                &presigned(vhost, "team/key", "us-east-1"),
+                &png,
+                ("team/key", aws.1, None)
+            ),
+            "56e8e3b80f64bdbd9d4cca5b20a0bc51dccc7f46e8a22aafbf0032b3bf9e6ffb"
+        );
+        let mut spaced = png;
+        spaced[1].1 = "attachment;  filename=\"a   b\"";
+        assert_eq!(
+            signature("PUT", &presigned(vhost, aws.0, "us-east-1"), &spaced, aws),
+            "bfe15c78b838bd6f0442d3ad0d149b63edba16f29986757f0d202924a544f120"
+        );
+    }
+
+    /// A key id holding `/` keeps the scope's four parts after it, and a session token is
+    /// carried in the query.
+    #[test]
+    fn the_credential_and_token_are_carried() {
+        let credential = AwsCredential {
+            key_id: "team/key".into(),
+            secret_key: "s".into(),
             token: Some("token".into()),
         };
-        let url = Url::parse(
-            "http://127.0.0.1:9000/b/k?X-Amz-Credential=id%2F20260101%2Fus-east-1%2Fs3%2Faws4_request\
-             &X-Amz-Date=20260101T000000Z&X-Amz-SignedHeaders=host&X-Amz-Signature=00",
-        )
+        let url = Url::parse(&presigned(
+            "https://b.s3.amazonaws.com/k",
+            "team/key",
+            "us-east-1",
+        ))
         .unwrap();
-        let headers = vec![
-            ("content-type".into(), "image/png".into()),
-            ("content-length".into(), "10".into()),
-        ];
-        let signed = sigv4_presigned("PUT", url, headers, &credential);
+        let signed = sigv4_presigned("PUT", url, Vec::new(), &credential);
         let q = |name: &str| {
             signed
                 .query_pairs()
@@ -1325,11 +1442,42 @@ mod tests {
                 .map(|(_, v)| v.into_owned())
         };
         assert_eq!(
-            q("X-Amz-SignedHeaders").as_deref(),
-            Some("content-length;content-type;host")
+            q("X-Amz-Credential").as_deref(),
+            Some("team/key/20261228/us-east-1/s3/aws4_request")
         );
         assert_eq!(q("X-Amz-Security-Token").as_deref(), Some("token"));
-        assert_eq!(q("X-Amz-Signature").map(|s| s.len()), Some(64));
+        assert_eq!(q("X-Amz-SignedHeaders").as_deref(), Some("host"));
+    }
+
+    /// An S3 storage holding no credentials of its own (only `with_store` makes one) gives
+    /// out no put URL, as it couldn't hold the put to a length.
+    #[tokio::test]
+    async fn s3_without_its_credentials_signs_no_put() {
+        let s3 = Arc::new(
+            AmazonS3Builder::new()
+                .with_bucket_name("b")
+                .with_region("us-east-1")
+                .with_access_key_id("id")
+                .with_secret_access_key("secret")
+                .build()
+                .unwrap(),
+        );
+        let mut c = StorageConfig::local("unused");
+        c.adapter = Adapter::S3 {
+            bucket: "b".into(),
+            endpoint: None,
+            region: Some("us-east-1".into()),
+        };
+        c.client_uploads = true;
+        let storage = Storage::with_store("s3", s3.clone(), Some(s3), c);
+        let key = format!("{STAGING}/{}", Uuid::new_v4());
+        let refused = storage
+            .presign_put(&key, "image/png", 10, Duration::from_secs(60))
+            .await;
+        assert!(
+            matches!(refused, Err(StorageError::Unsigned(_))),
+            "{refused:?}"
+        );
     }
 
     #[test]
