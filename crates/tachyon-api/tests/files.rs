@@ -1449,6 +1449,48 @@ async fn hidden_fields_hide_their_urls(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_virtual_url_never_spells_a_filename_they_cant_read(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    // `url` is readable, but it's built from `filename`, which only editors read.
+    let editors = json!({"read": {"role": ["admin", "editor"]}});
+    collection(
+        &app,
+        "images",
+        json!({"fields": [{"name": "filename", "type": "text", "access": editors}]}),
+    )
+    .await;
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "posts", "fields": [
+            {"name": "image", "type": "relationship", "relationTo": "images"},
+            {"name": "imageUrl", "type": "text", "virtual": "image.url"}]})),
+    )
+    .await;
+    let doc = put(&app, "images", &png(1, 1), "bluefin.png", None).await;
+    let post = ok(
+        &app,
+        "POST",
+        "/api/posts",
+        Some(json!({"image": doc["id"]})),
+    )
+    .await;
+    assert_eq!(
+        post["imageUrl"], "http://localhost:3000/api/images/file/bluefin.png",
+        "{post}"
+    );
+    // The linked document is stripped before its URL is made, so there's none to copy.
+    let viewer = as_role(&pool, &d, "viewer@example.com", "viewer").await;
+    let at = format!("/api/posts/{}", post["id"].as_str().unwrap());
+    for uri in [at.clone(), format!("{at}?depth=0"), "/api/posts".to_owned()] {
+        let read = ok(&viewer, "GET", &uri, None).await;
+        assert!(!read.to_string().contains("bluefin"), "{uri}: {read}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn urls_reach_trash_virtuals_and_old_versions(pool: PgPool) {
     let d = dirs();
     let app = admin(&pool, &d).await;
