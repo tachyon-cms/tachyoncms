@@ -554,6 +554,27 @@ async fn a_key_names_the_subfield_it_reads_in_a_group_it_cant_read_whole(pool: P
     assert!(live(&admin, &one).await["seo"].get("secret").is_none());
 }
 
+/// A change to a subfield the caller reads, in a group holding one they can't, is named
+/// as theirs, and answered the same whether a hidden subfield changed beside it or not.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_readable_subfield_change_isnt_reported_as_hidden(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let key = publish_key(&pool).await;
+    let mut seen = Vec::new();
+    for seo in [json!({"title": "T"}), json!({"title": "T", "secret": "x"})] {
+        let one = published(&admin).await;
+        ok(&admin, "PATCH", &one, Some(json!({"seo": seo}))).await;
+        let res = publish(&key, &one, json!({"onlyFields": ["title"]})).await;
+        assert_problem(&res, 409);
+        let mut body = res.json.clone();
+        body.as_object_mut().unwrap().remove("requestId");
+        seen.push(body);
+    }
+    assert_eq!(seen[0]["fields"], json!(["seo.title"]), "{}", seen[0]);
+    assert_eq!(seen[0]["hidden"], false, "{}", seen[0]);
+    assert_eq!(seen[0], seen[1]);
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_path_into_rows_names_nothing(pool: PgPool) {
     let admin = blog(&pool).await;
