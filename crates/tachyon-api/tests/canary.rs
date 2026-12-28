@@ -60,6 +60,7 @@ use futures_util::future::join_all;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tachyon_api::{RouteInfo, route_table};
 use uuid::Uuid;
 
@@ -100,13 +101,16 @@ const NEVER_SERVED: [&str; 4] = [
     "job-result-detail",
     "job-result-referrers",
 ];
-/// The slug made `from` a hidden field: I3 in the step 23 review, refused at schema save
+/// The slug made `from` a hidden field: a leak this sweep found, refused at schema save
 /// by #701 (`fix/derived-hidden-values`). A stored schema still makes one, so the fixture
 /// writes it by SQL and the slug's lowercased copy is expected here. Only that copy: the
 /// hidden `slugsrc` itself, found in the case it was stored in, fails like any canary.
 /// When a slug stops copying the value, the main test says so: the fixture then stays as
 /// a hard check, planted hidden.
 const KNOWN_LEAK: &str = "derived-slugsrc";
+/// Collections whose schema, saved unchanged by the Admin, is refused with a 422, and why.
+/// Any other must save, so a refusal can't quietly end the sweep of a schema's rows.
+const SAVE_REFUSED: &[(&str, &str)] = &[];
 /// Data rows where the Admin, who reads every field, still sees no canary, and why. A row
 /// here where the Admin does see one fails, so the list can't outlive its reasons.
 const NO_VALUES: [(&str, &str); 7] = [
@@ -737,6 +741,7 @@ impl Fx {
             "pick": self.value_of(CHOICE),
             "owner": self.locked[k],
             "file": self.locked_files[k],
+            "hiddenLink": der,
             "body": {"type": "doc", "content": [
                 {"type": "paragraph", "content": [
                     {"type": "text", "text": "derived", "marks": [
@@ -1367,6 +1372,8 @@ async fn fixtures(pool: PgPool) -> Fx {
             {"name": "pick", "type": "select", "options": ["shown", choice], "access": h},
             {"name": "owner", "type": "relationship", "relationTo": LOCKED, "access": h},
             {"name": "file", "type": "upload", "relationTo": LOCKED_FILES, "access": h},
+            // A hidden link to a document everyone reads: `references` must not name it.
+            {"name": "hiddenLink", "type": "relationship", "relationTo": DERIVED, "access": h},
             {"name": "hiddenLayout", "type": "blocks", "access": h, "blocks": [
                 {"slug": "hero", "fields": [{"name": "heading", "type": "text"}]}]},
             {"name": "body", "type": "richText", "relationTo": [MEDIA, DERIVED],
@@ -2540,8 +2547,24 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
                     )
                     .await;
                 let uri = format!("/api/admin/collections/{slug}{suffix}");
-                // Saved as it is, a success.
-                send(&uri, json!({"schema": got["schema"]}), log).await;
+                // Saved as it is, a success, or the sweep would reach no further into this
+                // schema without anything failing.
+                let body = json!({"schema": got["schema"]}).to_string();
+                let raw = fx
+                    .check(caller, m.clone(), &uri, Some(&body), &[], log)
+                    .await;
+                if caller.sees == Sees::Admin {
+                    match SAVE_REFUSED.iter().find(|(c, _)| *c == slug) {
+                        Some((_, why)) => assert_eq!(raw.status, 422, "{uri}: {why}"),
+                        None => assert!(
+                            raw.status.is_success(),
+                            "{} {uri} unchanged: {} {:?}",
+                            row.method,
+                            raw.status,
+                            raw.json()
+                        ),
+                    }
+                }
                 let mut schema = got["schema"].clone();
                 narrow(&mut schema["fields"]);
                 send(&uri, json!({"schema": schema}), log).await;
@@ -2749,9 +2772,12 @@ const CURATORS: [&str; 4] = [
 const AUTHORS: [&str; 3] = ["Author", "Bearer(author)", "AuthorKey(write)"];
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn a_viewer_never_sees_the_canary_on_any_data_route(pool: PgPool) {
+async fn a_viewer_never_sees_the_canary_on_any_data_route(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
     let started = Instant::now();
-    let fx = fixtures(pool).await;
+    let fx = fixtures(common::heavy(opts, connect).await).await;
     let built = started.elapsed();
     let mut log = Log::default();
     sweep(&fx, &pick(&fx, &VIEWERS), &mut log).await;
@@ -2789,6 +2815,53 @@ async fn a_viewer_never_sees_the_canary_on_any_data_route(pool: PgPool) {
     assert_eq!(raw.status, 200, "{:?}", raw.json());
     let shown: BTreeSet<String> = fx.leaks(&raw).into_iter().map(|h| h.place).collect();
     assert!(shown.contains("a-draft"), "{shown:?}");
+
+    // `references` holds paths, not values, so the sweep can't see a hidden link named
+    // there: `shapes`' hidden `hiddenLink` points at the derived document, and only the
+    // Admin is told of it. The Viewer still sees the links it may read.
+    let refs = format!("/api/{DERIVED}/{}/references", fx.derived);
+    // Every page's paths as `caller`, or as the Admin, and the last page's status.
+    let paths = async |caller: Option<&Caller>, log: &mut Log| {
+        let mut out = Vec::new();
+        for page in 1.. {
+            let uri = format!("{refs}?limit=100&page={page}");
+            let raw = match caller {
+                Some(c) => fx.check(c, Method::GET, &uri, None, &[], log).await,
+                None => {
+                    let admin = admin_caller(&fx).cred;
+                    fx.send(&admin, Method::GET, &uri, None, &[]).await
+                }
+            };
+            let body = raw.json();
+            if !raw.status.is_success() {
+                return (raw.status, out);
+            }
+            let docs = body["docs"].as_array().unwrap();
+            out.extend(docs.iter().map(|r| r["path"].as_str().unwrap().to_owned()));
+            if body["hasNextPage"] != true {
+                return (raw.status, out);
+            }
+        }
+        unreachable!()
+    };
+    let (status, named) = paths(None, &mut log).await;
+    assert_eq!(status, 200);
+    assert!(
+        named.iter().any(|p| p.contains("hiddenLink")),
+        "the Admin reads the hidden link: {named:?}"
+    );
+    for caller in pick(&fx, &VIEWERS) {
+        let (status, named) = paths(Some(&caller), &mut log).await;
+        assert!(
+            !named.iter().any(|p| p.contains("hiddenLink")),
+            "{}: references name a hidden field: {named:?}",
+            caller.label
+        );
+        if caller.label == "Viewer" {
+            assert_eq!(status, 200);
+            assert!(!named.is_empty(), "the Viewer reads no link at all");
+        }
+    }
 
     // ETags: a hash over a body holding the hidden field would tell a Viewer it changed.
     // Document routes send none; a file's is over its ID, name and stored object.
@@ -2848,6 +2921,7 @@ async fn a_viewer_never_sees_the_canary_on_any_data_route(pool: PgPool) {
     }
     log.assert_clean("the ETag reads");
     report("viewers", &fx, &log, built, started);
+    fx.w.pool().close().await;
 }
 
 fn report(what: &str, fx: &Fx, log: &Log, built: Duration, started: Instant) {
@@ -2861,9 +2935,12 @@ fn report(what: &str, fx: &Fx, log: &Log, built: Duration, started: Instant) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn a_curator_never_sees_the_canary_on_any_data_route(pool: PgPool) {
+async fn a_curator_never_sees_the_canary_on_any_data_route(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
     let started = Instant::now();
-    let fx = fixtures(pool).await;
+    let fx = fixtures(common::heavy(opts, connect).await).await;
     let built = started.elapsed();
     // Each swept caller is in one group.
     let mut grouped: Vec<&str> = VIEWERS
@@ -3059,6 +3136,7 @@ async fn a_curator_never_sees_the_canary_on_any_data_route(pool: PgPool) {
 
     log.assert_clean("the controls");
     report("curators", &fx, &log, built, started);
+    fx.w.pool().close().await;
 }
 
 /// Whether `uri` is a request to the route `path`.
@@ -3072,8 +3150,8 @@ fn matches_path(path: &str, uri: &str) -> bool {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn error_paths_never_carry_the_canary(pool: PgPool) {
-    let fx = fixtures(pool).await;
+async fn error_paths_never_carry_the_canary(opts: PgPoolOptions, connect: PgConnectOptions) {
+    let fx = fixtures(common::heavy(opts, connect).await).await;
     let pool = fx.w.pool().clone();
     let mut log = Log::default();
     let callers = pick(
@@ -3399,11 +3477,15 @@ async fn error_paths_never_carry_the_canary(pool: PgPool) {
     // Admins pass every field rule; the job answers still mustn't carry a value, so the
     // Admin's answers above count as leaks too.
     log.assert_clean("the error paths");
+    fx.w.pool().close().await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn versions_diffs_trash_and_history_never_carry_it(pool: PgPool) {
-    let fx = fixtures(pool).await;
+async fn versions_diffs_trash_and_history_never_carry_it(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let fx = fixtures(common::heavy(opts, connect).await).await;
     let mut log = Log::default();
     let callers = pick(
         &fx,
@@ -3526,11 +3608,12 @@ async fn versions_diffs_trash_and_history_never_carry_it(pool: PgPool) {
     let seen = admin_sees(&fx, Method::GET, "/api/vault/trash").await;
     assert!(seen.iter().any(|p| p.starts_with("trashed")), "{seen:?}");
     log.assert_clean("versions, diffs, trash and history");
+    fx.w.pool().close().await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn every_populate_and_join_depth_hides_it(pool: PgPool) {
-    let fx = fixtures(pool).await;
+async fn every_populate_and_join_depth_hides_it(opts: PgPoolOptions, connect: PgConnectOptions) {
+    let fx = fixtures(common::heavy(opts, connect).await).await;
     let mut log = Log::default();
     let callers = pick(
         &fx,
@@ -3637,11 +3720,15 @@ async fn every_populate_and_join_depth_hides_it(pool: PgPool) {
         "the join shows `a` to the Admin: {seen:?}"
     );
     log.assert_clean("populate and joins");
+    fx.w.pool().close().await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn an_author_never_sees_another_authors_canary(pool: PgPool) {
-    let fx = fixtures(pool).await;
+async fn an_author_never_sees_another_authors_canary(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let fx = fixtures(common::heavy(opts, connect).await).await;
     let mut log = Log::default();
     let authors = pick(&fx, &AUTHORS);
     sweep(&fx, &authors, &mut log).await;
@@ -3702,6 +3789,7 @@ async fn an_author_never_sees_another_authors_canary(pool: PgPool) {
         );
     }
     log.assert_clean("an Author's view");
+    fx.w.pool().close().await;
 }
 
 #[test]
