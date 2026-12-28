@@ -36,6 +36,21 @@ fn expect() -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
+/// Whether the fixture's scheduled publish is due by the database's clock. From then the
+/// restored server runs it, and the scheduled document reads as published.
+async fn schedule_due(expect: &Value) -> bool {
+    let pool = sqlx::PgPool::connect(&var("TACHYON_DRILL_DATABASE_URL"))
+        .await
+        .unwrap();
+    let due: bool = sqlx::query_scalar("SELECT $1::text::timestamptz <= now()")
+        .bind(expect["scheduledJob"]["runAt"].as_str().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    due
+}
+
 /// The server, signed in as the fixture's Admin.
 struct Drill {
     base: String,
@@ -129,6 +144,13 @@ async fn every_seeded_document_reads_back_the_same() {
         .as_str()
         .unwrap()
         .to_owned();
+    // Once published by its schedule, that document's answer changes; the schedule's
+    // test checks it then.
+    let published_by_schedule = if schedule_due(&expect).await {
+        expect["scheduledJob"]["document"].as_str()
+    } else {
+        None
+    };
     let mut wrong = Vec::new();
     let mut read = 0;
     for (collection, c) in expect["collections"].as_object().unwrap() {
@@ -163,11 +185,14 @@ async fn every_seeded_document_reads_back_the_same() {
                 );
                 assert_eq!(Some(bytes.len() as u64), doc["filesize"].as_u64(), "{url}");
             }
+            read += 1;
+            if published_by_schedule == Some(id) {
+                continue;
+            }
             let doc = cut(doc, &public_url);
             if hash(&doc) != c["sha256WithoutPublicUrl"][id] {
                 wrong.push(format!("{collection} {id}: {doc}"));
             }
-            read += 1;
         }
         // The bin still holds what was trashed. Users have no bin.
         if c["trash"].as_array().unwrap().is_empty() {
@@ -337,43 +362,97 @@ async fn the_seeded_schedule_is_still_queued() {
     let expect = expect();
     let job = &expect["scheduledJob"];
     let id: uuid::Uuid = job["id"].as_str().unwrap().parse().unwrap();
+    let (collection, document) = (
+        job["collection"].as_str().unwrap(),
+        job["document"].as_str().unwrap(),
+    );
     let pool = sqlx::PgPool::connect(&var("TACHYON_DRILL_DATABASE_URL"))
         .await
         .unwrap();
-    let row: Option<(String, String, Option<uuid::Uuid>, String)> = sqlx::query_as(
-        "SELECT state, kind, document_id, to_char(run_at AT TIME ZONE 'UTC', \
-         'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM jobs WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&pool)
-    .await
-    .unwrap();
-    pool.close().await;
-    let (state, kind, document, run_at) = row.expect("the scheduled job is gone");
-    assert_eq!(state, "queued");
+    // A fixture outlives its schedule's date (seed.sh): from then the restored server
+    // runs the job, so the test checks whichever state the database's clock says is due.
+    let read = || async {
+        sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                Option<uuid::Uuid>,
+                String,
+                bool,
+                Option<String>,
+            ),
+        >(
+            "SELECT state, kind, document_id, to_char(run_at AT TIME ZONE 'UTC', \
+             'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), run_at <= now(), payload->>'version' \
+             FROM jobs WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+        .expect("the scheduled job is gone")
+    };
+    let (mut state, kind, job_document, run_at, due, version) = read().await;
     assert_eq!(kind, job["kind"].as_str().unwrap());
     assert_eq!(
-        document.map(|d| d.to_string()).as_deref(),
-        job["document"].as_str()
+        job_document.map(|d| d.to_string()).as_deref(),
+        Some(document)
     );
     assert_eq!(run_at, job["runAt"].as_str().unwrap());
-    // And the API reads it back.
     let drill = Drill::new(&expect).await;
-    let schedule = drill
-        .get(&format!(
-            "/api/{}/{}/schedule",
-            job["collection"].as_str().unwrap(),
-            job["document"].as_str().unwrap()
-        ))
-        .await;
-    assert_eq!(schedule["publishAt"], job["runAt"], "{schedule}");
+    let schedule_path = format!("/api/{collection}/{document}/schedule");
+    if !due {
+        assert_eq!(state, "queued");
+        let schedule = drill.get(&schedule_path).await;
+        assert_eq!(schedule["publishAt"], job["runAt"], "{schedule}");
+    } else {
+        // Due before the server started, so its workers take it within a few polls.
+        for _ in 0..300 {
+            if state != "queued" && state != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            state = read().await.0;
+        }
+        assert_eq!(state, "done", "the due publish didn't run");
+        let published = drill.get(&format!("/api/{collection}/{document}")).await;
+        assert_eq!(published["status"], "published", "{published}");
+        assert!(published["publishedAt"].is_string(), "{published}");
+        // What went live is the version the schedule held.
+        let version = version.expect("the publish job names no version");
+        let held = drill
+            .get(&format!("/api/{collection}/{document}/versions/{version}"))
+            .await;
+        let data = held["data"].as_object().expect("the version has no data");
+        assert!(!data.is_empty(), "{held}");
+        for (field, value) in data {
+            assert_eq!(&published[field], value, "{field}: {published}");
+        }
+        let schedule = drill.get(&schedule_path).await;
+        assert_eq!(schedule["publishAt"], Value::Null, "{schedule}");
+    }
+    pool.close().await;
 }
 
 #[tokio::test]
 #[ignore]
 async fn tachyon_users_set_password_works_on_the_restored_database() {
-    // Not the Admin, whose sessions the other tests use.
-    let email = "editor@example.com";
+    // An account the fixture recorded, but not an Admin, whose sessions the other
+    // tests use.
+    let expect = expect();
+    let drill = Drill::new(&expect).await;
+    let mut email = None;
+    for id in expect["collections"]["users"]["ids"].as_array().unwrap() {
+        let user = drill
+            .get(&format!("/api/users/{}", id.as_str().unwrap()))
+            .await;
+        if user["role"] != "admin" {
+            email = user["email"].as_str().map(str::to_owned);
+            break;
+        }
+    }
+    let email = email.expect("expect.json records no account but Admins");
     let password = "a drill passphrase, long enough";
     let mut cmd = Command::new(
         std::env::var("TACHYON_DRILL_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_tachyon").into()),
@@ -385,7 +464,7 @@ async fn tachyon_users_set_password_works_on_the_restored_database() {
     }
     let dir = tempfile::tempdir().unwrap();
     let mut child = cmd
-        .args(["users", "set-password", email])
+        .args(["users", "set-password", &email])
         .current_dir(dir.path())
         .env("TACHYON_DATABASE_URL", var("TACHYON_DRILL_DATABASE_URL"))
         .env("TACHYON_AUTH__BREACH_CHECK", "false")
