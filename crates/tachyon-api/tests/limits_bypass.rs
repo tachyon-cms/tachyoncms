@@ -32,8 +32,6 @@ use common::{ADMIN, ORIGIN, PASSWORD};
 use needs::{call, concrete};
 
 const WRITE: &str = r#"{"title": "hi"}"#;
-/// The most credential lookups one client may run at once (`limits::LOOKUPS_PER_CLIENT`).
-const LOOKUPS: usize = 8;
 const AW: &str = "anonymous_writes";
 const CF: &str = "credential_failures";
 
@@ -1192,8 +1190,7 @@ async fn pipelined_requests_on_one_connection_are_each_counted(pool: PgPool) {
 }
 
 /// Parallel failures from one address count one each, never one for the lot, under both
-/// rules; at a limit, exactly the limit's worth get through. Credentials go eight at a time,
-/// the most lookups one client may run at once.
+/// rules; at a limit, exactly the limit's worth get through.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn n_parallel_failures_count_n(opts: PgPoolOptions, connect: PgConnectOptions) {
     let pool = heavy(opts, connect).await;
@@ -1201,7 +1198,7 @@ async fn n_parallel_failures_count_n(opts: PgPoolOptions, connect: PgConnectOpti
     let strict = another(&pool, limits("10/hour", "10/hour")).await;
     let burst = |app: &Router, peer: &'static str, write: bool| {
         let mut set = tokio::task::JoinSet::new();
-        for _ in 0..if write { 64 } else { LOOKUPS } {
+        for _ in 0..64 {
             let app = app.clone();
             set.spawn(async move {
                 if write {
@@ -1213,27 +1210,24 @@ async fn n_parallel_failures_count_n(opts: PgPoolOptions, connect: PgConnectOpti
         }
         set
     };
-    let got = burst(&app, "203.0.113.21", true).join_all().await;
-    assert!(got.iter().all(|s| *s == 201), "{got:?}");
-    assert_eq!(hits(&pool, AW, "203.0.113.21").await, 64);
-    for _ in 0..8 {
-        let got = burst(&app, "203.0.113.20", false).join_all().await;
-        assert!(got.iter().all(|s| *s == 401), "{got:?}");
+    for (write, peer, rule, ok) in [
+        (false, "203.0.113.20", CF, 401),
+        (true, "203.0.113.21", AW, 201),
+    ] {
+        let got = burst(&app, peer, write).join_all().await;
+        assert!(got.iter().all(|s| *s == ok), "{got:?}");
+        assert_eq!(hits(&pool, rule, peer).await, 64, "{rule}");
     }
-    assert_eq!(hits(&pool, CF, "203.0.113.20").await, 64);
-    let got = burst(&strict, "203.0.113.23", true).join_all().await;
-    let passed = got.iter().filter(|s| **s == 201).count();
-    let refused = got.iter().filter(|s| **s == 429).count();
-    assert_eq!((passed, refused), (10, 54), "{got:?}");
-    assert_eq!(hits(&pool, AW, "203.0.113.23").await, 10);
-    let mut got = Vec::new();
-    for _ in 0..2 {
-        got.extend(burst(&strict, "203.0.113.22", false).join_all().await);
+    for (write, peer, rule, ok) in [
+        (false, "203.0.113.22", CF, 401),
+        (true, "203.0.113.23", AW, 201),
+    ] {
+        let got = burst(&strict, peer, write).join_all().await;
+        let passed = got.iter().filter(|s| **s == ok).count();
+        let refused = got.iter().filter(|s| **s == 429).count();
+        assert_eq!((passed, refused), (10, 54), "{rule}: {got:?}");
+        assert_eq!(hits(&pool, rule, peer).await, 10, "{rule}");
     }
-    let passed = got.iter().filter(|s| **s == 401).count();
-    let refused = got.iter().filter(|s| **s == 429).count();
-    assert_eq!((passed, refused), (10, 6), "{got:?}");
-    assert_eq!(hits(&pool, CF, "203.0.113.22").await, 10);
     let made: i64 = sqlx::query_scalar("SELECT count(*) FROM documents d JOIN collections c ON c.id = d.collection_id WHERE c.slug = 'messages'")
         .fetch_one(&pool)
         .await
@@ -1557,86 +1551,6 @@ async fn settle(
 /// A well-formed key nobody has, so its lookup reads `api_keys`.
 const GUESS: &str = "Bearer tcy_nope_0123456789abcdef";
 
-/// A flood of guessed keys from one address, once its first guess has failed, holds at most
-/// eight lookups, and one once the address is refused; the rest are answered from memory (503
-/// with `Retry-After: 1`, then the cached 429), and an editor on another address is served
-/// all the while.
-#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn a_flood_of_bad_bearers_from_one_address_holds_one_lookup_once_refused(
-    opts: PgPoolOptions,
-    connect: PgConnectOptions,
-) {
-    let pool = heavy(opts, connect).await;
-    let served = wide(&pool).await;
-    let (app, _) = site(&served, caps(20, 40, "1000/hour")).await;
-    common::add_user(&served, "ed@example.com", "editor").await;
-    let editor = common::signed_in(app.clone(), "ed@example.com").await;
-    let edits = || async {
-        let out = go(
-            &editor,
-            req("198.51.100.70", Method::GET, "/api/messages", &[], None),
-        )
-        .await;
-        assert_eq!(out.status, 200, "the editor: {}", out.json);
-    };
-    let flooder = ["203.0.113.50".to_owned()];
-    let first = [("authorization", h(GUESS))];
-    let out = go(
-        &app,
-        req(&flooder[0], Method::GET, "/api/messages", &first, None),
-    )
-    .await;
-    assert_eq!(out.status, 401, "the first guess: {}", out.json);
-    let held = lock(&pool, "api_keys").await;
-    let mut set = flood(&app, &flooder, 30, GUESS);
-    let (done, stuck) = settle(&mut set, &pool, 30).await;
-    assert_eq!(stuck, LOOKUPS as i64, "lookups at once from one address");
-    assert!(
-        done.iter().all(|d| *d == (503, Some("1".into()))),
-        "{done:?}"
-    );
-    edits().await;
-    held.rollback().await.unwrap();
-    for (status, _) in set.join_all().await {
-        assert_eq!(status, 401);
-    }
-
-    // Refused: one lookup at a time, the rest the cached 429, with no query.
-    let strict = another(&served, caps(20, 40, "1/hour")).await;
-    let refused = ["203.0.113.51".to_owned()];
-    let basic = [("authorization", h("Basic YTpi"))];
-    assert_eq!(
-        go(
-            &strict,
-            req(&refused[0], Method::GET, "/api/messages", &basic, None)
-        )
-        .await
-        .status,
-        401
-    );
-    assert_limited(
-        &go(
-            &strict,
-            req(&refused[0], Method::GET, "/api/messages", &basic, None),
-        )
-        .await,
-        "primed",
-    );
-    let held = lock(&pool, "api_keys").await;
-    let mut set = flood(&strict, &refused, 30, GUESS);
-    let (done, stuck) = settle(&mut set, &pool, 30).await;
-    assert_eq!(stuck, 1, "lookups at once from a refused address");
-    assert!(done.iter().all(|(s, _)| *s == 429), "{done:?}");
-    edits().await;
-    held.rollback().await.unwrap();
-    for (status, _) in set.join_all().await {
-        assert_eq!(status, 429);
-    }
-    assert_eq!(hits(&served, CF, &refused[0]).await, 1);
-    served.close().await;
-    pool.close().await;
-}
-
 /// Across many addresses, no more lookups run at once than the unverified share, however
 /// few each address sends; the rest are 503 from memory.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -1660,45 +1574,6 @@ async fn a_flood_across_many_addresses_stays_inside_the_unverified_share(
     for (status, _) in set.join_all().await {
         assert_eq!(status, 401);
     }
-    served.close().await;
-    pool.close().await;
-}
-
-/// From an address that's flooding and refused, a right key gets the cached 429 while a
-/// guess holds the address's one lookup, and gets through when it next asks (M2).
-#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn a_right_key_from_a_flooding_address_gets_through_on_retry(
-    opts: PgPoolOptions,
-    connect: PgConnectOptions,
-) {
-    let pool = heavy(opts, connect).await;
-    let served = wide(&pool).await;
-    let (app, admin) = site(&served, caps(20, 40, "1/hour")).await;
-    let body = json!({"name": "site", "scopes": ["messages:read"]}).to_string();
-    let key = common::send(&admin, "POST", "/api/auth/keys", Some(&body)).await;
-    assert_eq!(key.status, 201, "{}", key.json);
-    let key = format!("Bearer {}", key.json["key"].as_str().unwrap());
-    let peer = ["203.0.113.52".to_owned()];
-    let get = |auth: &str| {
-        req(
-            &peer[0],
-            Method::GET,
-            "/api/messages",
-            &[("authorization", h(auth))],
-            None,
-        )
-    };
-    assert_eq!(go(&app, get(GUESS)).await.status, 401);
-    assert_limited(&go(&app, get(GUESS)).await, "primed");
-    let held = lock(&pool, "api_keys").await;
-    let mut set = flood(&app, &peer, 10, GUESS);
-    let (_, stuck) = settle(&mut set, &pool, 10).await;
-    assert_eq!(stuck, 1);
-    assert_limited(&go(&app, get(&key)).await, "the right key, mid-guess");
-    held.rollback().await.unwrap();
-    set.join_all().await;
-    let out = go(&app, get(&key)).await;
-    assert_eq!(out.status, 200, "the right key, on retry: {}", out.json);
     served.close().await;
     pool.close().await;
 }

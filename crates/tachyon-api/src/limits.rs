@@ -154,17 +154,6 @@ const WARN_EVERY: Duration = Duration::from_secs(60);
 /// How often a limiter warns of the proxy trap, per client.
 const PROXY_WARN_EVERY: Duration = Duration::from_secs(3_600);
 
-/// How many credential lookups one client (an IPv4 address or IPv6 /64) may have running on
-/// this server at once: enough for a browser's parallel requests, or a few behind one NAT.
-/// Past it a request is answered from memory, 503 with `Retry-After: 1`, with no slot and no
-/// query, so a flood of guesses from one address holds at most this many slots.
-const LOOKUPS_PER_CLIENT: usize = 8;
-
-/// The same, for a client `credential_failures` refuses: one, so its guesses cost at most one
-/// connection at a time [M5], and the rest get the cached 429. A right credential still gets
-/// through when it gets the turn [M2], at worst on a retry.
-const LOOKUPS_WHEN_REFUSED: usize = 1;
-
 type Key = (Rule, String);
 
 /// This server's side of the rate limits. Postgres keeps the counts every server shares;
@@ -410,35 +399,20 @@ pub(crate) enum Lookup<'a> {
     Answered(Response),
 }
 
-/// On a request that carries a credential, before `resolve` looks it up: its turn and slot,
-/// or the answer from memory when its client has its lookups' worth running (the cached 429
-/// for a refused client, else 503) or the unverified share is full. The share is its own,
-/// as large as `anonymous_in_flight`: lookups mustn't wait behind anonymous readers, or a
-/// flood of those would keep editors from being looked up at all.
+/// On a request that carries a credential, before `resolve` looks it up: its slot of the
+/// unverified share, or 503 from memory when the share is full.
 pub(crate) fn before_lookup<'a>(state: &'a AppState, parts: &Parts) -> Lookup<'a> {
-    let counted = Counted::of(state, parts);
+    let key = Client::of(parts, state).key;
     let limits = &state.limits;
-    let refused = limits.cached(Rule::CredentialFailures, &counted.key);
-    let most = match refused {
-        Some(_) => LOOKUPS_WHEN_REFUSED,
-        None => LOOKUPS_PER_CLIENT,
-    };
     let turn = {
         let mut lookups = limits
             .lookups
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let n = lookups.entry(counted.key.clone()).or_default();
-        if *n >= most {
-            return Lookup::Answered(match refused {
-                Some(retry_after) => counted.refused(state, retry_after),
-                None => busy(),
-            });
-        }
-        *n += 1;
+        *lookups.entry(key.clone()).or_default() += 1;
         LookupTurn {
             lookups: &limits.lookups,
-            client: counted.key,
+            client: key,
         }
     };
     match take(limits.permits.unverified.as_ref()) {
