@@ -394,6 +394,8 @@ jobs:
         name: List the fixtures
         shell: bash
         run: |
+          # With no folders, the glob is empty rather than itself, so the guard fails.
+          shopt -s nullglob
           fixtures=$(for d in crates/tachyon/tests/upgrade-fixtures/*/; do basename "$d"; done | jq -Rnc '[inputs]')
           jq -e 'length > 0' <<<"$fixtures" >/dev/null
           echo "fixtures=$fixtures" >> "$GITHUB_OUTPUT"

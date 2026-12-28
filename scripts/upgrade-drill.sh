@@ -15,11 +15,14 @@
 # PG          the Postgres container; psql, pg_dump and pg_restore run inside it
 #             (`docker exec`), so the client is always the server's own version
 # PG_URL      the same server from here, without a database, such as
-#             postgres://tachyon:tachyon@localhost:5432; user tachyon
+#             postgres://tachyon:tachyon@127.0.0.1:54381; user tachyon
 # TACHYON_BIN the tachyon to test, default target/release/tachyon
 # DRILL_TEST  the smoke test's binary, default target/release/upgrade_drill
 # DRILL_PORT  where the server listens, default 3000
 # WORK        where the servers run and log, default a new temporary directory
+#
+# It drops and remakes its own databases (drill, seeded, restored) on PG, so a run
+# can repeat on the same server. Point it at a throwaway Postgres only.
 # Needs docker, curl, jq and gzip.
 set -euo pipefail
 
@@ -37,6 +40,8 @@ for f in "$BIN" "$TEST"; do [ -x "$f" ] || { echo "upgrade-drill: $f isn't built
 
 say() { echo "upgrade-drill: $*" >&2; }
 psql_in() { docker exec -i "$PG" psql -v ON_ERROR_STOP=1 -q -U tachyon "$@"; }
+# fresh NAME: a new, empty database NAME, dropping the one an earlier run left.
+fresh() { psql_in -d tachyon -c "DROP DATABASE IF EXISTS $1 WITH (FORCE)" -c "CREATE DATABASE $1"; }
 
 SERVER=
 stop() {
@@ -57,7 +62,9 @@ serve() {
     TACHYON_PUBLIC_URL="$URL" TACHYON_AUTH__BREACH_CHECK=false \
     TACHYON_LIVE_PREVIEW__SITE_URL="$SITE_URL" "$BIN" serve >"$dir/serve.log" 2>&1) &
   SERVER=$!
-  for _ in $(seq 1 120); do
+  # A deadline, not a count of tries: a hung server makes each health check wait 3 s.
+  local deadline=$((SECONDS + 120))
+  while [ "$SECONDS" -lt "$deadline" ]; do
     if ! kill -0 "$SERVER" 2>/dev/null; then
       wait "$SERVER" || true
       SERVER=
@@ -85,7 +92,7 @@ case ${1:-} in
 upgrade)
   FIXTURE=$(cd "${2:?usage: $0 upgrade <fixture dir>}" && pwd)
   say "restoring $(basename "$FIXTURE")"
-  psql_in -d tachyon -c "CREATE DATABASE drill"
+  fresh drill
   gzip -dc "$FIXTURE/dump.sql.gz" | psql_in -d drill >/dev/null
   mkdir -p "$WORK/drill"
   tar -xzf "$FIXTURE/uploads.tar.gz" -C "$WORK/drill"
@@ -93,7 +100,7 @@ upgrade)
   smoke drill "$FIXTURE/expect.json"
   ;;
 roundtrip)
-  psql_in -d tachyon -c "CREATE DATABASE seeded"
+  fresh seeded
   serve seeded "$WORK/seeded"
   TACHYON_URL=$URL SEED_SITE_URL=$SITE_URL "$ROOT/security/test-instance/seed.sh" >"$WORK/creds.json"
   CREDS="$WORK/creds.json" DB=seeded PUBLIC_URL=$URL \
@@ -102,7 +109,7 @@ roundtrip)
   stop
   say "dumping and restoring"
   docker exec "$PG" pg_dump -U tachyon -d seeded -Fc --no-unlogged-table-data >"$WORK/seeded.dump"
-  psql_in -d tachyon -c "CREATE DATABASE restored"
+  fresh restored
   docker exec -i "$PG" pg_restore -U tachyon -d restored --no-owner --exit-on-error <"$WORK/seeded.dump"
   mkdir -p "$WORK/restored"
   cp -R "$WORK/seeded/uploads" "$WORK/restored/"
