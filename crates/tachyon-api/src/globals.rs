@@ -240,8 +240,9 @@ pub async fn update(
             match updated {
                 Ok(doc) => {
                     let sent = Sent::Keys(&patch);
-                    filtered_links(tx, &state, &access, &c, &doc.data.0, sent, access.linked())
-                        .await?;
+                    let kept = before(stored.as_ref());
+                    let read = access.linked();
+                    filtered_links(tx, &state, &access, &c, &doc.data.0, sent, &kept, read).await?;
                     record(tx, &c, &doc, copy, by, autosave).await?;
                     Ok(End::Commit(Round::Saved(doc)))
                 }
@@ -250,8 +251,9 @@ pub async fn update(
                 Err(ApiError::Unchanged) => {
                     if let Some(current) = &unchanged {
                         let sent = Sent::Keys(&patch);
-                        filtered_links(tx, &state, &access, &c, current, sent, access.linked())
-                            .await?;
+                        let kept = before(stored.as_ref());
+                        let read = access.linked();
+                        filtered_links(tx, &state, &access, &c, current, sent, &kept, read).await?;
                     }
                     Ok(End::Rollback(Round::Unchanged))
                 }
@@ -278,8 +280,18 @@ pub async fn update(
             {
                 Ok(doc) => {
                     let sent = Sent::Keys(&patch);
-                    filtered_links(tx, &state, &access, &c, &doc.data.0, sent, access.linked())
-                        .await?;
+                    let read = access.linked();
+                    filtered_links(
+                        tx,
+                        &state,
+                        &access,
+                        &c,
+                        &doc.data.0,
+                        sent,
+                        &Held::new(),
+                        read,
+                    )
+                    .await?;
                     record(tx, &c, &doc, copy, by, autosave).await?;
                     Ok(End::Commit(Some(doc)))
                 }

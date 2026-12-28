@@ -203,10 +203,11 @@ async fn every_entry_refused_for_its_links_is_named(pool: PgPool) {
     );
 }
 
-/// A key that can't read a link's field is told only that a hidden field needs fixing,
-/// under the entry's path: hidden before it's prefixed, so the prefix can't show it.
+/// A link in a field the key can't read doesn't hold the batch back, even to a draft that
+/// stays unpublished: refusing it would tell the key what the field holds. It goes live as
+/// it is, as an update keeps what it can't see.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn a_hidden_link_error_is_hidden_under_the_entry(pool: PgPool) {
+async fn a_hidden_link_doesnt_hold_the_batch_back(pool: PgPool) {
     let admin = blog(&pool).await;
     let key = publish_key(&pool).await;
     let outsider = draft(&admin, json!({})).await;
@@ -214,16 +215,8 @@ async fn a_hidden_link_error_is_hidden_under_the_entry(pool: PgPool) {
     let b = draft(&admin, json!({"next": a, "hid": outsider})).await;
     edit(&admin, &a, json!({"next": b})).await;
     let res = batch(&key, vec![entry(&a), entry(&b)]).await;
-    assert_problem(&res, 422);
-    assert_eq!(res.json["documents"], json!([1]));
-    assert_eq!(res.json["code"], json!(null));
-    assert_eq!(
-        errors(&res),
-        [(
-            "documents.1".to_owned(),
-            tachyon_core::validate::HIDDEN_ERRORS.to_owned()
-        )]
-    );
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(live(&admin, &b).await.unwrap()["hid"], json!(outsider));
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -590,8 +583,10 @@ async fn a_deadlock_is_409_naming_no_entry(pool: PgPool) {
     assert!(live(&admin, &x).await.is_none());
 }
 
-/// One entry's missing link beside another's hidden error: both named, and no
-/// `missing-link`, since the hidden one may be anything.
+/// One entry's missing link beside another's hidden error: no `missing-link`, since the
+/// hidden one may be anything. Here it's a required field only Admins read, left empty,
+/// which validation finds before any link is judged, so it alone is named; a hidden link
+/// on its own isn't an error (above).
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_hidden_error_beside_a_missing_link_gives_no_code(pool: PgPool) {
     let admin = blog(&pool).await;
@@ -599,19 +594,23 @@ async fn a_hidden_error_beside_a_missing_link_gives_no_code(pool: PgPool) {
     let outsider = draft(&admin, json!({})).await;
     let a = draft(&admin, json!({"next": outsider})).await;
     let b = draft(&admin, json!({"hid": outsider})).await;
+    let mut schema = ok(&admin, "GET", "/api/admin/collections/posts", None).await["schema"].take();
+    let must = json!({"name": "must", "type": "text", "required": true,
+                      "access": {"read": {"role": "admin"}}});
+    schema["fields"].as_array_mut().unwrap().push(must);
+    let body = json!({"schema": schema, "confirm": true});
+    ok(&admin, "PUT", "/api/admin/collections/posts", Some(body)).await;
+    edit(&admin, &a, json!({"must": "m"})).await;
     let res = batch(&key, vec![entry(&a), entry(&b)]).await;
     assert_problem(&res, 422);
-    assert_eq!(res.json["documents"], json!([0, 1]));
+    assert_eq!(res.json["documents"], json!([1]));
     assert_eq!(res.json["code"], json!(null));
     assert_eq!(
         errors(&res),
-        [
-            ("documents.0.next".to_owned(), MISSING_LINK.to_owned()),
-            (
-                "documents.1".to_owned(),
-                tachyon_core::validate::HIDDEN_ERRORS.to_owned()
-            ),
-        ]
+        [(
+            "documents.1".to_owned(),
+            tachyon_core::validate::HIDDEN_ERRORS.to_owned()
+        )]
     );
 }
 

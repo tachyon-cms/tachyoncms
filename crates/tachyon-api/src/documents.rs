@@ -415,6 +415,7 @@ pub async fn create(
                     &c,
                     &doc.data.0,
                     Sent::All,
+                    &Held::new(),
                     access.linked(),
                 )
                 .await?;
@@ -916,7 +917,18 @@ pub async fn update(
                 // check after it are checked before it's given up.
                 if let Some(current) = &unchanged {
                     let sent = Sent::Keys(&sent);
-                    filtered_links(tx, &state, &access, &c, current, sent, access.linked()).await?;
+                    let kept = link_ids(&c, &stored);
+                    filtered_links(
+                        tx,
+                        &state,
+                        &access,
+                        &c,
+                        current,
+                        sent,
+                        &kept,
+                        access.linked(),
+                    )
+                    .await?;
                 }
                 let doc = doc.map_err(|e| access.hide(&c, unique_error(&c, e), None))?;
                 if moves {
@@ -932,6 +944,7 @@ pub async fn update(
                     &c,
                     data,
                     Sent::Keys(&sent),
+                    &link_ids(&c, &stored),
                     access.linked(),
                 )
                 .await?;
