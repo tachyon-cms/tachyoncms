@@ -230,9 +230,10 @@ call PATCH "/api/kitchen/$k1" '{"title":"Everything at once, edited"}' >/dev/nul
 k2=$(call POST /api/kitchen "$(jq -nc --arg p "$k1" '{title:"A child, published",parent:$p}')" | id_of)
 call POST "/api/kitchen/$k2/publish" '' >/dev/null
 k3=$(call POST /api/kitchen '{"title":"Waiting for its date"}' | id_of)
-# Fixed, so fixtures agree. schedule.rs refuses a time over 10 years ahead, so not
-# 2099; from 2035-01-01 this is in the past and must move later.
-PUBLISH_AT=2035-01-01T00:00:00Z
+# Five years (of 365 days) from now, to the second: never in the past, which the
+# server refuses, and well inside schedule.rs's 10-year cap. jq's clock, so it's the
+# same on macOS and GNU. Each fixture records the time it got as scheduledJob.runAt.
+PUBLISH_AT=$(jq -nr '(now + 5 * 365 * 86400) | floor | todate')
 call PUT "/api/kitchen/$k3/schedule" "{\"publishAt\":\"$PUBLISH_AT\"}" >/dev/null
 say "drafts, history and schedule made"
 
