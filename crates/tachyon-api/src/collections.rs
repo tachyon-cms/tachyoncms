@@ -168,9 +168,12 @@ fn saved(
     Ok(world)
 }
 
-/// The parts of `upload` that depend on this server: the storage it names, `staticDir` and
-/// the pixel cap. The error is at its path, such as `upload.storage`. The schema routes and
-/// `tachyon schema apply` both run it.
+/// Why a schema write setting `skipSafeFetch` is refused while the host doesn't allow it.
+pub const SKIP_REFUSED: &str = "The server doesn't allow skipSafeFetch. Set [uploads] allow_skip_safe_fetch on the host to use it.";
+
+/// The parts of `upload` that depend on this server: the storage it names, `skipSafeFetch`,
+/// `staticDir` and the pixel cap. The error is at its path, such as `upload.storage`. The
+/// schema routes and `tachyon schema apply` both run it.
 pub fn check_upload(limits: &UploadLimits, schema: &CollectionSchema) -> Result<(), FieldError> {
     let Some(u) = &schema.upload else {
         return Ok(());
@@ -203,6 +206,11 @@ pub fn check_upload(limits: &UploadLimits, schema: &CollectionSchema) -> Result<
             );
         }
         Some(_) => {}
+    }
+    // Refused even when it's the stored value, so a save never keeps it silently; the fetch
+    // ignores it anyway (`SafeFetch::allowing_skip`).
+    if u.skip_safe_fetch.is_set() && !limits.allow_skip_safe_fetch {
+        return refuse("upload.skipSafeFetch", SKIP_REFUSED.into());
     }
     // The same rule every storage key follows, so a saved staticDir can't fail every upload.
     if let Some(dir) = &u.static_dir

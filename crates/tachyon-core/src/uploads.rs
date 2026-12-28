@@ -248,6 +248,17 @@ pub enum SkipSafeFetch {
     AllowList(Vec<UrlPattern>),
 }
 
+impl SkipSafeFetch {
+    /// Whether it skips the guard for any URL: `true`, or a list with an entry in it.
+    pub fn is_set(&self) -> bool {
+        match self {
+            Self::No => false,
+            Self::All => true,
+            Self::AllowList(list) => !list.is_empty(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum SkipShape {

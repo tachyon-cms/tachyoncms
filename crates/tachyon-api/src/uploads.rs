@@ -156,11 +156,34 @@ impl Incoming {
                 claimed(state, access, c, u, &f, limit.as_ref(), document).await
             }
             other => {
+                if matches!(other, Self::Url(..)) {
+                    warn_skip_ignored(state, &c.schema.slug, u);
+                }
                 let spool = other.spool(state, u).await?;
                 check_and_process(state, u, spool).await
             }
         }
     }
+}
+
+/// Logs, the first time per collection in this process, that `slug`'s `skipSafeFetch` is
+/// ignored because the host doesn't allow it (the fetch itself ignores it regardless).
+fn warn_skip_ignored(state: &AppState, slug: &str, u: &Upload) {
+    if !state.media.allow_skip_safe_fetch && u.skip_safe_fetch.is_set() && first_warning(slug) {
+        tracing::warn!(
+            "skipSafeFetch on {slug} is ignored: set [uploads] allow_skip_safe_fetch to allow it"
+        );
+    }
+}
+
+/// Whether this is the first time `slug` is asked about in this process.
+fn first_warning(slug: &str) -> bool {
+    static WARNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(slug.to_owned())
 }
 
 /// The 422 for a file in storage that isn't waiting for this caller: the same whether it
@@ -1805,6 +1828,14 @@ fn media_type(mime: &str) -> bool {
 mod tests {
     use super::*;
     use axum::body::Body;
+
+    /// An ignored skipSafeFetch is logged once per collection, never on every paste.
+    #[test]
+    fn the_ignored_skip_warning_is_said_once_per_collection() {
+        assert!(first_warning("warn-once-a"));
+        assert!(!first_warning("warn-once-a"));
+        assert!(first_warning("warn-once-b"));
+    }
 
     /// What reading `body`, sent with boundary `x`, refuses it with: its detail.
     async fn refusal(body: Vec<u8>) -> Option<String> {
