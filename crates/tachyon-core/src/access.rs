@@ -1475,8 +1475,19 @@ fn walk_path(
     caller: &Caller,
     doc: Option<&Map<String, Value>>,
 ) -> Option<bool> {
+    walk_path_for(fields, path, Action::Read, caller, doc)
+}
+
+/// `walk_path`, asking whether each field along `path` allows `action`.
+fn walk_path_for(
+    fields: &[Field],
+    path: &str,
+    action: Action,
+    caller: &Caller,
+    doc: Option<&Map<String, Value>>,
+) -> Option<bool> {
     let segments: Vec<&str> = path.split('.').collect();
-    walk(vec![fields], &segments, caller, doc, (false, false))
+    walk(vec![fields], &segments, action, caller, doc, (false, false))
 }
 
 /// `walk_path` on from `level`, inside `here` when it's known. `value` says whether the
@@ -1485,6 +1496,7 @@ fn walk_path(
 fn walk(
     mut level: Level,
     mut rest: &[&str],
+    action: Action,
     caller: &Caller,
     mut here: Option<&Map<String, Value>>,
     mut value: (bool, bool),
@@ -1498,7 +1510,7 @@ fn walk(
             // index can't be a name.
             return (value.0 || value.1 && number(segment)).then_some(true);
         }
-        if !all_allow(&peers, Action::Read, caller) {
+        if !all_allow(&peers, action, caller) {
             return Some(false);
         }
         let next_is_name = tail.first().is_some_and(|s| !number(s));
@@ -1517,8 +1529,8 @@ fn walk(
                     .collect()
             };
             return match (
-                walk(only(true), rest, caller, here, value),
-                walk(only(false), rest, caller, here, value),
+                walk(only(true), rest, action, caller, here, value),
+                walk(only(false), rest, action, caller, here, value),
             ) {
                 (Some(false), _) | (_, Some(false)) => Some(false),
                 (Some(true), Some(true)) => Some(true),
@@ -1599,6 +1611,19 @@ fn inside_row<'a>(f: &'a Field, row: Option<&Map<String, Value>>) -> Vec<&'a [Fi
 /// Whether `path` names a field the caller can read through every field along it.
 pub fn path_readable(fields: &[Field], path: &str, caller: &Caller) -> bool {
     walk_path(fields, path, caller, None) == Some(true)
+}
+
+/// Whether the caller may write the field at `path` with `action` (an update) through
+/// every field along it, as `error_visible` asks whether they read it: a path it can't
+/// settle counts as writable.
+pub fn path_writable(
+    fields: &[Field],
+    path: &str,
+    action: Action,
+    caller: &Caller,
+    doc: Option<&Map<String, Value>>,
+) -> bool {
+    walk_path_for(fields, path, action, caller, doc) != Some(false)
 }
 
 /// Whether `path` names a field in `fields`, readable or not.

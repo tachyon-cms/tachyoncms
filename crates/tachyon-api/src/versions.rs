@@ -36,7 +36,7 @@ use crate::files::{direct_urls, fill_upload_urls};
 use crate::globals::global;
 use crate::params::{diff_params, no_params, page_params};
 use crate::populate::{
-    LinkTargets, Sent, check_links, filtered_links, link_ids, link_targets, prepare,
+    Held, LinkTargets, Sent, check_links, filtered_links, link_ids, link_targets, prepare,
     published_links, vouched_links,
 };
 use crate::schedule::{PUBLISH, UNPUBLISH, dedupe_key};
@@ -905,6 +905,8 @@ async fn restore_version(
                 }
                 None => data.clone(),
             };
+            // The links the locked copy holds, for `filtered_links` to keep.
+            let mut held = Held::new();
             let mut doc = documents::update_in(
                 tx,
                 c.id,
@@ -915,7 +917,8 @@ async fn restore_version(
                 guard.as_ref(),
                 |current| {
                     let next = apply(current, &data)?;
-                    vouched_links(access, c, &next, &link_ids(c, current), &vouched)?;
+                    held = link_ids(c, current);
+                    vouched_links(access, c, &next, &held, &vouched)?;
                     Ok(next)
                 },
             )
@@ -928,16 +931,10 @@ async fn restore_version(
             if !renamed.is_empty() {
                 doc = documents::get(&mut *tx, c.id, d.id, copy).await?;
             }
-            filtered_links(
-                tx,
-                state,
-                access,
-                c,
-                &doc.data.0,
-                Sent::All,
-                access.linked(),
-            )
-            .await?;
+            // What the caller can neither read nor write came back from the copy as it was:
+            // kept, not judged. `restored` takes the version's value only where they write.
+            let read = access.linked();
+            filtered_links(tx, state, access, c, &doc.data.0, Sent::All, &held, read).await?;
             record(tx, c, &doc, copy, actor.map(|a| a.id), false).await?;
             crate::media_jobs::forget_old_in(tx, &renamed).await?;
             Ok(End::Commit(ControlFlow::Break(doc)))
