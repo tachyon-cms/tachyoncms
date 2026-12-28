@@ -641,6 +641,20 @@ pub(crate) async fn in_flight(
     }
 }
 
+/// Middleware for what `resolve` never sees, the admin's files and the 404 for no route: no
+/// caller is known there, so each takes a slot of `anonymous_in_flight` until its body ends,
+/// as `guard` gives anyone not signed in. Probes never come through here.
+pub(crate) async fn unresolved(
+    State(anonymous): State<Option<Arc<Semaphore>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    match take(anonymous.as_ref()) {
+        Ok(permit) => held(next.run(req).await, permit),
+        Err(_) => busy(),
+    }
+}
+
 /// A response body that holds its request's slots until it ends, fails or is dropped
 /// [M12]: a streamed download keeps its slot for as long as it streams.
 pub(crate) struct HeldBody<B, P> {
@@ -1233,7 +1247,7 @@ mod tests {
             uploads: Duration::from_secs(30),
         };
         let all = Arc::new(Semaphore::new(1));
-        let app = crate::layers(routes, limits, false, None, Some(all.clone()));
+        let app = crate::layers(routes, limits, false, None, Some(all.clone()), None);
         let get = |uri| {
             let app = app.clone();
             async move {
