@@ -11,7 +11,7 @@ Each folder here is a database a released version really wrote, so an upgrade te
   - `publicUrl` and `siteUrl`: the server's `public_url` and `[live_preview] site_url`.
   - `admin`: the seeded Admin's email and password, to sign in with after the upgrade.
   - `readAs`: who the hashes were read as. That's always the Admin, by a session from `POST /api/auth/login` with `"bearer": true`. The answers depend on the reader: the Admin sees fields that Viewers and Authors don't.
-  - `scheduledJob`: the pending publish's job `id`, its document and `runAt`. That's 2035-01-01, a fixed date inside the server's 10-year scheduling cap; see the seed.
+  - `scheduledJob`: the pending publish's job `id`, its document and `runAt`. The seed schedules it five years after the fixture was made, inside the server's 10-year cap; v0.6.0's is 2035-01-01. Once that time passes, the restored server publishes it, and the drill checks that instead.
   - `collections`: for each collection, `count`, `ids`, `trash` (the trashed ids) and two hashes per id. Both are the SHA-256 of `GET /api/{collection}/{id}` (with `?draft=true` where `drafts` is true) after `jq -cS .` sorts its keys:
     - `sha256` hashes the answer as given. It matches only a server that runs with the same `publicUrl`, because upload documents and the documents that populate them carry file URLs built from it.
     - `sha256WithoutPublicUrl` hashes it after the URL the server ran with was cut out of every string. Here that's `publicUrl`. It matches a server on any URL, so long as you cut that server's own URL.
