@@ -2212,8 +2212,8 @@ async fn skip_safe_fetch_works_with_the_host_setting(pool: PgPool) {
     assert_eq!(res.status, 201, "{}", res.json);
 }
 
-/// A create, an update, a preview and an update carrying the stored value unchanged are
-/// all refused while the host doesn't allow it.
+/// A create, an update and a preview that set a new `skipSafeFetch`, or change a stored one,
+/// are refused while the host doesn't allow it.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_schema_write_setting_skip_safe_fetch_is_refused_without_it(pool: PgPool) {
     let d = dirs();
@@ -2239,7 +2239,7 @@ async fn a_schema_write_setting_skip_safe_fetch_is_refused_without_it(pool: PgPo
         assert_skip_refused(&res);
     }
     collection(&app, "plain", json!({})).await;
-    for skip in [json!(true), list] {
+    for skip in [json!(true), list.clone()] {
         let body = json!({"schema": schema("plain", skip)});
         let res = call(
             &app,
@@ -2258,14 +2258,58 @@ async fn a_schema_write_setting_skip_safe_fetch_is_refused_without_it(pool: PgPo
         .await;
         assert_skip_refused(&res);
     }
-    // The stored value, sent back unchanged with another change, as an admin save does.
+    // A stored `true` changed to a list is a new value too.
+    let body = json!({"schema": schema("kept", list)});
+    let res = call(
+        &app,
+        "PUT",
+        "/api/admin/collections/kept",
+        Some(body.clone()),
+    )
+    .await;
+    assert_skip_refused(&res);
+    let res = call(
+        &app,
+        "POST",
+        "/api/admin/collections/kept/preview",
+        Some(body),
+    )
+    .await;
+    assert_skip_refused(&res);
+}
+
+/// The stored value sent back unchanged with another change, as an admin save does, passes
+/// without the setting, and stays inert: a paste to a private address is still refused.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_unchanged_skip_safe_fetch_passes_and_stays_inert(pool: PgPool) {
+    let d = dirs();
+    let allowed = admin(&pool, &d).await;
+    collection(&allowed, "kept", json!({"upload": {"skipSafeFetch": true}})).await;
+    let app = tachyon_api::router_with(pool.clone(), strict(&d))
+        .await
+        .unwrap();
+    let app = signed_in(app, ADMIN).await;
     let stored = ok(&app, "GET", "/api/admin/collections/kept", None).await;
     let mut kept = stored["schema"].clone();
     assert_eq!(kept["upload"]["skipSafeFetch"], true, "{stored}");
     kept["fields"][0]["label"] = json!("Alt text");
     let body = json!({"schema": kept});
-    let res = call(&app, "PUT", "/api/admin/collections/kept", Some(body)).await;
-    assert_skip_refused(&res);
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections/kept/preview",
+        Some(body.clone()),
+    )
+    .await;
+    ok(&app, "PUT", "/api/admin/collections/kept", Some(body)).await;
+    let saved = ok(&app, "GET", "/api/admin/collections/kept", None).await;
+    assert_eq!(saved["schema"]["fields"][0]["label"], "Alt text", "{saved}");
+    assert_eq!(saved["schema"]["upload"]["skipSafeFetch"], true, "{saved}");
+    let addr = file_server("cat.png", png(3, 2)).await;
+    let url = format!("http://{addr}/cat.png");
+    let res = call(&app, "POST", "/api/kept", Some(pasted(&url, "x"))).await;
+    assert_eq!(at_url(&res), "this URL points at a private address");
+    assert_eq!(file_rows(&pool).await, 0);
 }
 
 /// Clearing it, as `false`, an empty list or leaving it out, is allowed without the setting.

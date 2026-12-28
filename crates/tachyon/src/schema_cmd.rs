@@ -225,7 +225,9 @@ pub async fn run(
     }
     for s in &wanted {
         // What the API checks at save against this server's storages and limits.
-        check_upload(uploads, s).map_err(|e| anyhow!("{}: {}: {}", s.slug, e.path, e.message))?;
+        let stored = existing.iter().find(|c| c.slug == s.slug);
+        check_upload(uploads, s, stored)
+            .map_err(|e| anyhow!("{}: {}: {}", s.slug, e.path, e.message))?;
         for target in s.relation_targets() {
             let mut known = wanted.iter().chain(&existing);
             if !known.any(|o| o.slug == target && o.kind == CollectionKind::Collection) {
@@ -441,6 +443,31 @@ mod tests {
         .await
         .unwrap();
         assert!(out.contains("media"), "{out}");
+        // Stored now: the same value applies unchanged without the setting, a changed one
+        // is refused, and clearing it applies.
+        run(
+            &pool,
+            &limits(),
+            &file(json!(true)),
+            &BTreeMap::new(),
+            Some(false),
+        )
+        .await
+        .unwrap();
+        let changed = file(json!([{"hostname": "localhost"}]));
+        let e = run(&pool, &limits(), &changed, &BTreeMap::new(), Some(false))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains(tachyon_api::SKIP_REFUSED), "{e}");
+        run(
+            &pool,
+            &limits(),
+            &file(json!(false)),
+            &BTreeMap::new(),
+            Some(false),
+        )
+        .await
+        .unwrap();
     }
 
     fn posts(fields: Value) -> CollectionSchema {

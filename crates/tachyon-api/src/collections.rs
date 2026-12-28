@@ -164,17 +164,31 @@ fn saved(
     }
     let world = state.schemas.with_saved(schema).map_err(schema_error)?;
     world[0].check_as(builtin).map_err(schema_error)?;
-    check_upload(&state.media.limits(), schema).map_err(|e| ApiError::Validation(vec![e]))?;
+    let stored = if new {
+        None
+    } else {
+        state.schemas.get(&schema.slug)
+    };
+    check_upload(
+        &state.media.limits(),
+        schema,
+        stored.as_ref().map(|c| &c.schema.0),
+    )
+    .map_err(|e| ApiError::Validation(vec![e]))?;
     Ok(world)
 }
 
-/// Why a schema write setting `skipSafeFetch` is refused while the host doesn't allow it.
+/// Why a schema write setting a new `skipSafeFetch` is refused while the host doesn't allow it.
 pub const SKIP_REFUSED: &str = "The server doesn't allow skipSafeFetch. Set [uploads] allow_skip_safe_fetch on the host to use it.";
 
 /// The parts of `upload` that depend on this server: the storage it names, `skipSafeFetch`,
-/// `staticDir` and the pixel cap. The error is at its path, such as `upload.storage`. The
-/// schema routes and `tachyon schema apply` both run it.
-pub fn check_upload(limits: &UploadLimits, schema: &CollectionSchema) -> Result<(), FieldError> {
+/// `staticDir` and the pixel cap. `stored` is the schema as saved, if it is. The error is at
+/// its path, such as `upload.storage`. The schema routes and `tachyon schema apply` both run it.
+pub fn check_upload(
+    limits: &UploadLimits,
+    schema: &CollectionSchema,
+    stored: Option<&CollectionSchema>,
+) -> Result<(), FieldError> {
     let Some(u) = &schema.upload else {
         return Ok(());
     };
@@ -207,9 +221,13 @@ pub fn check_upload(limits: &UploadLimits, schema: &CollectionSchema) -> Result<
         }
         Some(_) => {}
     }
-    // Refused even when it's the stored value, so a save never keeps it silently; the fetch
-    // ignores it anyway (`SafeFetch::allowing_skip`).
-    if u.skip_safe_fetch.is_set() && !limits.allow_skip_safe_fetch {
+    // A new or changed value is refused; the stored one, sent back unchanged, passes so a
+    // save of other settings still works. It stays inert: the fetch ignores it unless the
+    // host allows it (`SafeFetch::allowing_skip`), which is the guard that counts.
+    let unchanged = stored
+        .and_then(|s| s.upload.as_ref())
+        .is_some_and(|s| s.skip_safe_fetch == u.skip_safe_fetch);
+    if u.skip_safe_fetch.is_set() && !limits.allow_skip_safe_fetch && !unchanged {
         return refuse("upload.skipSafeFetch", SKIP_REFUSED.into());
     }
     // The same rule every storage key follows, so a saved staticDir can't fail every upload.
