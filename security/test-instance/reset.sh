@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Starts the review instance and puts it back to its seeded state.
 #
-#   security/test-instance/reset.sh
+#   security/test-instance/reset.sh            start, or put back to the seeded state
+#   security/test-instance/reset.sh --reseed   delete everything, then seed from scratch
 #
 # First run: starts everything, seeds it with seed.sh, writes the credentials to
 # state/credentials.json, then saves the seeded database and bucket in state/.
 # Every later run: drops the database, restores both from state/ and starts it
-# again, in well under a minute. To seed from scratch, run
-# `docker compose -p tachyon-review -f compose.yml down -v` and delete state/.
+# again, in well under a minute. --reseed removes the containers, their volumes and
+# state/ first, so the run that follows is a first run.
 #
 # TACHYON_IMAGE              the CMS image, until compose.yml pins a release by digest
 # TACHYON_REVIEW_HTTPS_PORT  the host port for https://localhost, default 443
@@ -21,6 +22,13 @@ set -euo pipefail
 cd "$(dirname "$0")"
 die() { echo "reset.sh: $*" >&2; exit 1; }
 say() { echo "reset: $*" >&2; }
+
+RESEED=false
+case "${1:-}" in
+  "") ;;
+  --reseed) RESEED=true ;;
+  *) die "unknown argument \`$1\`; the only one is --reseed" ;;
+esac
 
 for tool in docker curl jq; do
   command -v "$tool" >/dev/null || die "$tool is needed"
@@ -42,27 +50,38 @@ psql_as() { compose exec -T postgres psql -q -v ON_ERROR_STOP=1 -U tachyon "$@";
 start() {
   compose up -d --wait
   compose cp caddy:/data/caddy/pki/authorities/local/root.crt state/root.crt
+  # At most 2 x 20 probes of up to 5 s each, so a stalled port can't hang the run.
   local try
   for try in 1 2; do
     for _ in $(seq 1 20); do
-      curl -fsS --cacert state/root.crt -o /dev/null "$URL/readyz" 2>/dev/null && return 0
+      probe 2>/dev/null && return 0
       sleep 0.5
     done
-    [ "$try" = 1 ] && say "$URL doesn't answer from this machine; restarting caddy" && compose restart caddy
+    if [ "$try" = 1 ]; then
+      say "$URL doesn't answer from this machine; restarting caddy"
+      compose restart caddy
+    fi
   done
+  # Once more with curl's own error showing: a reset connection, a timeout or a
+  # certificate that doesn't match state/root.crt.
+  probe || true
   die "$URL/readyz doesn't answer from this machine, though the containers are healthy"
 }
+probe() { curl -fsS --max-time 5 --cacert state/root.crt -o /dev/null "$URL/readyz"; }
 
-mkdir -p state
 SECONDS=0
+if $RESEED; then
+  say "removing $PROJECT's containers and volumes, and state/"
+  compose --profile tools down -v
+  rm -rf state
+fi
+mkdir -p state
 
 if [ ! -s state/seed.sql ]; then
-  # No saved state but volumes left: a first run that stopped partway, which would
-  # seed on top of whatever it left.
+  # Volumes but no saved state: a first run that stopped partway, or state/ deleted.
+  # Seeding on top of either would fail or mix two instances.
   if [ -n "$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")" ]; then
-    die "there's no saved state, but $PROJECT has volumes from a run that didn't finish; run
-  docker compose -p $PROJECT -f $PWD/compose.yml down -v
-then reset.sh again to seed from scratch"
+    die "$PROJECT has volumes but no saved state in state/ (a first run stopped partway, or state/ was deleted); run \`$0 --reseed\` to seed from scratch"
   fi
   say "no saved state: starting a fresh instance and seeding it"
   start
@@ -77,7 +96,7 @@ then reset.sh again to seed from scratch"
   start
   say "seeded in ${SECONDS}s; credentials in $PWD/state/credentials.json"
 else
-  [ -s state/rustfs.tar ] || die "state/rustfs.tar is missing; delete state/ to seed again"
+  [ -s state/rustfs.tar ] || die "state/ has seed.sql but no rustfs.tar; run \`$0 --reseed\` to seed from scratch"
   compose stop cms rustfs
   compose up -d --wait postgres
   psql_as -d postgres -c 'DROP DATABASE IF EXISTS tachyon WITH (FORCE)' -c 'CREATE DATABASE tachyon OWNER tachyon'

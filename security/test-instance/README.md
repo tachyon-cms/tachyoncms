@@ -79,13 +79,13 @@ security/test-instance/reset.sh
 
 It stops the CMS and the bucket, drops the database, restores the seeded dump and the bucket's files, and starts everything again. It prints the time it took, which should be well under a minute. Sessions, keys, the share link and the preview token in `state/credentials.json` all work again afterwards.
 
-To seed from scratch instead, delete everything, then run it once more. Do the same if a first run stops partway: the next run sees the volumes it left without any saved state, and refuses until you do.
+To seed from scratch instead, run it with `--reseed`. It removes the containers, their volumes and `state/`, then seeds a fresh instance, as the first run did:
 
 ```sh
-docker compose -p tachyon-review -f security/test-instance/compose.yml down -v
-rm -rf security/test-instance/state
-security/test-instance/reset.sh
+security/test-instance/reset.sh --reseed
 ```
+
+That's also the way out when a first run stops partway, or when `state/` goes missing. A plain run then finds volumes with no saved state, refuses, and tells you to reseed.
 
 ## Trusting the local CA
 
