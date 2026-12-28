@@ -49,6 +49,8 @@ async fn a_pasted_waits_end_before_the_request_does(pool: PgPool) {
             temp_dir: temp.clone(),
             timeout: Duration::from_secs(4),
             storages: Arc::new(storages),
+            // Pastes reach fixture servers on 127.0.0.1 through skipSafeFetch.
+            allow_skip_safe_fetch: true,
             ..UploadsConfig::default()
         },
         ..Options::default()
