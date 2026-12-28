@@ -1002,6 +1002,58 @@ mod tests {
         assert!(limits.gates.lock().unwrap().is_empty(), "a gate was left");
     }
 
+    /// The deny cache at its edge, on a paused clock: a refusal answers from the cache to
+    /// the last nanosecond, lapses at the instant it was given, and then Postgres decides,
+    /// which still refuses: the lapse allows nothing by itself. Here, not in
+    /// `tests/limits_bypass.rs`: the cache's clock and its query count are inside.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_refusal_lapses_at_its_edge_and_postgres_decides_after(pool: PgPool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let limits = limiter(1);
+        let (rule, client) = (Rule::AnonymousWrites, "6.6.6.6");
+        assert_eq!(limits.check(&pool, rule, client).await, Verdict::Allowed);
+        assert!(matches!(
+            limits.check(&pool, rule, client).await,
+            Verdict::Refused { .. }
+        ));
+        let asked = limits.hits_total.load(SeqCst);
+        let key = (rule, client.to_owned());
+        tokio::time::pause();
+        let until = limits.denied.lock().unwrap()[&key];
+        let left = until.duration_since(Instant::now());
+        assert!(left > Duration::from_millis(1), "{left:?}");
+        tokio::time::advance(left - Duration::from_nanos(1)).await;
+        assert_eq!(limits.cached(rule, client), Some(1));
+        assert_eq!(
+            limits.check(&pool, rule, client).await,
+            Verdict::Refused { retry_after: 1 }
+        );
+        assert_eq!(
+            limits.hits_total.load(SeqCst),
+            asked,
+            "the cache asked Postgres"
+        );
+        tokio::time::advance(Duration::from_nanos(1)).await;
+        assert_eq!(Instant::now(), until);
+        // The query needs the clock running, or the paused one jumps to the bound.
+        tokio::time::resume();
+        assert!(matches!(
+            limits.check(&pool, rule, client).await,
+            Verdict::Refused { .. }
+        ));
+        assert_eq!(
+            limits.hits_total.load(SeqCst),
+            asked + 1,
+            "the lapse wasn't asked about"
+        );
+        assert!(limits.denied.lock().unwrap().contains_key(&key));
+        let hits: i32 = sqlx::query_scalar("SELECT hits FROM rate_counts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(hits, 1);
+    }
+
     /// Here, not in `tests/in_flight.rs`: no route there panics.
     #[tokio::test]
     async fn a_slot_comes_back_after_a_panic() {

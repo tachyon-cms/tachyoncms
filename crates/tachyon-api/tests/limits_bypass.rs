@@ -1,0 +1,1440 @@
+//! G4 item 6: every way around the rate limits an attacker would try, and proof that none
+//! works. Forwarding headers from peers that aren't trusted, and from trusted peers chained
+//! right and wrong; rotating addresses inside one IPv6 /64, and IPv4 dressed as IPv6; path
+//! spellings, `HEAD`, `OPTIONS` and method-override headers; token formats the server
+//! doesn't know and every kind of bad credential; pipelined requests on one connection;
+//! parallel failures; the lockout across addresses; and a signed-in editor, who no other
+//! address's failures may refuse. A test about "every route" walks `route_table()`.
+//!
+//! The deny cache's edge is in `src/limits.rs`'s tests, where its clock can be paused.
+
+mod common;
+#[path = "common/needs.rs"]
+mod needs;
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderValue, Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tachyon_api::auth::client::ClientIpHeader;
+use tachyon_api::{
+    LimitRule, LimitsConfig, LivePreviewConfig, Options, RouteInfo, parse_rate, route_table,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use common::{ADMIN, ORIGIN, PASSWORD};
+use needs::{call, concrete};
+
+const WRITE: &str = r#"{"title": "hi"}"#;
+const AW: &str = "anonymous_writes";
+const CF: &str = "credential_failures";
+
+/// Options with the two rules set as the config writes them.
+fn limits(anonymous_writes: &str, credential_failures: &str) -> Options {
+    Options {
+        limits: LimitsConfig {
+            anonymous_writes: parse_rate(anonymous_writes).unwrap(),
+            credential_failures: parse_rate(credential_failures).unwrap(),
+            ..LimitsConfig::default()
+        },
+        live_preview: LivePreviewConfig {
+            site_url: Some("https://site.example/".into()),
+            ..LivePreviewConfig::default()
+        },
+        ..Options::default()
+    }
+}
+
+/// `options` behind proxies in `nets`, which name the client in `header`.
+fn behind(mut options: Options, nets: &[&str], header: ClientIpHeader) -> Options {
+    options.auth.trusted_proxies = nets.iter().map(|n| n.parse().unwrap()).collect();
+    options.auth.client_ip_header = header;
+    options
+}
+
+/// The API on `pool`, set up, with `messages` (anyone may create) and `pages` (drafts and
+/// share links): the API as anyone, and as its Admin.
+async fn site(pool: &PgPool, options: Options) -> (Router, Router) {
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let res = common::send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
+    assert_eq!(res.status, 201, "setup: {}", res.json);
+    let admin = common::signed_in(app.clone(), ADMIN).await;
+    for schema in [
+        json!({"slug": "messages",
+               "access": {"create": {"or": [{"signedIn": true}, {"signedIn": false}]}},
+               "fields": [{"name": "title", "type": "text"}]}),
+        json!({"slug": "pages", "versions": {"drafts": true},
+               "admin": {"preview": {"url": "/p/{path}", "shareUrl": "/p/{path}"},
+                         "livePreview": {"url": "/p/{path}"}},
+               "fields": [{"name": "path", "type": "text"}]}),
+    ] {
+        let res = common::send(
+            &admin,
+            "POST",
+            "/api/admin/collections",
+            Some(&schema.to_string()),
+        )
+        .await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    (app, admin)
+}
+
+/// Another router on `pool`'s database, already set up by `site`.
+async fn another(pool: &PgPool, options: Options) -> Router {
+    tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap()
+}
+
+/// A request from `peer` with `headers` (appended, so a name may repeat) and `body`.
+fn req(
+    peer: &str,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, HeaderValue)],
+    body: Option<&str>,
+) -> Request<Body> {
+    let peer = SocketAddr::new(peer.parse().unwrap(), 40_000);
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .extension(axum::extract::ConnectInfo(peer));
+    for (name, value) in headers {
+        b = b.header(*name, value.clone());
+    }
+    if body.is_some() {
+        b = b.header("content-type", "application/json");
+    }
+    b.body(body.map_or_else(Body::empty, |s| Body::from(s.to_owned())))
+        .unwrap()
+}
+
+/// What came back: the status, the route-table row `routes::tag` put on the answer (none
+/// when no row's handler was routed to), and the JSON.
+struct Out {
+    status: StatusCode,
+    row: Option<RouteInfo>,
+    json: Value,
+}
+
+async fn go(app: &Router, req: Request<Body>) -> Out {
+    let res = call(app, req).await;
+    let status = res.status();
+    let row = res.extensions().get::<RouteInfo>().cloned();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    Out {
+        status,
+        row,
+        json: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    }
+}
+
+fn h(value: &str) -> HeaderValue {
+    HeaderValue::from_str(value).unwrap()
+}
+
+/// An anonymous create in `messages` from `peer`, with `headers`.
+async fn write(app: &Router, peer: &str, headers: &[(&str, HeaderValue)]) -> Out {
+    go(
+        app,
+        req(peer, Method::POST, "/api/messages", headers, Some(WRITE)),
+    )
+    .await
+}
+
+/// A `GET /api/messages` from `peer` with a bearer that resolves to nobody.
+async fn bad_bearer(app: &Router, peer: &str, headers: &[(&str, HeaderValue)]) -> Out {
+    let mut headers = headers.to_vec();
+    headers.push(("authorization", h("Bearer tcy_nope_bad")));
+    go(app, req(peer, Method::GET, "/api/messages", &headers, None)).await
+}
+
+fn assert_limited(out: &Out, what: &str) {
+    assert_eq!(out.status, 429, "{what}: {}", out.json);
+    assert_eq!(out.json["code"], "rate_limited", "{what}: {}", out.json);
+}
+
+/// The hits counted under `rule`, by client.
+async fn counts(pool: &PgPool, rule: &str) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "SELECT client, sum(hits)::int8 FROM rate_counts WHERE rule = $1
+         GROUP BY client ORDER BY client",
+    )
+    .bind(rule)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// The hits counted under `rule` for `client`.
+async fn hits(pool: &PgPool, rule: &str, client: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT coalesce(sum(hits), 0)::int8 FROM rate_counts WHERE rule = $1 AND client = $2",
+    )
+    .bind(rule)
+    .bind(client)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The `n`th address of a block no other test here uses, one per row or case.
+fn addr(block: u8, n: usize) -> String {
+    format!("198.{block}.{}.{}", n / 250, n % 250 + 1)
+}
+
+/// The rows behind the session layer, which the rate rules see.
+fn limited_rows() -> Vec<RouteInfo> {
+    route_table()
+        .into_iter()
+        .filter(|r| r.limit != LimitRule::None)
+        .collect()
+}
+
+/// `row`'s path, filled in, with its sample's query.
+fn uri(row: &RouteInfo) -> String {
+    let path = concrete(row.path);
+    match row.sample.query {
+        Some(q) => format!("{path}?{}", concrete(q)),
+        None => path,
+    }
+}
+
+/// `row`'s sample body, filled in as its path is.
+fn body(row: &RouteInfo) -> Option<String> {
+    row.sample.body.map(concrete)
+}
+
+/// A heavy test's pool, closed when it's done (`common::heavy`).
+async fn heavy(opts: PgPoolOptions, connect: PgConnectOptions) -> PgPool {
+    common::heavy(opts, connect).await
+}
+
+// ---------------------------------------------------------------------------------------
+// Who the client is: forwarding headers, IPv6 and mapped IPv4.
+// ---------------------------------------------------------------------------------------
+
+/// The spoofs an attacker would send in `name`: one address, a list, an RFC 7239 element.
+fn spoofs(name: &str, n: usize) -> Vec<HeaderValue> {
+    let a = format!("192.0.2.{}", n % 250 + 1);
+    let b = format!("2001:db8:5:{n:x}::1");
+    let values = match name {
+        "forwarded" => vec![
+            format!("for={a}"),
+            format!("for=\"[{b}]:80\""),
+            format!("for={a}, for=192.0.2.250"),
+            format!("for={a};proto=https;by=10.0.0.1"),
+        ],
+        _ => vec![
+            a.clone(),
+            b.clone(),
+            format!("{a}, 192.0.2.250"),
+            format!("[{b}]:443"),
+            format!("{a}:8080"),
+        ],
+    };
+    values.into_iter().map(|v| h(&v)).collect()
+}
+
+/// For every `ClientIpHeader` the config can name, a peer outside `trusted_proxies` that
+/// sends it, and every other forwarding header, in any case, one line or several, is still
+/// counted as itself, under both rules.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn spoofed_forwarding_headers_from_untrusted_peers_change_nothing(pool: PgPool) {
+    let _ = site(&pool, limits("1/hour", "1/hour")).await;
+    for (i, name) in ClientIpHeader::NAMES.iter().enumerate() {
+        let header = ClientIpHeader::from_name(&name.to_ascii_uppercase()).unwrap();
+        assert_eq!(header.name(), *name);
+        let options = behind(limits("1/hour", "1/hour"), &["10.0.0.0/8"], header);
+        let app = another(&pool, options).await;
+        let peer = format!("203.0.113.{}", i + 1);
+        // The configured header first, then every name the config could have chosen.
+        let first = spoofs(name, 0).remove(0);
+        let out = write(&app, &peer, &[(name, first.clone())]).await;
+        assert_eq!(out.status, 201, "{name}: {}", out.json);
+        assert_eq!(bad_bearer(&app, &peer, &[(name, first)]).await.status, 401);
+        let mut tries = 0;
+        for (j, other) in ClientIpHeader::NAMES.iter().enumerate() {
+            for value in spoofs(other, j + 1) {
+                // One line, the same line twice, and two different lines.
+                let lines: [&[(&str, HeaderValue)]; 3] = [
+                    &[(other, value.clone())],
+                    &[(other, value.clone()), (other, value.clone())],
+                    &[(other, value.clone()), (other, h("192.0.2.251"))],
+                ];
+                for lines in lines {
+                    let what = format!("{name}: {other} {lines:?}");
+                    assert_limited(&write(&app, &peer, lines).await, &what);
+                    assert_limited(&bad_bearer(&app, &peer, lines).await, &what);
+                    tries += 1;
+                }
+            }
+        }
+        assert!(tries > 50, "{tries}");
+        // Upper case on the name changes nothing: header names aren't case-sensitive.
+        let loud = name.to_ascii_uppercase();
+        let lines = [(loud.as_str(), h("192.0.2.77"))];
+        assert_limited(&write(&app, &peer, &lines).await, &loud);
+        // A peer that sends nothing is still the same count.
+        assert_limited(&write(&app, &peer, &[]).await, name);
+        assert_eq!(hits(&pool, AW, &peer).await, 1, "{name}");
+        assert_eq!(hits(&pool, CF, &peer).await, 1, "{name}");
+    }
+    // Nothing but the six peers was ever counted.
+    let peers: Vec<_> = (1..=6).map(|i| (format!("203.0.113.{i}"), 1)).collect();
+    assert_eq!(counts(&pool, AW).await, peers);
+    assert_eq!(counts(&pool, CF).await, peers);
+}
+
+/// Behind a trusted proxy, only the configured header is read, and only as it's chained:
+/// what the client wrote to the left of the proxy's entry never moves its count, a second
+/// line of a one-address header leaves the proxy's own address, and another header naming
+/// some other client is ignored.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_trusted_peer_is_read_only_as_chained(pool: PgPool) {
+    let _ = site(&pool, limits("1/hour", "off")).await;
+    let proxy = "10.0.0.1";
+    for (i, name) in ClientIpHeader::NAMES.iter().enumerate() {
+        let header = ClientIpHeader::from_name(name).unwrap();
+        let app = another(
+            &pool,
+            behind(limits("1/hour", "off"), &["10.0.0.0/8"], header),
+        )
+        .await;
+        let client = format!("198.51.100.{}", i + 1);
+        let list = matches!(*name, "x-forwarded-for" | "forwarded");
+        let entry = |ip: &str| match *name {
+            "forwarded" if ip.contains(':') => format!("for=\"[{ip}]\""),
+            "forwarded" => format!("for={ip}"),
+            _ => ip.to_owned(),
+        };
+        // Chained right: the client, as the proxy heard it, is counted.
+        let out = write(&app, proxy, &[(name, h(&entry(&client)))]).await;
+        assert_eq!(out.status, 201, "{name}: {}", out.json);
+        assert_eq!(hits(&pool, AW, &client).await, 1, "{name}");
+        if list {
+            // The client prepends whatever it likes; the proxy appends what it heard, on the
+            // same line or a line of its own, and a second trusted hop appends the first.
+            for n in 0..20 {
+                let forged = entry(&format!("192.0.2.{}", n + 1));
+                let joined = format!("{forged}, {}", entry(&client));
+                let hopped = format!("{joined}, {}", entry("10.0.0.2"));
+                for lines in [
+                    vec![(*name, h(&joined))],
+                    vec![(*name, h(&forged)), (*name, h(&entry(&client)))],
+                    vec![(*name, h(&hopped))],
+                ] {
+                    let what = format!("{name}: {lines:?}");
+                    assert_limited(&write(&app, proxy, &lines).await, &what);
+                }
+            }
+        } else {
+            // A one-address header holding two, on one line or two, names nobody: the proxy
+            // itself is counted, never either address.
+            let two = [(*name, h(&entry(&client))), (*name, h("192.0.2.9"))];
+            let out = write(&app, proxy, &two).await;
+            assert_eq!(out.status, 201, "{name}: {two:?}: {}", out.json);
+            let listed = [(*name, h(&format!("192.0.2.9, {client}")))];
+            assert_limited(
+                &write(&app, proxy, &listed).await,
+                &format!("{name}: {listed:?}"),
+            );
+            assert_eq!(hits(&pool, AW, "192.0.2.9").await, 0, "{name}");
+            assert_eq!(hits(&pool, AW, proxy).await, 1, "{name}");
+            sqlx::query("DELETE FROM rate_counts WHERE client = $1")
+                .bind(proxy)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        // Every other header naming someone else is ignored: the configured one decides.
+        for other in ClientIpHeader::NAMES.iter().filter(|o| *o != name) {
+            let lines = [(*other, h("192.0.2.200")), (*name, h(&entry(&client)))];
+            assert_limited(
+                &write(&app, proxy, &lines).await,
+                &format!("{name}+{other}"),
+            );
+        }
+        assert_eq!(hits(&pool, AW, &client).await, 1, "{name}");
+        assert_eq!(hits(&pool, AW, "192.0.2.200").await, 0, "{name}");
+    }
+    assert!(
+        counts(&pool, AW)
+            .await
+            .iter()
+            .all(|(c, _)| c.starts_with("198.51.100.")),
+        "{:?}",
+        counts(&pool, AW).await
+    );
+}
+
+/// Sixty-four addresses inside one /64, as the peer and through a trusted proxy in every
+/// spelling an address takes, are one count under both rules. The /64 next door is its own
+/// count: rotating /64s is the accepted M8 risk, not a way around one.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn rotating_inside_one_v6_64_shares_one_count(pool: PgPool) {
+    let _ = site(&pool, limits("1/hour", "1/hour")).await;
+    let options = behind(
+        limits("1/hour", "1/hour"),
+        &["10.0.0.0/8"],
+        ClientIpHeader::XForwardedFor,
+    );
+    let app = another(&pool, options).await;
+    assert_eq!(write(&app, "2001:db8:1:2::1", &[]).await.status, 201);
+    assert_eq!(bad_bearer(&app, "2001:db8:1:2::1", &[]).await.status, 401);
+    for n in 0..64u64 {
+        let low = n.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let s = [
+            low >> 48,
+            (low >> 32) & 0xffff,
+            (low >> 16) & 0xffff,
+            low & 0xffff,
+        ];
+        let peer = format!("2001:db8:1:2:{:x}:{:x}:{:x}:{:x}", s[0], s[1], s[2], s[3]);
+        assert_limited(&write(&app, &peer, &[]).await, &peer);
+        assert_limited(&bad_bearer(&app, &peer, &[]).await, &peer);
+        for spelled in [
+            peer.clone(),
+            peer.to_ascii_uppercase(),
+            format!("[{peer}]"),
+            format!("[{peer}]:443"),
+            format!(
+                "2001:0db8:0001:0002:{:04x}:{:04x}:{:04x}:{:04x}",
+                s[0], s[1], s[2], s[3]
+            ),
+        ] {
+            let lines = [("x-forwarded-for", h(&spelled))];
+            assert_limited(&write(&app, "10.0.0.1", &lines).await, &spelled);
+            assert_limited(&bad_bearer(&app, "10.0.0.1", &lines).await, &spelled);
+        }
+    }
+    assert_eq!(write(&app, "2001:db8:1:3::1", &[]).await.status, 201);
+    let want = [
+        ("2001:db8:1:2::/64".into(), 1),
+        ("2001:db8:1:3::/64".into(), 1),
+    ];
+    assert_eq!(counts(&pool, AW).await, want);
+    assert_eq!(counts(&pool, CF).await, [("2001:db8:1:2::/64".into(), 1)]);
+}
+
+/// An IPv4 client written as IPv4-mapped IPv6, as the peer or through a proxy, in either
+/// spelling, is the IPv4 address's count, never a second one.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn ipv4_mapped_ipv6_shares_the_v4_count(pool: PgPool) {
+    let _ = site(&pool, limits("1/hour", "1/hour")).await;
+    let options = behind(
+        limits("1/hour", "1/hour"),
+        &["10.0.0.0/8"],
+        ClientIpHeader::XForwardedFor,
+    );
+    let app = another(&pool, options).await;
+    assert_eq!(write(&app, "203.0.113.7", &[]).await.status, 201);
+    assert_eq!(bad_bearer(&app, "203.0.113.7", &[]).await.status, 401);
+    for peer in [
+        "::ffff:203.0.113.7",
+        "::ffff:cb00:7107",
+        "::FFFF:203.0.113.7",
+    ] {
+        assert_limited(&write(&app, peer, &[]).await, peer);
+        assert_limited(&bad_bearer(&app, peer, &[]).await, peer);
+    }
+    for spelled in [
+        "::ffff:203.0.113.7",
+        "[::ffff:203.0.113.7]",
+        "[::ffff:cb00:7107]:80",
+        "0:0:0:0:0:ffff:cb00:7107",
+    ] {
+        let lines = [("x-forwarded-for", h(spelled))];
+        assert_limited(&write(&app, "10.0.0.1", &lines).await, spelled);
+        assert_limited(&bad_bearer(&app, "10.0.0.1", &lines).await, spelled);
+        // A mapped proxy is still the trusted proxy.
+        assert_limited(&write(&app, "::ffff:10.0.0.1", &lines).await, spelled);
+    }
+    assert_eq!(counts(&pool, AW).await, [("203.0.113.7".into(), 1)]);
+    assert_eq!(counts(&pool, CF).await, [("203.0.113.7".into(), 1)]);
+}
+
+// ---------------------------------------------------------------------------------------
+// What the request is: path spellings, methods, overrides.
+// ---------------------------------------------------------------------------------------
+
+/// A rule, the headers that make a request count under it, and the address block it's sent from.
+type Case<'a> = (&'a str, &'a [(&'a str, HeaderValue)], u8);
+
+/// The spellings of `path` a router could be fooled by: case, trailing and doubled slashes,
+/// dot segments raw and encoded, percent-encoded letters and slashes, `;` parameters.
+fn spellings(path: &str) -> Vec<String> {
+    let rest = path.strip_prefix("/api").expect("an /api path");
+    let tail = &rest[1..];
+    let last = path.len() - 1;
+    let mut v = vec![
+        path.to_uppercase(),
+        format!("/API{rest}"),
+        format!("/Api{rest}"),
+        format!("{}{}", &path[..last], path[last..].to_uppercase()),
+        format!("{path}/"),
+        format!("{path}//"),
+        format!("{path}/."),
+        format!("{path}/x/.."),
+        format!("/{path}"),
+        format!("/api//{tail}"),
+        path.replace('/', "//"),
+        format!("/api/x/..{rest}"),
+        format!("/api/.{rest}"),
+        format!("/x/..{path}"),
+        format!("/api/%2e%2e/api{rest}"),
+        format!("/api/%2E{rest}"),
+        format!("/%61pi{rest}"),
+        format!("/%41PI{rest}"),
+        format!("/api%2F{tail}"),
+        format!("/api%2f{tail}"),
+        format!("{}%{:02X}", &path[..last], path.as_bytes()[last]),
+        format!("{path};x=1"),
+        format!("/api;x=1{rest}"),
+        format!("{path}%20"),
+        format!("{path}%00"),
+        format!("{path}%2F"),
+        format!("{path}?"),
+        format!("{path}#x"),
+        format!("http://evil.example{path}"),
+    ];
+    v.retain(|s| s != path && s.parse::<axum::http::Uri>().is_ok());
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Every write row, sent anonymously once in its own spelling from an address of its own,
+/// is counted; with that address at its limit, every other spelling of the row is refused
+/// or reaches no row at all. A spelling that reaches a handler uncounted would be a write
+/// past the limit. The same for a bad credential on every row behind the session layer.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn path_case_and_trailing_slashes_dont_escape_a_rule(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let pool = heavy(opts, connect).await;
+    let (app, _) = site(&pool, limits("1/hour", "1/hour")).await;
+    let bad = [("authorization", h("Bearer tcy_nope_bad"))];
+    let (mut writes, mut tried) = (0, 0);
+    for (n, row) in limited_rows().iter().enumerate() {
+        let path = concrete(row.path);
+        let body = body(row);
+        let cases: [Case; 2] = [(AW, &[], 1), (CF, &bad, 2)];
+        for (rule, headers, block) in cases {
+            if rule == AW && row.limit != LimitRule::AnonymousWrites {
+                continue;
+            }
+            let peer = addr(block, n);
+            let what = format!("{} {} ({rule})", row.method, row.path);
+            let first = go(
+                &app,
+                req(
+                    &peer,
+                    row.method.clone(),
+                    &uri(row),
+                    headers,
+                    body.as_deref(),
+                ),
+            )
+            .await;
+            assert_eq!(first.row.as_ref(), Some(row), "{what}: {}", first.status);
+            assert_eq!(
+                hits(&pool, rule, &peer).await,
+                1,
+                "{what}: the row itself wasn't counted"
+            );
+            for spelled in spellings(&path) {
+                let out = go(
+                    &app,
+                    req(
+                        &peer,
+                        row.method.clone(),
+                        &spelled,
+                        headers,
+                        body.as_deref(),
+                    ),
+                )
+                .await;
+                let what = format!("{what} as {spelled}: {} {}", out.status, out.json);
+                if out.status != 429 {
+                    // Routed to no row: the fallback, or a method the route doesn't answer.
+                    assert_eq!(out.row, None, "{what}: reached a handler uncounted");
+                    assert!(matches!(out.status.as_u16(), 404 | 405), "{what}");
+                } else {
+                    assert_limited(&out, &what);
+                }
+                tried += 1;
+            }
+            assert_eq!(hits(&pool, rule, &peer).await, 1, "{what}");
+            writes += usize::from(rule == AW);
+        }
+    }
+    assert!(
+        writes > 40 && tried > 2_000,
+        "{writes} write rows, {tried} spellings"
+    );
+    // No spelling wrote a message past the limit, or anything at all into a new collection.
+    let made: i64 = sqlx::query_scalar("SELECT count(*) FROM documents d JOIN collections c ON c.id = d.collection_id WHERE c.slug = 'messages'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(made <= 1, "{made} messages");
+    pool.close().await;
+}
+
+/// `HEAD` and `OPTIONS` on every row, anonymous, are never counted as writes nor refused
+/// for them, and never run a write. With a bad credential they're counted like any other
+/// method. A live-preview CORS preflight from the site runs no handler either. And they
+/// don't get a client over its write limit back under it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn head_and_options_dont_count_or_bypass(opts: PgPoolOptions, connect: PgConnectOptions) {
+    let pool = heavy(opts, connect).await;
+    let (app, _) = site(&pool, limits("1/hour", "100000/hour")).await;
+    let table = route_table();
+    let has_get = |path: &str| {
+        table
+            .iter()
+            .any(|r| r.path == path && r.method == Method::GET)
+    };
+    for (n, row) in limited_rows().iter().enumerate() {
+        let path = concrete(row.path);
+        let (anon, bad, over) = (addr(3, n), addr(4, n), addr(5, n));
+        for method in [Method::HEAD, Method::OPTIONS] {
+            let what = format!("{method} {} (row {} {})", path, row.method, row.path);
+            let out = go(
+                &app,
+                req(&anon, method.clone(), &path, &[], body(row).as_deref()),
+            )
+            .await;
+            assert_ne!(out.status, 429, "{what}");
+            if method == Method::OPTIONS || !has_get(row.path) {
+                assert_eq!(out.status, 405, "{what}: {}", out.json);
+                assert_eq!(out.row, None, "{what}: a handler ran");
+            }
+            let preflight = [
+                ("origin", h("https://site.example")),
+                ("access-control-request-method", h(row.method.as_str())),
+                (
+                    "access-control-request-headers",
+                    h("authorization, content-type"),
+                ),
+            ];
+            if method == Method::OPTIONS {
+                let out = go(&app, req(&anon, Method::OPTIONS, &path, &preflight, None)).await;
+                assert_ne!(out.status, 429, "{what} preflight");
+                assert_eq!(out.row, None, "{what} preflight: a handler ran");
+            }
+            let headers = [("authorization", h("Bearer tcs_nope"))];
+            let out = go(&app, req(&bad, method.clone(), &path, &headers, None)).await;
+            assert_eq!(out.status, 401, "{what} with a bad bearer: {}", out.json);
+        }
+        assert_eq!(
+            hits(&pool, AW, &anon).await,
+            0,
+            "{} {}",
+            row.method,
+            row.path
+        );
+        assert_eq!(
+            hits(&pool, CF, &bad).await,
+            2,
+            "{} {}",
+            row.method,
+            row.path
+        );
+        if row.limit == LimitRule::AnonymousWrites {
+            let write = || {
+                req(
+                    &over,
+                    row.method.clone(),
+                    &uri(row),
+                    &[],
+                    body(row).as_deref(),
+                )
+            };
+            go(&app, write()).await;
+            for method in [Method::HEAD, Method::OPTIONS] {
+                go(&app, req(&over, method, &path, &[], None)).await;
+            }
+            assert_limited(
+                &go(&app, write()).await,
+                &format!("{} {}", row.method, row.path),
+            );
+        }
+    }
+    assert_eq!(
+        counts(&pool, AW)
+            .await
+            .iter()
+            .filter(|(c, _)| c.starts_with("198.3."))
+            .count(),
+        0
+    );
+    pool.close().await;
+}
+
+const OVERRIDES: [&str; 4] = [
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+    "x-original-method",
+];
+
+/// A write that says it's a `GET`, in any override header or `_method`, is still counted
+/// as the write it is, on every write row. A `GET` that says it's a write, on every `GET`
+/// row, is still a read: never counted, and never deleting or changing the document it
+/// names, even signed in with a cookie, where a working override would also skip the
+/// cross-site check that only writes get.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn method_override_headers_are_ignored(opts: PgPoolOptions, connect: PgConnectOptions) {
+    let pool = heavy(opts, connect).await;
+    let (app, admin) = site(&pool, limits("1/hour", "off")).await;
+    for (n, row) in limited_rows().iter().enumerate() {
+        let peer = addr(6, n);
+        let what = format!("{} {}", row.method, row.path);
+        let with_method = |m: &str| {
+            let u = uri(row);
+            let sep = if u.contains('?') { '&' } else { '?' };
+            format!("{u}{sep}_method={m}")
+        };
+        if row.limit == LimitRule::AnonymousWrites {
+            go(
+                &app,
+                req(
+                    &peer,
+                    row.method.clone(),
+                    &uri(row),
+                    &[],
+                    body(row).as_deref(),
+                ),
+            )
+            .await;
+            assert_eq!(hits(&pool, AW, &peer).await, 1, "{what}");
+            for name in OVERRIDES {
+                let lines = [(name, h("GET"))];
+                let out = go(
+                    &app,
+                    req(
+                        &peer,
+                        row.method.clone(),
+                        &uri(row),
+                        &lines,
+                        body(row).as_deref(),
+                    ),
+                )
+                .await;
+                assert_limited(&out, &format!("{what} {name}: GET"));
+            }
+            let out = go(
+                &app,
+                req(
+                    &peer,
+                    row.method.clone(),
+                    &with_method("GET"),
+                    &[],
+                    body(row).as_deref(),
+                ),
+            )
+            .await;
+            assert_limited(&out, &format!("{what} _method=GET"));
+        }
+        if row.method == Method::GET {
+            for m in ["POST", "PUT", "PATCH", "DELETE"] {
+                for name in OVERRIDES {
+                    let out = go(
+                        &app,
+                        req(&peer, Method::GET, &uri(row), &[(name, h(m))], None),
+                    )
+                    .await;
+                    assert_ne!(out.status, 429, "{what} {name}: {m}");
+                }
+                let out = go(&app, req(&peer, Method::GET, &with_method(m), &[], None)).await;
+                assert_ne!(out.status, 429, "{what} _method={m}");
+            }
+            assert_eq!(
+                hits(&pool, AW, &peer).await,
+                0,
+                "{what}: a GET was counted as a write"
+            );
+        }
+    }
+    // The handlers ignore them too: a document read with every override is still there,
+    // unchanged and not in the trash.
+    let res = common::send(&admin, "POST", "/api/messages", Some(WRITE)).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let id = res.json["doc"]["id"]
+        .as_str()
+        .or(res.json["id"].as_str())
+        .unwrap()
+        .to_owned();
+    let doc = format!("/api/messages/{id}");
+    for m in ["DELETE", "PATCH", "PUT", "POST"] {
+        for name in OVERRIDES {
+            let r = axum::http::Request::builder()
+                .method("GET")
+                .uri(&doc)
+                .header(name, m)
+                .header("origin", "https://evil.example");
+            let res = common::send_with(&admin, r, None).await;
+            assert_eq!(res.status, 200, "GET {doc} {name}: {m}: {}", res.json);
+        }
+        let r = axum::http::Request::builder()
+            .method("GET")
+            .uri(format!("{doc}?_method={m}&title=changed"));
+        let res = common::send_with(&admin, r, None).await;
+        assert!(
+            res.status == 200 || res.status == 400,
+            "_method={m}: {} {}",
+            res.status,
+            res.json
+        );
+    }
+    let res = common::send(&admin, "GET", &doc, None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["title"], "hi", "{}", res.json);
+    let trash = common::send(&admin, "GET", "/api/messages/trash", None).await;
+    assert_eq!(trash.json["docs"], json!([]), "{}", trash.json);
+    pool.close().await;
+}
+
+// ---------------------------------------------------------------------------------------
+// Credentials: formats nobody issues, and every kind there is.
+// ---------------------------------------------------------------------------------------
+
+/// `Authorization` values no credential the server issues looks like.
+fn unknown_formats() -> Vec<(String, HeaderValue)> {
+    let mut v: Vec<(String, HeaderValue)> = [
+        "Bearer tcz_0123456789abcdef_0123456789abcdef",
+        "Bearer tcx_abc_def",
+        "Bearer tc_abc",
+        "Bearer TCY_abc_def",
+        "Bearer Tcs_abc",
+        "Bearer tcy_",
+        "Bearer tcy_noseparator",
+        "Bearer tcp_",
+        "Bearer tcl_onlyprefix",
+        "Bearer tcs_",
+        "Bearer ",
+        "Bearer",
+        "Bearer\ttcs_abc",
+        "bearer tcs_abc",
+        "BEARER tcy_a_b",
+        "Bearer   tcy_a_b   ",
+        "Basic YWRtaW46eA==",
+        "Token tcy_a_b",
+        "Digest username=\"a\"",
+        "tcs_abc",
+        "Bearer tcy_a_b tcy_c_d",
+        "Bearer tcy_a_b, Bearer tcs_x",
+        "Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZG1pbiJ9.",
+    ]
+    .iter()
+    .map(|s| ((*s).to_owned(), h(s)))
+    .collect();
+    v.push((
+        "non-UTF-8".into(),
+        HeaderValue::from_bytes(b"Bearer tcy_\xff\xfe_x").unwrap(),
+    ));
+    let long = format!("Bearer tcz_{}", "a".repeat(8_000));
+    v.push(("8 KB".into(), h(&long)));
+    v
+}
+
+/// Sends `auth` (each `(what, headers)`) on every row behind the session layer, each kind
+/// from its own address in `block`, and checks each request was a 401 and raised that
+/// address's `credential_failures` by one.
+async fn every_row_counts(
+    pool: &PgPool,
+    app: &Router,
+    block: u8,
+    auth: &[(String, Vec<(&str, HeaderValue)>)],
+) {
+    let rows = limited_rows();
+    for (n, row) in rows.iter().enumerate() {
+        for (k, (what, headers)) in auth.iter().enumerate() {
+            let peer = addr(block, k);
+            let out = go(
+                app,
+                req(
+                    &peer,
+                    row.method.clone(),
+                    &uri(row),
+                    headers,
+                    body(row).as_deref(),
+                ),
+            )
+            .await;
+            let what = format!("{what} on {} {}", row.method, row.path);
+            assert_eq!(out.status, 401, "{what}: {}", out.json);
+            assert_eq!(out.row.as_ref(), Some(row), "{what}");
+            assert_eq!(
+                hits(pool, CF, &peer).await,
+                n as i64 + 1,
+                "{what}: not counted"
+            );
+        }
+    }
+}
+
+/// Every `Authorization` that names no credential the server issues, on every row, is a
+/// 401 counted under `credential_failures`, never a quiet fall back to anonymous; and at
+/// the limit, each is refused.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_unknown_token_format_is_a_credential_failure(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let pool = heavy(opts, connect).await;
+    let (app, _) = site(&pool, limits("off", "100000/hour")).await;
+    let auth: Vec<_> = unknown_formats()
+        .into_iter()
+        .map(|(what, v)| (what, vec![("authorization", v)]))
+        .collect();
+    every_row_counts(&pool, &app, 7, &auth).await;
+    let strict = another(&pool, limits("off", "1/hour")).await;
+    for (k, (what, value)) in unknown_formats().into_iter().enumerate() {
+        let peer = addr(8, k);
+        let lines = [("authorization", value)];
+        let first = go(
+            &strict,
+            req(&peer, Method::GET, "/api/messages", &lines, None),
+        )
+        .await;
+        assert_eq!(first.status, 401, "{what}");
+        assert_limited(
+            &go(
+                &strict,
+                req(&peer, Method::POST, "/api/messages", &lines, Some(WRITE)),
+            )
+            .await,
+            &what,
+        );
+    }
+    pool.close().await;
+}
+
+/// Every kind of credential that doesn't resolve, on every row, is counted: an ended or
+/// tampered session bearer, an unknown, tampered or revoked API key, a preview token, a
+/// share link with and without its header, and a bad credential first beside a good one.
+/// A stale session cookie isn't (M1): it's anonymous, so its writes count as anonymous
+/// writes instead. A wrong password at sign-in is the lockout's, never this rule's. A
+/// failed setup is counted.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_bad_credential_of_every_kind_is_counted_on_every_route(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let pool = heavy(opts, connect).await;
+    let (app, admin) = site(&pool, limits("100000/hour", "100000/hour")).await;
+    let login = json!({"email": ADMIN, "password": PASSWORD, "bearer": true}).to_string();
+    let session = common::send(&app, "POST", "/api/auth/login", Some(&login)).await;
+    let session = session.json["token"].as_str().unwrap().to_owned();
+    let key_body = json!({"name": "k", "scopes": ["messages:read"]}).to_string();
+    let key = common::send(&admin, "POST", "/api/auth/keys", Some(&key_body)).await;
+    assert_eq!(key.status, 201, "{}", key.json);
+    let key = key.json["key"].as_str().unwrap().to_owned();
+    let revoked = common::send(&admin, "POST", "/api/auth/keys", Some(&key_body)).await;
+    let revoked_id = revoked.json["id"].as_str().unwrap().to_owned();
+    let revoked = revoked.json["key"].as_str().unwrap().to_owned();
+    let res = common::send(
+        &admin,
+        "DELETE",
+        &format!("/api/auth/keys/{revoked_id}"),
+        None,
+    )
+    .await;
+    assert!(res.status.is_success(), "{}", res.json);
+    let page = common::send(&admin, "POST", "/api/pages", Some(r#"{"path": "a"}"#)).await;
+    let page_id = page.json["doc"]["id"]
+        .as_str()
+        .or(page.json["id"].as_str())
+        .unwrap()
+        .to_owned();
+    let share = common::send(
+        &admin,
+        "POST",
+        &format!("/api/pages/{page_id}/share"),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(share.status, 201, "{}", share.json);
+    let share = share.json["token"].as_str().unwrap().to_owned();
+    // The last character changed: the right prefix, the wrong secret.
+    let tamper = |t: &str| {
+        let (head, last) = t.split_at(t.len() - 1);
+        format!("{head}{}", if last == "A" { "B" } else { "A" })
+    };
+    let bearer = |t: &str| h(&format!("Bearer {t}"));
+    let share_header = ("tachyon-share", h("1"));
+    let auth: Vec<(String, Vec<(&str, HeaderValue)>)> = vec![
+        (
+            "an ended session".into(),
+            vec![("authorization", bearer("tcs_ended"))],
+        ),
+        (
+            "a tampered session".into(),
+            vec![("authorization", bearer(&tamper(&session)))],
+        ),
+        (
+            "an unknown key".into(),
+            vec![("authorization", bearer("tcy_nope_bad"))],
+        ),
+        (
+            "a tampered key".into(),
+            vec![("authorization", bearer(&tamper(&key)))],
+        ),
+        (
+            "a revoked key".into(),
+            vec![("authorization", bearer(&revoked))],
+        ),
+        (
+            "a preview token".into(),
+            vec![("authorization", bearer("tcp_nope_bad"))],
+        ),
+        (
+            "a share link".into(),
+            vec![("authorization", bearer("tcl_nope_bad"))],
+        ),
+        (
+            "a tampered share link".into(),
+            vec![
+                ("authorization", bearer(&tamper(&share))),
+                share_header.clone(),
+            ],
+        ),
+        (
+            "a bad credential before a good one".into(),
+            vec![
+                ("authorization", bearer("tcy_nope_bad")),
+                ("authorization", bearer(&session)),
+            ],
+        ),
+        (
+            "a bad bearer beside a good cookie".into(),
+            vec![
+                ("authorization", bearer("tcs_ended")),
+                ("cookie", h(&format!("__Host-tachyon_session={session}"))),
+                ("origin", h(ORIGIN)),
+            ],
+        ),
+    ];
+    every_row_counts(&pool, &app, 9, &auth).await;
+    // The good ones, for contrast, are never counted.
+    for (k, token) in [&session, &key].into_iter().enumerate() {
+        let peer = addr(10, k);
+        let out = go(
+            &app,
+            req(
+                &peer,
+                Method::GET,
+                "/api/messages",
+                &[("authorization", bearer(token))],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(out.status, 200, "{}", out.json);
+        assert_eq!(hits(&pool, CF, &peer).await, 0);
+    }
+    // A stale cookie on every row: anonymous, so never a credential failure, and its
+    // writes are anonymous writes.
+    let stale = [
+        ("cookie", h("__Host-tachyon_session=tcs_stale")),
+        ("origin", h(ORIGIN)),
+    ];
+    let peer = addr(11, 0);
+    let (mut writes, mut setups) = (0, 0);
+    for row in limited_rows() {
+        go(
+            &app,
+            req(
+                &peer,
+                row.method.clone(),
+                &uri(&row),
+                &stale,
+                body(&row).as_deref(),
+            ),
+        )
+        .await;
+        writes += i64::from(row.limit == LimitRule::AnonymousWrites);
+        // Signed out, a setup on a set-up server is a failed setup, counted as one.
+        setups += i64::from(row.method == Method::POST && row.path == "/api/setup");
+        let what = format!("{} {}", row.method, row.path);
+        assert_eq!(hits(&pool, AW, &peer).await, writes, "{what}");
+        assert_eq!(hits(&pool, CF, &peer).await, setups, "{what}");
+    }
+    assert_eq!(setups, 1);
+    // A wrong password at sign-in is the lockout's.
+    let peer = addr(11, 1);
+    let wrong = json!({"email": ADMIN, "password": "wrong passphrase here"}).to_string();
+    let out = go(
+        &app,
+        req(&peer, Method::POST, "/api/auth/login", &[], Some(&wrong)),
+    )
+    .await;
+    assert_eq!(out.status, 401, "{}", out.json);
+    assert_eq!(hits(&pool, CF, &peer).await, 0);
+    // A failed setup is a credential failure, each one.
+    let peer = addr(11, 2);
+    let setup = json!({"email": "x@example.com", "name": "X", "password": PASSWORD}).to_string();
+    for n in 1..=3 {
+        let out = go(
+            &app,
+            req(&peer, Method::POST, "/api/setup", &[], Some(&setup)),
+        )
+        .await;
+        assert!(out.status.is_client_error(), "{}", out.json);
+        assert_eq!(hits(&pool, CF, &peer).await, n);
+    }
+    pool.close().await;
+}
+
+// ---------------------------------------------------------------------------------------
+// How the requests arrive: one connection, many at once.
+// ---------------------------------------------------------------------------------------
+
+/// The app served on a real socket, as the binary serves it, with each connection's peer.
+async fn serve(app: Router) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    at
+}
+
+/// Writes `raw` to one connection in one go and reads until the server closes it.
+async fn exchange(at: SocketAddr, raw: &str) -> String {
+    let mut socket = tokio::net::TcpStream::connect(at).await.unwrap();
+    socket.write_all(raw.as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(60), socket.read_to_end(&mut got))
+        .await
+        .expect("the server never closed the connection")
+        .unwrap();
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+fn statuses(answer: &str) -> Vec<u16> {
+    answer
+        .match_indices("HTTP/1.1 ")
+        .map(|(i, _)| answer[i + 9..i + 12].parse().unwrap())
+        .collect()
+}
+
+/// Requests pipelined on one kept-alive connection are each counted: the connection is
+/// no way to share one check. Through a trusted proxy on loopback, the forwarding header is
+/// read in any case on the wire.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn pipelined_requests_on_one_connection_are_each_counted(pool: PgPool) {
+    let (app, _) = site(&pool, limits("3/hour", "2/hour")).await;
+    let at = serve(app).await;
+    let post = |close: bool| {
+        format!(
+            "POST /api/messages HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n{WRITE}",
+            WRITE.len(),
+            if close { "Connection: close\r\n" } else { "" }
+        )
+    };
+    let raw: String = (0..6).map(|i| post(i == 5)).collect();
+    let got = statuses(&exchange(at, &raw).await);
+    assert_eq!(got, [201, 201, 201, 429, 429, 429], "{got:?}");
+    let get = |close: bool| {
+        format!(
+            "GET /api/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tcy_nope_bad\r\n{}\r\n",
+            if close { "Connection: close\r\n" } else { "" }
+        )
+    };
+    let raw: String = (0..4).map(|i| get(i == 3)).collect();
+    let got = statuses(&exchange(at, &raw).await);
+    assert_eq!(got, [401, 401, 429, 429], "{got:?}");
+    assert_eq!(counts(&pool, AW).await, [("127.0.0.1".into(), 3)]);
+    assert_eq!(counts(&pool, CF).await, [("127.0.0.1".into(), 2)]);
+
+    let options = behind(
+        limits("2/hour", "off"),
+        &["127.0.0.1/32"],
+        ClientIpHeader::XForwardedFor,
+    );
+    let at = serve(another(&pool, options).await).await;
+    let names = [
+        "X-Forwarded-For",
+        "x-forwarded-for",
+        "X-FORWARDED-FOR",
+        "x-FoRwArDeD-fOr",
+    ];
+    let raw: String = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            format!(
+                "POST /api/messages HTTP/1.1\r\nHost: x\r\n{name}: 192.0.2.{i}, 198.51.100.40\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n{WRITE}",
+                WRITE.len(),
+                if i == 3 { "Connection: close\r\n" } else { "" }
+            )
+        })
+        .collect();
+    let got = statuses(&exchange(at, &raw).await);
+    assert_eq!(got, [201, 201, 429, 429], "{got:?}");
+    assert_eq!(hits(&pool, AW, "198.51.100.40").await, 2);
+}
+
+/// Parallel failures from one address count one each, never one for the lot, under both
+/// rules; at a limit, exactly the limit's worth get through.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn n_parallel_failures_count_n(opts: PgPoolOptions, connect: PgConnectOptions) {
+    let pool = heavy(opts, connect).await;
+    let (app, _) = site(&pool, limits("1000/hour", "1000/hour")).await;
+    let strict = another(&pool, limits("10/hour", "10/hour")).await;
+    let burst = |app: &Router, peer: &'static str, write: bool| {
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..64 {
+            let app = app.clone();
+            set.spawn(async move {
+                if write {
+                    self::write(&app, peer, &[]).await.status.as_u16()
+                } else {
+                    bad_bearer(&app, peer, &[]).await.status.as_u16()
+                }
+            });
+        }
+        set
+    };
+    for (write, peer, rule, ok) in [
+        (false, "203.0.113.20", CF, 401),
+        (true, "203.0.113.21", AW, 201),
+    ] {
+        let got = burst(&app, peer, write).join_all().await;
+        assert!(got.iter().all(|s| *s == ok), "{got:?}");
+        assert_eq!(hits(&pool, rule, peer).await, 64, "{rule}");
+    }
+    for (write, peer, rule, ok) in [
+        (false, "203.0.113.22", CF, 401),
+        (true, "203.0.113.23", AW, 201),
+    ] {
+        let got = burst(&strict, peer, write).join_all().await;
+        let passed = got.iter().filter(|s| **s == ok).count();
+        let refused = got.iter().filter(|s| **s == 429).count();
+        assert_eq!((passed, refused), (10, 54), "{rule}: {got:?}");
+        assert_eq!(hits(&pool, rule, peer).await, 10, "{rule}");
+    }
+    let made: i64 = sqlx::query_scalar("SELECT count(*) FROM documents d JOIN collections c ON c.id = d.collection_id WHERE c.slug = 'messages'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(made, 74);
+    pool.close().await;
+}
+
+// ---------------------------------------------------------------------------------------
+// Signing in, and the signed in.
+// ---------------------------------------------------------------------------------------
+
+async fn sign_in(app: &Router, peer: &str, email: &str, password: &str) -> Out {
+    let body = json!({"email": email, "password": password}).to_string();
+    go(
+        app,
+        req(peer, Method::POST, "/api/auth/login", &[], Some(&body)),
+    )
+    .await
+}
+
+/// The lockout follows the account, not the address: one address's wrong passwords lock
+/// the account for it whatever the email's case or spacing; rotating addresses inside one
+/// /64 is that one address; and ten times as many from rotating addresses lock it for
+/// everyone, but for the address its owner is signed in from.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_lockout_follows_the_account_across_addresses(pool: PgPool) {
+    let mut options = limits("off", "off");
+    options.auth.lockout_attempts = 2;
+    let (app, _) = site(&pool, options).await;
+    let ed = "ed@example.com";
+    common::add_user(&pool, ed, "editor").await;
+    // The owner signs in from their office before any of it.
+    assert_eq!(
+        sign_in(&app, "203.0.113.30", ed, PASSWORD).await.status,
+        200
+    );
+    let wrong = "not the passphrase at all";
+    // One address, two spellings of the email: locked there.
+    assert_eq!(
+        sign_in(&app, "198.51.100.1", "ED@Example.com", wrong)
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        sign_in(&app, "198.51.100.1", " ed@example.com ", wrong)
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        sign_in(&app, "198.51.100.1", ed, PASSWORD).await.status,
+        401
+    );
+    // Inside one /64, every address is that one client.
+    assert_eq!(
+        sign_in(&app, "2001:db8:9:9::1", ed, wrong).await.status,
+        401
+    );
+    assert_eq!(
+        sign_in(&app, "2001:db8:9:9::2", ed, wrong).await.status,
+        401
+    );
+    assert_eq!(
+        sign_in(&app, "2001:db8:9:9:ffff::3", ed, PASSWORD)
+            .await
+            .status,
+        401
+    );
+    // Not yet locked for everyone: four failures of the twenty that would.
+    assert_eq!(
+        sign_in(&app, "198.51.100.50", ed, PASSWORD).await.status,
+        200
+    );
+    for n in 0..20 {
+        let out = sign_in(&app, &format!("192.0.2.{}", n + 1), ed, wrong).await;
+        assert_eq!(out.status, 401, "{}", out.json);
+    }
+    let out = sign_in(&app, "198.51.100.51", ed, PASSWORD).await;
+    assert_eq!(out.status, 401, "locked for everyone: {}", out.json);
+    let out = sign_in(&app, "2001:db8:7:7::1", ed, PASSWORD).await;
+    assert_eq!(out.status, 401, "{}", out.json);
+    // But for the owner's own address.
+    let out = sign_in(&app, "203.0.113.30", ed, PASSWORD).await;
+    assert_eq!(out.status, 200, "{}", out.json);
+}
+
+/// An attacker's address at every limit, both rate rules and the account's and the
+/// address's own lockouts, refuses a signed-in editor on no row: from the attacker's own
+/// address (the office NAT) or another, by cookie or by bearer.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn another_addresss_failures_never_refuse_a_signed_in_editor(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let pool = heavy(opts, connect).await;
+    let mut options = limits("1/hour", "1/hour");
+    options.auth.lockout_attempts = 1;
+    let (app, _) = site(&pool, options).await;
+    let ed = "ed@example.com";
+    common::add_user(&pool, ed, "editor").await;
+    let office = "203.0.113.40";
+    let login = json!({"email": ed, "password": PASSWORD, "bearer": true}).to_string();
+    let out = go(
+        &app,
+        req(
+            "198.51.100.60",
+            Method::POST,
+            "/api/auth/login",
+            &[],
+            Some(&login),
+        ),
+    )
+    .await;
+    assert_eq!(out.status, 200, "{}", out.json);
+    let bearer = format!("Bearer {}", out.json["token"].as_str().unwrap());
+    let out = go(
+        &app,
+        req(office, Method::POST, "/api/auth/login", &[], Some(&login)),
+    )
+    .await;
+    let cookie = format!(
+        "__Host-tachyon_session={}",
+        out.json["token"].as_str().unwrap()
+    );
+
+    // The attacker shares the office's address and has every limit spent.
+    assert_eq!(write(&app, office, &[]).await.status, 201);
+    assert_limited(&write(&app, office, &[]).await, "write");
+    assert_eq!(bad_bearer(&app, office, &[]).await.status, 401);
+    assert_limited(&bad_bearer(&app, office, &[]).await, "bad bearer");
+    let setup = json!({"email": "x@example.com", "name": "X", "password": PASSWORD}).to_string();
+    assert_limited(
+        &go(
+            &app,
+            req(office, Method::POST, "/api/setup", &[], Some(&setup)),
+        )
+        .await,
+        "setup",
+    );
+    for n in 0..20 {
+        // Twenty accounts' worth from the office: the address's own lockout.
+        let email = format!("nobody{n}@example.com");
+        sign_in(&app, office, &email, "wrong wrong wrong").await;
+    }
+    let out = sign_in(&app, office, ed, PASSWORD).await;
+    assert_eq!(
+        out.status, 429,
+        "the office is locked out of signing in: {}",
+        out.json
+    );
+    for n in 0..10 {
+        sign_in(&app, &format!("192.0.2.{}", n + 1), ed, "wrong wrong wrong").await;
+    }
+    assert_eq!(
+        sign_in(&app, "198.51.100.61", ed, PASSWORD).await.status,
+        401,
+        "ed is locked"
+    );
+
+    let as_cookie = [("cookie", h(&cookie)), ("origin", h(ORIGIN))];
+    let as_bearer = [("authorization", h(&bearer))];
+    let ends_a_session = |row: &RouteInfo| row.path == "/api/auth/logout";
+    let mut rows = limited_rows();
+    // Logout last: it ends the session the rest are sent with.
+    rows.sort_by_key(ends_a_session);
+    let mut sent = 0;
+    for row in &rows {
+        for (peer, headers, how) in [
+            (office, &as_cookie[..], "cookie from the office"),
+            ("198.51.100.62", &as_cookie[..], "cookie from elsewhere"),
+            (office, &as_bearer[..], "bearer from the office"),
+        ] {
+            if ends_a_session(row) && how == "cookie from elsewhere" {
+                continue;
+            }
+            let out = go(
+                &app,
+                req(
+                    peer,
+                    row.method.clone(),
+                    &uri(row),
+                    headers,
+                    body(row).as_deref(),
+                ),
+            )
+            .await;
+            let what = format!(
+                "{} {} as {how}: {} {}",
+                row.method, row.path, out.status, out.json
+            );
+            assert_ne!(out.json["code"], "rate_limited", "{what}");
+            assert_ne!(out.status, 503, "{what}");
+            // Only a password check may refuse: the lockout, which sign-in and a password
+            // change keep on purpose, never a rate rule.
+            let checks_a_password = matches!(row.path, "/api/auth/login" | "/api/auth/password");
+            if !checks_a_password {
+                assert!(!matches!(out.status.as_u16(), 401 | 429), "{what}");
+            }
+            sent += 1;
+        }
+    }
+    // Three ways for every row, but a cookie from elsewhere on a logout already done.
+    assert_eq!(sent, rows.len() * 3 - 1);
+    // Only the attacker's requests were ever counted.
+    assert_eq!(counts(&pool, AW).await, [(office.into(), 1)]);
+    assert_eq!(counts(&pool, CF).await, [(office.into(), 1)]);
+    pool.close().await;
+}
