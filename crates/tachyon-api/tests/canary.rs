@@ -7,8 +7,11 @@
 //! encoding of either the matcher knows (`Planted::find`).
 //!
 //! Canaries sit in every field shape the strip walks (`shapes`: blocks, rich-text block and
-//! upload nodes, named tabs, hidden groups, lists, blocks, JSON, `hasMany`, rich text,
-//! textarea, code) and in every place the product copies a field's value into another
+//! upload nodes, lists and groups inside those, blocks inside a list, named tabs, hidden
+//! groups, lists, blocks, JSON, `hasMany`, rich text, textarea, code), in hidden fields
+//! that aren't text (a number, a date, a select, a relationship and an upload to documents
+//! only the Admin reads, matched whole by value or ID), and in every place the product
+//! copies a field's value into another
 //! (`derived`: a collection `url`, a link target's title, `useAsTitle`, the preview, share and
 //! live-preview URL templates, virtual fields). Some sit in visible fields of copies a caller
 //! may not read at all (another Author's draft, a document never published, the trash), so
@@ -35,7 +38,7 @@
 //! `lock_routes_get_a_423_case_before_they_merge` fails once they arrive.
 //!
 //! `CANARY_DEBUG=1` prints each request with its status, to see what a sweep reached.
-//! `CANARY_PARTIAL_MIN` sets the shortest piece of a canary's random token reported (8).
+//! `CANARY_PARTIAL_MIN` sets the shortest piece of a text canary reported (8).
 
 mod common;
 #[path = "common/needs.rs"]
@@ -85,6 +88,10 @@ const MEDIA: &str = "media";
 const SHAPES: &str = "shapes";
 const DERIVED: &str = "derived";
 const GLOBAL: &str = "settings";
+/// Collections only the Admin may read: what `shapes`' hidden relationship and upload
+/// fields link to, so the linked IDs are canaries.
+const LOCKED: &str = "locked";
+const LOCKED_FILES: &str = "lockedfiles";
 /// Canaries kept where no route reads, by design: a job's `last_error`, its payload, and
 /// the parts of a kept problem `jobs_api::SHOWN` leaves out.
 const NEVER_SERVED: [&str; 4] = [
@@ -95,8 +102,10 @@ const NEVER_SERVED: [&str; 4] = [
 ];
 /// The slug made `from` a hidden field: I3 in the step 23 review, refused at schema save
 /// by #701 (`fix/derived-hidden-values`). A stored schema still makes one, so the fixture
-/// writes it by SQL and the leak is expected here. When a slug stops copying the value,
-/// the sweep says so and this goes.
+/// writes it by SQL and the slug's lowercased copy is expected here. Only that copy: the
+/// hidden `slugsrc` itself, found in the case it was stored in, fails like any canary.
+/// When a slug stops copying the value, the main test says so: the fixture then stays as
+/// a hard check, planted hidden.
 const KNOWN_LEAK: &str = "derived-slugsrc";
 /// Data rows where the Admin, who reads every field, still sees no canary, and why. A row
 /// here where the Admin does see one fails, so the list can't outlive its reasons.
@@ -128,19 +137,28 @@ const NO_VALUES: [(&str, &str); 7] = [
     ("POST /api/setup", "setup has run already, so it's refused"),
 ];
 
+/// The collections each document write row is sent to.
+const WRITTEN: [&str; 3] = [VAULT, DERIVED, SHAPES];
+
 /// How many `rel` documents the chain from `vault` has: one per populate depth.
 const CHAIN: usize = 5;
 
-/// How long each of a canary's two random tokens is.
-const TOKEN_LEN: usize = 10;
+/// How long a text canary is: random letters from `G` to `Z`, every `CANARY_PARTIAL_MIN`-long
+/// window of them unique among all canaries, so any piece of one that long names it.
+const VALUE_LEN: usize = 24;
 
-/// The shortest piece of a canary's random token reported as a partial match.
+/// The select option a `shapes` field holds: a canary hidden like the field, but in the
+/// schema too, which every signed-in caller may read (`GET /api/admin/collections`), so
+/// it's not looked for in schema answers.
+const CHOICE: &str = "shapes-choice";
+
+/// The shortest piece of a canary reported as a partial match.
 fn partial_min() -> usize {
     std::env::var("CANARY_PARTIAL_MIN")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8)
-        .clamp(4, TOKEN_LEN)
+        .clamp(4, VALUE_LEN)
 }
 
 /// Who may see a canary.
@@ -154,7 +172,8 @@ enum Vis {
     Title(Of),
     /// Kept where no route reads, by design: everyone's answers count, the Admin's too.
     Never,
-    /// `KNOWN_LEAK`: recorded, not failed.
+    /// `KNOWN_LEAK`: recorded, not failed, when found lowercased (the slug); found in the
+    /// case it was stored in, it's the hidden field itself, and fails.
     Known,
 }
 
@@ -202,20 +221,35 @@ struct Canary {
     vis: Vis,
 }
 
-/// Every canary, and each piece of its tokens `find` looks for.
+/// Every canary, and what `find` looks for.
 struct Planted {
     min: usize,
     list: Vec<Canary>,
-    /// Each `min`-long piece of either token, lowercase: the canaries holding it.
-    index: HashMap<Vec<u8>, Vec<usize>>,
+    /// Each `min`-long window of a text canary, lowercase: the canary, and where in it.
+    index: HashMap<Vec<u8>, (usize, usize)>,
+    /// Each typed canary (a number, a document ID, a date), lowercase: the canary. Matched
+    /// only as a whole run of its kind of characters (`EXACT_RUNS`), so `424242` is no
+    /// match in `1424242` or `4242420`.
+    exact: HashMap<Vec<u8>, usize>,
 }
 
-/// `TOKEN_LEN` letters from `g` to `z`: never part of a UUID, a hex string or a number.
-fn token() -> String {
-    (0..TOKEN_LEN)
-        .map(|_| char::from(b'g' + rand::random::<u8>() % 20))
-        .collect()
+/// One canary found in an answer.
+struct Found {
+    id: usize,
+    /// The view of the answer it was in, and whether whole or a piece.
+    how: String,
+    excerpt: String,
+    /// Whether some piece of it was in the case it was stored in.
+    cased: bool,
 }
+
+/// The kinds of character a typed canary is a whole run of: digits (a number), hex and
+/// `-` (an ID, with or without its dashes), and what a date-time is written with.
+const EXACT_RUNS: [fn(&u8) -> bool; 3] = [
+    |b| b.is_ascii_digit(),
+    |b| b.is_ascii_hexdigit() || *b == b'-',
+    |b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b'.' | b't' | b'z'),
+];
 
 impl Planted {
     fn new(min: usize) -> Self {
@@ -223,67 +257,145 @@ impl Planted {
             min,
             list: Vec::new(),
             index: HashMap::new(),
+            exact: HashMap::new(),
         }
     }
 
-    /// A new canary for `place`: `<token>-CANARY-<place>-<token>`, a random token at each
-    /// end so a value cut short still shows one.
-    fn plant(&mut self, place: &str, vis: Vis) -> String {
-        let tokens = [token(), token()];
-        let value = format!("{}-CANARY-{place}-{}", tokens[0], tokens[1]);
-        let id = self.list.len();
-        for t in &tokens {
-            for piece in t.as_bytes().windows(self.min) {
-                let ids = self.index.entry(piece.to_vec()).or_default();
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-        }
+    fn push(&mut self, place: &str, value: String, vis: Vis) -> usize {
         self.list.push(Canary {
             place: place.to_owned(),
-            value: value.clone(),
+            value,
             vis,
         });
+        self.list.len() - 1
+    }
+
+    /// A new text canary for `place`: `VALUE_LEN` random letters from `G` to `Z` (never
+    /// part of a UUID, a hex string or a number), drawn again until each `min`-long window
+    /// is new, so a piece cut from anywhere in it, the middle too, names it alone.
+    fn plant(&mut self, place: &str, vis: Vis) -> String {
+        let value = loop {
+            let v: String = (0..VALUE_LEN)
+                .map(|_| char::from(b'G' + rand::random::<u8>() % 20))
+                .collect();
+            let lower = v.to_ascii_lowercase();
+            let windows: Vec<&[u8]> = lower.as_bytes().windows(self.min).collect();
+            let unique: BTreeSet<&[u8]> = windows.iter().copied().collect();
+            if unique.len() == windows.len() && !windows.iter().any(|w| self.index.contains_key(*w))
+            {
+                break v;
+            }
+        };
+        let id = self.push(place, value.clone(), vis);
+        let lower = value.to_ascii_lowercase();
+        for (at, w) in lower.as_bytes().windows(self.min).enumerate() {
+            self.index.insert(w.to_vec(), (id, at));
+        }
         value
     }
 
-    /// Every canary `hay` holds: its index, how it was found (the view of `hay` it was in,
-    /// and whether whole or only a piece of a token) and the text around it. Case is
+    /// A typed canary for `place`: `value` exactly, and for an ID its `simple` form too.
+    fn plant_exact(&mut self, place: &str, value: &str, vis: Vis) {
+        let id = self.push(place, value.to_owned(), vis);
+        let lower = value.to_ascii_lowercase();
+        if let Ok(uuid) = Uuid::parse_str(&lower) {
+            self.exact
+                .insert(uuid.simple().to_string().into_bytes(), id);
+        }
+        self.exact.insert(lower.into_bytes(), id);
+    }
+
+    /// A number canary: 15 random digits, found only as a whole run of digits. No common
+    /// number (a count, a year, a timestamp of 10, 13 or 16 digits) is 15 digits long.
+    fn plant_number(&mut self, place: &str) -> i64 {
+        let n = 100_000_000_000_000 + rand::random::<i64>().rem_euclid(800_000_000_000_000);
+        self.plant_exact(place, &n.to_string(), Vis::Hidden);
+        n
+    }
+
+    /// A date-time canary in a year nothing else holds (2100 to 9099), with random
+    /// milliseconds, written the way the product stores it.
+    fn plant_date(&mut self, place: &str) -> String {
+        let r = |n: u64| rand::random::<u64>() % n;
+        let value = format!(
+            "{}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            2100 + r(7000),
+            1 + r(12),
+            1 + r(28),
+            r(24),
+            r(60),
+            r(60),
+            r(1000)
+        );
+        self.plant_exact(place, &value, Vis::Hidden);
+        value
+    }
+
+    /// Every canary `hay` holds, with how it was found and the text around it. Case is
     /// ignored, and `hay` is read as it is, percent-decoded, with JSON `\u` escapes undone,
     /// and with each run of hex or base64 (standard or URL-safe, at any offset) decoded.
-    fn find(&self, hay: &[u8]) -> Vec<(usize, String, String)> {
-        let mut found: BTreeMap<usize, (String, String)> = BTreeMap::new();
+    fn find(&self, hay: &[u8]) -> Vec<Found> {
+        let mut found: BTreeMap<usize, Found> = BTreeMap::new();
+        let excerpt = |bytes: &[u8], at: usize, len: usize| {
+            let (from, to) = (at.saturating_sub(120), (at + len + 120).min(bytes.len()));
+            String::from_utf8_lossy(&bytes[from..to]).into_owned()
+        };
+        let offset = |run: &[u8], lower: &[u8]| run.as_ptr() as usize - lower.as_ptr() as usize;
         for (view, bytes) in views(hay, self.min) {
             let lower = bytes.to_ascii_lowercase();
             for run in lower.split(|b| !matches!(b, b'g'..=b'z')) {
                 if run.len() < self.min {
                     continue;
                 }
-                let start = run.as_ptr() as usize - lower.as_ptr() as usize;
+                let start = offset(run, &lower);
                 for (k, piece) in run.windows(self.min).enumerate() {
-                    for &id in self.index.get(piece).into_iter().flatten() {
-                        if found.contains_key(&id) {
-                            continue;
+                    let Some(&(id, off)) = self.index.get(piece) else {
+                        continue;
+                    };
+                    let stored = &self.list[id].value.as_bytes()[off..off + self.min];
+                    let at = start + k;
+                    let cased = &bytes[at..at + self.min] == stored;
+                    match found.get_mut(&id) {
+                        // A piece in its stored case says more than one lowercased.
+                        Some(f) if cased && !f.cased => {
+                            f.cased = true;
+                            f.excerpt = excerpt(&bytes, at, self.min);
                         }
-                        let value = self.list[id].value.to_ascii_lowercase();
-                        let whole = match find(&lower, value.as_bytes()) {
-                            Some(_) => "whole",
-                            None => "partial",
-                        };
-                        let at = start + k;
-                        let from = at.saturating_sub(120);
-                        let to = (at + self.min + 120).min(bytes.len());
-                        let excerpt = String::from_utf8_lossy(&bytes[from..to]).into_owned();
-                        found.insert(id, (format!("{view}, {whole}"), excerpt));
+                        Some(_) => {}
+                        None => {
+                            let value = self.list[id].value.to_ascii_lowercase();
+                            let whole = match find(&lower, value.as_bytes()) {
+                                Some(_) => "whole",
+                                None => "partial",
+                            };
+                            found.insert(
+                                id,
+                                Found {
+                                    id,
+                                    how: format!("{view}, {whole}"),
+                                    excerpt: excerpt(&bytes, at, self.min),
+                                    cased,
+                                },
+                            );
+                        }
                     }
                 }
             }
+            for kind in EXACT_RUNS {
+                for run in lower.split(|b| !kind(b)) {
+                    let Some(&id) = self.exact.get(run) else {
+                        continue;
+                    };
+                    found.entry(id).or_insert_with(|| Found {
+                        id,
+                        how: format!("{view}, whole"),
+                        excerpt: excerpt(&bytes, offset(run, &lower), run.len()),
+                        cased: true,
+                    });
+                }
+            }
         }
-        found
-            .into_iter()
-            .map(|(id, (how, excerpt))| (id, how, excerpt))
-            .collect()
+        found.into_values().collect()
     }
 }
 
@@ -455,6 +567,8 @@ struct Hit {
     /// Where: the body or a header, and how it was found.
     part: String,
     excerpt: String,
+    /// Some piece of it was in the case it was stored in.
+    cased: bool,
 }
 
 /// The world, with every canary planted.
@@ -475,6 +589,10 @@ struct Fx {
     extra: Vec<(&'static str, String)>,
     /// The `derived` document everything links to.
     derived: String,
+    /// The `LOCKED` and `LOCKED_FILES` documents: `[0]` for what's published, `[1]` for
+    /// drafts.
+    locked: Vec<String>,
+    locked_files: Vec<String>,
     /// The `media` document and its file's name.
     media: String,
     filename: String,
@@ -530,6 +648,10 @@ impl Fx {
 
     fn plant_as(&self, place: &str, vis: Vis) -> String {
         self.planted.lock().unwrap().plant(place, vis)
+    }
+
+    fn planted(&self) -> std::sync::MutexGuard<'_, Planted> {
+        self.planted.lock().unwrap()
     }
 
     /// A visible canary in a copy of `of`'s.
@@ -597,9 +719,24 @@ impl Fx {
             ]}]})
         };
         let der = &self.derived;
+        // Published copies link to the first locked documents, drafts to the second.
+        let k = usize::from(place.ends_with("draft"));
+        let (num, date) = {
+            let mut planted = self.planted();
+            let num = planted.plant_number(&format!("{place}-number"));
+            (num, planted.plant_date(&format!("{place}-date")))
+        };
         json!({
-            "layout": [{"blockType": "hero", "heading": "shown", "hid": p("block")}],
+            "layout": [{"blockType": "hero", "heading": "shown", "hid": p("block"),
+                        "items": [{"label": "shown", "hid": p("block-array")}],
+                        "inner": {"note": "shown", "hid": p("block-group")}}],
             "hiddenLayout": [{"blockType": "hero", "heading": p("hidden-blocks")}],
+            "stack": [{"parts": [{"blockType": "card", "t": "shown", "hid": p("array-block")}]}],
+            "num": num,
+            "when": date,
+            "pick": self.value_of(CHOICE),
+            "owner": self.locked[k],
+            "file": self.locked_files[k],
             "body": {"type": "doc", "content": [
                 {"type": "paragraph", "content": [
                     {"type": "text", "text": "derived", "marks": [
@@ -607,7 +744,8 @@ impl Fx {
                     ]}
                 ]},
                 {"type": "block", "attrs": {"blockType": "callout",
-                    "fields": {"text": "shown", "hid": p("block-node")}}},
+                    "fields": {"text": "shown", "hid": p("block-node"),
+                               "rows": [{"hid": p("block-node-array")}]}}},
                 {"type": "upload", "attrs": {"relationTo": MEDIA, "value": self.media,
                     "fields": {"credit": "shown", "caption": p("upload-node")}}},
                 {"type": "relationship", "attrs": {"relationTo": DERIVED, "value": der}}
@@ -647,18 +785,50 @@ impl Fx {
     /// A new `vault` document of `writer`'s: published holding canaries of `<tag>-v1`, and
     /// its draft since holding `<tag>-draft`. Its ID and versions.
     async fn fresh(&self, writer: &str, tag: &str) -> (String, Vec<String>) {
-        self.fresh_titled(writer, tag, None).await
+        self.fresh_in(VAULT, writer, tag).await
     }
 
-    /// `fresh`, its titles canaries too (in copies of `of`'s) when `of` is given.
-    async fn fresh_titled(&self, writer: &str, tag: &str, of: Option<Of>) -> (String, Vec<String>) {
+    /// `fresh` in collection `c`: `vault`, `derived` or `shapes`.
+    async fn fresh_in(&self, c: &str, writer: &str, tag: &str) -> (String, Vec<String>) {
+        self.fresh_titled(c, writer, tag, None).await
+    }
+
+    /// `fresh_in`, its titles canaries too (in copies of `of`'s) when `of` is given.
+    async fn fresh_titled(
+        &self,
+        c: &str,
+        writer: &str,
+        tag: &str,
+        of: Option<Of>,
+    ) -> (String, Vec<String>) {
         let n = self.next();
-        let body = json!({"title": format!("fresh {n}"), "code": format!("f{n}")});
-        let id = id_of(&self.ok_as(writer, Method::POST, "/api/vault", body).await);
-        let at = format!("/api/vault/{id}");
+        let mut body = json!({"title": format!("fresh {n}")});
+        if c == VAULT {
+            body["code"] = format!("f{n}").into();
+        }
+        let id = id_of(
+            &self
+                .ok_as(writer, Method::POST, &format!("/api/{c}"), body)
+                .await,
+        );
+        let at = format!("/api/{c}/{id}");
         let place = format!("{tag}{n}-v1");
-        let mut data = self.vault_data(&place);
-        let mut draft = json!({"secret": self.plant(&format!("{tag}{n}-draft"))});
+        let draft_place = format!("{tag}{n}-draft");
+        let (mut data, mut draft) = match c {
+            VAULT => (
+                self.vault_data(&place),
+                json!({"secret": self.plant(&draft_place)}),
+            ),
+            DERIVED => (
+                json!({"secret": self.plant(&place)}),
+                json!({"secret": self.plant(&draft_place)}),
+            ),
+            SHAPES => (
+                self.shapes_data(&place),
+                json!({"long": self.plant(&draft_place)}),
+            ),
+            other => panic!("no fresh documents of {other}"),
+        };
         if let Some(of) = of {
             data["title"] = self.title(&place, of).into();
             draft["title"] = self.title(&format!("{tag}{n}-draft"), of).into();
@@ -671,25 +841,28 @@ impl Fx {
         (id, versions)
     }
 
-    /// `fresh`, then trashed by `writer`.
-    async fn fresh_trashed(&self, writer: &str, tag: &str) -> String {
-        self.fresh_trashed_with_versions(writer, tag, None).await.0
+    /// `fresh_in`, then trashed by `writer`.
+    async fn fresh_trashed(&self, c: &str, writer: &str, tag: &str) -> String {
+        self.fresh_trashed_with_versions(c, writer, tag, None)
+            .await
+            .0
     }
 
     /// `fresh_titled`, then trashed by `writer`, with the versions it had.
     async fn fresh_trashed_with_versions(
         &self,
+        c: &str,
         writer: &str,
         tag: &str,
         of: Option<Of>,
     ) -> (String, Vec<String>) {
-        let (id, versions) = self.fresh_titled(writer, tag, of).await;
+        let (id, versions) = self.fresh_titled(c, writer, tag, of).await;
         let (status, json) = self
             .w
             .site
             .send(
                 &Method::DELETE,
-                &format!("/api/vault/{id}"),
+                &format!("/api/{c}/{id}"),
                 None,
                 Some(writer),
             )
@@ -861,13 +1034,14 @@ impl Fx {
         let planted = self.planted.lock().unwrap();
         let mut out = Vec::new();
         let mut scan = |part: &str, hay: &[u8]| {
-            for (id, how, excerpt) in planted.find(hay) {
-                let c = &planted.list[id];
+            for f in planted.find(hay) {
+                let c = &planted.list[f.id];
                 out.push(Hit {
                     place: c.place.clone(),
                     vis: c.vis,
-                    part: format!("{part} ({how})"),
-                    excerpt,
+                    part: format!("{part} ({})", f.how),
+                    excerpt: f.excerpt,
+                    cased: f.cased,
                 });
             }
         };
@@ -897,10 +1071,15 @@ impl Fx {
         if std::env::var_os("CANARY_DEBUG").is_some() {
             eprintln!("{} {line} as {}", raw.status.as_u16(), caller.label);
         }
-        if raw.status.is_success() || raw.status.is_redirection() {
+        // The Admin's successes prove nothing about what swept callers reach.
+        if (raw.status.is_success() || raw.status.is_redirection()) && caller.sees != Sees::Admin {
             log.succeeded.insert(line.clone());
         }
         for hit in self.leaks(&raw) {
+            // A select's options are its schema, served to whoever may read schemas.
+            if hit.place == CHOICE && uri.starts_with("/api/admin/collections") {
+                continue;
+            }
             let at = format!(
                 "{line} as {} -> {}: the canary of `{}` is in the {}: ...{}...",
                 caller.label, raw.status, hit.place, hit.part, hit.excerpt
@@ -921,13 +1100,20 @@ impl Fx {
             let admin = caller.sees == Sees::Admin;
             let leak = match hit.vis {
                 Vis::Never => true,
+                _ if admin => false,
+                // The slug is the value lowercased; in its stored case it's the hidden
+                // source field itself, which the exemption doesn't cover.
+                Vis::Known if hit.cased => {
+                    log.failures.push(format!(
+                        "{at}\n    (in the case it was stored in: the hidden field `slugsrc` \
+                         itself, not the slug KNOWN_LEAK exempts)"
+                    ));
+                    continue;
+                }
                 Vis::Known => {
-                    if !admin {
-                        log.known.insert(hit.place.clone());
-                    }
+                    log.known.insert(hit.place.clone());
                     false
                 }
-                _ if admin => false,
                 Vis::Hidden => true,
                 Vis::SignedIn => matches!(caller.cred, Cred::Anonymous),
                 Vis::Title(of) => !may_see(caller.sees, of),
@@ -1137,20 +1323,58 @@ async fn fixtures(pool: PgPool) -> Fx {
     )
     .await;
     let h = hidden();
+    // Only the Admin reads these, so a hidden link to one is a canary by its ID.
+    let admin_only = json!({"read": {"role": ["admin"]}});
+    site.ok(
+        Method::POST,
+        "/api/admin/collections",
+        json!({"slug": LOCKED, "access": admin_only, "fields": [
+            {"name": "title", "type": "text"}]}),
+    )
+    .await;
+    site.ok(
+        Method::POST,
+        "/api/admin/collections",
+        json!({"slug": LOCKED_FILES, "upload": true, "access": admin_only, "fields": [
+            {"name": "alt", "type": "text"}]}),
+    )
+    .await;
+    // Planted before `shapes` is made: a select's option is in its schema.
+    let mut planted = Planted::new(partial_min());
+    let choice = planted.plant(CHOICE, Vis::Hidden);
     site.ok(
         Method::POST,
         "/api/admin/collections",
         json!({"slug": SHAPES, "versions": {"drafts": true}, "fields": [
             {"name": "title", "type": "text"},
+            // Lists and groups inside a block, and a block inside a list.
             {"name": "layout", "type": "blocks", "blocks": [{"slug": "hero", "fields": [
                 {"name": "heading", "type": "text"},
-                {"name": "hid", "type": "text", "access": h}]}]},
+                {"name": "hid", "type": "text", "access": h},
+                {"name": "items", "type": "array", "fields": [
+                    {"name": "label", "type": "text"},
+                    {"name": "hid", "type": "text", "access": h}]},
+                {"name": "inner", "type": "group", "fields": [
+                    {"name": "note", "type": "text"},
+                    {"name": "hid", "type": "text", "access": h}]}]}]},
+            {"name": "stack", "type": "array", "fields": [
+                {"name": "parts", "type": "blocks", "blocks": [{"slug": "card", "fields": [
+                    {"name": "t", "type": "text"},
+                    {"name": "hid", "type": "text", "access": h}]}]}]},
+            // Hidden values that aren't text.
+            {"name": "num", "type": "number", "access": h},
+            {"name": "when", "type": "date", "access": h},
+            {"name": "pick", "type": "select", "options": ["shown", choice], "access": h},
+            {"name": "owner", "type": "relationship", "relationTo": LOCKED, "access": h},
+            {"name": "file", "type": "upload", "relationTo": LOCKED_FILES, "access": h},
             {"name": "hiddenLayout", "type": "blocks", "access": h, "blocks": [
                 {"slug": "hero", "fields": [{"name": "heading", "type": "text"}]}]},
             {"name": "body", "type": "richText", "relationTo": [MEDIA, DERIVED],
              "blocks": [{"slug": "callout", "fields": [
                 {"name": "text", "type": "text"},
-                {"name": "hid", "type": "text", "access": h}]}],
+                {"name": "hid", "type": "text", "access": h},
+                {"name": "rows", "type": "array", "fields": [
+                    {"name": "hid", "type": "text", "access": h}]}]}],
              "upload": {"collections": {MEDIA: {"fields": [
                 {"name": "credit", "type": "text"},
                 {"name": "caption", "type": "text", "access": h}]}}}},
@@ -1211,13 +1435,15 @@ async fn fixtures(pool: PgPool) -> Fx {
 
     let mut fx = Fx {
         w,
-        planted: Mutex::new(Planted::new(partial_min())),
+        planted: Mutex::new(planted),
         n: AtomicUsize::new(0),
         docs: BTreeMap::new(),
         trashed: Vec::new(),
         rel: Vec::new(),
         extra: Vec::new(),
         derived: String::new(),
+        locked: Vec::new(),
+        locked_files: Vec::new(),
         media: String::new(),
         filename: String::new(),
         versions: HashMap::new(),
@@ -1258,6 +1484,31 @@ async fn fixtures(pool: PgPool) -> Fx {
         .or_else(|| res.json["doc"]["filename"].as_str())
         .unwrap()
         .to_owned();
+
+    // What `shapes`' hidden links point at: their IDs, titles and file names are canaries.
+    for k in 0..2 {
+        let body = json!({"title": fx.plant(&format!("locked{k}-title"))});
+        let id = id_of(&fx.ok(Method::POST, &format!("/api/{LOCKED}"), body).await);
+        fx.planted()
+            .plant_exact(&format!("locked{k}-id"), &id, Vis::Hidden);
+        fx.locked.push(id);
+        let name = format!("{}.png", fx.plant(&format!("locked-file{k}-name")));
+        let payload = json!({"alt": fx.plant(&format!("locked-file{k}-alt"))});
+        let res = common::upload(
+            &fx.w.site.signed_in(),
+            "POST",
+            &format!("/api/{LOCKED_FILES}"),
+            Some(&common::png(2, 2)),
+            &name,
+            Some(&payload),
+        )
+        .await;
+        assert!(res.status.is_success(), "upload: {}", res.json);
+        let id = id_of(&res.json);
+        fx.planted()
+            .plant_exact(&format!("locked-file{k}-id"), &id, Vis::Hidden);
+        fx.locked_files.push(id);
+    }
 
     // The derived document: published, then a newer draft. Its slug is made from
     // `slugsrc` as it's created.
@@ -1374,7 +1625,9 @@ async fn fixtures(pool: PgPool) -> Fx {
         (&admin, "trashed", Of::Admin),
         (&author, "trashed-own", Of::Own),
     ] {
-        let (id, versions) = fx.fresh_trashed_with_versions(writer, tag, Some(of)).await;
+        let (id, versions) = fx
+            .fresh_trashed_with_versions(VAULT, writer, tag, Some(of))
+            .await;
         fx.versions.insert(id.clone(), versions);
         fx.trashed.push(id);
     }
@@ -1951,35 +2204,53 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
             send("/api/rel", json!({"title": "new", "next": rel}), log).await;
             send(&format!("/api/{MEDIA}"), json!({"alt": "x"}), log).await;
             send("/api/shapes", json!({"title": "new"}), log).await;
+            send("/api/derived", json!({"title": "new"}), log).await;
         }
+        // Document writes go to `derived` and `shapes` too, whose copies feed a `url`, a
+        // title, templates and every shape: a value a write answer derives from what it
+        // just saved is searched there.
         ("PATCH", "/api/{collection}/{id}") => {
-            let (id, _) = fx.fresh(w, "patched").await;
-            let body = json!({"title": "edited", "rel": rel});
-            send(&format!("/api/vault/{id}"), body, log).await;
+            for c in WRITTEN {
+                let (id, _) = fx.fresh_in(c, w, "patched").await;
+                let mut body = json!({"title": "edited"});
+                if c == VAULT {
+                    body["rel"] = rel.as_str().into();
+                }
+                send(&format!("/api/{c}/{id}"), body, log).await;
+            }
             send(&format!("/api/{REL}/{rel}"), json!({"title": "rel 1"}), log).await;
         }
         ("POST", "/api/{collection}/{id}/publish") => {
-            let (id, _) = fx.fresh(w, "publish").await;
-            send(&format!("/api/vault/{id}/publish"), Value::Null, log).await;
+            for c in WRITTEN {
+                let (id, _) = fx.fresh_in(c, w, "publish").await;
+                send(&format!("/api/{c}/{id}/publish"), Value::Null, log).await;
+            }
         }
         ("POST", "/api/{collection}/{id}/unpublish") => {
-            let (id, _) = fx.fresh(w, "unpublish").await;
-            send(&format!("/api/vault/{id}/unpublish"), Value::Null, log).await;
+            for c in WRITTEN {
+                let (id, _) = fx.fresh_in(c, w, "unpublish").await;
+                send(&format!("/api/{c}/{id}/unpublish"), Value::Null, log).await;
+            }
         }
         ("POST", "/api/{collection}/{id}/versions/{vid}/restore") => {
-            let (id, versions) = fx.fresh(w, "restore").await;
-            for v in versions {
-                let uri = format!("/api/vault/{id}/versions/{v}/restore");
-                send(&uri, Value::Null, log).await;
+            for c in WRITTEN {
+                let (id, versions) = fx.fresh_in(c, w, "restore").await;
+                for v in versions {
+                    let uri = format!("/api/{c}/{id}/versions/{v}/restore");
+                    send(&uri, Value::Null, log).await;
+                }
             }
         }
         ("POST", "/api/{collection}/trash/{id}/restore") => {
-            let id = fx.fresh_trashed(w, "untrash").await;
-            send(&format!("/api/vault/trash/{id}/restore"), Value::Null, log).await;
-            // Back from the trash: both copies, the published one unread since its trashing.
-            for q in ["", "?draft=true"] {
-                let uri = format!("/api/vault/{id}{q}");
-                fx.check(caller, Method::GET, &uri, None, &[], log).await;
+            for c in WRITTEN {
+                let id = fx.fresh_trashed(c, w, "untrash").await;
+                send(&format!("/api/{c}/trash/{id}/restore"), Value::Null, log).await;
+                // Back from the trash: both copies, the published one unread since its
+                // trashing.
+                for q in ["", "?draft=true"] {
+                    let uri = format!("/api/{c}/{id}{q}");
+                    fx.check(caller, Method::GET, &uri, None, &[], log).await;
+                }
             }
         }
         ("POST", "/api/{collection}/{id}/live-preview") => {
@@ -2016,9 +2287,11 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
             send(&format!("/api/vault/{id}"), Value::Null, log).await;
         }
         ("PUT", "/api/{collection}/{id}/schedule") => {
-            let (id, _) = fx.fresh(w, "scheduled").await;
-            let body = json!({"publishAt": soon(fx.w.pool()).await});
-            send(&format!("/api/vault/{id}/schedule"), body, log).await;
+            for c in WRITTEN {
+                let (id, _) = fx.fresh_in(c, w, "scheduled").await;
+                let body = json!({"publishAt": soon(fx.w.pool()).await});
+                send(&format!("/api/{c}/{id}/schedule"), body, log).await;
+            }
         }
         ("DELETE", "/api/{collection}/{id}/schedule") => {
             let (id, _) = fx.fresh(w, "unscheduled").await;
@@ -2026,9 +2299,12 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
             send(&format!("/api/vault/{id}/schedule"), Value::Null, log).await;
         }
         ("POST", "/api/publish-batch") => {
-            let (id, _) = fx.fresh(w, "batch").await;
-            let body = json!({"documents": [{"collection": VAULT, "id": id}]});
-            send("/api/publish-batch", body, log).await;
+            let mut documents = Vec::new();
+            for c in WRITTEN {
+                let (id, _) = fx.fresh_in(c, w, "batch").await;
+                documents.push(json!({"collection": c, "id": id}));
+            }
+            send("/api/publish-batch", json!({"documents": documents}), log).await;
         }
         ("POST", "/api/upload-instructions") => {
             let body = json!({"collectionSlug": MEDIA, "filename": "a.png",
@@ -2045,7 +2321,7 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
             send("/api/rel/trash", Value::Null, log).await;
         }
         ("DELETE", "/api/{collection}/trash/{id}") => {
-            let id = fx.fresh_trashed(w, "purged").await;
+            let id = fx.fresh_trashed(VAULT, w, "purged").await;
             send(&format!("/api/vault/trash/{id}"), Value::Null, log).await;
         }
         ("PATCH", "/api/globals/{slug}") => {
@@ -2148,6 +2424,10 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
             let body = json!({"email": format!("new{n}@example.com"), "name": "New",
                               "password": PASSWORD, "role": "viewer",
                               "pin": fx.plant(&format!("user-new{n}"))});
+            send("/api/users", body, log).await;
+            // Without the pin, which only its readers may write: a success for the Curator.
+            let body = json!({"email": format!("new{n}b@example.com"), "name": "New",
+                              "password": PASSWORD, "role": "viewer"});
             send("/api/users", body, log).await;
         }
         ("PATCH", "/api/users/{id}") => {
@@ -2557,12 +2837,67 @@ async fn a_viewer_never_sees_the_canary_on_any_data_route(pool: PgPool) {
     assert!(log.saw("CuratorShareLink(a)", "a-draft-title"));
     assert!(log.saw("Curator", "other-draft-title"));
 
+    // The typed canaries are found as what they are: the Admin's `shapes` answers hold the
+    // number, the date, the choice and the linked IDs, and, populated, the linked
+    // documents' titles and file names.
+    let shapes = &fx.extra.iter().find(|(c, _)| *c == SHAPES).unwrap().1;
+    for (q, want) in [
+        (
+            "depth=0",
+            &[
+                "shape-v1-number",
+                "shape-v1-date",
+                CHOICE,
+                "locked0-id",
+                "locked-file0-id",
+            ][..],
+        ),
+        (
+            "depth=1",
+            &["locked0-title", "locked-file0-name", "locked-file0-alt"][..],
+        ),
+        (
+            "depth=0&draft=true",
+            &[
+                "shape-draft-number",
+                "shape-draft-date",
+                "locked1-id",
+                "locked-file1-id",
+            ][..],
+        ),
+    ] {
+        let seen = admin_sees(&fx, Method::GET, &format!("/api/{SHAPES}/{shapes}?{q}")).await;
+        for place in want {
+            assert!(seen.contains(*place), "?{q}: {place} not in {seen:?}");
+        }
+    }
+
+    // Document writes reached `derived` and `shapes` for swept callers, not only `vault`.
+    for c in WRITTEN {
+        for (method, end) in [
+            ("PATCH", ""),
+            ("POST", "/publish"),
+            ("POST", "/unpublish"),
+            ("PUT", "/schedule"),
+        ] {
+            let prefix = format!("{method} /api/{c}/");
+            assert!(
+                log.succeeded
+                    .iter()
+                    .any(|l| l.starts_with(&prefix) && l.ends_with(end) && !l.contains("/trash")),
+                "no swept caller's `{prefix}…{end}` succeeded"
+            );
+        }
+    }
+
     // The slug made from a hidden field (#701): still a leak here, and found although it's
-    // lowercased. When it stops being found, a slug no longer copies the value: drop
-    // `KNOWN_LEAK` and its fixture.
+    // lowercased. When it stops being found, a slug no longer copies the value, and the
+    // fixture becomes a hard check that it never does again.
     assert!(
         log.known.contains(KNOWN_LEAK),
-        "the slug made from a hidden field no longer shows its value: drop KNOWN_LEAK"
+        "the slug made from a hidden field no longer shows its value (#701 is in). Keep the \
+         fixture as a hard check: plant `slugsrc` hidden with `fx.plant(KNOWN_LEAK)`, then \
+         delete this assertion, `Vis::Known` and its arms in `check`. Don't drop the fixture"
     );
 
     // A `nextCursor` is hex: the Admin's holds a canary title, and the matcher reads it.
@@ -2579,10 +2914,11 @@ async fn a_viewer_never_sees_the_canary_on_any_data_route(pool: PgPool) {
         let planted = fx.planted.lock().unwrap();
         let found = planted.find(cursor.as_bytes());
         assert!(
-            found.iter().any(|(id, how, _)| {
-                matches!(planted.list[*id].vis, Vis::Title(_)) && how == "hex-decoded, whole"
+            found.iter().any(|f| {
+                matches!(planted.list[f.id].vis, Vis::Title(_)) && f.how == "hex-decoded, whole"
             }),
-            "the cursor's title wasn't read: {cursor:?} {found:?}"
+            "the cursor's title wasn't read: {cursor:?} {:?}",
+            found.iter().map(|f| &f.how).collect::<Vec<_>>()
         );
     }
 
@@ -3099,7 +3435,9 @@ async fn versions_diffs_trash_and_history_never_carry_it(pool: PgPool) {
             fx.check(caller, Method::GET, &uri, None, &[], &mut log)
                 .await;
         }
-        let gone = fx.fresh_trashed(&caller.writer, "history-trash").await;
+        let gone = fx
+            .fresh_trashed(VAULT, &caller.writer, "history-trash")
+            .await;
         let uri = format!("/api/vault/trash/{gone}/restore");
         fx.check(caller, Method::POST, &uri, None, &[], &mut log)
             .await;
@@ -3324,11 +3662,23 @@ fn the_matcher_finds_a_canary_however_its_carried() {
     let mut planted = Planted::new(8);
     let value = planted.plant("x", Vis::Hidden);
     let other = planted.plant("y", Vis::Hidden);
+    let number = planted.plant_number("n").to_string();
+    let id = Uuid::now_v7();
+    planted.plant_exact("id", &id.to_string(), Vis::Hidden);
+    let date = planted.plant_date("d");
+    // Each canary found in `hay`, by place, with how.
+    let all = |hay: &[u8]| -> Vec<(String, String, bool)> {
+        planted
+            .find(hay)
+            .into_iter()
+            .map(|f| (planted.list[f.id].place.clone(), f.how, f.cased))
+            .collect()
+    };
     let how = |hay: &[u8]| -> Option<String> {
-        let found = planted.find(hay);
+        let found = all(hay);
         assert!(
-            found.iter().all(|(id, ..)| *id == 0),
-            "only `x` is in {:?}",
+            found.iter().all(|(place, ..)| place == "x"),
+            "only `x` is in {:?}: {found:?}",
             String::from_utf8_lossy(hay)
         );
         found.into_iter().next().map(|(_, how, _)| how)
@@ -3343,8 +3693,9 @@ fn the_matcher_finds_a_canary_however_its_carried() {
     let hex = |s: &str| -> String { s.bytes().map(|b| format!("{b:02x}")).collect() };
 
     found(format!(r#"{{"secret":"{value}"}}"#), "raw, whole");
-    found(value.to_uppercase(), "raw, whole");
-    found(value.to_lowercase().replace('-', "_"), "raw, partial");
+    found(value.to_lowercase(), "raw, whole");
+    let mangled = format!("{}_{}", &value[..11], &value[12..]).to_lowercase();
+    found(mangled, "raw, partial");
     for pad in ["", "a", "ab"] {
         for engine in [
             base64::engine::general_purpose::STANDARD,
@@ -3371,10 +3722,40 @@ fn the_matcher_finds_a_canary_however_its_carried() {
         .map(|c| format!("\\u{:04x}", c as u32))
         .collect();
     found(format!(r#"{{"t":"{escaped}"}}"#), "\\u-unescaped, whole");
-    // Cut short at either end, or a piece of a token alone.
+    // Cut short at either end, or a piece from anywhere, the middle too.
     found(value[..12].to_owned(), "raw, partial");
     found(value[value.len() - 9..].to_owned(), "raw, partial");
-    found(format!("<b>{}</b>", &value[1..9]), "raw, partial");
+    for at in 0..=VALUE_LEN - 8 {
+        found(format!("<b>{}</b>", &value[at..at + 8]), "raw, partial");
+    }
+    // In the case it was stored in, or lowercased like a slug.
+    let cased = |hay: &str| all(hay.as_bytes()).first().is_some_and(|(_, _, c)| *c);
+    assert!(cased(&value) && cased(&value[5..15]));
+    assert!(!cased(&value.to_lowercase()) && !cased(&value[5..15].to_lowercase()));
+
+    // Typed canaries, whole and only whole.
+    let typed = |hay: String, want: Option<&str>| {
+        let got: Vec<String> = all(hay.as_bytes()).into_iter().map(|(p, ..)| p).collect();
+        assert_eq!(got.first().map(String::as_str), want, "{hay:?}: {got:?}");
+    };
+    typed(format!(r#"{{"n":{number}}}"#), Some("n"));
+    typed(format!(r#"{{"n":{number}.0,"m":7}}"#), Some("n"));
+    typed(format!("/api/x?where[n][equals]={number}"), Some("n"));
+    typed(
+        hex(&json!([number.parse::<i64>().unwrap(), "n"]).to_string()),
+        Some("n"),
+    );
+    typed(format!("1{number} {number}1 {}", &number[1..]), None);
+    typed(format!(r#"{{"owner":"{id}"}}"#), Some("id"));
+    typed(
+        format!("/api/locked/{}", id.to_string().to_uppercase()),
+        Some("id"),
+    );
+    typed(format!("tcl_{}", id.simple()), Some("id"));
+    typed(hex(&json!({"owner": id}).to_string()), Some("id"));
+    typed(id.to_string()[..30].to_owned(), None);
+    typed(format!(r#"{{"when":"{date}"}}"#), Some("d"));
+    typed(date[..10].to_owned(), None);
 
     // Nothing in what an answer is made of reads as a canary.
     let mut noise = String::new();
@@ -3387,19 +3768,17 @@ fn the_matcher_finds_a_canary_however_its_carried() {
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(id.as_bytes())
         ));
     }
-    noise.push_str(r#"{"docs":[],"hasNextPage":false,"totalDocs":0} CANARY-x- %zz \uzzzz"#);
-    assert_eq!(how(noise.as_bytes()), None);
+    noise.push_str(
+        r#"{"docs":[],"hasNextPage":false,"totalDocs":0,"page":1,"limit":10,
+            "createdAt":"2026-12-27T20:21:00.000Z","n":1766866860123,"m":424242} %zz \uzzzz"#,
+    );
+    assert_eq!(all(noise.as_bytes()), []);
     assert_eq!(
         how(&value.as_bytes()[..7]),
         None,
         "shorter than the least piece"
     );
-    assert!(
-        planted
-            .find(other.as_bytes())
-            .iter()
-            .all(|(id, ..)| *id == 1)
-    );
+    assert!(all(other.as_bytes()).iter().all(|(place, ..)| place == "y"));
 }
 
 #[test]
