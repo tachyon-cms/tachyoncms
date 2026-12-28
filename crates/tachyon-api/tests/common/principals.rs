@@ -87,14 +87,16 @@ pub enum P {
 /// The dead credentials, each shown working before it died: an Admin's expired session and
 /// a deleted Admin's session as bearer tokens (as cookies they're `ExpiredSession` and
 /// `DeletedUser`), an Admin's expired `admin` key, share links revoked, expired, and minted
-/// by an Editor since demoted and promoted again, and an expired `read` preview token.
-pub const DEAD: [&str; 7] = [
+/// by an Editor since demoted and promoted again or since given a new email, and an expired
+/// `read` preview token.
+pub const DEAD: [&str; 8] = [
     "expired-session",
     "deleted-session",
     "expired-key",
     "revoked-share",
     "expired-share",
     "demoted-share",
+    "email-changed-share",
     "expired-preview",
 ];
 
@@ -217,8 +219,9 @@ impl P {
 /// which is the setup sample's. `minter` mints the share link and the preview token;
 /// no principal acts as it, so nothing a row does ends them.
 /// `keyowner` owns `EditorAdminKey`. `manager` is `P::Custom`'s, with the custom role of
-/// the same name; `demoted` mints the share link its demotion kills.
-const ACCOUNTS: [(&str, &str); 8] = [
+/// the same name; `demoted` mints the share link its demotion kills, `renamed` the one its
+/// new email kills.
+const ACCOUNTS: [(&str, &str); 9] = [
     ("viewer", "viewer"),
     ("author", "author"),
     ("author2", "author"),
@@ -227,6 +230,7 @@ const ACCOUNTS: [(&str, &str); 8] = [
     ("keyowner", "editor"),
     ("manager", "manager"),
     ("demoted", "editor"),
+    ("renamed", "editor"),
 ];
 
 /// The world's collection: drafts, a text `title`, and preview URLs, so a share link and a
@@ -531,6 +535,16 @@ impl World {
                 .await;
         }
         self.dead.insert("demoted-share", token);
+
+        // An email change ends the links too (Fable re-review N7); a password change
+        // doesn't, by design, so it has no dead link of its own.
+        let renamed = self.ids["renamed"];
+        let (_, token) = self.share_token(renamed, POSTS, Some(doc)).await;
+        alive(self, &token, true, &read).await;
+        let at = format!("/api/users/{renamed}");
+        let email = json!({"email": "renamed-again@example.com"});
+        self.site.ok(Method::PATCH, &at, email).await;
+        self.dead.insert("email-changed-share", token);
 
         let token = self.preview(POSTS, doc).await;
         alive(self, &token, false, &read).await;
@@ -1030,7 +1044,7 @@ pub enum Act {
 
 /// A role default's answer: yes, only on documents the caller created, or no.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Grant {
+pub enum Grant {
     Yes,
     Own,
     No,
@@ -1048,7 +1062,7 @@ enum Grant {
 /// and globals") and "Who may do what" (lines 469-481: `readDrafts`, `readVersions` and
 /// `publish` by role, "An Author's 'own' means documents they created, which no global
 /// is", and a write needs `readDrafts` too).
-fn role_grant(role: Option<&str>, act: Act) -> Grant {
+pub fn role_grant(role: Option<&str>, act: Act) -> Grant {
     use Act::*;
     match (role, act) {
         (_, Read) => Grant::Yes,

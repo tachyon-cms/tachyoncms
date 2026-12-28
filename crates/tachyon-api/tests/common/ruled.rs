@@ -19,6 +19,10 @@
 //!   `draft=true` list, the trash and the access report show exactly (the trash: only) the
 //!   documents the caller can `GET`, every `totalDocs` equals the documents shown when
 //!   `hasNextPage` is false, and no `id` or join anywhere names a document they can't read.
+//! - **What they can read, they act on by exactly their rights** (Fable re-review N1): a
+//!   table read off the schemas (`holds`) says who reads each document's history, changes
+//!   it, deletes it, and finds, restores and purges it in the trash, and every list,
+//!   `where` included, and every trash empty follows it.
 
 #![allow(dead_code)] // only the matrix uses it
 
@@ -29,7 +33,7 @@ use serde_json::{Value, json};
 use tachyon_api::{Need, RouteInfo, route_table};
 
 use crate::needs::Made;
-use crate::principals::{self, Act, Answer, Area, P, World, area, cookie};
+use crate::principals::{self, Act, Answer, Area, Grant, P, World, area, cookie};
 
 /// A document of the ruled world, or its global.
 #[derive(Clone, Debug)]
@@ -48,6 +52,11 @@ pub struct Doc {
     pub twin: Option<usize>,
     /// The values only this document holds.
     pub canaries: Vec<String>,
+    /// The account that wrote it (`admin`, `author` or `author2`), and its `audience`.
+    pub writer: &'static str,
+    pub audience: String,
+    /// What it links to, (field, document), that a `where` names (`lists`).
+    pub links: Vec<(&'static str, usize)>,
 }
 
 pub struct Ruled {
@@ -61,6 +70,8 @@ const ADMINS: &str = r#"{"role": ["admin"]}"#;
 const EDITORS: &str = r#"{"role": ["editor", "admin"]}"#;
 /// The collections with drafts, `rowner` first: `rfilter` links to it.
 const DRAFTS: [&str; 4] = ["rowner", "rfilter", "rroles", "rsigned"];
+/// What a write rule that is a filter lets through (`rsigned`'s `update` and `delete`).
+const PUBLIC: &str = r#"{"audience": {"equals": "public"}}"#;
 
 fn rule(text: &str) -> Value {
     serde_json::from_str(text).unwrap()
@@ -82,14 +93,14 @@ impl Ruled {
         format!("zq{:03}x", self.n)
     }
 
-    /// A document of `c` written by the browser holding `writer`: published (by the Admin)
-    /// and then given a new draft, or a draft only, edited once so it has a version. Its
-    /// share link is the Admin's.
+    /// A document of `c` written by the browser holding `writer`, the account `who`:
+    /// published (by the Admin) and then given a new draft, or a draft only, edited once so
+    /// it has a version. Its share link is the Admin's.
     async fn doc(
         &mut self,
         world: &World,
         c: &str,
-        writer: &str,
+        (who, writer): (&'static str, &str),
         audience: &str,
         publish: bool,
         extra: Value,
@@ -104,7 +115,7 @@ impl Ruled {
         let id = site.id_as(writer, Method::POST, &at, body).await;
         let doc = format!("{at}/{id}");
         let mut canaries = vec![first];
-        let drafts = DRAFTS.contains(&c);
+        let drafts = DRAFTS.contains(&c) || c == "rhist";
         if publish {
             site.ok(Method::POST, &format!("{doc}/publish"), Value::Null)
                 .await;
@@ -136,14 +147,26 @@ impl Ruled {
             filename: None,
             twin: None,
             canaries,
+            writer: who,
+            audience: audience.to_owned(),
+            links: vec![],
         });
         self.docs.len() - 1
     }
 
     /// A twin of `twin` (made as it was: by `writer`, for `audience`, never published),
     /// trashed by its writer.
-    async fn trashed(&mut self, world: &World, c: &str, writer: &str, audience: &str, twin: usize) {
-        let i = self.doc(world, c, writer, audience, false, json!({})).await;
+    async fn trashed(
+        &mut self,
+        world: &World,
+        c: &str,
+        (who, writer): (&'static str, &str),
+        audience: &str,
+        twin: usize,
+    ) {
+        let i = self
+            .doc(world, c, (who, writer), audience, false, json!({}))
+            .await;
         let at = format!("/api/{c}/{}", self.docs[i].id);
         let (status, json) = world
             .site
@@ -169,11 +192,12 @@ pub async fn ruled(world: &World) -> Ruled {
         // The role defaults: an Author's own-only rights.
         rowner.clone(),
         // A filter that hides staff documents from all but the Admin, drafts and every
-        // write by role; links into `rvault` and `rowner`.
+        // write by role; links into `rvault` and `rowner`, and to itself.
         json!({"slug": "rfilter", "versions": drafts, "admin": preview,
                "fields": fields(&[
                    json!({"name": "link", "type": "relationship", "relationTo": "rvault"}),
                    json!({"name": "own", "type": "relationship", "relationTo": "rowner"}),
+                   json!({"name": "peer", "type": "relationship", "relationTo": "rfilter"}),
                ]),
                "access": {"read": public_or_admin, "readDrafts": rule(EDITORS),
                           "update": rule(EDITORS), "delete": rule(EDITORS),
@@ -183,9 +207,15 @@ pub async fn ruled(world: &World) -> Ruled {
                "access": {"readDrafts": rule(ADMINS), "readVersions": rule(ADMINS),
                           "update": rule(ADMINS), "delete": rule(ADMINS),
                           "publish": rule(ADMINS)}}),
-        // Signed in only.
+        // Signed in only; only public documents are changed or deleted, a write rule that
+        // is a filter (Fable re-review N1).
         json!({"slug": "rsigned", "versions": drafts, "admin": preview, "fields": fields(&[]),
-               "access": {"read": {"signedIn": true}}}),
+               "access": {"read": {"signedIn": true}, "update": rule(PUBLIC),
+                          "delete": rule(PUBLIC)}}),
+        // History wider than drafts: an Editor reads the published versions, never the
+        // draft ones (Fable re-review N6).
+        json!({"slug": "rhist", "versions": drafts, "fields": fields(&[]),
+               "access": {"readDrafts": rule(ADMINS), "readVersions": rule(EDITORS)}}),
         // Drafts off, versions on: a write is live at once (M4).
         json!({"slug": "rplain", "versions": {"maxVersions": 10}, "fields": fields(&[]),
                "access": {"read": public_or_admin}}),
@@ -224,14 +254,16 @@ pub async fn ruled(world: &World) -> Ruled {
     let mut r = Ruled {
         docs: Vec::new(),
         collections: vec![
-            "rvault", "rowner", "rfilter", "rroles", "rsigned", "rplain", "rform", "rfiles",
+            "rvault", "rowner", "rfilter", "rroles", "rsigned", "rhist", "rplain", "rform",
+            "rfiles",
         ],
         n: 0,
     };
-    let admin = site.admin.clone();
+    let admin = ("admin", site.admin.as_str());
     let vault = r
-        .doc(world, "rvault", &admin, "public", false, json!({}))
+        .doc(world, "rvault", admin, "public", false, json!({}))
         .await;
+    let vault_at = vault;
     let vault = r.docs[vault].id.clone();
     let mut target = None;
     for c in DRAFTS {
@@ -240,32 +272,42 @@ pub async fn ruled(world: &World) -> Ruled {
             _ => vec!["admin"],
         };
         for name in writers {
-            let writer = cookie(&world.session(world.ids[name]).await.1);
+            let browser = cookie(&world.session(world.ids[name]).await.1);
+            let writer = (name, browser.as_str());
             let links = match (c, &target) {
                 ("rfilter", Some(own)) => json!({"link": vault, "own": own}),
                 _ => json!({}),
             };
-            r.doc(world, c, &writer, "public", true, links.clone())
-                .await;
-            let hid = r.doc(world, c, &writer, "staff", true, links).await;
+            let pubd = r.doc(world, c, writer, "public", true, links.clone()).await;
+            let hid = r.doc(world, c, writer, "staff", true, links).await;
             if c == "rowner" && target.is_none() {
                 target = Some(r.docs[hid - 1].id.clone());
             }
-            let drf = r.doc(world, c, &writer, "public", false, json!({})).await;
-            let hdrf = r.doc(world, c, &writer, "staff", false, json!({})).await;
-            r.trashed(world, c, &writer, "public", drf).await;
-            r.trashed(world, c, &writer, "staff", hdrf).await;
+            if c == "rfilter" {
+                r.docs[pubd].links.push(("link", vault_at));
+                r.docs[hid].links.push(("link", vault_at));
+                // A public document linking to the staff one, which the filter hides.
+                let peer = json!({ "peer": r.docs[hid].id });
+                let i = r.doc(world, c, writer, "public", true, peer).await;
+                r.docs[i].links.push(("peer", hid));
+            }
+            let drf = r.doc(world, c, writer, "public", false, json!({})).await;
+            let hdrf = r.doc(world, c, writer, "staff", false, json!({})).await;
+            r.trashed(world, c, writer, "public", drf).await;
+            r.trashed(world, c, writer, "staff", hdrf).await;
         }
     }
+    r.doc(world, "rhist", admin, "public", true, json!({}))
+        .await;
     let public = r
-        .doc(world, "rplain", &admin, "public", false, json!({}))
+        .doc(world, "rplain", admin, "public", false, json!({}))
         .await;
     let staff = r
-        .doc(world, "rplain", &admin, "staff", false, json!({}))
+        .doc(world, "rplain", admin, "staff", false, json!({}))
         .await;
-    r.trashed(world, "rplain", &admin, "public", public).await;
-    r.trashed(world, "rplain", &admin, "staff", staff).await;
-    r.doc(world, "rform", &admin, "public", false, json!({}))
+    r.trashed(world, "rplain", admin, "public", public).await;
+    r.trashed(world, "rplain", admin, "staff", staff).await;
+    r.doc(world, "rform", admin, "public", false, json!({}))
         .await;
 
     let res = crate::common::upload(
@@ -292,6 +334,9 @@ pub async fn ruled(world: &World) -> Ruled {
         filename: res.json["filename"].as_str().map(str::to_owned),
         twin: None,
         canaries: vec![],
+        writer: "admin",
+        audience: String::new(),
+        links: vec![],
     });
 
     let (first, draft) = (r.canary(), r.canary());
@@ -316,6 +361,9 @@ pub async fn ruled(world: &World) -> Ruled {
         filename: None,
         twin: None,
         canaries: vec![first, draft],
+        writer: "admin",
+        audience: String::new(),
+        links: vec![],
     });
     r
 }
@@ -513,8 +561,12 @@ fn queries(row: &RouteInfo) -> Vec<Option<String>> {
         "/api/{collection}/{id}" | "/api/globals/{slug}" => {
             all.extend(["depth=2", "draft=true&depth=2"].map(|q| Some(q.to_owned())));
         }
+        // A version against what's published: the version side alone decides whether a
+        // draft version shows (Fable re-review N6). `version` is the newest, a draft.
         "/api/{collection}/{id}/diff" | "/api/globals/{slug}/diff" => {
-            all.push(Some("from=published&to=draft".to_owned()));
+            all.extend(
+                ["from=published&to=draft", "from={vid}&to=published"].map(|q| Some(q.to_owned())),
+            );
         }
         _ => {}
     }
@@ -619,6 +671,7 @@ pub async fn run(world: &World, r: &Ruled, p: P) -> Vec<String> {
             }
         }
     }
+    rights(world, r, &s, p, &mut wrong).await;
     lists(world, r, &s, p, &mut wrong).await;
     creates(world, r, p, &mut wrong).await;
     empty_trash(world, r, &s, p, &mut wrong).await;
@@ -636,7 +689,9 @@ async fn lists(world: &World, r: &Ruled, s: &Sight, p: P, wrong: &mut Vec<String
             set.into_iter().map(|i| r.docs[*i].id.clone()).collect()
         };
         let all: Vec<&str> = mine.iter().map(|i| r.docs[*i].id.as_str()).collect();
-        let checks: [(String, Option<HashSet<String>>, &str); 4] = [
+        let present = trash_of(world, c).await;
+        let published = |i: &&usize| s.published.contains(*i);
+        let mut checks: Vec<(String, Option<HashSet<String>>, &str)> = vec![
             (
                 format!("/api/{c}?limit=100&count=true&depth=0"),
                 Some(ids(mine
@@ -655,10 +710,14 @@ async fn lists(world: &World, r: &Ruled, s: &Sight, p: P, wrong: &mut Vec<String
                     .collect())),
                 "draft list",
             ),
-            // The trash also takes `delete`: only what the caller reads, no more.
+            // The trash takes `delete` too: what the caller reads and may delete, of what an
+            // earlier caller's emptying left.
             (
                 format!("/api/{c}/trash?limit=100&count=true"),
-                None,
+                Some(ids(mine
+                    .iter()
+                    .filter(|i| present.contains(&r.docs[**i].id) && deletes(r, s, p, **i))
+                    .collect())),
                 "trash",
             ),
             (
@@ -671,6 +730,44 @@ async fn lists(world: &World, r: &Ruled, s: &Sight, p: P, wrong: &mut Vec<String
                 "access report",
             ),
         ];
+        // A `where` on a field shows what the list does, cut down (Fable re-review N5).
+        if *c != "rfiles" {
+            let staff = |i: &&usize| r.docs[**i].audience == "staff";
+            checks.push((
+                format!("/api/{c}?where[audience][equals]=staff&limit=100&count=true&depth=0"),
+                Some(ids(mine
+                    .iter()
+                    .filter(live)
+                    .filter(published)
+                    .filter(staff)
+                    .collect())),
+                "where on a field",
+            ));
+        }
+        // A `where` through a link judges the linked document by its own read rule (a
+        // role rule into `rvault`, a filter back into `rfilter`): only a caller who reads
+        // the linked document finds what links to it by the value it holds.
+        let named: HashSet<(&str, usize)> = mine
+            .iter()
+            .flat_map(|i| r.docs[*i].links.iter().copied())
+            .collect();
+        for (field, to) in named {
+            let canary = &r.docs[to].canaries[0];
+            let links =
+                |i: &&usize| r.docs[**i].links.contains(&(field, to)) && s.published.contains(&to);
+            checks.push((
+                format!(
+                    "/api/{c}?where[{field}.title][equals]={canary}&limit=100&count=true&depth=0"
+                ),
+                Some(ids(mine
+                    .iter()
+                    .filter(live)
+                    .filter(published)
+                    .filter(links)
+                    .collect())),
+                "where through a link",
+            ));
+        }
         for (uri, want, what) in checks {
             let res = world.send_as(p, c, Method::GET, &uri, None).await;
             let line = |w: String| format!("  GET {uri} as {p:?} ({what}): {w}");
@@ -746,7 +843,179 @@ async fn creates(world: &World, r: &Ruled, p: P, wrong: &mut Vec<String>) {
     }
 }
 
-/// Emptying the trash leaves every trashed document the caller couldn't read.
+/// The IDs in `c`'s trash, as the Admin lists it.
+async fn trash_of(world: &World, c: &str) -> HashSet<String> {
+    let uri = format!("/api/{c}/trash?limit=100");
+    shown(&world.site.ok(Method::GET, &uri, Value::Null).await)
+}
+
+/// Whether `p` holds `act` on `d` by the rules `ruled()` writes (where the schema writes
+/// one, it decides in place of the role default; an Admin passes every rule), a key's scope
+/// narrowing it. Whether `p` may read `d` is the caller's own `GET`s' to say, not this.
+fn holds(p: P, d: &Doc, act: Act) -> bool {
+    use Act::*;
+    let Some((role, scope)) = principals::to_rules(&p) else {
+        return false;
+    };
+    if scope.is_some_and(|s| !principals::scope_allows(s, act)) {
+        return false;
+    }
+    let admin = role == Some("admin");
+    let editor = admin || role == Some("editor");
+    let rule = match (d.collection.as_str(), act) {
+        ("rfilter", Update | Delete | Publish) => Some(editor),
+        ("rroles", Update | Delete | Publish | ReadVersions) => Some(admin),
+        ("rsigned", Update | Delete) => Some(admin || d.audience == "public"),
+        ("rhist", ReadVersions) => Some(editor),
+        ("rglobal", UpdateGlobal | Publish | ReadVersions) => Some(admin),
+        _ => None,
+    };
+    rule.unwrap_or_else(|| match principals::role_grant(role, act) {
+        Grant::Yes => true,
+        Grant::Own => role == Some("author") && d.writer == "author" && !d.global,
+        Grant::No => false,
+    })
+}
+
+/// Whether `p` may delete document `i`, so list it in the trash, restore it and purge it:
+/// it reads the draft (the trashed twin's) and holds `delete`.
+fn deletes(r: &Ruled, s: &Sight, p: P, i: usize) -> bool {
+    s.reads_draft(r, i) && holds(p, &r.docs[i], Act::Delete)
+}
+
+/// A document of `d`'s collection made as `d` was (same writer, same audience, never
+/// published), so every caller reads its draft as they read `d`'s, and trashed by the Admin
+/// when `trashed`: what a write the caller may make is sent at. Its title is no canary.
+async fn spare(world: &World, d: &Doc, trashed: bool) -> String {
+    let writer = cookie(&world.session(world.ids[d.writer]).await.1);
+    let at = format!("/api/{}", d.collection);
+    let body = json!({"title": "spare", "audience": d.audience});
+    let id = world.site.id_as(&writer, Method::POST, &at, body).await;
+    if trashed {
+        let doc = format!("{at}/{id}");
+        world.site.ok(Method::DELETE, &doc, Value::Null).await;
+    }
+    id
+}
+
+/// Clears away a spare, wherever the caller's writes left it.
+async fn clear(world: &World, c: &str, id: &str) {
+    for uri in [format!("/api/{c}/{id}"), format!("/api/{c}/trash/{id}")] {
+        let admin = Some(world.site.admin.as_str());
+        world.site.send(&Method::DELETE, &uri, None, admin).await;
+    }
+}
+
+/// The rights narrower than read (Fable re-review N1, N3), on what the caller can `GET`:
+/// each document's history takes `readVersions`; a change and a delete take `update` and
+/// `delete` with its draft; and each trashed one's restore and purge take `delete` with its
+/// draft (as the trash list does, in `lists`), each exactly as `holds` reads it off the
+/// schemas.
+/// A write the caller may make is sent at a spare made like the document, so nothing a
+/// later check reads changes; a refused one at the document itself.
+async fn rights(world: &World, r: &Ruled, s: &Sight, p: P, wrong: &mut Vec<String>) {
+    let mut trash: HashMap<&str, HashSet<String>> = HashMap::new();
+    for (i, d) in r.docs.iter().enumerate() {
+        if !s.reads(r, i) || d.filename.is_some() {
+            continue;
+        }
+        let path = path_of(d);
+        let mut tries: Vec<(Method, String, Option<&str>, bool, &str)> = Vec::new();
+        let mut spares = Vec::new();
+        match d.twin {
+            None => {
+                if d.version.is_some() {
+                    let may = holds(p, d, Act::ReadVersions);
+                    tries.push((
+                        Method::GET,
+                        format!("{path}/versions"),
+                        None,
+                        may,
+                        "readVersions",
+                    ));
+                }
+                for (method, act, body) in [
+                    (Method::PATCH, Act::Update, Some(r#"{"note": "changed"}"#)),
+                    (Method::DELETE, Act::Delete, None),
+                ] {
+                    if d.global {
+                        continue;
+                    }
+                    let may = s.reads_draft(r, i) && holds(p, d, act);
+                    let at = match may {
+                        true => {
+                            let id = spare(world, d, false).await;
+                            spares.push(id.clone());
+                            format!("/api/{}/{id}", d.collection)
+                        }
+                        false => path.clone(),
+                    };
+                    tries.push((
+                        method,
+                        at,
+                        body,
+                        may,
+                        if act == Act::Update {
+                            "update"
+                        } else {
+                            "delete"
+                        },
+                    ));
+                }
+            }
+            Some(_) => {
+                let c = d.collection.as_str();
+                if !trash.contains_key(c) {
+                    trash.insert(c, trash_of(world, c).await);
+                }
+                if !trash[c].contains(&d.id) {
+                    continue;
+                }
+                let may = deletes(r, s, p, i);
+                let at = format!("/api/{c}/trash/{}", d.id);
+                for (method, what) in [
+                    (Method::POST, "delete, restore"),
+                    (Method::DELETE, "delete, purge"),
+                ] {
+                    let at = match may {
+                        true => {
+                            let id = spare(world, d, true).await;
+                            spares.push(id.clone());
+                            format!("/api/{c}/trash/{id}")
+                        }
+                        false => at.clone(),
+                    };
+                    let at = match method {
+                        Method::POST => format!("{at}/restore"),
+                        _ => at,
+                    };
+                    tries.push((method, at, None, may, what));
+                }
+            }
+        }
+        for (method, uri, body, may, what) in tries {
+            let res = world
+                .send_as(p, &d.collection, method.clone(), &uri, body)
+                .await;
+            let line = |w: String| format!("  {method} {uri} as {p:?} ({what}, on {}): {w}", d.id);
+            check_body(r, s, &res, Some(i), &line, wrong);
+            if res.status.is_success() != may {
+                wrong.push(line(format!(
+                    "should {}be let in, got {} {}",
+                    if may { "" } else { "not " },
+                    res.status,
+                    res.json
+                )));
+            }
+        }
+        for id in spares {
+            clear(world, &d.collection, &id).await;
+        }
+    }
+}
+
+/// Emptying the trash leaves every trashed document the caller can't delete: one it can't
+/// read, or one `delete` keeps from it.
 async fn empty_trash(world: &World, r: &Ruled, s: &Sight, p: P, wrong: &mut Vec<String>) {
     for c in DRAFTS.into_iter().chain(["rplain"]) {
         let uri = format!("/api/{c}/trash");
@@ -759,8 +1028,12 @@ async fn empty_trash(world: &World, r: &Ruled, s: &Sight, p: P, wrong: &mut Vec<
             .await;
         let left = shown(&left);
         for (i, d) in r.docs.iter().enumerate() {
-            if d.collection == c && d.twin.is_some() && !s.reads(r, i) && !left.contains(&d.id) {
-                wrong.push(line(format!("emptied {}, which it can't read", d.id)));
+            if d.collection == c
+                && d.twin.is_some()
+                && !deletes(r, s, p, i)
+                && !left.contains(&d.id)
+            {
+                wrong.push(line(format!("emptied {}, which it can't delete", d.id)));
             }
         }
     }
