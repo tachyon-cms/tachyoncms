@@ -528,13 +528,19 @@ async fn a_key_names_the_subfield_it_reads_in_a_group_it_cant_read_whole(pool: P
     let one = published(&admin).await;
     let key = publish_key(&pool).await;
     ok(&admin, "PATCH", &one, Some(json!({"seo": {"title": "T"}}))).await;
-    // The whole group holds a field it can't read, so naming it is no use.
-    let res = publish(&key, &one, json!({"onlyFields": ["seo"]})).await;
+    // The change is to a subfield it reads, so it's named as one, not as a hidden change.
+    let res = publish(&key, &one, json!({"onlyFields": ["title"]})).await;
     assert_problem(&res, 409);
-    assert_eq!(res.json["hidden"], true);
-    let res = publish(&key, &one, json!({"onlyFields": ["seo.title"]})).await;
+    assert_eq!(res.json["fields"], json!(["seo.title"]), "{}", res.json);
+    assert_eq!(res.json["hidden"], false, "{}", res.json);
+    // Naming the group names what's in it; a hidden subfield would still block.
+    let res = publish(&key, &one, json!({"onlyFields": ["seo"]})).await;
     assert_eq!(res.status, 200, "{}", res.json);
     assert_eq!(live(&admin, &one).await["seo"]["title"], "T");
+    ok(&admin, "PATCH", &one, Some(json!({"seo": {"title": "T2"}}))).await;
+    let res = publish(&key, &one, json!({"onlyFields": ["seo.title"]})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(live(&admin, &one).await["seo"]["title"], "T2");
 
     // A hidden subfield that changed blocks, named or not, and is only flagged.
     let seo = json!({"seo": {"title": "U", "secret": "x"}});
