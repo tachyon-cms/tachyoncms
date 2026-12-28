@@ -200,7 +200,7 @@ pub struct Save<'a> {
     /// Whether the host allows `skipSafeFetch` (`[uploads] allow_skip_safe_fetch`). Off, a
     /// write that sets it to a value its locked stored row doesn't hold is refused; the
     /// stored value, sent back unchanged, passes. Helpers that build their own `Save` (such
-    /// as `apply` and `create`) don't check it; the API and `tachyon schema` build theirs.
+    /// as `apply` and `create`) leave it off, so a caller is checked unless it opts in.
     pub allow_skip_safe_fetch: bool,
 }
 
@@ -235,7 +235,7 @@ pub async fn preview(
         renames,
         new: false,
         version,
-        allow_skip_safe_fetch: true,
+        allow_skip_safe_fetch: false,
     };
     let mut out = run(pool, &[save], None).await?;
     Ok(out.remove(0).preview)
@@ -255,7 +255,7 @@ pub async fn apply(
         renames,
         new: false,
         version,
-        allow_skip_safe_fetch: true,
+        allow_skip_safe_fetch: false,
     };
     let o = run(pool, &[save], Some(confirm)).await?.remove(0);
     Ok((o.collection, o.preview))
@@ -278,7 +278,7 @@ pub async fn apply_in(
         renames,
         new: false,
         version,
-        allow_skip_safe_fetch: true,
+        allow_skip_safe_fetch: false,
     };
     let o = run_in(conn, &[save], Some(confirm), &HashMap::new())
         .await?
@@ -427,30 +427,9 @@ pub async fn create(pool: &PgPool, schema: &CollectionSchema) -> Result<Collecti
         renames: &Renames::new(),
         new: true,
         version: None,
-        allow_skip_safe_fetch: true,
+        allow_skip_safe_fetch: false,
     };
     Ok(run(pool, &[save], Some(true)).await?.remove(0).collection)
-}
-
-/// `create`, in the caller's transaction, which it leaves open as `apply_in` does, with the
-/// indexes `built` made for it (`prebuild` with `new` set).
-pub async fn create_in(
-    conn: &mut PgConnection,
-    schema: &CollectionSchema,
-    built: &Prebuilt,
-) -> Result<Collection, ChangeError> {
-    let save = Save {
-        slug: &schema.slug,
-        schema,
-        renames: &Renames::new(),
-        new: true,
-        version: None,
-        allow_skip_safe_fetch: true,
-    };
-    Ok(run_in(conn, &[save], Some(true), &built.ids)
-        .await?
-        .remove(0)
-        .collection)
 }
 
 /// `apply_all`, in the caller's transaction, which it leaves open as `apply_in` does, with
@@ -2134,7 +2113,7 @@ mod tests {
             renames: &Renames::new(),
             new: false,
             version: None,
-            allow_skip_safe_fetch: true,
+            allow_skip_safe_fetch: false,
         };
         let built = prebuild(&pool, &[save]).await.unwrap();
         // The commit's answer was lost, and it isn't visible yet: the first reconcile goes

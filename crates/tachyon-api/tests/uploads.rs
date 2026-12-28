@@ -2288,6 +2288,63 @@ async fn skip_safe_fetch_works_with_the_host_setting(pool: PgPool) {
     )
     .await;
     assert_eq!(res.status, 201, "{}", res.json);
+    // A new value is taken on every write route, the change's own check included.
+    collection(&app, "plain", json!({})).await;
+    let list = json!([{"protocol": "http", "hostname": "127.0.0.1"}]);
+    let body = json!({"schema": {"slug": "plain", "upload": {"skipSafeFetch": list},
+                                 "fields": [{"name": "alt", "type": "text"}]}});
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections/plain/preview",
+        Some(body.clone()),
+    )
+    .await;
+    ok(&app, "PUT", "/api/admin/collections/plain", Some(body)).await;
+}
+
+/// Two servers on one database. A strict server whose cache still shows a stored `true`
+/// gets a write sending `true` back after the value was cleared elsewhere: its early check
+/// passes it as unchanged, but the change compares with the locked row and refuses it.
+/// The clear is made in SQL, without the notice another server's save sends, which stands
+/// in for a server that hasn't heard yet; a clear through a second API would race it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stale_cache_cant_pass_an_old_value_as_unchanged(pool: PgPool) {
+    let d = dirs();
+    let allowed = admin(&pool, &d).await;
+    let app = tachyon_api::router_with(pool.clone(), strict(&d))
+        .await
+        .unwrap();
+    let app = signed_in(app, ADMIN).await;
+    collection(&allowed, "kept", json!({"upload": {"skipSafeFetch": true}})).await;
+    // The strict server's cache has it once its collection route answers.
+    let mut seen = false;
+    for _ in 0..100 {
+        if call(&app, "GET", "/api/kept", None).await.status == 200 {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(seen, "the strict server never heard of `kept`");
+    let stored = ok(&app, "GET", "/api/admin/collections/kept", None).await;
+    let mut kept = stored["schema"].clone();
+    sqlx::query(
+        "UPDATE collections SET schema = jsonb_set(schema, '{upload,skipSafeFetch}', 'false'),
+         schema_version = schema_version + 1 WHERE slug = 'kept'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(kept["upload"]["skipSafeFetch"], true, "{stored}");
+    kept["fields"][0]["label"] = json!("Alt text");
+    let body = json!({"schema": kept});
+    let res = call(&app, "PUT", "/api/admin/collections/kept", Some(body)).await;
+    assert_skip_refused(&res);
+    let row = ok(&app, "GET", "/api/admin/collections/kept", None).await;
+    // Still cleared (an upload with every default is stored as `true`), the label unsaved.
+    assert_eq!(row["schema"]["upload"], true, "{row}");
+    assert!(row["schema"]["fields"][0]["label"].is_null(), "{row}");
 }
 
 /// A create, an update and a preview that set a new `skipSafeFetch`, or change a stored one,

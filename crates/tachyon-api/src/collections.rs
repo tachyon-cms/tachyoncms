@@ -909,15 +909,19 @@ pub async fn preview(
     if let Some(queued) = queue(&state, &principal, SCHEMA_PREVIEW, &slug, &req, inline).await? {
         return Ok(queued);
     }
-    let p = schema_change::preview(
-        &state.pool,
-        &slug,
-        &schema,
-        &req.renames,
-        req.schema_version,
-    )
-    .await
-    .map_err(change_error)?;
+    let save = Save {
+        slug: &slug,
+        schema: &schema,
+        renames: &req.renames,
+        new: false,
+        version: req.schema_version,
+        allow_skip_safe_fetch: state.media.allow_skip_safe_fetch,
+    };
+    let p = schema_change::preview_all(&state.pool, &[save])
+        .await
+        .map_err(change_error)?
+        .remove(0)
+        .preview;
     Ok(Json(json!(p)).into_response())
 }
 
@@ -1226,15 +1230,19 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         let preview = match job.kind == SCHEMA_PREVIEW {
             false => None,
             true => {
-                let p = schema_change::preview(
-                    &state.pool,
+                let save = Save {
                     slug,
-                    &schema,
-                    &req.renames,
-                    req.schema_version,
-                )
-                .await
-                .map_err(change)?;
+                    schema: &schema,
+                    renames: &req.renames,
+                    new: false,
+                    version: req.schema_version,
+                    allow_skip_safe_fetch: state.media.allow_skip_safe_fetch,
+                };
+                let p = schema_change::preview_all(&state.pool, &[save])
+                    .await
+                    .map_err(change)?
+                    .remove(0)
+                    .preview;
                 if leased.lost() {
                     return Ok(None);
                 }
