@@ -9,6 +9,7 @@ mod error;
 mod files;
 mod folders;
 mod globals;
+pub mod health;
 mod jobs;
 mod joins;
 mod media_jobs;
@@ -21,6 +22,7 @@ mod request_id;
 mod schedule;
 mod schemas;
 mod share;
+pub mod startup;
 mod trash;
 mod uploads;
 mod versions;
@@ -154,6 +156,10 @@ pub struct Options {
     pub allow_id_on_create: bool,
     /// The admin app's files; `Default` is those built into this binary.
     pub admin: AdminFiles,
+    /// What `/readyz` reports. `None` makes one on the pool's database, started once the
+    /// router is built; the binary passes its own, which `startup::Switch::ready` starts and
+    /// shutdown drains.
+    pub health: Option<Arc<health::Health>>,
 }
 
 /// Why the API couldn't start.
@@ -239,7 +245,13 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         pool.clone(),
         media_jobs::REQUEUE_HASHES_EVERY,
     ));
-    schemas::spawn_listener(pool.clone(), schemas.clone());
+    // A passed-in one is the caller's to mark started, once it serves this router.
+    let own_health = options.health.is_none();
+    let health = options
+        .health
+        .unwrap_or_else(|| health::Health::new((*pool.connect_options()).clone()));
+    health.watch_listener(schemas::spawn_listener(pool.clone(), schemas.clone()));
+    let probes = health::router(health.clone());
     let routes = Router::new()
         .route(
             "/api/admin/collections",
@@ -417,14 +429,21 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             state.clone(),
             auth::principal::resolve,
         ))
-        // After `resolve`, so admin files skip the session; before `layers`, so they still
-        // get the request ID and security headers.
-        .merge(admin::routes(state.admin.clone()));
+        // After `resolve`, so admin files and probes skip the session and its limits; before
+        // `layers`, so they still get the request ID and security headers. In the binary,
+        // `startup::Switch` answers the probes itself, so these serve tests and embedders
+        // that call `router_with` directly: a change to one copy belongs in the other.
+        .merge(admin::routes(state.admin.clone()))
+        .route_service("/healthz", probes.clone())
+        .route_service("/readyz", probes);
     jobs::spawn_workers(state.clone(), &options.jobs);
     // Over https, browsers keep to https from then on.
     let hsts = state.auth.config.public_url.starts_with("https://");
     let site = preview::site_origin(&state.live_preview);
     let app = layers(routes, limits, hsts, site);
+    if own_health {
+        health.finish_starting();
+    }
     Ok(app.with_state(state))
 }
 
@@ -488,7 +507,7 @@ fn layers<S: Clone + Send + Sync + 'static>(
     hsts: bool,
     site: Option<HeaderValue>,
 ) -> Router<S> {
-    routes
+    let routes = routes
         .fallback(|| async { ApiError::NotFound })
         .layer(DefaultBodyLimit::max(documents::JSON_LIMIT))
         .layer(CatchPanicLayer::custom(|panic: Box<dyn Any + Send>| {
@@ -503,9 +522,18 @@ fn layers<S: Clone + Send + Sync + 'static>(
         // Outside the time and panic limits, so every answer on its routes carries it, a
         // time limit's or panic's too; inside the request ID and security headers, so its
         // preflight gets them.
-        .layer(axum::middleware::from_fn_with_state(site, preview::cors))
+        .layer(axum::middleware::from_fn_with_state(site, preview::cors));
+    identified(routes, hsts)
+}
+
+/// The request ID, then the security headers, with `hsts` when the public URL is https.
+/// Outermost, so they also decorate responses created by panic/timeout guards.
+pub(crate) fn identified<S: Clone + Send + Sync + 'static>(
+    routes: Router<S>,
+    hsts: bool,
+) -> Router<S> {
+    routes
         .layer(axum::middleware::from_fn(request_id::middleware))
-        // Outermost: also decorate responses created by panic/timeout guards.
         .layer(axum::middleware::map_response_with_state(
             hsts,
             add_security_headers,
