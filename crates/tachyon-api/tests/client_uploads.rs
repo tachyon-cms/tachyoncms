@@ -2417,6 +2417,10 @@ async fn a_claimed_jpeg_with_exif_is_hashed_as_stored(pool: PgPool) {
     let row = files::get(&pool, rows[0].0).await.unwrap();
     let kept = std::fs::read(d.bucket.join(&row.key)).unwrap();
     assert_ne!(kept, jpeg, "rewritten");
+    // The EXIF, GPS and all, is gone from what's stored, as from a plain upload.
+    let exif: &[u8] = b"MM\0\x2a\0\0\0\x08";
+    assert!(jpeg.windows(exif.len()).any(|w| w == exif));
+    assert!(!kept.windows(exif.len()).any(|w| w == exif), "EXIF kept");
     assert_eq!(doc["sha256"], sha(&jpeg), "{doc}");
     assert_eq!(doc["storedSha256"], sha(&kept), "{doc}");
     assert_eq!(row.sha256.as_deref(), Some(&*sha(&jpeg)));
@@ -2453,4 +2457,38 @@ async fn a_claimed_upload_with_a_taken_id_is_given_up(pool: PgPool) {
     );
     let rows = file_states(&pool, "media").await;
     assert!(rows.is_empty(), "given up, row and all: {rows:?}");
+}
+
+/// A name with a path in it, sent with instructions, is cut to its last part before anything
+/// is signed: the staging key and the stored key stay under the collection.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_instructed_name_with_a_path_stays_a_name(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "media", json!({})).await;
+    let image = png(1, 1);
+    for raw in ["../../escape.png", "..\\..\\escape.png", "/etc/escape.png"] {
+        let res = instructions(&app, "media", raw, "image/png", image.len() as u64).await;
+        assert_eq!(res.status, 200, "{raw}: {}", res.json);
+        let name = res.json["file"]["filename"].as_str().unwrap().to_owned();
+        assert!(name.starts_with("escape"), "{raw}: {name}");
+        assert!(
+            !name.contains(['/', '\\']) && !name.contains(".."),
+            "{raw}: {name}"
+        );
+        let staging = signed_key(res.json["request"]["url"].as_str().unwrap());
+        assert!(
+            staging
+                .split('/')
+                .all(|s| !s.is_empty() && s != ".." && s != "."),
+            "{raw}: {staging}"
+        );
+        let file = put_to(&d.bucket, &res.json, &image);
+        let doc = ok(&app, "POST", "/api/media", json!({"file": file})).await;
+        assert_eq!(doc["filename"], name.as_str(), "{raw}");
+    }
+    for (_, _, key) in file_states(&pool, "media").await {
+        assert!(key.starts_with("media/") && !key.contains(".."), "{key}");
+        assert!(d.bucket.join(&key).exists(), "{key}");
+    }
 }

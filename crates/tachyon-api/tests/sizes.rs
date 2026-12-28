@@ -2259,3 +2259,46 @@ async fn an_attributes_walk_taken_over_leaves_the_job_to_the_taker(pool: PgPool)
     .unwrap();
     assert_eq!(next, 0, "the next batch was queued");
 }
+
+/// GPS in an upload reaches no copy anyone can fetch: not the stored original, not a size,
+/// not a size's other formats. Sizes are made from the stripped original.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn no_copy_carries_the_uploads_gps(pool: PgPool) {
+    // The TIFF header every EXIF block starts with, whatever the container.
+    const EXIF: &[u8] = b"MM\0\x2a\0\0\0\x08";
+    let holds = |bytes: &[u8]| bytes.windows(EXIF.len()).any(|w| w == EXIF);
+    let d = dirs();
+    let app = admin(&pool, &d, 1).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "small", "width": 32}]}),
+        json!({}),
+    )
+    .await;
+    let jpeg = fixtures::with_exif(
+        fixtures::encoded(&fixtures::gradient(64, 32), image::ImageFormat::Jpeg),
+        fixtures::exif(None, true),
+    );
+    assert!(holds(&jpeg));
+    let res = post(&app, "/api/images?wait=true", &jpeg, "gps.jpg", None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let small = &res.json["sizes"]["small"];
+    let mut copies = vec![&res.json, small];
+    copies.extend(
+        small["formats"]
+            .as_object()
+            .into_iter()
+            .flat_map(|f| f.values()),
+    );
+    assert!(copies.len() > 2, "{small}");
+    for copy in copies {
+        let (status, _, body) = fetch(&app, &copy["url"]).await;
+        assert_eq!(status, StatusCode::OK, "{copy}");
+        assert!(
+            !body.is_empty() && !holds(&body),
+            "{}: EXIF served",
+            copy["url"]
+        );
+    }
+}

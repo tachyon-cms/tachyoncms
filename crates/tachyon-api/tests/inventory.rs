@@ -666,20 +666,22 @@ fn cited_tests(doc: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     (rust, js)
 }
 
-/// Each test name in the threat model is exact, so grep finds it: a Rust test as
-/// `fn <name>(` under `crates/`, a JS test as a quoted title under `admin/` or `packages/`.
-/// A renamed or deleted test fails here, in the pull request that renames it.
+/// Each test name in the threat model and in the audits under `security/audit/` is exact, so
+/// grep finds it: a Rust test as `fn <name>(` under `crates/`, a JS test as a quoted title
+/// under `admin/` or `packages/`. A renamed or deleted test fails here, in the pull request
+/// that renames it.
 #[test]
 fn every_cited_test_exists() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let doc = std::fs::read_to_string(root.join("security/threat-model.md")).unwrap();
-    let (rust, js) = cited_tests(&doc);
-    assert!(
-        rust.len() > 100 && js.len() >= 4,
-        "{} and {}",
-        rust.len(),
-        js.len()
-    );
+    let mut docs = vec!["security/threat-model.md".to_owned()];
+    let mut audits: Vec<_> = std::fs::read_dir(root.join("security/audit"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with(".md"))
+        .map(|n| format!("security/audit/{n}"))
+        .collect();
+    audits.sort();
+    docs.extend(audits);
     let read = |dirs: &[&str]| {
         let mut files = Vec::new();
         for dir in dirs {
@@ -693,23 +695,44 @@ fn every_cited_test_exists() {
     };
     let crates = read(&["crates"]);
     let js_sources = read(&["admin", "packages"]);
-    let mut missing: Vec<String> = rust
-        .iter()
-        .filter(|name| !crates.contains(&format!("fn {name}(")))
-        .cloned()
-        .collect();
-    missing.extend(
-        js.iter()
-            .filter(|title| {
-                !['"', '\'', '`']
-                    .iter()
-                    .any(|q| js_sources.contains(&format!("{q}{title}{q}")))
-            })
-            .map(|t| format!("\"{t}\"")),
-    );
+    let mut missing = Vec::new();
+    for doc in &docs {
+        let text = std::fs::read_to_string(root.join(doc)).unwrap();
+        let (rust, js) = cited_tests(&text);
+        if doc == "security/threat-model.md" {
+            assert!(
+                rust.len() > 100 && js.len() >= 4,
+                "{} and {}",
+                rust.len(),
+                js.len()
+            );
+        }
+        // A file with a `Test` column that yields nothing has a table the scan can't read.
+        let has_column = text
+            .lines()
+            .any(|l| l.starts_with('|') && l.split('|').any(|c| c.trim() == "Test"));
+        assert!(
+            !has_column || !rust.is_empty() || !js.is_empty(),
+            "{doc} has a Test column but no test the scan can read"
+        );
+        missing.extend(
+            rust.iter()
+                .filter(|name| !crates.contains(&format!("fn {name}(")))
+                .map(|name| format!("{doc}: {name}")),
+        );
+        missing.extend(
+            js.iter()
+                .filter(|title| {
+                    !['"', '\'', '`']
+                        .iter()
+                        .any(|q| js_sources.contains(&format!("{q}{title}{q}")))
+                })
+                .map(|t| format!("{doc}: \"{t}\"")),
+        );
+    }
     assert!(
         missing.is_empty(),
-        "security/threat-model.md cites tests that don't exist; rename them there too:\n  {}",
+        "these cite tests that don't exist; rename them there too:\n  {}",
         missing.join("\n  ")
     );
 }
