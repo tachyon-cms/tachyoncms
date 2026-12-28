@@ -659,9 +659,13 @@ fn conds(w: &World) -> Vec<Cond> {
     }
     for (op, a, b) in [
         ("equals", "2026-01-01T00:00:00Z", "2020-01-01T00:00:00Z"),
+        ("not_equals", "2026-01-01T00:00:00Z", "2020-01-01T00:00:00Z"),
         ("gt", "2026-03-01T00:00:00Z", "2030-01-01T00:00:00Z"),
+        ("gte", "2026-06-01T00:00:00Z", "2030-01-01T00:00:00Z"),
+        ("lt", "2026-03-01T00:00:00Z", "2020-01-01T00:00:00Z"),
         ("lte", "2026-03-01T00:00:00Z", "2020-01-01T00:00:00Z"),
         ("in", "2026-01-01T00:00:00Z", "2020-01-01T00:00:00Z"),
+        ("not_in", "2026-01-01T00:00:00Z", "2020-01-01T00:00:00Z"),
         ("exists", "true", "false"),
     ] {
         out.push(cond("when", op, a, b, EITHER));
@@ -1813,8 +1817,22 @@ async fn twin(w: &World, owner: &str, hidden: Value, live: bool) -> String {
 /// is the one naming a missing field.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn writes_dont_confirm_a_hidden_value(opts: PgPoolOptions, connect: PgConnectOptions) {
-    let w = world(common::heavy(opts, connect).await).await;
+    let pool = common::heavy(opts, connect).await;
+    let mut w = world(pool.clone()).await;
     let posts = "/api/posts";
+    // A custom role that changes any document and reads no ruled field: `scribe` is in no
+    // field's role list, so it writes `wo` blind, as the Author does, and every hidden field
+    // is hidden from it.
+    ok(
+        w.app("admin"),
+        "POST",
+        "/api/admin/roles",
+        json!({"slug": "scribe", "name": "Scribe",
+            "abilities": {"content": "all", "schemas": false, "users": false}}),
+    )
+    .await;
+    let scribe = app_as(&pool, "scribe@example.com", "scribe").await;
+    w.apps.push(("scribe", scribe));
 
     // `skipUnchanged` on a field the Author writes but can't read: a right guess saves like
     // a wrong one (documents.rs, `reads_all` in `update`).
@@ -1835,7 +1853,7 @@ async fn writes_dont_confirm_a_hidden_value(opts: PgPoolOptions, connect: PgConn
         ),
         ("GET", "{base}/{id}/versions", Value::Null),
     ];
-    for who in ["author", "author key posts:write"] {
+    for who in ["author", "author key posts:write", "scribe"] {
         twins_alike(
             &w,
             who,
@@ -1853,6 +1871,8 @@ async fn writes_dont_confirm_a_hidden_value(opts: PgPoolOptions, connect: PgConn
         ("author", "priv"),
         ("editor", "flag"),
         ("author key posts:write", "secret"),
+        ("scribe", "secret"),
+        ("scribe", "flag"),
     ] {
         let app = w.app(who);
         for (method, uri) in [
@@ -2062,7 +2082,7 @@ async fn writes_dont_confirm_a_hidden_value(opts: PgPoolOptions, connect: PgConn
         ("POST", "{base}/trash/{id}/restore", Value::Null),
         ("GET", "{base}/{id}?draft=true", Value::Null),
     ];
-    for who in ["author", "author key posts:write"] {
+    for who in ["author", "author key posts:write", "scribe"] {
         twins_alike(&w, who, posts, &[&full, &bare], "a document's life", life).await;
     }
     twins_alike(
