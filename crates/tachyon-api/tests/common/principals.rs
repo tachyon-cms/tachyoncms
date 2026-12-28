@@ -494,7 +494,7 @@ impl World {
 
     /// A share link of `owner`'s, minted through a session of theirs, to document `doc` of
     /// `slug` (the global itself when `doc` is `None`): its ID.
-    async fn share(&self, owner: Uuid, slug: &str, doc: Option<&str>) -> String {
+    pub async fn share(&self, owner: Uuid, slug: &str, doc: Option<&str>) -> String {
         let c = tachyon_db::collections::get_by_slug(self.pool(), slug)
             .await
             .unwrap();
@@ -1402,6 +1402,31 @@ pub fn to_rules(p: &P) -> Option<(Option<&'static str>, Option<&'static str>)> {
         Caller::Session(role) => (Some(role), None),
         Caller::Key(scope, role) => (Some(role), Some(scope)),
     })
+}
+
+/// Whether the role defaults, narrowed by a key's scope, let `p` do `act` on any document
+/// of a collection with no rule for it, someone else's included (an own-only right is no).
+pub fn grants(p: &P, act: Act) -> bool {
+    Caller::of(*p).is_some_and(|c| c.grant(act) == Grant::Yes)
+}
+
+/// Whether `p`'s key scope (if it has one) covers `act`; any other live credential has no
+/// scope to narrow it. A token or a dead key covers nothing.
+pub fn scoped(p: &P, act: Act) -> bool {
+    Caller::of(*p).is_some_and(|c| c.scoped(act))
+}
+
+/// Whether `p` presents a key whose scopes may publish without `admin`: such a key judges
+/// what it publishes with its owner's rights, so it publishes what it can't read
+/// (README: "It checks what it publishes with its owner's rights, and its answers hold
+/// only the document's `id`").
+pub fn publishing_key(p: &P) -> bool {
+    match p {
+        P::Key(scope) | P::UserKey(_, scope) => {
+            scope.split_whitespace().any(|s| s.ends_with(":publish"))
+        }
+        _ => false,
+    }
 }
 
 /// Whether `p` may read the row's document in some copy, as `/api/{collection}/access`

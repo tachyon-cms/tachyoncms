@@ -7,6 +7,8 @@ mod common;
 mod needs;
 #[path = "common/principals.rs"]
 mod principals;
+#[path = "common/ruled.rs"]
+mod ruled;
 
 use std::time::Instant;
 
@@ -146,6 +148,78 @@ async fn global_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn admin_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
     matrix(pool, Area::Admin).await;
+}
+
+/// The ruled world (`ruled`'s comment) as each of `principals`, one after another on the
+/// same fixtures: what one does (empty the trash, publish with a `publish` key) the next
+/// reads afresh, as each reads its own `GET`s first.
+async fn ruled_pass(pool: PgPool, principals: &[P]) {
+    let started = Instant::now();
+    let world = world(pool).await;
+    let r = ruled::ruled(&world).await;
+    let mut wrong = Vec::new();
+    for p in principals {
+        wrong.extend(ruled::run(&world, &r, *p).await);
+    }
+    eprintln!(
+        "ruled pass {principals:?}: {} documents in {:?}",
+        r.docs.len(),
+        started.elapsed()
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} answers reach past what the caller reads:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Signed out, and a stale cookie: the public reads only.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn ruled_rows_reach_nothing_hidden_signed_out(pool: PgPool) {
+    ruled_pass(pool, &[P::Anonymous, P::ExpiredSession]).await;
+}
+
+/// A Viewer, and an Author with their own documents and another Author's.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn ruled_rows_reach_nothing_hidden_as_viewer_and_author(pool: PgPool) {
+    ruled_pass(pool, &[P::Viewer, P::AuthorOwn]).await;
+}
+
+/// An Editor, whom the filter and the Admin-only rules still hold, and the Admin.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn ruled_rows_reach_nothing_hidden_as_editor_and_admin(pool: PgPool) {
+    ruled_pass(pool, &[P::Editor, P::Admin]).await;
+}
+
+/// An Admin's `*:read` key, and an Editor's `admin` key (its owner's rules still apply).
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn ruled_rows_reach_nothing_hidden_by_read_and_editor_keys(pool: PgPool) {
+    ruled_pass(pool, &[P::Key("*:read"), P::EditorAdminKey]).await;
+}
+
+/// A Viewer's and an Author's `*:write` keys: the scope never widens the owner.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn ruled_rows_reach_nothing_hidden_by_non_admin_write_keys(pool: PgPool) {
+    ruled_pass(
+        pool,
+        &[
+            P::UserKey("viewer", "*:write"),
+            P::UserKey("author", "*:write"),
+        ],
+    )
+    .await;
+}
+
+/// An Author's `*:share` key, then an Admin's `*:publish` key, which publishes what it
+/// can't read (its owner's rights) and shows no more than the `id`.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn ruled_rows_reach_nothing_hidden_by_share_and_publish_keys(pool: PgPool) {
+    ruled_pass(
+        pool,
+        &[P::UserKey("author", "*:share"), P::Key("*:publish")],
+    )
+    .await;
 }
 
 /// One check of `rules_decide_what_each_principal_reads`: a request, and what the caller
