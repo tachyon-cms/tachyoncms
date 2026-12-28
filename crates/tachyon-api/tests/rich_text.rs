@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use axum::Router;
 use common::{
-    ADMIN, PASSWORD, Res, add_user, admin_app, app_as, assert_problem, png, send, signed_in, upload,
+    ADMIN, PASSWORD, Res, add_user, admin_app, app_as, assert_problem, png, send, setup_json,
+    signed_in, upload,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -1154,7 +1155,7 @@ async fn with_files(pool: &PgPool, d: &tempfile::TempDir, user: Option<(&str, &s
         .unwrap();
     match user {
         None => {
-            let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+            let body = setup_json(pool, ADMIN, PASSWORD).await;
             let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
             assert_eq!(res.status, 201, "setup: {}", res.json);
             signed_in(app, ADMIN).await

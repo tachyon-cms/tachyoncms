@@ -18,7 +18,8 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use common::fixtures;
 use common::{
-    ADMIN, PASSWORD, Res, add_user, assert_problem, png, send, signed_in, upload, with_key,
+    ADMIN, PASSWORD, Res, add_user, assert_problem, png, send, setup_json, signed_in, upload,
+    with_key,
 };
 use http_body_util::BodyExt;
 use object_store::local::LocalFileSystem;
@@ -132,7 +133,7 @@ async fn admin_with(pool: &PgPool, d: &Dirs, workers: usize) -> Router {
     let app = tachyon_api::router_with(pool.clone(), options(d, workers))
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     signed_in(app, ADMIN).await
@@ -140,7 +141,7 @@ async fn admin_with(pool: &PgPool, d: &Dirs, workers: usize) -> Router {
 
 async fn admin(pool: &PgPool, d: &Dirs) -> Router {
     let app = router(pool, d).await;
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     signed_in(app, ADMIN).await

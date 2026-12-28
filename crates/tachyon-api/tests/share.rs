@@ -1567,7 +1567,7 @@ async fn only_the_shared_uploads_file_url_asks_for_its_draft(pool: PgPool) {
     let setup = tachyon_api::router_with(pool.clone(), options)
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&setup, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "{}", res.json);
     let admin = common::signed_in(setup, ADMIN).await;
