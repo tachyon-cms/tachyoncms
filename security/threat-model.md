@@ -419,7 +419,7 @@ IDs aren't reused. A10 and A15 left this list for [Planned work](#planned-work);
 | A6 | The 35 s statement timeout has no test of its own | It's a backstop behind the tested 30 s request limit |
 | A7 | Rate counts are unlogged | Forgetting counts after a crash only resets limits; the lockout lives in a logged table |
 | A8 | A signed download link works until it expires, even if access ends sooner | Links are issued only after the read check, never stored, and last at most 7 days; set `expires_in` shorter for sensitive collections |
-| A9 | Client uploads to S3 and Azure aren't size-bound until claimed | Their signed upload URLs can't carry a limit with the current storage library. Set a size limit on the bucket; the docs say how |
+| A9 | Client uploads to S3 and Azure aren't size-bound until claimed | Their signed upload URLs can't carry a limit with the current storage library. Set a size limit on the bucket; the docs say how. PR #704 ([GHSA-v4jq-jr9h-8f95](https://github.com/tachyon-cms/tachyoncms/security/advisories/GHSA-v4jq-jr9h-8f95)) signs the exact size on S3, so once it lands this stays for Azure only |
 | A11 | The breach check fails open | A breach service outage mustn't stop people setting passwords; it's logged |
 | A12 | The admin CSP allows inline style attributes | No script, and `img-src` limits where `url()` can load from |
 | A13 | `content push` from CI publishes as its key's account | That's what the key is for. Protect the branch as you'd protect the CMS |

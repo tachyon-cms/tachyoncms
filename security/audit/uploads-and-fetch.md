@@ -202,8 +202,9 @@ content types, filenames, size limits and client uploads.
 
 ## Findings
 
-No vulnerability was found. Three rows stay open, and each needs a change to the product
-rather than a test:
+Two of the rows below are vulnerabilities with fixes in pull requests (B4-4, PR #702, and
+A9, PR #704); this mapping found no other. Three rows stay open, and each needs a change to
+the product or an accepted reason rather than a test:
 
 - **B4-4**: `skipSafeFetch` is a schema option, so any Schemas holder can turn the SSRF
   guard off. Planned as a server setting: PR #702.

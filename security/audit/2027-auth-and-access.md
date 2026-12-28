@@ -127,7 +127,7 @@ every answer is searched for it raw, lowercased, percent-encoded, base64, hex an
 
 **Result.** No hidden value appears anywhere, with one exception: a slug generated from a
 hidden field showed that field's value to everyone who could read the document. That is
-issue #701, fixed by PR #703, which ships in v0.7.0. Until it is, the sweep records that one
+issue #701, fixed by PR #703, which ships in v0.7.0. Until it lands, the sweep records that one
 place without failing, and fails if the value appears anywhere else or in its stored form.
 No ETag or other header moves with a hidden value.
 
@@ -150,7 +150,7 @@ A caller who can't read a field shouldn't learn its value by asking questions ab
   list and rich text fields get every operator their kind takes; selects and emails, which
   filter as text, get a few each. They're tried at the
   top level, in groups, arrays, blocks and named tabs, two groups down, behind a hidden group
-  or array, and through one or two links, inside `and` and `or`, on lists, drafts, the trash
+  or array, and through one link, inside `and` and `or`, on lists, drafts, the trash
   and joins. About 30,800 requests.
 - Sorting, cursors, `select`, `populate`, `linkedFrom`, counts and `totalDocs`.
 - Each probe is sent with two different guesses and must answer byte for byte the same, and
@@ -158,10 +158,13 @@ A caller who can't read a field shouldn't learn its value by asking questions ab
   field must get different answers, so the probe is known to reach the data.
 - A blind caller's whole battery of answers is compared with a database whose schemas don't
   have the hidden fields at all.
-- Writes: updates, publishes, `onlyFields`, trash and version restores, scheduled publishes and
-  deletes, asked as the Author, the Editor, a custom role that changes any document, and an
-  Author's `write` key. A share link can't write at all: it reaches its one document's read
-  and nothing else (`tokens_reach_only_their_document`).
+- Writes, by caller. A document's whole life (update, publish, unpublish, schedule, version
+  restore, batch publish, delete and trash restore) as the Author, the Author's `write` key,
+  a custom role that changes any document, and the Editor. A `skipUnchanged` guess at a
+  write-only field as the first three. Naming a hidden field in a create or update as all
+  four. `skipUnchanged` and `onlyFields` publishes as the Editor alone. A share link can't
+  write at all: it reaches its one document's read and nothing else
+  (`tokens_reach_only_their_document`).
 
 **Result.** Reading, filtering, sorting and counting give nothing away. A hidden field is
 refused exactly as a missing one is. By reading the code, that refusal comes while the
@@ -388,9 +391,10 @@ upload. Three rows need product changes or reasons, not tests:
 ## Findings
 
 Every finding from the nine checks, and those the threat model turned up while it was being
-written for them. A fix "on" a branch is in that branch's commits, which this report's
-branch merges; none is on `main` or in a release yet. Fixes on pull requests that haven't
-merged are described by effect only.
+written for them. A fix "on" `test/authz-matrix`, `test/hidden-field-oracles` or
+`test/limit-bypass` is in commits this report's branch merges; `test/admin-markup-xss` is a
+separate branch, not merged here. None of those fixes is on `main` or in a release yet.
+Fixes on pull requests that haven't merged are described by effect only.
 
 | Finding | Check | Status | Number |
 |---|---|---|---|
@@ -414,7 +418,7 @@ merged are described by effect only.
 | Nothing tests what the per-request log line may contain | Threat model | Open | #699 |
 | Audit rows keep client addresses forever | Threat model | Open | #700 |
 
-Four of these affected released versions:
+Four are security bugs in released versions:
 
 - A stranger could claim a fresh server (PR #697): v0.1.0 to v0.6.0, high.
 - One stolen Schemas password could turn off the SSRF guard (PR #702): v0.3.0 to v0.6.0,
@@ -429,7 +433,7 @@ v0.6.0 or earlier, upgrade to v0.7.0 when it's out.
 
 Two one-bit leaks found here, the `onlyFields` count and a whole-copy write refused over a
 hidden link, are in v0.6.0 too. Their fixes are in review for v0.7.0 and get their own pull
-requests.
+requests. The logout status (#705) is in released versions as well; it gives nothing away.
 
 ## Accepted risks this audit relies on
 
