@@ -607,6 +607,7 @@ async fn a_write_meeting_an_index_built_for_a_change_gets_the_unique_error(pool:
         renames: &renames,
         new: false,
         version: None,
+        allow_skip_safe_fetch: true,
     };
     let built = tachyon_db::schema_change::prebuild(&pool, &[save])
         .await
@@ -656,6 +657,7 @@ async fn a_write_meeting_an_index_built_for_a_renamed_field_gets_the_unique_erro
         renames: &renames,
         new: false,
         version: None,
+        allow_skip_safe_fetch: true,
     };
     let built = tachyon_db::schema_change::prebuild(&pool, &[save])
         .await

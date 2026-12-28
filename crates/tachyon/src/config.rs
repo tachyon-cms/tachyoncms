@@ -116,6 +116,9 @@ pub struct UploadsSettings {
     pub decodes: usize,
     /// Of those, the most size jobs may hold, so uploads keep one of their own.
     pub job_decodes: usize,
+    /// Whether a collection's `skipSafeFetch` may turn off the private-address guard on URL
+    /// pastes. Host-only, so a schema writer alone can't open an SSRF.
+    pub allow_skip_safe_fetch: bool,
 }
 
 impl Default for UploadsSettings {
@@ -127,6 +130,7 @@ impl Default for UploadsSettings {
             timeout: "10m".into(),
             decodes: UploadsConfig::DECODES,
             job_decodes: UploadsConfig::JOB_DECODES,
+            allow_skip_safe_fetch: false,
         }
     }
 }
@@ -836,6 +840,7 @@ impl Config {
         Ok(UploadLimits {
             storages,
             max_pixels: self.uploads.max_pixels,
+            allow_skip_safe_fetch: self.uploads.allow_skip_safe_fetch,
         })
     }
 
@@ -892,6 +897,7 @@ impl Config {
             timeout,
             decodes: u.decodes,
             job_decodes: u.job_decodes,
+            allow_skip_safe_fetch: u.allow_skip_safe_fetch,
             storages: Arc::new(Storages::open(&configs)?),
         })
     }
@@ -1585,6 +1591,27 @@ mod tests {
             Ok(())
         });
         out.unwrap()
+    }
+
+    /// `[uploads] allow_skip_safe_fetch` is off unless the file or the environment sets it,
+    /// and `tachyon schema` checks against the same value.
+    #[test]
+    fn allow_skip_safe_fetch_is_off_by_default() {
+        assert!(!uploads("").unwrap().allow_skip_safe_fetch);
+        assert!(
+            uploads("[uploads]\nallow_skip_safe_fetch = true")
+                .unwrap()
+                .allow_skip_safe_fetch
+        );
+        let env = [("TACHYON_UPLOADS__ALLOW_SKIP_SAFE_FETCH", "true")];
+        assert!(uploads_with("", &env).unwrap().allow_skip_safe_fetch);
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            assert!(!Config::load(None)?.upload_limits()?.allow_skip_safe_fetch);
+            jail.set_env("TACHYON_UPLOADS__ALLOW_SKIP_SAFE_FETCH", "true");
+            assert!(Config::load(None)?.upload_limits()?.allow_skip_safe_fetch);
+            Ok(())
+        });
     }
 
     #[test]

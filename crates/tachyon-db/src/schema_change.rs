@@ -197,6 +197,11 @@ pub struct Save<'a> {
     /// The `schema_version` the caller last read, refused as stale when the stored row is
     /// at another; `None` doesn't check.
     pub version: Option<i32>,
+    /// Whether the host allows `skipSafeFetch` (`[uploads] allow_skip_safe_fetch`). Off, a
+    /// write that sets it to a value its locked stored row doesn't hold is refused; the
+    /// stored value, sent back unchanged, passes. Helpers that build their own `Save` (such
+    /// as `apply` and `create`) leave it off, so a caller is checked unless it opts in.
+    pub allow_skip_safe_fetch: bool,
 }
 
 /// How a stale refusal names a schema, as the API names it: a collection by its plural
@@ -230,6 +235,7 @@ pub async fn preview(
         renames,
         new: false,
         version,
+        allow_skip_safe_fetch: false,
     };
     let mut out = run(pool, &[save], None).await?;
     Ok(out.remove(0).preview)
@@ -249,6 +255,7 @@ pub async fn apply(
         renames,
         new: false,
         version,
+        allow_skip_safe_fetch: false,
     };
     let o = run(pool, &[save], Some(confirm)).await?.remove(0);
     Ok((o.collection, o.preview))
@@ -271,6 +278,7 @@ pub async fn apply_in(
         renames,
         new: false,
         version,
+        allow_skip_safe_fetch: false,
     };
     let o = run_in(conn, &[save], Some(confirm), &HashMap::new())
         .await?
@@ -419,28 +427,20 @@ pub async fn create(pool: &PgPool, schema: &CollectionSchema) -> Result<Collecti
         renames: &Renames::new(),
         new: true,
         version: None,
+        allow_skip_safe_fetch: false,
     };
     Ok(run(pool, &[save], Some(true)).await?.remove(0).collection)
 }
 
-/// `create`, in the caller's transaction, which it leaves open as `apply_in` does, with the
-/// indexes `built` made for it (`prebuild` with `new` set).
-pub async fn create_in(
+/// `apply_all`, in the caller's transaction, which it leaves open as `apply_in` does, with
+/// the indexes `built` made for it (`prebuild`).
+pub async fn apply_all_in(
     conn: &mut PgConnection,
-    schema: &CollectionSchema,
+    saves: &[Save<'_>],
+    confirm: bool,
     built: &Prebuilt,
-) -> Result<Collection, ChangeError> {
-    let save = Save {
-        slug: &schema.slug,
-        schema,
-        renames: &Renames::new(),
-        new: true,
-        version: None,
-    };
-    Ok(run_in(conn, &[save], Some(true), &built.ids)
-        .await?
-        .remove(0)
-        .collection)
+) -> Result<Vec<Outcome>, ChangeError> {
+    run_in(conn, saves, Some(confirm), &built.ids).await
 }
 
 /// `preview_all`, applied in one transaction: all of it goes in, or none of it.
@@ -585,7 +585,8 @@ async fn run(
         })
         .await;
     }
-    let owned: Vec<(String, CollectionSchema, Renames, bool, Option<i32>)> = saves
+    type Owned = (String, CollectionSchema, Renames, bool, Option<i32>, bool);
+    let owned: Vec<Owned> = saves
         .iter()
         .map(|s| {
             (
@@ -594,6 +595,7 @@ async fn run(
                 s.renames.clone(),
                 s.new,
                 s.version,
+                s.allow_skip_safe_fetch,
             )
         })
         .collect();
@@ -601,12 +603,13 @@ async fn run(
     let change = tokio::spawn(async move {
         let saves: Vec<Save> = owned
             .iter()
-            .map(|(slug, schema, renames, new, version)| Save {
+            .map(|(slug, schema, renames, new, version, allow)| Save {
                 slug,
                 schema,
                 renames,
                 new: *new,
                 version: *version,
+                allow_skip_safe_fetch: *allow,
             })
             .collect();
         let built = prebuild(&pool, &saves).await?;
@@ -944,6 +947,24 @@ async fn run_in(
             return Err(ChangeError::Stale {
                 label: label_of(&c.schema),
             });
+        }
+    }
+    // A new or changed skipSafeFetch needs the host's consent. Compared with the row read
+    // under R42's lock, not a server's cache, so a value cleared meanwhile can't come back
+    // as "unchanged". The stored one, sent back as it is, passes: the fetch ignores it.
+    for (s, c) in saves.iter().zip(&current) {
+        let wanted = s.schema.upload.as_ref().map(|u| &u.skip_safe_fetch);
+        let stored = (!s.new)
+            .then(|| c.schema.upload.as_ref().map(|u| &u.skip_safe_fetch))
+            .flatten();
+        if !s.allow_skip_safe_fetch && wanted.is_some_and(|w| w.is_set()) && wanted != stored {
+            return Err(own(
+                s.slug,
+                SchemaError::At {
+                    path: "upload.skipSafeFetch".into(),
+                    message: tachyon_core::uploads::SKIP_REFUSED.into(),
+                },
+            ));
         }
     }
     // A `folders` its owner made is theirs to change.
@@ -2092,6 +2113,7 @@ mod tests {
             renames: &Renames::new(),
             new: false,
             version: None,
+            allow_skip_safe_fetch: false,
         };
         let built = prebuild(&pool, &[save]).await.unwrap();
         // The commit's answer was lost, and it isn't visible yet: the first reconcile goes

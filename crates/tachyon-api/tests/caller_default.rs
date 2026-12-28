@@ -511,6 +511,8 @@ async fn with_files(pool: &PgPool) -> (Router, tempfile::TempDir) {
         uploads: UploadsConfig {
             temp_dir: temp,
             storages: Arc::new(storages),
+            // Pastes reach fixture servers on 127.0.0.1 through skipSafeFetch.
+            allow_skip_safe_fetch: true,
             ..UploadsConfig::default()
         },
         ..Options::default()
