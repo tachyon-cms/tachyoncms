@@ -1,8 +1,12 @@
-import type { HandleClientError } from "@sveltejs/kit/hooks";
+import type { ClientInit, HandleClientError } from "@sveltejs/kit/hooks";
 import { ApiError } from "#lib/api/errors.ts";
 import { t } from "#lib/i18n/t.ts";
 import { request } from "#lib/api/client.ts";
 import { errorText, heldRequest, session, signOut } from "#lib/session.svelte.ts";
+import { takeSetupToken } from "#lib/setup/token.ts";
+
+// First thing, before the router reads the address: the setup link's token leaves it.
+export const init: ClientInit = () => takeSetupToken();
 
 // The e2e suite's handle on the API client, for writes no screen makes yet (a held save, a
 // write from a tab another account took over). Only `vite build --mode e2e` keeps it.

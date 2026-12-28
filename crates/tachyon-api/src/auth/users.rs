@@ -576,7 +576,7 @@ pub(crate) async fn create(
             &users,
             &new,
             &prepared,
-            false,
+            None,
             actor(&principal, decision).map(|a| a.id),
             sent,
         )

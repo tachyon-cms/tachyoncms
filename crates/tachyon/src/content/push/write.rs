@@ -1496,7 +1496,7 @@ impl Writer<'_> {
                         true => scheduled(self.client, c, id).await?,
                         false => Some(Published::Outside {
                             named: differ,
-                            hidden: 0,
+                            hidden: false,
                         }),
                     };
                     match held {
@@ -1513,7 +1513,10 @@ impl Writer<'_> {
                                     .cloned()
                                     .collect();
                                 match (named.is_empty(), all.is_empty() && had) {
-                                    (false, _) => Published::Outside { named, hidden: 0 },
+                                    (false, _) => Published::Outside {
+                                        named,
+                                        hidden: false,
+                                    },
                                     (true, true) => Published::Same,
                                     (true, false) => Published::Done,
                                 }
@@ -1637,7 +1640,10 @@ impl Writer<'_> {
             .collect();
         named.extend(left_out(fields, &input.fields, &draft, live.as_ref()));
         if !named.is_empty() {
-            return Ok(Some(Published::Outside { named, hidden: 0 }));
+            return Ok(Some(Published::Outside {
+                named,
+                hidden: false,
+            }));
         }
         let ids = &*self.ids;
         let id_of = |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
@@ -1960,10 +1966,8 @@ impl Writer<'_> {
             }
             // Hidden fields only: that may be the file's own edit, so it isn't called the
             // editor's.
-            Published::Outside { named, hidden } if named.is_empty() => {
-                let why = format!(
-                    "not published; the draft has edits in fields this key can't read ({hidden})"
-                );
+            Published::Outside { named, .. } if named.is_empty() => {
+                let why = "not published; the draft has edits in fields this key can't read";
                 self.out.note(&format!("! {name}: {why}"));
                 self.out.unpublished += 1;
             }

@@ -143,6 +143,9 @@ jobs:
           SOAK_POSTS: ${{ inputs.posts }}
           SOAK_SCHEDULED_POSTS: ${{ inputs.scheduled_posts }}
         run: |
+          # The fresh server's setup token, as its owner would get it on the host.
+          TACHYON_SOAK_SETUP_TOKEN="$(TACHYON_DATABASE_URL="$DATABASE_URL" ./target/release/tachyon setup-token | sed 's/.*token=//')"
+          export TACHYON_SOAK_SETUP_TOKEN
           python3 bench/soak/seed.py \
             --base-url http://127.0.0.1:3000 \
             --manifest "$RUNNER_TEMP/soak/seed.json" \

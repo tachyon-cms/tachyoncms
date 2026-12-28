@@ -102,20 +102,21 @@ The `npm` line builds the admin, which then goes into the binary. Skip it and ev
 
 `SQLX_OFFLINE=true` builds against the query data checked into the repo. Without it, sqlx checks every query against the database you just started, which stays empty until the server's first run migrates it, so the build fails.
 
-The server listens on `127.0.0.1:3000`. Until someone runs setup it logs `setup needed`, and nothing can be changed.
+The server listens on `127.0.0.1:3000`. Until someone runs setup it logs `setup needed`, and nothing can be changed. On the first start that line holds a link with a one-time setup token, so only someone who can read the log can make the first Admin. Lost it, or restarted? `tachyon setup-token` prints a new link and retires the old one.
 
 Every request gets one log line with its method, path, status, time in milliseconds and `requestId`, the same ID an error answer carries, so a `403` someone pastes you can be found. The query string is left out, since it can hold what someone searched for. `RUST_LOG=info,tachyon_api::request_id=warn` turns the lines off.
 
 ### First run
 
-Open [localhost:3000/admin/](http://localhost:3000/admin/). The setup wizard makes your Admin account, then offers to start you with a Blog, a Business site or Docs. Or start with nothing and build your own content types under Content types, or over the API, as below.
+Open the link from the `setup needed` line. The setup wizard makes your Admin account, then offers to start you with a Blog, a Business site or Docs. Or start with nothing and build your own content types under Content types, or over the API, as below.
 
-Setting up from a script? Over the API, create the first Admin. This works once; after that, setup refuses.
+Setting up from a script? Get a token on the host, then create the first Admin over the API. This works once; after that, setup refuses.
 
 ```bash
+SETUP_TOKEN="$(SQLX_OFFLINE=true cargo run -q -p tachyon -- setup-token | sed 's/.*token=//')"
 curl -X POST localhost:3000/api/setup \
   -H 'content-type: application/json' \
-  -d '{"email": "you@example.com", "name": "You", "password": "a long passphrase you will remember"}'
+  -d '{"email": "you@example.com", "name": "You", "password": "a long passphrase you will remember", "token": "'"$SETUP_TOKEN"'"}'
 ```
 
 Sign in. A browser gets a session cookie; from the command line, ask for a bearer token instead and keep it:
@@ -404,10 +405,10 @@ Sending the same document twice records two versions, because every update count
 Publishing makes the whole draft live, including an edit someone else made after you last looked. To publish only what you meant to, give `POST …/publish` a JSON body:
 
 - `updatedAt`: the draft's `updatedAt` as you read it. If the draft changed since, you get a `409` and nothing goes live.
-- `onlyFields`: the fields you changed. If the draft differs from the live copy anywhere else, you get a `409` whose `fields` lists those fields. A field you can't read, or one that holds a subfield you can't read, is counted in the message, never named, and always blocks. A file replaced in the draft counts as a change to its built-in fields. Inside a group, name one subfield by its path, `seo.title`, and the rest of the group is checked one field at a time.
+- `onlyFields`: the fields you changed. If the draft differs from the live copy anywhere else, you get a `409` whose `fields` lists those fields. A field you can't read is never named and always blocks: when nothing you can read holds the publish back, the `409` says only that something you can't read changed (`hidden: true`), never what or how many. A group holding a subfield you can't read is checked one subfield at a time, so a change to one you can read is named by its path. A file replaced in the draft counts as a change to its built-in fields. Inside a group, name one subfield by its path, `seo.title`, and the rest of the group is checked one field at a time.
 - `skipUnchanged`: `true` publishes nothing when the draft and the live copy already match. It never skips for a caller who can't read every field, since a skip would tell them a hidden field matches.
 
-With no body, publishing works as it always has. Collections and globals both take it. Each refusal a script can act on carries a `code`, so you never match on the message: `stale`, `outside` (with `hidden`, the count of fields you can't read) and `missing-link`.
+With no body, publishing works as it always has. Collections and globals both take it. Each refusal a script can act on carries a `code`, so you never match on the message: `stale`, `outside` (with `hidden`, true when only fields you can't read hold it back; never a count) and `missing-link`.
 
 #### Writing a draft
 
@@ -696,7 +697,7 @@ You get the document straight back, with `filename`, `mimeType`, `filesize`, `wi
 
 Every file also carries two SHA-256 hashes, as lowercase hex: `sha256` is the bytes you sent, `storedSha256` the bytes we kept after stripping metadata or cleaning an SVG. They're read-only, and they let you find a file by its bytes: `GET /api/media?where[storedSha256][equals]=<hex>`, or `where[or][0][sha256][equals]=<hex>&where[or][1][storedSha256][equals]=<hex>` to catch either an original or a cleaned copy. Files stored before v0.4.0 get their hashes from a background job after the upgrade. If that job can't read a file's bytes, it gives up and marks the file `hashSkipped: true`, readable wherever `sha256` is, so `where[sha256][exists]=false&where[hashSkipped][exists]=false` lists only the files still waiting.
 
-What happens to the file before it's saved matters more than how fast. Its type is read from its bytes, so `holiday.jpg` that's really a Windows program gets a 415, and executables and scripts are refused everywhere unless a collection says otherwise. Images decode on their own threads under a pixel cap, so a 100-megapixel bomb is turned away before it costs anything. Two decode at once by default, and the rest wait their turn, since each can hold a full `max_pixels` image in memory. A big machine can raise `decodes` under `[uploads]` (1 to 64, `TACHYON_UPLOADS__DECODES`); a small shared one can drop it to 1. Background size jobs take at most `job_decodes` of them (one by default; 1 to `decodes` minus 1, `TACHYON_UPLOADS__JOB_DECODES`), so uploads always keep one of their own, unless `decodes` is 1 and the two take turns. GPS and other EXIF data is stripped unless you keep it, a photo shot sideways is turned upright, and SVGs lose their scripts. Nothing from the request ever becomes a path on disk or a key in a bucket: the server makes those itself.
+What happens to the file before it's saved matters more than how fast. Its type is read from its bytes, so `holiday.jpg` that's really a Windows program gets a 415, and executables and scripts are refused everywhere unless a collection says otherwise. Images decode on their own threads under a pixel cap, so a 100-megapixel bomb is turned away before it costs anything. Two decode at once by default, and the rest wait their turn, since each can hold a full `max_pixels` image in memory. A big machine can raise `decodes` under `[uploads]` (1 to 64, `TACHYON_UPLOADS__DECODES`); a small shared one can drop it to 1. Background size jobs take at most `job_decodes` of them (one by default; 1 to `decodes` minus 1, `TACHYON_UPLOADS__JOB_DECODES`), so uploads always keep one of their own, unless `decodes` is 1 and the two take turns. GPS and other EXIF data is stripped unless you keep it, a photo shot sideways is turned upright, and SVGs lose their scripts. Visit an SVG, HTML or XML file the CMS serves and it downloads instead of opening as a page, sandboxed all the same; an `<img>` tag still shows the SVG. Nothing from the request ever becomes a path on disk or a key in a bucket: the server makes those itself.
 
 - **Change it.** A JSON `PATCH` edits fields; the same multipart form to `/api/media/{id}` replaces the file. The old one stays as long as a version or a published copy still holds it, so restoring a version brings its picture back.
 - **Crop it.** `{"uploadEdits": {"crop": {"x": 10, "y": 0, "width": 80, "height": 100, "unit": "%"}, "focalPoint": {"x": 40, "y": 50}}}` cuts the stored image and remakes the sizes around the new focal point. `%` values are a share of the width or height, each rounded to the nearest pixel on its own. Coordinates are on the picture as you see it, upright. A moving GIF is cut on every frame. If somebody else changes the file while your crop runs, you get a 409 rather than a muddle.
@@ -729,7 +730,7 @@ server {
 
 If your file server can't send those headers, leave `public_url` off the local storage, and the CMS serves the files itself with them.
 
-A few honest limits. A signed upload URL can't carry a size, so the size is checked when the document is created; set a size limit and lifecycle rules on the bucket, one for `_staging/` (older versions too, if versioning's on) and one to abort incomplete multipart uploads. Someone who can upload can tell that a filename they guess is taken, though not what holds it. Hiding `filename` with a field rule doesn't hide a file whose `sizes` they can still read. A file that isn't re-encoded keeps whatever its own format can hide inside its data, so set `formatOptions` when you need every image rewritten. Delete a collection that holds uploads and its files go too: the job workers clear them out of storage afterwards. Vercel Blob and Uploadthing will come as plugins. The [uploads](https://docs.tachyoncms.com/uploads) and [storage](https://docs.tachyoncms.com/storage) docs cover the rest, every option included.
+A few honest limits. On S3 and the stores that speak it, a signed upload URL carries the file's exact length, and on Google Cloud Storage a ceiling, so the bucket itself turns away anything bigger. On S3 that length is exact: the body you put must be the `filesize` you asked instructions for, byte for byte, or the bucket answers 403 (`SignatureDoesNotMatch`) instead of the 413 you'd get when the document is created. Azure's can't carry a size at all. There, an oversize blob sits in `_staging/` until the document is created, which deletes it and refuses the upload with a 413. Wherever the files live, set a size limit and lifecycle rules on the bucket, one for `_staging/` (older versions too, if versioning's on) and one to abort incomplete multipart uploads. Someone who can upload can tell that a filename they guess is taken, though not what holds it. Hiding `filename` with a field rule doesn't hide a file whose `sizes` they can still read. A file that isn't re-encoded keeps whatever its own format can hide inside its data, so set `formatOptions` when you need every image rewritten. Delete a collection that holds uploads and its files go too: the job workers clear them out of storage afterwards. Vercel Blob and Uploadthing will come as plugins. The [uploads](https://docs.tachyoncms.com/uploads) and [storage](https://docs.tachyoncms.com/storage) docs cover the rest, every option included.
 
 ### Putting it online
 
