@@ -1,6 +1,16 @@
 //! The authorization matrix (G4 item 1, every route), session and key lifecycle (item 4)
 //! and cross-site rules (item 5). Driven by the route table: who
 //! may call a route is its `Who`, never a list kept here.
+//!
+//! The twelve heavy tests (the six table tests and the six ruled passes) connect their own
+//! pool (`heavy`, after `src/jobs.rs`) with a 120-second acquire timeout, so a slow connect
+//! is a wait, not a red security test. It's also off the semaphore sqlx's test pools
+//! borrow from: every `#[sqlx::test]` in a binary shares the 20 connections of one setup
+//! pool, and each test pool takes up to 5 of them for as long as its test runs, so four
+//! long tests left every test starting behind them 30 seconds to connect, then
+//! `PoolTimedOut` (Fable re-review N2), whatever the load. None is retried: a failure is
+//! always an answer. Run locally beside other builds, cap the threads anyway:
+//! `cargo test -p tachyon-api --test authz_matrix -- --test-threads=4`.
 
 mod common;
 #[path = "common/needs.rs"]
@@ -11,11 +21,12 @@ mod principals;
 mod ruled;
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::http::{HeaderValue, Method};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tachyon_api::{AuthConfig, AuthState, LimitRule, Need, RouteInfo, Who, route_table};
 
 use needs::{Made, PASSWORD, call, concrete, request_from};
@@ -23,6 +34,19 @@ use principals::{
     ANONYMOUS_MAY, Area, P, POSTS, SUCCESS, World, anonymous_may, answer, area, cookie,
     decided_by_rules, expected, holds_document_value, lists_user, reads_document, world,
 };
+
+/// A heavy test's pool, to the database sqlx made for it: as many connections as sqlx's
+/// own test pools, an acquire timeout long enough for a loaded machine, and sqlx's
+/// options (`opts`) left out for the shared semaphore they borrow from (see the module's
+/// comment). The test closes it, so sqlx can drop the database.
+async fn heavy(_opts: PgPoolOptions, connect: PgConnectOptions) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(Duration::from_secs(120))
+        .connect_with(connect)
+        .await
+        .unwrap()
+}
 
 /// What a password change or the recovery sets.
 const NEW_PASSWORD: &str = "another horse battery";
@@ -36,7 +60,7 @@ const NEW_PASSWORD: &str = "another horse battery";
 /// (`invariants`).
 async fn matrix(pool: PgPool, of: Area, (part, parts): (usize, usize)) {
     let started = Instant::now();
-    let mut world = world(pool).await;
+    let mut world = world(pool.clone()).await;
     let rows: Vec<_> = route_table()
         .into_iter()
         .filter(|r| area(r) == of)
@@ -148,6 +172,7 @@ async fn matrix(pool: PgPool, of: Area, (part, parts): (usize, usize)) {
         wrong.len(),
         wrong.join("\n")
     );
+    pool.close().await;
 }
 
 /// What the variants swap in: another collection's document (with a version, a share link
@@ -330,6 +355,39 @@ async fn variants(
             Some(body),
             Want::Allowed(promotes(&p)),
         ));
+        // An email or a password (Fable re-review N7). Whoever changes someone else's
+        // account manages users, and needs no password of theirs; the account's own holder
+        // confirms a new email with `currentPassword`, and changes their password only by
+        // `POST /api/auth/password`, with it or without.
+        let user: uuid::Uuid = made.user.as_deref().unwrap().parse().unwrap();
+        let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(world.pool())
+            .await
+            .unwrap();
+        let manages = main_ok && !p.own_account();
+        for (what, body, allowed) in [
+            // Their own email again, so the account the next rows sign in to is unchanged.
+            (
+                "`email` with `currentPassword`",
+                json!({"email": email, "currentPassword": PASSWORD}),
+                main_ok,
+            ),
+            (
+                "`email` without `currentPassword`",
+                json!({"email": format!("moved-{user}@example.com")}),
+                manages,
+            ),
+            ("`password`", json!({"password": NEW_PASSWORD}), manages),
+            (
+                "`password` with `currentPassword`",
+                json!({"password": NEW_PASSWORD, "currentPassword": PASSWORD}),
+                manages,
+            ),
+        ] {
+            let body = Some(body.to_string());
+            tries.push((what, copy(made), None, body, Want::Allowed(allowed)));
+        }
     }
     let mut sent = 0;
     for (what, m, query, body, want) in tries {
@@ -378,6 +436,100 @@ async fn variants(
             Want::Allowed(allowed),
             wrong,
         );
+    }
+    if row.method == Method::DELETE && row.path == "/api/{collection}/{id}" {
+        sent += plain_trash(world, extra, row, p, wrong).await;
+    }
+    sent
+}
+
+/// The trash of a collection without drafts (Fable re-review N1, mutation J), where no
+/// own-only `readDrafts` narrows it: a document its writer trashed is found, restored and
+/// purged, one at a time or by emptying the trash, exactly by `delete` (an own-only one on
+/// what `p` wrote, so never `AuthorOther`). Returns how many requests it sent.
+async fn plain_trash(
+    world: &World,
+    extra: &Extra,
+    row: &RouteInfo,
+    p: P,
+    wrong: &mut Vec<String>,
+) -> usize {
+    use principals::{Act, may_act};
+    let at = format!("/api/{}", extra.plain);
+    let writer = cookie(&world.session(world.ids[p_writer(p)]).await.1);
+    let trashed = async || {
+        let body = json!({"title": needs::DOC_VALUES[0]});
+        let id = world.site.id_as(&writer, Method::POST, &at, body).await;
+        let doc = format!("{at}/{id}");
+        let (status, json) = world
+            .site
+            .send(&Method::DELETE, &doc, None, Some(&writer))
+            .await;
+        assert_eq!(status, 204, "trash {doc}: {json}");
+        id
+    };
+    let allowed = may_act(&p, Act::Delete, false, true);
+    let mut sent = 0;
+    let id = trashed().await;
+    let list = format!("{at}/trash?limit=100");
+    let res = world
+        .send_as(p, extra.plain, Method::GET, &list, None)
+        .await;
+    sent += 1;
+    if res.status.is_success() && res.json.to_string().contains(&id) != allowed {
+        wrong.push(format!(
+            "  {} {} as {p:?} ({list}, drafts off, the trash): should {}list it, got {}",
+            row.method,
+            row.path,
+            if allowed { "" } else { "not " },
+            res.json
+        ));
+    }
+    let one = format!("{at}/trash/{id}");
+    for (method, uri) in [
+        (Method::POST, format!("{one}/restore")),
+        (Method::DELETE, one.clone()),
+    ] {
+        let res = world
+            .send_as(p, extra.plain, method.clone(), &uri, None)
+            .await;
+        sent += 1;
+        let what = format!("drafts off, {method} in the trash");
+        check_variant(row, p, &what, &uri, &res, Want::Allowed(allowed), wrong);
+        if method == Method::POST && res.status.is_success() {
+            let doc = format!("{at}/{id}");
+            world
+                .site
+                .send(&Method::DELETE, &doc, None, Some(&writer))
+                .await;
+        }
+    }
+    // Emptying the trash purges it exactly when a purge of it would.
+    let other = trashed().await;
+    let uri = format!("{at}/trash");
+    let res = world
+        .send_as(p, extra.plain, Method::DELETE, &uri, None)
+        .await;
+    sent += 1;
+    let left = world
+        .site
+        .ok(Method::GET, &format!("{uri}?limit=100"), Value::Null)
+        .await;
+    let gone = !left.to_string().contains(&other);
+    if gone != allowed || (!res.status.is_success() && holds_document_value(&res.json)) {
+        wrong.push(format!(
+            "  {} {} as {p:?} ({uri}, drafts off, emptying the trash): {} {}, and it {} purged",
+            row.method,
+            row.path,
+            res.status,
+            res.json,
+            if gone { "was" } else { "wasn't" }
+        ));
+    }
+    for id in [id, other] {
+        let purge = format!("{at}/trash/{id}");
+        let admin = Some(world.site.admin.as_str());
+        world.site.send(&Method::DELETE, &purge, None, admin).await;
     }
     sent
 }
@@ -488,39 +640,57 @@ fn invariants(rows: &[RouteInfo], answers: &HashMap<(usize, P), u16>, wrong: &mu
 
 /// The routes under `/api/auth`, `/api/setup`, `/api/users` and `/api/access`.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn auth_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
-    matrix(pool, Area::Auth, (0, 1)).await;
+async fn auth_routes_answer_each_principal_as_the_table_says(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    matrix(heavy(opts, connect).await, Area::Auth, (0, 1)).await;
 }
 
 /// A collection's document routes, the batch publish and the upload instructions, on
 /// fixtures with no access rules: the role defaults and a key's scope decide.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn content_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
-    matrix(pool, Area::Content, (0, 2)).await;
+async fn content_routes_answer_each_principal_as_the_table_says(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    matrix(heavy(opts, connect).await, Area::Content, (0, 2)).await;
 }
 
 /// The other half of the Content rows, in parallel with the first.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn more_content_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
-    matrix(pool, Area::Content, (1, 2)).await;
+async fn more_content_routes_answer_each_principal_as_the_table_says(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    matrix(heavy(opts, connect).await, Area::Content, (1, 2)).await;
 }
 
 /// A global's routes, on globals with no access rules.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn global_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
-    matrix(pool, Area::Global, (0, 2)).await;
+async fn global_routes_answer_each_principal_as_the_table_says(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    matrix(heavy(opts, connect).await, Area::Global, (0, 2)).await;
 }
 
 /// The other half of the Global rows.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn more_global_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
-    matrix(pool, Area::Global, (1, 2)).await;
+async fn more_global_routes_answer_each_principal_as_the_table_says(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    matrix(heavy(opts, connect).await, Area::Global, (1, 2)).await;
 }
 
 /// Schemas, jobs, upload limits, roles, the admin app's files and the probes.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn admin_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
-    matrix(pool, Area::Admin, (0, 1)).await;
+async fn admin_routes_answer_each_principal_as_the_table_says(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    matrix(heavy(opts, connect).await, Area::Admin, (0, 1)).await;
 }
 
 /// The ruled world (`ruled`'s comment) as each of `principals`, one after another on the
@@ -528,7 +698,7 @@ async fn admin_routes_answer_each_principal_as_the_table_says(pool: PgPool) {
 /// reads afresh, as each reads its own `GET`s first.
 async fn ruled_pass(pool: PgPool, principals: &[P]) {
     let started = Instant::now();
-    let world = world(pool).await;
+    let world = world(pool.clone()).await;
     let r = ruled::ruled(&world).await;
     let mut wrong = Vec::new();
     for p in principals {
@@ -545,37 +715,61 @@ async fn ruled_pass(pool: PgPool, principals: &[P]) {
         wrong.len(),
         wrong.join("\n")
     );
+    pool.close().await;
 }
 
 /// Signed out, and a stale cookie: the public reads only.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn ruled_rows_reach_nothing_hidden_signed_out(pool: PgPool) {
-    ruled_pass(pool, &[P::Anonymous, P::ExpiredSession]).await;
+async fn ruled_rows_reach_nothing_hidden_signed_out(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    ruled_pass(
+        heavy(opts, connect).await,
+        &[P::Anonymous, P::ExpiredSession],
+    )
+    .await;
 }
 
 /// A Viewer, and an Author with their own documents and another Author's.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn ruled_rows_reach_nothing_hidden_as_viewer_and_author(pool: PgPool) {
-    ruled_pass(pool, &[P::Viewer, P::AuthorOwn]).await;
+async fn ruled_rows_reach_nothing_hidden_as_viewer_and_author(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    ruled_pass(heavy(opts, connect).await, &[P::Viewer, P::AuthorOwn]).await;
 }
 
 /// An Editor, whom the filter and the Admin-only rules still hold, and the Admin.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn ruled_rows_reach_nothing_hidden_as_editor_and_admin(pool: PgPool) {
-    ruled_pass(pool, &[P::Editor, P::Admin]).await;
+async fn ruled_rows_reach_nothing_hidden_as_editor_and_admin(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    ruled_pass(heavy(opts, connect).await, &[P::Editor, P::Admin]).await;
 }
 
 /// An Admin's `*:read` key, and an Editor's `admin` key (its owner's rules still apply).
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn ruled_rows_reach_nothing_hidden_by_read_and_editor_keys(pool: PgPool) {
-    ruled_pass(pool, &[P::Key("*:read"), P::EditorAdminKey]).await;
+async fn ruled_rows_reach_nothing_hidden_by_read_and_editor_keys(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    ruled_pass(
+        heavy(opts, connect).await,
+        &[P::Key("*:read"), P::EditorAdminKey],
+    )
+    .await;
 }
 
 /// A Viewer's and an Author's `*:write` keys: the scope never widens the owner.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn ruled_rows_reach_nothing_hidden_by_non_admin_write_keys(pool: PgPool) {
+async fn ruled_rows_reach_nothing_hidden_by_non_admin_write_keys(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
     ruled_pass(
-        pool,
+        heavy(opts, connect).await,
         &[
             P::UserKey("viewer", "*:write"),
             P::UserKey("author", "*:write"),
@@ -587,9 +781,12 @@ async fn ruled_rows_reach_nothing_hidden_by_non_admin_write_keys(pool: PgPool) {
 /// An Author's `*:share` key, then an Admin's `*:publish` key, which publishes what it
 /// can't read (its owner's rights) and shows no more than the `id`.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn ruled_rows_reach_nothing_hidden_by_share_and_publish_keys(pool: PgPool) {
+async fn ruled_rows_reach_nothing_hidden_by_share_and_publish_keys(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
     ruled_pass(
-        pool,
+        heavy(opts, connect).await,
         &[P::UserKey("author", "*:share"), P::Key("*:publish")],
     )
     .await;
@@ -848,6 +1045,16 @@ async fn rules_decide_what_each_principal_reads(pool: PgPool) {
         wrong.join("\n")
     );
 }
+
+/// (token kind, method, uri, body, share header, values it mustn't show)
+type LinkedCase<'a> = (
+    &'a str,
+    Method,
+    String,
+    Option<&'a str>,
+    bool,
+    &'a [&'a str],
+);
 
 /// (token kind, minted on, method, uri, body, share header, expected status)
 type TokenCase<'a> = (&'a str, &'a str, Method, String, Option<&'a str>, bool, u16);
@@ -1153,6 +1360,94 @@ async fn tokens_reach_only_their_document(pool: PgPool) {
         ),
     ];
     let mut wrong = Vec::new();
+    // A document that links to a draft never published and to a document only an Admin
+    // reads (Fable re-review N4): a share link shows what it links to as published, so
+    // never that draft (README, "Share links"), and no token shows what its minter, an
+    // Editor, can't read.
+    let tdraft = json!({"slug": "tdraft", "versions": {"drafts": true},
+                        "fields": [{"name": "title", "type": "text"}]});
+    let tvault = json!({"slug": "tvault", "fields": [{"name": "title", "type": "text"}],
+                        "access": {"read": {"role": ["admin"]}}});
+    let tlinks = json!({"slug": "tlinks", "versions": {"drafts": true},
+        "admin": {"preview": {"url": "/p/{id}", "shareUrl": "/p/{id}"},
+                  "livePreview": {"url": "/p/{id}"}},
+        "fields": [{"name": "title", "type": "text"},
+                   {"name": "draft", "type": "relationship", "relationTo": "tdraft"},
+                   {"name": "vault", "type": "relationship", "relationTo": "tvault"}]});
+    for schema in [tdraft, tvault, tlinks] {
+        world
+            .site
+            .ok(M::POST, "/api/admin/collections", schema)
+            .await;
+    }
+    let (draft_value, vault_value) = ("zqlinkeddraft", "zqlinkedvault");
+    let linked_draft = world
+        .site
+        .id(M::POST, "/api/tdraft", json!({ "title": draft_value }))
+        .await;
+    let vault = world
+        .site
+        .id(M::POST, "/api/tvault", json!({ "title": vault_value }))
+        .await;
+    let links = json!({"title": "links", "draft": linked_draft, "vault": vault});
+    let linker = world.site.id(M::POST, "/api/tlinks", links.clone()).await;
+    let at = format!("/api/tlinks/{linker}");
+    let live_links = json!({ "data": links }).to_string();
+    let linked: [LinkedCase; 4] = [
+        (
+            "share",
+            M::GET,
+            format!("{at}?draft=true&depth=1"),
+            None,
+            true,
+            &[draft_value, vault_value],
+        ),
+        (
+            "read",
+            M::GET,
+            format!("{at}?draft=true&depth=1"),
+            None,
+            false,
+            &[vault_value],
+        ),
+        (
+            "read",
+            M::GET,
+            format!("{at}?draft=true&depth=2"),
+            None,
+            false,
+            &[vault_value],
+        ),
+        (
+            "populate",
+            M::POST,
+            format!("{at}/live-preview"),
+            Some(&live_links),
+            false,
+            &[vault_value],
+        ),
+    ];
+    for (kind, method, uri, body, header, hidden) in linked {
+        let token = mint(&at, kind).await;
+        let mut req = request_from("198.51.100.8".parse().unwrap(), method.clone(), &uri, body);
+        let value = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+        req.headers_mut().insert("authorization", value);
+        if header {
+            req.headers_mut()
+                .insert("tachyon-share", HeaderValue::from_static("1"));
+        }
+        let res = answer(call(&world.site.app, req).await).await;
+        let what = format!("  {kind} token on {at}: {method} {uri} (header {header})");
+        let text = res.json.to_string();
+        if res.status != 200 {
+            wrong.push(format!("{what}: expected 200, got {} {text}", res.status));
+        }
+        for value in hidden.iter().filter(|v| text.contains(*v)) {
+            wrong.push(format!(
+                "{what}: holds {value}, which it mustn't show: {text}"
+            ));
+        }
+    }
     for (kind, at, method, uri, body, header, want) in cases {
         let token = mint(at, kind).await;
         let mut req = request_from("198.51.100.7".parse().unwrap(), method.clone(), &uri, body);
