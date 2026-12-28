@@ -10,7 +10,7 @@ Every threat below has one of five statuses:
 - **Accepted**: we keep the risk on purpose, for the reason given.
 - **CI-enforced**: a control run on every pull request or release by a CI job or by the repository's rules on GitHub, not by a test in the code. The job or rule is named.
 
-Written against commit `50b86fec`. When the code and this file disagree, the code wins and this file has a bug.
+It describes the code in the same commit as itself, so a change to a gate or a cited test updates it in the same pull request. When the code and this file disagree, the code wins and this file has a bug.
 
 ## Contents
 
