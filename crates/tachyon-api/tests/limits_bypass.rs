@@ -32,6 +32,8 @@ use common::{ADMIN, ORIGIN, PASSWORD};
 use needs::{call, concrete};
 
 const WRITE: &str = r#"{"title": "hi"}"#;
+/// The most credential lookups one client may run at once (`limits::LOOKUPS_PER_CLIENT`).
+const LOOKUPS: usize = 8;
 const AW: &str = "anonymous_writes";
 const CF: &str = "credential_failures";
 
@@ -1190,7 +1192,8 @@ async fn pipelined_requests_on_one_connection_are_each_counted(pool: PgPool) {
 }
 
 /// Parallel failures from one address count one each, never one for the lot, under both
-/// rules; at a limit, exactly the limit's worth get through.
+/// rules; at a limit, exactly the limit's worth get through. Credentials go eight at a time,
+/// the most lookups one client may run at once.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn n_parallel_failures_count_n(opts: PgPoolOptions, connect: PgConnectOptions) {
     let pool = heavy(opts, connect).await;
@@ -1198,7 +1201,7 @@ async fn n_parallel_failures_count_n(opts: PgPoolOptions, connect: PgConnectOpti
     let strict = another(&pool, limits("10/hour", "10/hour")).await;
     let burst = |app: &Router, peer: &'static str, write: bool| {
         let mut set = tokio::task::JoinSet::new();
-        for _ in 0..64 {
+        for _ in 0..if write { 64 } else { LOOKUPS } {
             let app = app.clone();
             set.spawn(async move {
                 if write {
@@ -1210,24 +1213,27 @@ async fn n_parallel_failures_count_n(opts: PgPoolOptions, connect: PgConnectOpti
         }
         set
     };
-    for (write, peer, rule, ok) in [
-        (false, "203.0.113.20", CF, 401),
-        (true, "203.0.113.21", AW, 201),
-    ] {
-        let got = burst(&app, peer, write).join_all().await;
-        assert!(got.iter().all(|s| *s == ok), "{got:?}");
-        assert_eq!(hits(&pool, rule, peer).await, 64, "{rule}");
+    let got = burst(&app, "203.0.113.21", true).join_all().await;
+    assert!(got.iter().all(|s| *s == 201), "{got:?}");
+    assert_eq!(hits(&pool, AW, "203.0.113.21").await, 64);
+    for _ in 0..8 {
+        let got = burst(&app, "203.0.113.20", false).join_all().await;
+        assert!(got.iter().all(|s| *s == 401), "{got:?}");
     }
-    for (write, peer, rule, ok) in [
-        (false, "203.0.113.22", CF, 401),
-        (true, "203.0.113.23", AW, 201),
-    ] {
-        let got = burst(&strict, peer, write).join_all().await;
-        let passed = got.iter().filter(|s| **s == ok).count();
-        let refused = got.iter().filter(|s| **s == 429).count();
-        assert_eq!((passed, refused), (10, 54), "{rule}: {got:?}");
-        assert_eq!(hits(&pool, rule, peer).await, 10, "{rule}");
+    assert_eq!(hits(&pool, CF, "203.0.113.20").await, 64);
+    let got = burst(&strict, "203.0.113.23", true).join_all().await;
+    let passed = got.iter().filter(|s| **s == 201).count();
+    let refused = got.iter().filter(|s| **s == 429).count();
+    assert_eq!((passed, refused), (10, 54), "{got:?}");
+    assert_eq!(hits(&pool, AW, "203.0.113.23").await, 10);
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        got.extend(burst(&strict, "203.0.113.22", false).join_all().await);
     }
+    let passed = got.iter().filter(|s| **s == 401).count();
+    let refused = got.iter().filter(|s| **s == 429).count();
+    assert_eq!((passed, refused), (10, 6), "{got:?}");
+    assert_eq!(hits(&pool, CF, "203.0.113.22").await, 10);
     let made: i64 = sqlx::query_scalar("SELECT count(*) FROM documents d JOIN collections c ON c.id = d.collection_id WHERE c.slug = 'messages'")
         .fetch_one(&pool)
         .await
@@ -1436,5 +1442,325 @@ async fn another_addresss_failures_never_refuse_a_signed_in_editor(
     // Only the attacker's requests were ever counted.
     assert_eq!(counts(&pool, AW).await, [(office.into(), 1)]);
     assert_eq!(counts(&pool, CF).await, [(office.into(), 1)]);
+    pool.close().await;
+}
+
+// ---------------------------------------------------------------------------------------
+// The in-flight cap and credentials not yet verified (S7 amendment).
+// ---------------------------------------------------------------------------------------
+
+/// `limits` with the caps: `anonymous` (which sizes the unverified share too) and `max`.
+fn caps(anonymous: usize, max: usize, credential_failures: &str) -> Options {
+    let mut options = limits("off", credential_failures);
+    options.limits.anonymous_in_flight = anonymous;
+    options.limits.max_in_flight = max;
+    options.allow_id_on_create = true;
+    options
+}
+
+/// A pool on `pool`'s database wider than any cap here, so a lookup waits on a lock, never
+/// on a connection.
+async fn wide(pool: &PgPool) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(80)
+        .acquire_timeout(Duration::from_secs(120))
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap()
+}
+
+/// A transaction holding `table` so no lookup in it can read, until it's rolled back.
+async fn lock(pool: &PgPool, table: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    // Held open on purpose across the test, then rolled back: not `in_tx`'s shape.
+    #[allow(clippy::disallowed_methods)]
+    let mut tx = pool.begin().await.unwrap();
+    let sql = match table {
+        "api_keys" => "LOCK TABLE api_keys IN ACCESS EXCLUSIVE MODE",
+        "sessions" => "LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE",
+        _ => unreachable!("{table}"),
+    };
+    sqlx::query(sql).execute(&mut *tx).await.unwrap();
+    tx
+}
+
+/// Reads waiting on a lock in this database: the lookups stuck behind `lock`. (Startup's
+/// `CREATE INDEX CONCURRENTLY` waits on the lock's transaction too, so only `SELECT`s.)
+async fn waiting(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'
+           AND query ILIKE 'select%'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// `n` requests with `authorization` from each of `peers`, all at once.
+fn flood(
+    app: &Router,
+    peers: &[String],
+    n: usize,
+    authorization: &str,
+) -> tokio::task::JoinSet<(u16, Option<String>)> {
+    let mut set = tokio::task::JoinSet::new();
+    for peer in peers {
+        for _ in 0..n {
+            let (app, peer, value) = (app.clone(), peer.clone(), h(authorization));
+            set.spawn(async move {
+                let lines = [("authorization", value)];
+                let res = call(&app, req(&peer, Method::GET, "/api/messages", &lines, None)).await;
+                let retry = res
+                    .headers()
+                    .get("retry-after")
+                    .map(|v| v.to_str().unwrap().to_owned());
+                (res.status().as_u16(), retry)
+            });
+        }
+    }
+    set
+}
+
+/// Waits until every request of `set` (`total` of them) has either been answered or is a
+/// lookup waiting on the lock: the answers so far, and how many wait.
+async fn settle(
+    set: &mut tokio::task::JoinSet<(u16, Option<String>)>,
+    pool: &PgPool,
+    total: usize,
+) -> (Vec<(u16, Option<String>)>, i64) {
+    let mut done = Vec::new();
+    for _ in 0..12_000 {
+        while let Some(r) = set.try_join_next() {
+            done.push(r.unwrap());
+        }
+        let stuck = waiting(pool).await;
+        if done.len() as i64 + stuck == total as i64 {
+            return (done, stuck);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let what: Vec<String> = sqlx::query_scalar(
+        "SELECT left(query, 120) FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'
+           AND query ILIKE 'select%'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let statuses: Vec<_> = done.iter().map(|d| d.0).collect();
+    panic!(
+        "{} answered {statuses:?}, waiting {what:#?}, of {total}",
+        done.len()
+    );
+}
+
+/// A well-formed key nobody has, so its lookup reads `api_keys`.
+const GUESS: &str = "Bearer tcy_nope_0123456789abcdef";
+
+/// A flood of guessed keys from one address holds at most eight lookups, and one once the
+/// address is refused; the rest are answered from memory (503 with `Retry-After: 1`, then the
+/// cached 429), and an editor on another address is served all the while.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_flood_of_bad_bearers_from_one_address_holds_one_lookup_once_refused(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let pool = heavy(opts, connect).await;
+    let served = wide(&pool).await;
+    let (app, _) = site(&served, caps(20, 40, "1000/hour")).await;
+    common::add_user(&served, "ed@example.com", "editor").await;
+    let editor = common::signed_in(app.clone(), "ed@example.com").await;
+    let edits = || async {
+        let out = go(
+            &editor,
+            req("198.51.100.70", Method::GET, "/api/messages", &[], None),
+        )
+        .await;
+        assert_eq!(out.status, 200, "the editor: {}", out.json);
+    };
+    let flooder = ["203.0.113.50".to_owned()];
+    let held = lock(&pool, "api_keys").await;
+    let mut set = flood(&app, &flooder, 30, GUESS);
+    let (done, stuck) = settle(&mut set, &pool, 30).await;
+    assert_eq!(stuck, LOOKUPS as i64, "lookups at once from one address");
+    assert!(
+        done.iter().all(|d| *d == (503, Some("1".into()))),
+        "{done:?}"
+    );
+    edits().await;
+    held.rollback().await.unwrap();
+    for (status, _) in set.join_all().await {
+        assert_eq!(status, 401);
+    }
+
+    // Refused: one lookup at a time, the rest the cached 429, with no query.
+    let strict = another(&served, caps(20, 40, "1/hour")).await;
+    let refused = ["203.0.113.51".to_owned()];
+    let basic = [("authorization", h("Basic YTpi"))];
+    assert_eq!(
+        go(
+            &strict,
+            req(&refused[0], Method::GET, "/api/messages", &basic, None)
+        )
+        .await
+        .status,
+        401
+    );
+    assert_limited(
+        &go(
+            &strict,
+            req(&refused[0], Method::GET, "/api/messages", &basic, None),
+        )
+        .await,
+        "primed",
+    );
+    let held = lock(&pool, "api_keys").await;
+    let mut set = flood(&strict, &refused, 30, GUESS);
+    let (done, stuck) = settle(&mut set, &pool, 30).await;
+    assert_eq!(stuck, 1, "lookups at once from a refused address");
+    assert!(done.iter().all(|(s, _)| *s == 429), "{done:?}");
+    edits().await;
+    held.rollback().await.unwrap();
+    for (status, _) in set.join_all().await {
+        assert_eq!(status, 429);
+    }
+    assert_eq!(hits(&served, CF, &refused[0]).await, 1);
+    served.close().await;
+    pool.close().await;
+}
+
+/// Across many addresses, no more lookups run at once than the unverified share, however
+/// few each address sends; the rest are 503 from memory.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_flood_across_many_addresses_stays_inside_the_unverified_share(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let pool = heavy(opts, connect).await;
+    let served = wide(&pool).await;
+    let (app, _) = site(&served, caps(20, 70, "1000/hour")).await;
+    let peers: Vec<String> = (0..10).map(|n| addr(12, n)).collect();
+    let held = lock(&pool, "api_keys").await;
+    let mut set = flood(&app, &peers, 6, GUESS);
+    let (done, stuck) = settle(&mut set, &pool, 60).await;
+    assert_eq!(stuck, 20, "lookups at once across addresses");
+    assert!(
+        done.iter().all(|d| *d == (503, Some("1".into()))),
+        "{done:?}"
+    );
+    held.rollback().await.unwrap();
+    for (status, _) in set.join_all().await {
+        assert_eq!(status, 401);
+    }
+    served.close().await;
+    pool.close().await;
+}
+
+/// From an address that's flooding and refused, a right key gets the cached 429 while a
+/// guess holds the address's one lookup, and gets through when it next asks (M2).
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_right_key_from_a_flooding_address_gets_through_on_retry(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let pool = heavy(opts, connect).await;
+    let served = wide(&pool).await;
+    let (app, admin) = site(&served, caps(20, 40, "1/hour")).await;
+    let body = json!({"name": "site", "scopes": ["messages:read"]}).to_string();
+    let key = common::send(&admin, "POST", "/api/auth/keys", Some(&body)).await;
+    assert_eq!(key.status, 201, "{}", key.json);
+    let key = format!("Bearer {}", key.json["key"].as_str().unwrap());
+    let peer = ["203.0.113.52".to_owned()];
+    let get = |auth: &str| {
+        req(
+            &peer[0],
+            Method::GET,
+            "/api/messages",
+            &[("authorization", h(auth))],
+            None,
+        )
+    };
+    assert_eq!(go(&app, get(GUESS)).await.status, 401);
+    assert_limited(&go(&app, get(GUESS)).await, "primed");
+    let held = lock(&pool, "api_keys").await;
+    let mut set = flood(&app, &peer, 10, GUESS);
+    let (_, stuck) = settle(&mut set, &pool, 10).await;
+    assert_eq!(stuck, 1);
+    assert_limited(&go(&app, get(&key)).await, "the right key, mid-guess");
+    held.rollback().await.unwrap();
+    set.join_all().await;
+    let out = go(&app, get(&key)).await;
+    assert_eq!(out.status, 200, "the right key, on retry: {}", out.json);
+    served.close().await;
+    pool.close().await;
+}
+
+/// A stale cookie is no one: its lookup takes a slot of the unverified share, and its
+/// request, once found signed out, an anonymous slot, never a signed-in caller's.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stale_cookie_is_anonymous_for_the_cap(opts: PgPoolOptions, connect: PgConnectOptions) {
+    let pool = heavy(opts, connect).await;
+    let served = wide(&pool).await;
+    let (app, admin) = site(&served, caps(1, 10, "off")).await;
+    let stale = [
+        ("cookie", h("__Host-tachyon_session=tcs_stale")),
+        ("origin", h(ORIGIN)),
+    ];
+    let get = |peer: &str, headers: &[(&str, HeaderValue)]| {
+        req(peer, Method::GET, "/api/messages", headers, None)
+    };
+    // Nothing else in flight: one stale cookie takes one slot of each kind, not two.
+    assert_eq!(go(&app, get("203.0.113.60", &stale)).await.status, 200);
+    // Its lookup holds the unverified share...
+    let held = lock(&pool, "sessions").await;
+    let waiter = {
+        let (app, r) = (app.clone(), get("203.0.113.60", &stale));
+        tokio::spawn(async move { go(&app, r).await.status })
+    };
+    for _ in 0..12_000 {
+        if waiting(&pool).await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(waiting(&pool).await, 1);
+    let out = go(&app, get("203.0.113.61", &stale)).await;
+    assert_eq!(
+        (out.status.as_u16(), out.json["detail"].as_str()),
+        (503, Some("The server is busy."))
+    );
+    // ...and not the readers': a request with no credential is served.
+    assert_eq!(go(&app, get("203.0.113.62", &[])).await.status, 200);
+    held.rollback().await.unwrap();
+    assert_eq!(waiter.await.unwrap(), 200);
+    // In its handler, it holds the anonymous share: no one else anonymous gets in, but the
+    // Admin does.
+    let id = uuid::Uuid::now_v7();
+    let pause = tachyon_api::pause_next_create(id);
+    let body = json!({"id": id, "title": "hi"}).to_string();
+    let creating = {
+        let r = req(
+            "203.0.113.60",
+            Method::POST,
+            "/api/messages",
+            &stale,
+            Some(&body),
+        );
+        let app = app.clone();
+        tokio::spawn(async move { go(&app, r).await.status })
+    };
+    tokio::time::timeout(Duration::from_secs(60), pause.reached())
+        .await
+        .expect("the create never arrived");
+    assert_eq!(go(&app, get("203.0.113.62", &[])).await.status, 503);
+    assert_eq!(
+        common::send(&admin, "GET", "/api/messages", None)
+            .await
+            .status,
+        200
+    );
+    pause.resume();
+    assert_eq!(creating.await.unwrap(), 201);
+    served.close().await;
     pool.close().await;
 }

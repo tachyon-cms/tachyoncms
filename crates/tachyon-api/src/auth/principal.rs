@@ -174,15 +174,36 @@ pub(crate) async fn resolve(
     next: Next,
 ) -> Response {
     let state = &state;
-    let p = match principal(state, req.headers()).await {
+    // Until a credential is verified, it takes a slot of the unverified share, and its
+    // client looks up only so many at once (S7 amendment).
+    let carries =
+        req.headers().contains_key(AUTHORIZATION) || session_cookie(req.headers()).is_some();
+    let unverified = if carries {
+        let (parts, body) = req.into_parts();
+        let turn = crate::limits::before_lookup(state, &parts);
+        req = Request::from_parts(parts, body);
+        match turn {
+            crate::limits::Lookup::Go(turn) => Some(turn),
+            crate::limits::Lookup::Answered(answer) => return answer,
+        }
+    } else {
+        None
+    };
+    let found = principal(state, req.headers()).await;
+    let slot = unverified.and_then(crate::limits::Unverified::done);
+    let p = match found {
         Ok(p) => p,
         // A credential presented that didn't work counts against the client [M2].
         Err(e @ ApiError::Unauthorized(_)) if req.headers().contains_key(AUTHORIZATION) => {
             let (parts, _) = req.into_parts();
-            return crate::limits::credential_failed(state, &parts, e).await;
+            let answer = crate::limits::credential_failed(state, &parts, e).await;
+            return crate::limits::held(answer, slot);
         }
         Err(e) => return e.into_response(),
     };
+    // Looked up, the slot goes back: someone now, or anonymous (a stale cookie), whom
+    // `guard` gives an anonymous slot.
+    drop(slot);
     // A browser sends cookies with requests other sites start, so a cookie-signed write must
     // also come from one of ours. Bearer tokens and keys aren't sent automatically.
     if matches!(p, Principal::User { cookie: true, .. })

@@ -154,6 +154,17 @@ const WARN_EVERY: Duration = Duration::from_secs(60);
 /// How often a limiter warns of the proxy trap, per client.
 const PROXY_WARN_EVERY: Duration = Duration::from_secs(3_600);
 
+/// How many credential lookups one client (an IPv4 address or IPv6 /64) may have running on
+/// this server at once: enough for a browser's parallel requests, or a few behind one NAT.
+/// Past it a request is answered from memory, 503 with `Retry-After: 1`, with no slot and no
+/// query, so a flood of guesses from one address holds at most this many slots.
+const LOOKUPS_PER_CLIENT: usize = 8;
+
+/// The same, for a client `credential_failures` refuses: one, so its guesses cost at most one
+/// connection at a time [M5], and the rest get the cached 429. A right credential still gets
+/// through when it gets the turn [M2], at worst on a retry.
+const LOOKUPS_WHEN_REFUSED: usize = 1;
+
 type Key = (Rule, String);
 
 /// This server's side of the rate limits. Postgres keeps the counts every server shares;
@@ -172,6 +183,8 @@ pub(crate) struct Limiter {
     warned: Mutex<Option<Instant>>,
     /// When it last warned of the proxy trap, per client.
     proxy_warned: Mutex<HashMap<String, Instant>>,
+    /// The credential lookups running, per client; gone at none.
+    lookups: Mutex<HashMap<String, usize>>,
     #[cfg(test)]
     hits_now: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -355,6 +368,85 @@ impl Limiter {
     }
 }
 
+/// A client's turn at a credential lookup, given back when dropped: done, failed, panicked
+/// or cancelled alike.
+pub(crate) struct LookupTurn<'a> {
+    lookups: &'a Mutex<HashMap<String, usize>>,
+    client: String,
+}
+
+impl Drop for LookupTurn<'_> {
+    fn drop(&mut self) {
+        let mut lookups = self.lookups.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = lookups.get_mut(&self.client) {
+            *n -= 1;
+            if *n == 0 {
+                lookups.remove(&self.client);
+            }
+        }
+    }
+}
+
+/// What a request carrying a credential holds while it's looked up: the client's turn, and
+/// a slot of the unverified share, since until it's verified it's no one [S7 amendment].
+pub(crate) struct Unverified<'a> {
+    _turn: LookupTurn<'a>,
+    slot: Option<OwnedSemaphorePermit>,
+}
+
+impl Unverified<'_> {
+    /// The lookup is over: the turn goes back, and the slot is the caller's, to hold while a
+    /// failed credential is answered, or to drop.
+    pub(crate) fn done(self) -> Option<OwnedSemaphorePermit> {
+        self.slot
+    }
+}
+
+/// What `before_lookup` decided.
+pub(crate) enum Lookup<'a> {
+    /// Look it up, holding this.
+    Go(Unverified<'a>),
+    /// Answered from memory, with no slot and no query.
+    Answered(Response),
+}
+
+/// On a request that carries a credential, before `resolve` looks it up: its turn and slot,
+/// or the answer from memory when its client has its lookups' worth running (the cached 429
+/// for a refused client, else 503) or the unverified share is full. The share is its own,
+/// as large as `anonymous_in_flight`: lookups mustn't wait behind anonymous readers, or a
+/// flood of those would keep editors from being looked up at all.
+pub(crate) fn before_lookup<'a>(state: &'a AppState, parts: &Parts) -> Lookup<'a> {
+    let counted = Counted::of(state, parts);
+    let limits = &state.limits;
+    let refused = limits.cached(Rule::CredentialFailures, &counted.key);
+    let most = match refused {
+        Some(_) => LOOKUPS_WHEN_REFUSED,
+        None => LOOKUPS_PER_CLIENT,
+    };
+    let turn = {
+        let mut lookups = limits
+            .lookups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let n = lookups.entry(counted.key.clone()).or_default();
+        if *n >= most {
+            return Lookup::Answered(match refused {
+                Some(retry_after) => counted.refused(state, retry_after),
+                None => busy(),
+            });
+        }
+        *n += 1;
+        LookupTurn {
+            lookups: &limits.lookups,
+            client: counted.key,
+        }
+    };
+    match take(limits.permits.unverified.as_ref()) {
+        Ok(slot) => Lookup::Go(Unverified { _turn: turn, slot }),
+        Err(_) => Lookup::Answered(busy()),
+    }
+}
+
 /// A key's place in line. Dropped, waiting or done, it takes the key's gate away with it
 /// when nobody else holds or waits on it.
 struct Gate<'a> {
@@ -427,6 +519,8 @@ impl Counted {
 pub(crate) struct Permits {
     pub(crate) all: Option<Arc<Semaphore>>,
     pub(crate) anonymous: Option<Arc<Semaphore>>,
+    /// Credentials being looked up, not yet anyone's: as many as `anonymous`.
+    pub(crate) unverified: Option<Arc<Semaphore>>,
 }
 
 impl Permits {
@@ -435,6 +529,7 @@ impl Permits {
         Self {
             all: cap(config.max_in_flight),
             anonymous: cap(config.anonymous_in_flight),
+            unverified: cap(config.anonymous_in_flight),
         }
     }
 }
@@ -455,7 +550,7 @@ fn busy() -> Response {
 }
 
 /// `response`, holding `permit` until its body has been sent or dropped.
-fn held(response: Response, permit: Option<OwnedSemaphorePermit>) -> Response {
+pub(crate) fn held(response: Response, permit: Option<OwnedSemaphorePermit>) -> Response {
     match permit {
         Some(permit) => response.map(|inner| {
             Body::new(HeldBody {
