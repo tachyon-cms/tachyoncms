@@ -7,13 +7,15 @@
 # TACHYON_URL   the server, default http://127.0.0.1:3000
 # SEED_VERSION  the server's version, such as 0.6.0; features a version lacks are
 #               skipped. Default: main, which seeds everything.
-# SITE_URL      the server's [live_preview] site_url, default http://localhost:4321
+# SEED_SITE_URL the server's [live_preview] site_url, default http://localhost:4321
 #
 # The server must run with [live_preview] site_url set (share links and preview
-# tokens need it), which is probed before anything is written, and with
-# [auth] breach_check = false, since the passwords below are throwaway. For
-# example TACHYON_LIVE_PREVIEW__SITE_URL=http://localhost:4321 and
-# TACHYON_AUTH__BREACH_CHECK=false.
+# tokens need it), which is probed before anything is written. Run it with
+# [auth] breach_check = false too, for example
+# TACHYON_LIVE_PREVIEW__SITE_URL=http://localhost:4321 and
+# TACHYON_AUTH__BREACH_CHECK=false. With the check on, nothing half-seeds:
+# setup checks the Admin's password before its first write, and every other
+# account gets 48 random hex digits, which no breach list holds.
 #
 # Setup is the first write, so a second run stops at its 409 ("already seeded")
 # before it changes anything. A run that fails after setup leaves a partly seeded
@@ -25,8 +27,9 @@ URL=${TACHYON_URL:-http://127.0.0.1:3000}
 URL=${URL%/}
 VERSION=${SEED_VERSION:-main}
 VERSION=${VERSION#v}
-SITE=${SITE_URL:-http://localhost:4321}
-SITE=${SITE%/}
+SITE=${SEED_SITE_URL:-http://localhost:4321}
+# What the server compares a request's Origin with: scheme://host[:port], no path.
+ORIGIN=$(sed -E 's|^([A-Za-z][A-Za-z0-9+.-]*://[^/?#]+).*|\1|' <<<"$SITE")
 
 for tool in curl jq; do
   command -v "$tool" >/dev/null || { echo "seed.sh: $tool is needed" >&2; exit 2; }
@@ -87,11 +90,13 @@ done
 
 # The live preview routes answer a preflight from site_url's origin before any
 # sign-in, and only when site_url is set: proof that shares and previews will work.
-allowed=$(curl -sS -o /dev/null -X OPTIONS -w '%header{access-control-allow-origin}' \
-  -H "Origin: $SITE" -H 'Access-Control-Request-Method: POST' \
-  "$URL/api/probe/00000000-0000-0000-0000-000000000000/live-preview")
-[ "$allowed" = "$SITE" ] ||
-  die "the server's [live_preview] site_url isn't $SITE; set it (or SITE_URL) before seeding"
+# Headers read with -D, which every curl has.
+allowed=$(curl -sS -o /dev/null -D - -X OPTIONS \
+  -H "Origin: $ORIGIN" -H 'Access-Control-Request-Method: POST' \
+  "$URL/api/probe/00000000-0000-0000-0000-000000000000/live-preview" |
+  tr -d '\r' | awk 'tolower($1) == "access-control-allow-origin:" { print $2 }')
+[ "$allowed" = "$ORIGIN" ] ||
+  die "the server's [live_preview] site_url isn't on $ORIGIN; set it (or SEED_SITE_URL) before seeding"
 
 ADMIN_EMAIL=admin@example.com
 ADMIN_PASSWORD=fixture-admin-password-1
@@ -107,7 +112,9 @@ say "admin made"
 call POST /api/admin/roles '{"slug":"reviewer","name":"Reviewer","abilities":{"content":"own","schemas":false,"users":false}}' >/dev/null
 users='[]'
 for role in editor author viewer reviewer; do
-  email="$role@example.com" password="fixture-$role-password-1"
+  email="$role@example.com"
+  # Checked against breach lists only here, after setup, so random: never listed.
+  password="seed-$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
   id=$(call POST /api/users "$(jq -nc --arg e "$email" --arg p "$password" --arg r "$role" \
     '{email:$e,password:$p,role:$r,name:(($r[0:1]|ascii_upcase) + $r[1:] + " Example")}')" | jq -r .id)
   users=$(jq -c --arg r "$role" --arg e "$email" --arg p "$password" --arg i "$id" \

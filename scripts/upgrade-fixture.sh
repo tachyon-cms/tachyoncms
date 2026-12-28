@@ -78,7 +78,7 @@ PORT=$(docker port "$NAME-cms" 3000/tcp | head -n1 | sed 's/.*://')
 URL="http://127.0.0.1:$PORT"
 
 say "seeding $URL"
-TACHYON_URL=$URL SEED_VERSION=${TAG#v} SITE_URL=$SITE_URL \
+TACHYON_URL=$URL SEED_VERSION=${TAG#v} SEED_SITE_URL=$SITE_URL \
   "$ROOT/security/test-instance/seed.sh" >"$WORK/creds.json" ||
   { echo "upgrade-fixture: seed.sh failed; the server said:" >&2; docker logs --tail 50 "$NAME-cms" >&2; exit 1; }
 TOKEN=$(jq -r .admin.token "$WORK/creds.json")

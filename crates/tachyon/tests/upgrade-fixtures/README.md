@@ -14,11 +14,19 @@ Each folder here is a database a released version really wrote, so an upgrade te
   - `scheduledJob`: the pending publish's job `id`, its document and `runAt`. That's 2035-01-01, a fixed date inside the server's 10-year scheduling cap; see the seed.
   - `collections`: for each collection, `count`, `ids`, `trash` (the trashed ids) and two hashes per id. Both are the SHA-256 of `GET /api/{collection}/{id}` (with `?draft=true` where `drafts` is true) after `jq -cS .` sorts its keys:
     - `sha256` hashes the answer as given. It matches only a server that runs with the same `publicUrl`, because upload documents and the documents that populate them carry file URLs built from it.
-    - `sha256WithoutPublicUrl` hashes it after `publicUrl` is cut out of every string (`walk(if type == "string" then split($u) | join("") else . end)`). It matches a server on any URL.
+    - `sha256WithoutPublicUrl` hashes it after the URL the server ran with was cut out of every string. Here that's `publicUrl`. It matches a server on any URL, so long as you cut that server's own URL.
 
-To reproduce a hash after the upgrade, sign in as `readAs` says and read the same way. Start the new server with `publicUrl` to compare `sha256`; on any other URL, compare `sha256WithoutPublicUrl`.
+To reproduce a hash after the upgrade, sign in as `readAs` says and read the same way. If the new server runs with `publicUrl`, compare `sha256` directly. If it runs on another URL, cut the new server's own `public_url` out of each answer, not the `publicUrl` in this file, then compare with `sha256WithoutPublicUrl`. For a server started with `TACHYON_PUBLIC_URL=http://127.0.0.1:41234`:
 
-Nothing else is kept. The credentials `seed.sh` printed (keys, the share link, the preview token) live only in the dump as hashes.
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:41234/api/media/$ID" |
+  jq -cS --arg u http://127.0.0.1:41234 'walk(if type == "string" then split($u) | join("") else . end)' |
+  sha256sum
+```
+
+A `url` of `http://127.0.0.1:41234/api/media/file/dot.svg` hashes as `/api/media/file/dot.svg`. The old server's `http://localhost:3000/api/media/file/dot.svg` was recorded the same way, so the hashes match.
+
+Nothing else is kept. The other credentials `seed.sh` printed live only in the dump, as hashes: the keys, the share link, the preview token, and the random passwords of the accounts other than the Admin.
 
 ## Synthetic data only
 
