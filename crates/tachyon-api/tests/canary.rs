@@ -2729,11 +2729,153 @@ fn pick(fx: &Fx, labels: &[&str]) -> Vec<Caller> {
     out
 }
 
+/// The swept callers, a group to each test that sweeps every row, so the groups run at
+/// once: signed out, the Viewer and the curator's links; the curator and its keys, with
+/// the Admin as the control; and the Authors.
+const VIEWERS: [&str; 6] = [
+    "Anonymous",
+    "Viewer",
+    "Bearer(viewer)",
+    "CuratorShareLink(a)",
+    "CuratorShareLink(global)",
+    "CuratorPreviewToken(a)",
+];
+const CURATORS: [&str; 4] = [
+    "Curator",
+    "CuratorKey(admin)",
+    "CuratorKey(read:drafts)",
+    "CuratorKey(write)",
+];
+const AUTHORS: [&str; 3] = ["Author", "Bearer(author)", "AuthorKey(write)"];
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_viewer_never_sees_the_canary_on_any_data_route(pool: PgPool) {
     let started = Instant::now();
     let fx = fixtures(pool).await;
     let built = started.elapsed();
+    let mut log = Log::default();
+    sweep(&fx, &pick(&fx, &VIEWERS), &mut log).await;
+    log.assert_clean("the sweep");
+
+    // Ownership was tested, not only field rules: the Viewer read published titles, the
+    // curator's share link `a`'s draft title, and none of them a draft title not theirs
+    // (`check` fails those).
+    assert!(
+        log.saw("Viewer", "other-v1-title"),
+        "Viewer never read a title"
+    );
+    assert!(log.saw("CuratorShareLink(a)", "a-draft-title"));
+
+    // A share link the Admin mints reads with the Admin's rights: its holder is shown the
+    // hidden fields of that one draft. Pinned, so a change either way is a decision.
+    let a = fx.docs["a"].clone();
+    let minted = fx
+        .ok(
+            Method::POST,
+            &format!("/api/vault/{a}/share"),
+            json!({"expiresIn": 3600}),
+        )
+        .await;
+    let link = Cred::Share(minted["token"].as_str().unwrap().to_owned());
+    let raw = fx
+        .send(
+            &link,
+            Method::GET,
+            &format!("/api/vault/{a}?draft=true"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(raw.status, 200, "{:?}", raw.json());
+    let shown: BTreeSet<String> = fx.leaks(&raw).into_iter().map(|h| h.place).collect();
+    assert!(shown.contains("a-draft"), "{shown:?}");
+
+    // ETags: a hash over a body holding the hidden field would tell a Viewer it changed.
+    // Document routes send none; a file's is over its ID, name and stored object.
+    let viewer = pick(&fx, &["Viewer"]).remove(0);
+    let reads = [
+        format!("/api/vault/{a}"),
+        "/api/vault?depth=2".to_owned(),
+        format!("/api/{MEDIA}/{}", fx.media),
+        format!("/api/{MEDIA}/file/{}", fx.filename),
+        format!("/api/globals/{GLOBAL}"),
+    ];
+    let tags = async |log: &mut Log| {
+        let mut out = Vec::new();
+        for uri in &reads {
+            let raw = fx.check(&viewer, Method::GET, uri, None, &[], log).await;
+            assert!(raw.status.is_success(), "{uri}: {}", raw.status);
+            out.push(raw.headers.get("etag").cloned());
+        }
+        out
+    };
+    let before = tags(&mut log).await;
+    // Only the hidden fields change, everywhere the Viewer reads; `a`'s draft title is put
+    // back first, so publishing doesn't show it.
+    let at = format!("/api/vault/{a}");
+    let body = json!({"secret": fx.plant("etag-a"), "title": fx.value_of("a-save2-title")});
+    fx.ok(Method::PATCH, &at, body).await;
+    fx.ok(Method::POST, &format!("{at}/publish"), Value::Null)
+        .await;
+    let media = format!("/api/{MEDIA}/{}", fx.media);
+    fx.ok(
+        Method::PATCH,
+        &media,
+        json!({"secret": fx.plant("etag-media")}),
+    )
+    .await;
+    let global = format!("/api/globals/{GLOBAL}");
+    fx.ok(
+        Method::PATCH,
+        &global,
+        json!({"secret": fx.plant("etag-global")}),
+    )
+    .await;
+    fx.ok(Method::POST, &format!("{global}/publish"), Value::Null)
+        .await;
+    let after = tags(&mut log).await;
+    for (uri, (b, a)) in reads.iter().zip(before.iter().zip(&after)) {
+        assert_eq!(
+            b, a,
+            "{uri}: the ETag moved when only a hidden field changed"
+        );
+        if !uri.contains("/file/") {
+            assert!(
+                b.is_none(),
+                "{uri}: a document answer has an ETag now: {b:?}"
+            );
+        }
+    }
+    log.assert_clean("the ETag reads");
+    report("viewers", &fx, &log, built, started);
+}
+
+fn report(what: &str, fx: &Fx, log: &Log, built: Duration, started: Instant) {
+    eprintln!(
+        "canary sweep, {what}: {} requests, {} canaries, fixtures {:.1}s, total {:.1}s",
+        log.sent,
+        fx.planted().list.len(),
+        built.as_secs_f64(),
+        started.elapsed().as_secs_f64()
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_curator_never_sees_the_canary_on_any_data_route(pool: PgPool) {
+    let started = Instant::now();
+    let fx = fixtures(pool).await;
+    let built = started.elapsed();
+    // Each swept caller is in one group.
+    let mut grouped: Vec<&str> = VIEWERS
+        .iter()
+        .chain(&CURATORS)
+        .chain(&AUTHORS)
+        .copied()
+        .collect();
+    let mut all: Vec<&str> = fx.callers.iter().map(|c| c.label.as_str()).collect();
+    grouped.sort_unstable();
+    all.sort_unstable();
+    assert_eq!(grouped, all, "a swept caller in no group, or in two");
     let before: Vec<(String, Vis)> = {
         let planted = fx.planted.lock().unwrap();
         planted
@@ -2743,9 +2885,9 @@ async fn a_viewer_never_sees_the_canary_on_any_data_route(pool: PgPool) {
             .collect()
     };
 
-    // Every row as every swept caller, and as the Admin, the control.
+    // Every row as the curator and its keys, and as the Admin, the control.
     let mut log = Log::default();
-    let mut callers = fx.callers.clone();
+    let mut callers = pick(&fx, &CURATORS);
     callers.push(admin_caller(&fx));
     sweep(&fx, &callers, &mut log).await;
     log.assert_clean("the sweep");
@@ -2806,7 +2948,7 @@ async fn a_viewer_never_sees_the_canary_on_any_data_route(pool: PgPool) {
         "rows in NO_VALUES where the Admin does see a canary: take them out: {stale:?}"
     );
 
-    // Not vacuous: every data row succeeded for some swept caller (the Curator may do
+    // Not vacuous: every data row succeeded for one of the curator's callers (it may do
     // anything with content), so success answers were searched, not only refusals.
     let mut reached = BTreeSet::new();
     for line in &log.succeeded {
@@ -2827,14 +2969,7 @@ async fn a_viewer_never_sees_the_canary_on_any_data_route(pool: PgPool) {
         "no caller ever got a success from: {missed:?}"
     );
 
-    // Ownership was tested, not only field rules: the Viewer read published titles, the
-    // curator's share link `a`'s draft title, and none of them a draft title not theirs
-    // (`check` fails those).
-    assert!(
-        log.saw("Viewer", "other-v1-title"),
-        "Viewer never read a title"
-    );
-    assert!(log.saw("CuratorShareLink(a)", "a-draft-title"));
+    // The Curator reads every copy: another Author's draft title too.
     assert!(log.saw("Curator", "other-draft-title"));
 
     // The typed canaries are found as what they are: the Admin's `shapes` answers hold the
@@ -2922,96 +3057,8 @@ async fn a_viewer_never_sees_the_canary_on_any_data_route(pool: PgPool) {
         );
     }
 
-    // A share link the Admin mints reads with the Admin's rights: its holder is shown the
-    // hidden fields of that one draft. Pinned, so a change either way is a decision.
-    let a = fx.docs["a"].clone();
-    let minted = fx
-        .ok(
-            Method::POST,
-            &format!("/api/vault/{a}/share"),
-            json!({"expiresIn": 3600}),
-        )
-        .await;
-    let link = Cred::Share(minted["token"].as_str().unwrap().to_owned());
-    let raw = fx
-        .send(
-            &link,
-            Method::GET,
-            &format!("/api/vault/{a}?draft=true"),
-            None,
-            &[],
-        )
-        .await;
-    assert_eq!(raw.status, 200, "{:?}", raw.json());
-    let shown: BTreeSet<String> = fx.leaks(&raw).into_iter().map(|h| h.place).collect();
-    assert!(shown.contains("a-draft"), "{shown:?}");
-
-    // ETags: a hash over a body holding the hidden field would tell a Viewer it changed.
-    // Document routes send none; a file's is over its ID, name and stored object.
-    let viewer = pick(&fx, &["Viewer"]).remove(0);
-    let reads = [
-        format!("/api/vault/{a}"),
-        "/api/vault?depth=2".to_owned(),
-        format!("/api/{MEDIA}/{}", fx.media),
-        format!("/api/{MEDIA}/file/{}", fx.filename),
-        format!("/api/globals/{GLOBAL}"),
-    ];
-    let tags = async |log: &mut Log| {
-        let mut out = Vec::new();
-        for uri in &reads {
-            let raw = fx.check(&viewer, Method::GET, uri, None, &[], log).await;
-            assert!(raw.status.is_success(), "{uri}: {}", raw.status);
-            out.push(raw.headers.get("etag").cloned());
-        }
-        out
-    };
-    let before = tags(&mut log).await;
-    // Only the hidden fields change, everywhere the Viewer reads; `a`'s draft title is put
-    // back first, so publishing doesn't show it.
-    let at = format!("/api/vault/{a}");
-    let body = json!({"secret": fx.plant("etag-a"), "title": fx.value_of("a-save2-title")});
-    fx.ok(Method::PATCH, &at, body).await;
-    fx.ok(Method::POST, &format!("{at}/publish"), Value::Null)
-        .await;
-    let media = format!("/api/{MEDIA}/{}", fx.media);
-    fx.ok(
-        Method::PATCH,
-        &media,
-        json!({"secret": fx.plant("etag-media")}),
-    )
-    .await;
-    let global = format!("/api/globals/{GLOBAL}");
-    fx.ok(
-        Method::PATCH,
-        &global,
-        json!({"secret": fx.plant("etag-global")}),
-    )
-    .await;
-    fx.ok(Method::POST, &format!("{global}/publish"), Value::Null)
-        .await;
-    let after = tags(&mut log).await;
-    for (uri, (b, a)) in reads.iter().zip(before.iter().zip(&after)) {
-        assert_eq!(
-            b, a,
-            "{uri}: the ETag moved when only a hidden field changed"
-        );
-        if !uri.contains("/file/") {
-            assert!(
-                b.is_none(),
-                "{uri}: a document answer has an ETag now: {b:?}"
-            );
-        }
-    }
-    log.assert_clean("the ETag reads");
-    eprintln!(
-        "canary sweep: {} callers and the Admin, {} requests, {} canaries, fixtures {:.1}s, \
-         total {:.1}s",
-        fx.callers.len(),
-        log.sent,
-        fx.planted.lock().unwrap().list.len(),
-        built.as_secs_f64(),
-        started.elapsed().as_secs_f64()
-    );
+    log.assert_clean("the controls");
+    report("curators", &fx, &log, built, started);
 }
 
 /// Whether `uri` is a request to the route `path`.
@@ -3596,7 +3643,7 @@ async fn every_populate_and_join_depth_hides_it(pool: PgPool) {
 async fn an_author_never_sees_another_authors_canary(pool: PgPool) {
     let fx = fixtures(pool).await;
     let mut log = Log::default();
-    let authors = pick(&fx, &["Author", "Bearer(author)", "AuthorKey(write)"]);
+    let authors = pick(&fx, &AUTHORS);
     sweep(&fx, &authors, &mut log).await;
 
     // What the Author may do on its own document and on `author2`'s, in every copy.
