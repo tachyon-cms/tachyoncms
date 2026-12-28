@@ -3545,6 +3545,7 @@ dependencies = [
  "futures-util",
  "gif",
  "hex",
+ "hmac",
  "image",
  "img-parts",
  "infer",
