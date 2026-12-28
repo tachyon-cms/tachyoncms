@@ -727,6 +727,51 @@ async fn a_link_added_to_a_write_only_field_is_judged_on_publish(pool: PgPool) {
     }
 }
 
+/// A link the caller set at create, in a field they create but can neither read nor
+/// update, is theirs: publishing judges it in full, so a draft that isn't live, or a
+/// target that no longer matches `filterOptions`, holds the publish back.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_link_set_at_create_in_a_create_only_field_is_judged_on_publish(pool: PgPool) {
+    let (admin, editor, _) = memos(&pool).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "jots", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "cf", "type": "relationship", "relationTo": "notes",
+                 "access": {"read": false, "create": true, "update": false},
+                 "filterOptions": {"kind": {"equals": "post"}}}
+            ]}),
+        ),
+    )
+    .await;
+    // Live as a page; its draft says post, which the create judges by.
+    let turned = note(&admin, "page", true).await;
+    let post = Some(json!({"kind": "post"}));
+    ok(&admin, "PATCH", &format!("/api/notes/{turned}"), post).await;
+    let unpublished = note(&admin, "post", false).await;
+    for target in [&turned, &unpublished] {
+        let body = json!({"title": "J", "cf": target});
+        let j = id_of(&ok(&editor, "POST", "/api/jots", Some(body)).await);
+        let one = format!("/api/jots/{j}");
+        let single = call(&editor, "POST", &format!("{one}/publish"), None).await;
+        let entry = json!({"documents": [{"collection": "jots", "id": j}]});
+        let batch = call(&editor, "POST", "/api/publish-batch", Some(entry)).await;
+        for (how, res) in [("publish", &single), ("batch", &batch)] {
+            assert_problem(res, 422);
+            assert!(
+                !res.json.to_string().contains("cf\""),
+                "{how}: {}",
+                res.json
+            );
+        }
+        let live = call(&admin, "GET", &format!("{one}?depth=0"), None).await;
+        assert_problem(&live, 404);
+    }
+}
+
 /// A guess at a link in a field the caller writes but can't read gets one answer, whether
 /// the field holds that link, another, or none: each is judged in full, the one stored
 /// too, so a target that no longer matches `filterOptions` is refused every time.

@@ -134,7 +134,7 @@ pub(crate) fn prepare(
 /// same-named fields of different block types stay apart.
 pub(crate) type Held = HashSet<(String, Uuid)>;
 
-/// The links `next` holds in fields the caller can neither read nor write
+/// The links `next` holds in fields the caller can neither read, create nor update
 /// (`Access::blind_to`). A write that writes a whole stored copy (a restore, a publish)
 /// keeps them as they are, as an update keeps what it can't see: judging them would answer
 /// by what a hidden field holds, and the caller can't have put them there. A field they
@@ -414,7 +414,7 @@ impl Sent<'_> {
 /// the write sends whose `filterOptions` the linked document doesn't match, in the
 /// copy `read` reads it in. Every link in a sent field is checked, the stored ones too,
 /// except those the caller can't read, and those in `kept` (links already there) in a
-/// field the caller can neither read nor write (`Access::blind_to`): checking them would
+/// field the caller can neither read, create nor update (`Access::blind_to`): checking them would
 /// say something about a document, or a field, the caller can't see. A link in a field they
 /// write but can't read is checked, kept or not, so the answer is the same whether a link
 /// they send is the one stored. A user is the exception: any existing one may be linked, so a
