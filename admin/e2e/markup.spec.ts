@@ -127,6 +127,7 @@ async function hostileCollection(admin: APIRequestContext, lib: string) {
           label: h("Blocks label"),
           blocks: [{ slug: "hero", labels: { singular: h("Hero block"), plural: h("Hero blocks") }, fields: [{ name: "heading", type: "text", label: h("Heading label") }] }],
         },
+        { type: "row", fields: [{ name: "left", type: "text", label: h("Left label") }] },
         { type: "collapsible", label: h("Collapsible label"), fields: [{ name: "inside", type: "text", label: h("Inside label") }] },
         { type: "tabs", tabs: [{ label: h("Tab label"), fields: [{ name: "lede", type: "text", label: h("Lede label") }] }] },
         { name: "snippet", type: "code", label: h("Code label") },
@@ -443,12 +444,9 @@ test.describe("a value never runs as markup", () => {
     }
   });
 
-  // Known gap: the server refuses any `admin.width` but a size (above), so no stored schema can
-  // reach this; the admin itself still writes the value into the style attribute as given, so a
-  // width that got past the server would add declarations of its own. Expected to fail until the
-  // admin checks the width too; then drop `test.fail`.
+  // The server refuses any `admin.width` but a size (above), and the admin keeps only a size
+  // too: it writes the width into a style attribute, where anything else would add declarations.
   test("a field width the server would refuse adds nothing to the style", async ({ page, admin }) => {
-    test.fail();
     const seen: Seen = { dialogs: [] };
     await watch(page.context(), seen);
     const lib = await pics(admin);
@@ -457,14 +455,22 @@ test.describe("a value never runs as markup", () => {
     made.push(slug);
     await page.route(/\/api\/admin\/collections(\?.*)?$/, async (route) => {
       const response = await route.fetch();
-      const json = (await response.json()) as { docs?: { schema: { slug: string; fields: { name?: string; type?: string; admin?: Record<string, unknown> }[] } }[] };
+      type F = { name?: string; type?: string; admin?: Record<string, unknown>; fields?: F[] };
+      const json = (await response.json()) as { docs?: { schema: { slug: string; fields: F[] } }[] };
+      const bad = "50%; background: url(x); width: expression(__pwned=1)";
+      // A field's own wrapper, a collapsible's and a tab set's, and a column of a row.
       for (const { schema } of json.docs ?? [])
-        if (schema.slug === slug) for (const f of schema.fields) if (f.name === "title" || f.type === "collapsible") f.admin = { ...f.admin, width: "50%; background: url(x); width: expression(__pwned=1)" };
+        if (schema.slug === slug)
+          for (const f of schema.fields) {
+            if (f.name === "title" || f.type === "collapsible" || f.type === "tabs") f.admin = { ...f.admin, width: bad };
+            if (f.type === "row") for (const c of f.fields ?? []) c.admin = { ...c.admin, width: bad };
+          }
       await route.fulfill({ response, json });
     });
     await signIn(page, "admin");
     await page.goto(`/admin/collections/${slug}/new/`);
     await expect(page.getByLabel(h("Title label"), { exact: true })).toBeVisible();
+    await expect(page.getByLabel(h("Left label"), { exact: true })).toBeVisible();
     await inert(page, seen);
   });
 });

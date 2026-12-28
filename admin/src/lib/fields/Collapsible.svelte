@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { sizeOf } from "#lib/schema/width.ts";
   import { fieldLabel } from "#lib/schema/labels.ts";
   import Fields from "./Fields.svelte";
   import { adminOf, type FieldProps, formContext } from "./props.ts";
@@ -14,7 +15,7 @@
   });
 </script>
 
-<div class="collapsible" style:max-width={adminOf(field).width}>
+<div class="collapsible" style:max-width={sizeOf(adminOf(field).width)}>
   <button type="button" aria-expanded={open} aria-controls="{id}-body" onclick={() => (open = !open)}>
     <span class="chevron" aria-hidden="true">{open ? "▾" : "▸"}</span>{fieldLabel(field)}
   </button>

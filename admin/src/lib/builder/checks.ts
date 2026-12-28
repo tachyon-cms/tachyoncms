@@ -2,6 +2,7 @@ import "./text.ts";
 import { expandBlockRef, join } from "#lib/form/conditions.ts";
 import { t } from "#lib/i18n/t.ts";
 import { dataFields } from "#lib/schema/data-fields.ts";
+import { isSize } from "#lib/schema/width.ts";
 import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
 
 /** A rule the draft breaks: `path` is where the server would refuse it, in the schema's JSON
@@ -282,13 +283,6 @@ function fieldSteps(fields: Field[], path: string, prefix: string, within: Withi
     }
   }
   return steps && [f, ...steps];
-}
-
-/** A positive width in pixels, or a percentage up to 100, as the server's `is_size`. */
-function isSize(width: string): boolean {
-  const m = /^(\d+(?:\.\d+)?)(%|px)$/.exec(width);
-  const v = m ? Number(m[1]) : 0;
-  return !!m && v > 0 && (m[2] === "px" || v <= 100);
 }
 
 /** The server's `check_admin` for a field (or a layout field, with the data paths inside it). */

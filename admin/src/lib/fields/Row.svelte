@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { sizeOf } from "#lib/schema/width.ts";
   import { conditionHolds } from "#lib/form/conditions.ts";
   import Fields from "./Fields.svelte";
   import { adminOf, type FieldProps, formContext, listsHere } from "./props.ts";
@@ -13,7 +14,7 @@
   const cols = $derived(
     fields
       .filter((f) => editorFor(f) && conditionHolds(f, lists(), context.doc?.()))
-      .map((f) => `minmax(0, ${adminOf(f).width ?? "1fr"})`)
+      .map((f) => `minmax(0, ${sizeOf(adminOf(f).width) ?? "1fr"})`)
       .join(" "),
   );
 </script>
