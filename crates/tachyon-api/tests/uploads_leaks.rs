@@ -432,6 +432,16 @@ async fn fixture_corpus(pool: PgPool) {
                 ""
             };
             assert_eq!(served.header("content-security-policy"), sandbox, "{at}");
+            let kind = if mime == "image/svg+xml" {
+                "attachment;"
+            } else {
+                "inline;"
+            };
+            assert!(
+                served.header("content-disposition").starts_with(kind),
+                "{at}: {}",
+                served.header("content-disposition")
+            );
         }
     }
     // Only what was stored has a row, and nothing is left in the spool.

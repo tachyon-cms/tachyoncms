@@ -849,6 +849,14 @@ pub fn sandboxed(mime: &str) -> bool {
     !inert
 }
 
+/// Whether `mime` opens as a page of its own when visited: HTML, XHTML, XML and any `+xml`
+/// type, SVG among them. The file route serves these as downloads as well as sandboxed;
+/// `<img>` and other embedding ignore the disposition.
+pub fn opens_as_page(mime: &str) -> bool {
+    let m = essence(mime);
+    matches!(m.as_str(), "text/html" | "text/xml" | "application/xml") || m.ends_with("+xml")
+}
+
 /// A `Content-Disposition` of `kind` (`inline` or `attachment`) for a file named `name`.
 pub fn content_disposition(kind: &str, name: &str) -> String {
     format!(
@@ -1525,6 +1533,29 @@ mod tests {
             "IMAGE/SVG+XML",
         ] {
             assert!(sandboxed(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn pages_are_html_xhtml_and_xml() {
+        for m in [
+            "image/svg+xml",
+            "IMAGE/SVG+XML; charset=utf-8",
+            "text/html",
+            "application/xhtml+xml",
+            "text/xml",
+            "application/xml",
+            "application/rss+xml",
+        ] {
+            assert!(opens_as_page(m), "{m}");
+        }
+        for m in [
+            "image/png",
+            "text/plain",
+            "application/pdf",
+            "application/json",
+        ] {
+            assert!(!opens_as_page(m), "{m}");
         }
     }
 

@@ -1550,6 +1550,11 @@ async fn signed_storages_keep_the_route_s_rules(pool: PgPool) {
     assert_eq!(res.status, 200);
     assert_eq!(res.header("content-type"), "image/svg+xml");
     assert_eq!(res.header("content-security-policy"), "sandbox");
+    assert!(
+        res.header("content-disposition").starts_with("attachment;"),
+        "{}",
+        res.header("content-disposition")
+    );
     upload(&app, "POST", "/api/art", Some(&png(1, 1)), "a.png", None).await;
     assert_eq!(fetch(&anon, "GET", "/api/art/file/a.png").await.status, 302);
 }
