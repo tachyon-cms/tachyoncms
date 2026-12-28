@@ -602,6 +602,16 @@ fn assert_problem_raw(res: &Raw, status: u16) {
     assert_eq!(res.json()["status"], status);
 }
 
+/// `res` downloads as `name` and is sandboxed, as a page's file is on every answer.
+fn assert_download(res: &Raw, name: &str) {
+    assert_eq!(
+        res.header("content-disposition"),
+        format!("attachment; filename=\"{name}\"; filename*=UTF-8''{name}")
+    );
+    assert_eq!(res.header("content-security-policy"), "sandbox");
+    assert_eq!(res.header("x-content-type-options"), "nosniff");
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn active_content_is_sandboxed(pool: PgPool) {
     let d = dirs();
@@ -621,8 +631,7 @@ async fn active_content_is_sandboxed(pool: PgPool) {
     let res = fetch(&anon, "/api/pages/file/page.html").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.header("content-type"), "text/html");
-    assert_eq!(res.header("x-content-type-options"), "nosniff");
-    assert_eq!(res.header("content-security-policy"), "sandbox");
+    assert_download(&res, "page.html");
 
     let mut polyglot = png(2, 2);
     polyglot.extend_from_slice(b"<html><script>alert(1)</script></html>");
@@ -632,6 +641,10 @@ async fn active_content_is_sandboxed(pool: PgPool) {
     assert_eq!(res.header("content-type"), "image/png");
     assert_eq!(res.header("x-content-type-options"), "nosniff");
     assert_eq!(res.header("content-security-policy"), "");
+    assert_eq!(
+        res.header("content-disposition"),
+        "inline; filename=\"poly.png\"; filename*=UTF-8''poly.png"
+    );
 
     let svg =
         br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="1"/></svg>"#;
@@ -639,7 +652,70 @@ async fn active_content_is_sandboxed(pool: PgPool) {
     let res = fetch(&anon, "/api/images/file/logo.svg").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.header("content-type"), "image/svg+xml");
-    assert_eq!(res.header("x-content-type-options"), "nosniff");
+    assert_download(&res, "logo.svg");
+    // An `<img>` ignores the disposition: it still gets the bytes.
+    let img = fetch_with(
+        &anon,
+        "GET",
+        "/api/images/file/logo.svg",
+        &[("accept", "image/*"), ("sec-fetch-dest", "image")],
+    )
+    .await;
+    assert_eq!(img.status, 200);
+    assert!(!img.body.is_empty());
+    assert_eq!(img.body, res.body);
+}
+
+/// HTML, XHTML, XML and SVG download on every answer the route gives: whole, in part and
+/// to a `HEAD`. Text that isn't a page stays inline, still sandboxed.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn pages_download_on_every_answer(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(
+        &app,
+        "pages",
+        json!({"upload": {"mimeTypes": ["text/*", "image/svg+xml"], "allowRestrictedFileTypes": true}}),
+    )
+    .await;
+    let anon = router(&pool, &d).await;
+    let files: [(&str, &[u8]); 4] = [
+        ("page.html", b"<!DOCTYPE html><html><script>alert(1)</script></html>"),
+        (
+            "page.xhtml",
+            br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>x</p></body></html>"#,
+        ),
+        (
+            "feed.xml",
+            br#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"/>"#,
+        ),
+        (
+            "logo.svg",
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="1"/></svg>"#,
+        ),
+    ];
+    for (name, bytes) in files {
+        let doc = put(&app, "pages", bytes, name, None).await;
+        let at = format!("/api/pages/file/{name}");
+        let whole = fetch(&anon, &at).await;
+        assert_eq!(whole.status, 200, "{name}");
+        assert_eq!(whole.header("content-type"), doc["mimeType"], "{name}");
+        assert_download(&whole, name);
+        let part = fetch_with(&anon, "GET", &at, &[("range", "bytes=0-3")]).await;
+        assert_eq!(part.status, 206, "{name}");
+        assert_eq!(part.body, whole.body[..4].to_vec(), "{name}");
+        assert_download(&part, name);
+        let head = fetch_with(&anon, "HEAD", &at, &[]).await;
+        assert_eq!(head.status, 200, "{name}");
+        assert_download(&head, name);
+    }
+    put(&app, "pages", b"just text", "notes.txt", None).await;
+    let res = fetch(&anon, "/api/pages/file/notes.txt").await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        res.header("content-disposition"),
+        "inline; filename=\"notes.txt\"; filename*=UTF-8''notes.txt"
+    );
     assert_eq!(res.header("content-security-policy"), "sandbox");
 }
 

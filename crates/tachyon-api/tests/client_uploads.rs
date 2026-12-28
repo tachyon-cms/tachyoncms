@@ -1199,13 +1199,13 @@ async fn a_client_cant_overwrite_the_checked_file(pool: PgPool) {
 async fn the_stored_file_carries_its_sniffed_type(pool: PgPool) {
     use object_store::{Attribute, ObjectStore, ObjectStoreExt, PutOptions, memory::InMemory};
     let d = dirs();
-    // A store that keeps content types, as a bucket does.
+    // A store that keeps content types, as a bucket does. Not S3, whose put URLs only its
+    // own credentials sign.
     let memory = Arc::new(InMemory::new());
     let mut c = StorageConfig::local(&d.bucket);
-    c.adapter = tachyon_media::storage::Adapter::S3 {
+    c.adapter = tachyon_media::storage::Adapter::Gcs {
         bucket: "b".into(),
         endpoint: None,
-        region: None,
     };
     c.client_uploads = true;
     let typed =
@@ -1550,6 +1550,11 @@ async fn signed_storages_keep_the_route_s_rules(pool: PgPool) {
     assert_eq!(res.status, 200);
     assert_eq!(res.header("content-type"), "image/svg+xml");
     assert_eq!(res.header("content-security-policy"), "sandbox");
+    assert!(
+        res.header("content-disposition").starts_with("attachment;"),
+        "{}",
+        res.header("content-disposition")
+    );
     upload(&app, "POST", "/api/art", Some(&png(1, 1)), "a.png", None).await;
     assert_eq!(fetch(&anon, "GET", "/api/art/file/a.png").await.status, 302);
 }

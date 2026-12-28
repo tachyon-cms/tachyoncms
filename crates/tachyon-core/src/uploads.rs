@@ -854,14 +854,26 @@ pub fn essence(mime: &str) -> String {
 }
 
 /// Whether `mime` could run script or show active content on the origin serving it:
-/// everything but raster images, audio, video and PDF (call 7).
+/// everything but raster images, audio, video and PDF (call 7). Every type that opens as a
+/// page is sandboxed, whatever its top-level type.
 pub fn sandboxed(mime: &str) -> bool {
     let m = essence(mime);
     let inert = m.starts_with("audio/")
         || m.starts_with("video/")
         || m == "application/pdf"
-        || (m.starts_with("image/") && m != "image/svg+xml");
-    !inert
+        || m.starts_with("image/");
+    !inert || opens_as_page(&m)
+}
+
+/// Whether `mime` opens as a page of its own when visited: HTML, XHTML, XML (`text/xsl` and
+/// `text/rdf` too, which browsers read as XML) and any `+xml` type, SVG among them. The file route serves these as downloads as well as sandboxed;
+/// `<img>` and other embedding ignore the disposition.
+pub fn opens_as_page(mime: &str) -> bool {
+    let m = essence(mime);
+    matches!(
+        m.as_str(),
+        "text/html" | "text/xml" | "application/xml" | "text/xsl" | "text/rdf"
+    ) || m.ends_with("+xml")
 }
 
 /// A `Content-Disposition` of `kind` (`inline` or `attachment`) for a file named `name`.
@@ -1540,6 +1552,38 @@ mod tests {
             "IMAGE/SVG+XML",
         ] {
             assert!(sandboxed(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn pages_are_html_xhtml_and_xml() {
+        for m in [
+            "image/svg+xml",
+            "IMAGE/SVG+XML; charset=utf-8",
+            "text/html",
+            "application/xhtml+xml",
+            "text/xml",
+            "application/xml",
+            "application/rss+xml",
+            "text/xsl",
+            "text/rdf",
+            "image/x+xml",
+            "audio/x+xml",
+            "video/x+xml",
+        ] {
+            assert!(opens_as_page(m), "{m}");
+            // A page is never served as inert, so never through an unsandboxed signed link.
+            assert!(sandboxed(m), "{m}");
+        }
+        for m in [
+            "image/png",
+            "audio/mpeg",
+            "video/mp4",
+            "text/plain",
+            "application/pdf",
+            "application/json",
+        ] {
+            assert!(!opens_as_page(m), "{m}");
         }
     }
 
