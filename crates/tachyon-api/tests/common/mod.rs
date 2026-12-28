@@ -13,6 +13,25 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+/// A long test's pool, to the database sqlx made for it: as many connections as sqlx's
+/// own test pools, an acquire timeout long enough for a loaded machine, and sqlx's options
+/// (`opts`) left out. Every `#[sqlx::test]` in a binary borrows from the 20 connections of
+/// one setup pool, and each test pool holds up to 5 of them for as long as its test runs,
+/// so a few long tests would leave the tests behind them waiting 30 seconds, then failing
+/// with `PoolTimedOut`. Off that semaphore, a slow connect is a wait, not a red test. The
+/// test closes the pool, so sqlx can drop the database.
+pub async fn heavy(
+    _opts: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(std::time::Duration::from_secs(120))
+        .connect_with(connect)
+        .await
+        .unwrap()
+}
+
 pub struct Res {
     pub status: StatusCode,
     pub headers: HeaderMap,
