@@ -2,14 +2,15 @@
 
 This is what TachyonCMS trusts, what can attack it, and what stops each attack. It's written for two readers: a self-hoster deciding whether to put the server on the internet, and a security reviewer looking for the gap between what we claim and what the code does.
 
-Every threat below has one of four statuses:
+Every threat below has one of five statuses:
 
-- **Tested**: a control in a named file, proved by a named test. Each test name is exact, so `grep -rn <name> crates admin packages` finds it.
+- **Tested**: a control in a named file, proved by a named test. Each test name is exact, so `grep -rn <name> crates admin packages` finds it, and `every_cited_test_exists` (`crates/tachyon-api/tests/inventory.rs`) fails when one doesn't.
 - **Planned**: no test yet; the named piece of work adds one. Planned work is listed in [Planned work](#planned-work).
 - **Open**: a known gap with a GitHub issue or pull request.
 - **Accepted**: we keep the risk on purpose, for the reason given.
+- **CI-enforced**: a control run on every pull request or release by a CI job or by the repository's rules on GitHub, not by a test in the code. The job or rule is named.
 
-Written against commit `c720af08`. When the code and this file disagree, the code wins and this file has a bug.
+Written against commit `50b86fec`. When the code and this file disagree, the code wins and this file has a bug.
 
 ## Contents
 
@@ -53,6 +54,7 @@ flowchart LR
   subgraph stores["Data stores"]
     pg[("Postgres")]
     store[("Storage: local disk or S3-compatible bucket")]
+    log[("Server log, on stderr")]
   end
   subgraph outside["Outside services"]
     hibp["Breach check range API"]
@@ -71,6 +73,7 @@ flowchart LR
   server -->|B4| hibp
   server -->|B4| urls
   shell -->|B7| pg
+  server -.-> log
   server -->|"B8, enqueue as a user"| workers
 ```
 
@@ -98,8 +101,11 @@ The request path inside the server, outermost first: security headers, request I
 | Uploaded files, private collections included | Local disk or a bucket | `crates/tachyon-api/src/files.rs`, `crates/tachyon-media/src/storage.rs` |
 | Storage credentials | Environment variables only | `crates/tachyon-media/src/storage.rs`, `crates/tachyon/src/config.rs` |
 | The database | Your Postgres | Your network and credentials; B2 below |
+| Personal data: emails, client addresses, user agents | `accounts` (emails), `sessions` (address and user agent), `login_failures` and `rate_counts` (client keys), `audit_log` (address) | Swept when no longer needed, except `audit_log`: B2-11 |
+| The server log | stderr, then wherever your platform keeps it | No secrets or query strings in it: X5-1 |
 | The admin's integrity | Served from the binary | CSP in `crates/tachyon-api/src/admin.rs`, lint rules in `admin/eslint.config.js` |
 | Release artifacts | GitHub releases, `ghcr.io/tachyon-cms/tachyoncms` | `.github/workflows/release.yml` |
+| npm packages: `@tachyon-cms/live-preview` and its React and Vue wrappers, which run on your front end | The npm registry | `.github/workflows/packages-publish.yml`; R-1 |
 
 ## Actors
 
@@ -120,9 +126,9 @@ The request path inside the server, outermost first: security headers, request I
 
 ## Entry points
 
-[`routes.md`](routes.md) lists every route with its identity gate (`Who`), rate rule (`Limit`) and whether it can return document data. It's generated from the route table in `crates/tachyon-api/src/routes.rs`, and `security_routes_md_matches_the_table` (`crates/tachyon-api/tests/inventory.rs`) fails when the two disagree. `every_route_is_added_through_the_builder` fails when a route is added without a row. This file doesn't restate the routes; it groups them by gate in [Entry points in the route table](#entry-points-in-the-route-table).
+[`routes.md`](routes.md) lists every route with its identity gate (`Who`), rate rule (`Limit`) and whether it can return document data. It's generated from the route table in `crates/tachyon-api/src/routes.rs`, and `security_routes_md_matches_the_table` (`crates/tachyon-api/tests/inventory.rs`) fails when the two disagree. `every_route_is_added_through_the_builder` fails when a route is added without a row. This file doesn't restate the routes; it groups them by gate in [Entry points in the route table](#entry-points-in-the-route-table). At this commit `Who` is documentation, so nothing fails if a handler's gate loosens: the authorization matrix ([Planned work](#planned-work), Safe-to-expose steps 21 and 22) is what will enforce it.
 
-Some ways in aren't routes, so the table leaves them out. Each has its own section in [Entry points outside the route table](#entry-points-outside-the-route-table): the startup Switch, the live-preview preflight, host-only commands, storage backends, outbound calls, the admin's static files, the database, and background jobs.
+Some ways in aren't routes, so the table leaves them out. Each has its own section in [Entry points outside the route table](#entry-points-outside-the-route-table): the startup Switch, the live-preview preflight, host-only commands, storage backends, outbound calls, the admin's static files, the database, background jobs, and the server log. The in-flight cap's 503 answers before any route is matched too (B1-4). A middleware that answers a request by itself is a way in that no scan of router calls can see, so each needs a row here.
 
 ## B1: client to proxy to server
 
@@ -142,6 +148,8 @@ The server speaks plain HTTP and expects a proxy in front for TLS. It listens on
 | B1-10 | Denial of service | The counter store can't be reached | `credential_failures` fails closed (503); `anonymous_writes` fails open with a warning; no answer in time is a refusal | `credential_failures_fail_closed_on_a_starved_pool`, `anonymous_writes_fail_open_when_the_counts_dont_answer`, `slow_counts_refuse_rather_than_fail_open` | Tested; failing open is accepted (A4) |
 | B1-11 | Tampering | Limits bypassed by path case, trailing slashes, `HEAD`, `OPTIONS`, method-override headers or an unknown token prefix | | | Planned: limit bypass |
 | B1-12 | Repudiation | No record of who sent a request | Every answer carries a request ID, logged with the request: `crates/tachyon-api/src/request_id.rs` | `request_ids_are_echoed_or_generated`, `panics_get_500_problem_json_with_request_id` | Tested |
+| B1-13 | Spoofing | `trusted_proxies` lists a range that includes clients, so they can claim any address and dodge every per-address rule | A listed peer's forwarding header is believed by design. Config checks the syntax only; nothing refuses a wide range such as `0.0.0.0/0`. SECURITY.md says to list the proxy and nothing else | `trusted_proxies_and_the_client_header_are_checked` (syntax only) | Accepted (A22) |
+| B1-14 | Tampering | Request smuggling: the proxy and the server disagree where a request ends | The server's HTTP/1 parser is hyper's: `Transfer-Encoding` wins over `Content-Length`, which it drops; differing `Content-Length` values, and `Transfer-Encoding` on HTTP/1.0, are refused. The server forwards nothing, so a desync can only be between your proxy and it | | Accepted (A23): PR #688 makes the server HTTP/1.1 only |
 
 ## B2: server to Postgres
 
@@ -159,6 +167,7 @@ Postgres holds everything but the files. Anyone with its credentials has the who
 | B2-8 | Denial of service | A runaway query holds a connection | Postgres cancels a request's query at 35 s (`crates/tachyon-db/src/lib.rs`), behind the 30 s request limit | `slow_requests_get_503_problem_json` (the request limit) | Accepted (A6): the statement timeout is a backstop with no test of its own |
 | B2-9 | Denial of service | Tables grow for ever | Finished and failed jobs are swept after `keep_finished_days` and `keep_failed_days`; rate counts after two windows; Trash on request: `crates/tachyon-db/src/jobs.rs`, `crates/tachyon-db/src/rates.rs` | `done_and_cancelled_go_after_keep_finished_days`, `failed_jobs_stay_until_keep_failed_days`, `sweep_deletes_only_old_rows`, `the_sweep_purges_at_the_boundary` | Tested |
 | B2-10 | Tampering | Rate counts vanish after a crash or on a promoted standby | `rate_counts` is unlogged on purpose; the lockout, which matters more, is in a logged table | | Accepted (A7) |
+| B2-11 | Information disclosure | Personal data is kept longer than it's needed, or leaks with a dump | Failure counts go once their window and lock have passed; dead sessions, with their address and user agent, are swept; rate counts after two windows: `crates/tachyon-db/src/auth.rs`, `crates/tachyon-db/src/rates.rs`. `audit_log` keeps the client address for as long as the row lives, and emails stay in clear | `the_sweep_deletes_counts_that_have_run_out`, `sessions_expire_idle_and_absolute`, `sweep_deletes_only_old_rows` | Tested for the sweeps; audit rows have no retention, and data at rest is open: #94 (instance key) |
 
 ## B3: server to storage
 
@@ -185,7 +194,7 @@ The server makes three kinds of outbound call: a `pasteURL` fetch, the breach ch
 | B4-1 | Spoofing, elevation | A `pasteURL` reaches the server's own network or a metadata service (SSRF) | Each hop is checked before it's sent; names resolve once through a resolver that refuses any non-public address, and the connection goes to those addresses; at most 5 redirects; proxy variables ignored: `crates/tachyon-media/src/fetch.rs`, `crates/tachyon-core/src/net.rs` | `names_resolving_privately_are_refused`, `connects_to_the_resolved_address`, `each_hop_is_guarded_on_its_own`, `redirects_are_bounded_and_checked`, `hops_are_checked_before_they_are_sent`, `public_addr_table`, `proxy_variables_are_ignored` | Tested |
 | B4-2 | Denial of service | A slow or huge remote file | One timeout for the whole fetch, and the collection's size cap with or without a length | `a_slow_body_times_out`, `the_cap_holds_with_and_without_a_length`, `a_pasted_url_gets_the_upload_time_limit` | Tested |
 | B4-3 | Information disclosure | A fetch error reflects what an internal server answered | Errors never carry the resolved address or the remote body | `upstream_errors_say_nothing_the_server_sent` | Tested |
-| B4-4 | Elevation | `skipSafeFetch` turns the SSRF guard off | For development only, and SECURITY.md says so | | Accepted (A10) |
+| B4-4 | Elevation | `skipSafeFetch` turns the SSRF guard off, and anyone who can change schemas over HTTP can set it, so one Schemas-capable password reaches the cloud metadata service | Nothing at this commit: it's a per-collection schema option, and no server setting gates it | | Planned: `skipSafeFetch` server setting |
 | B4-5 | Information disclosure | The breach check leaks the password | Only the first five characters of its SHA-1 leave the server, with padded responses: `crates/tachyon-api/src/auth/password.rs` | `breach_check_finds_a_listed_password` | Tested |
 | B4-6 | Denial of service | The breach service is down, so passwords go unchecked | Treated as clear, with a warning | `breach_check_passes_when_the_service_is_down_or_slow` | Accepted (A11) |
 | B4-7 | Spoofing | A page on the front end's origin, or another window, feeds the live-preview script a token or a change | `@tachyon-cms/live-preview` takes messages only from the admin's window and origin: `packages/live-preview/src/index.ts` | "refuses a message from any window but the admin's, even on its origin", "ignores a token and a change from another origin" (`packages/live-preview/test/live-preview.test.ts`) | Tested |
@@ -254,10 +263,11 @@ Grouped by the `Who` column of [`routes.md`](routes.md). That column is the iden
 | E1-3 | Denial of service | The lockout is used to keep the owner out | A lock from one address doesn't lock the owner elsewhere; the account's own live sessions pass the account-wide lock | `a_lockout_from_one_address_doesnt_lock_out_the_owner_elsewhere`, `the_owner_signs_in_through_an_account_wide_lock_from_a_signed_in_client` | Tested |
 | E1-4 | Denial of service | Sign-ins burn the CPU on Argon2 | Checks run at most one per core; a wait over 2 s is a 429 | `a_full_gate_answers_429_with_retry_after`, `parallel_logins_get_no_more_checks_than_the_ceilings_allow` | Tested |
 | E1-5 | Spoofing | Weak or breached passwords | 12 to 256 characters, not the email, checked against known breaches | `short_passwords_and_bad_emails_are_refused`, `breached_passwords_are_refused_at_setup_and_change`, `a_new_email_cant_be_the_password` | Tested |
-| E1-6 | Elevation | A stranger reaches a fresh server first and creates the first Admin | Setup works once, ever; the server stays on loopback until `public_url` is set; startup logs the setup link | `setup_creates_the_first_admin_once`, `setup_warning_points_at_the_admin`, `public_url_is_required_off_loopback` | Accepted (A15) |
+| E1-6 | Elevation | A stranger reaches a fresh server first and creates the first Admin | At this commit: setup works once, ever; the server stays on loopback until `public_url` is set; startup logs the setup link. Once off loopback, whoever calls `POST /api/setup` first is the Admin | `setup_creates_the_first_admin_once`, `setup_warning_points_at_the_admin`, `public_url_is_required_off_loopback` | Planned: setup token (PR #697). The row becomes Tested, with that PR's tests, when it lands |
 | E1-7 | Spoofing | Repeated failed setups | Counted under `credential_failures` | `failed_setups_are_counted`, `a_signed_in_callers_failed_setups_are_never_refused` | Tested |
 | E1-8 | Information disclosure | Health answers reveal the version, host, database or errors | Fixed bodies and fixed check names only | `health_bodies_name_no_version_host_or_database`, `a_not_ready_body_has_only_the_fixed_fields`, `readyz_says_why_from_fixed_names_only` | Tested |
 | E1-9 | Denial of service | `/readyz` hammered, or a busy pool reads as not ready | Results cached for 1 s; a dedicated connection outside the pool | `results_are_cached_for_a_second`, `health_answers_with_the_pool_exhausted`, `healthz_answers_ok_and_touches_nothing` | Tested |
+| E1-10 | Spoofing | An open redirect sends a visitor from your server to a site of the attacker's | No redirect target comes from the request: `/` and `/admin` go to `/admin/`, and a signed download goes to a link the configured storage signed (`crates/tachyon-api/src/admin.rs`, `crates/tachyon-api/src/files.rs`). After sign-in the admin follows `next` only to an admin page on its own origin: `admin/src/lib/next.ts` | `root_and_bare_admin_redirect_307`, `signed_downloads_redirect_after_access`, "safeNext(%s) → %s" (`admin/src/lib/next.test.ts`) | Tested |
 
 ### Credentials on any route
 
@@ -272,6 +282,7 @@ Grouped by the `Who` column of [`routes.md`](routes.md). That column is the iden
 | E2-5 | Elevation | A preview token reaches more than its one document | Deny by default: method, route, ID as minted and query parameters must all match its scope; refusals read as a missing document | `a_read_token_reads_its_draft_and_nothing_else`, `a_populate_token_reaches_only_its_live_preview`, `a_global_read_token_reads_only_that_global`, `a_preview_tokens_refusals_look_like_a_missing_document`, `a_preview_token_ends_with_its_time_and_its_session` | Tested |
 | E2-6 | Elevation | A share link outlives its minter's rights, or reads more than its document | Read only, one document, exactly one `Tachyon-Share: 1` header, ends when the minter can no longer publish it | `a_link_reaches_nothing_but_its_document`, `a_link_ends_with_its_minters_rights`, `a_link_needs_exactly_one_share_header`, `a_key_minted_link_reads_no_more_than_the_key`, `revoking_one_or_all_ends_links_at_the_next_request` | Tested; anyone holding a link reads the draft until it ends (A17) |
 | E2-7 | Information disclosure | A preview token travels in a URL | No token is ever filled into a preview URL; a stored `{token}` placeholder fills nothing and is warned of at startup | `a_stored_token_placeholder_loads_and_fills_nothing`, `a_stored_token_in_a_preview_url_is_warned_of_at_startup` | Tested |
+| E2-8 | Information disclosure | A share link's token travels in a URL, unlike a preview token | It does, on purpose: minting fills the `tcl_` token into the collection's `shareUrl`, so it reaches your front end's access log, the reader's browser history, and any `Referer` your front end sends: `share::mint` in `crates/tachyon-api/src/share.rs`. It's read only, for one draft, and ends as E2-6 says | `a_link_reaches_nothing_but_its_document`, `a_link_ends_with_its_minters_rights` | Accepted (A17) |
 
 ### `Rules`: content, globals, versions, trash, files
 
@@ -306,7 +317,7 @@ Accounts, keys, roles, schemas and jobs.
 | E4-2 | Elevation | Accounts reached through the generic collection routes | The `users` collection has its own routes | `users_cant_be_reached_through_the_generic_routes`, `users_see_and_edit_only_themselves` | Tested |
 | E4-3 | Elevation | The `users` collection isn't governed by collection rules | `/api/users` keeps self-or-Users | | Planned: the "Reviewed" milestone, which closes or accepts each known leak |
 | E4-4 | Elevation | Schema changes by a caller without `Schemas` | `Who` is `Schemas` on every write route | | Planned: authorization matrix |
-| E4-5 | Elevation, information disclosure | The jobs API used by a non-Admin, or its rows leak payloads | `Users` gate; rows never carry `payload`, `result` beyond the filtered problem, `dedupe_key`, `key_id` or `last_error` | `non_admins_get_403`, `a_key_without_admin_scope_gets_403`, `rows_never_carry_payload_or_last_error`, `an_unreadable_documents_title_is_null` | Tested |
+| E4-5 | Elevation, information disclosure | The jobs API used by a non-Admin, or its rows leak payloads | `Users` gate, and `UsersOrSchemas` on `GET /api/admin/jobs/{id}`, where Schemas alone sees schema jobs only; rows never carry `payload`, `result` beyond the filtered problem, `dedupe_key`, `key_id` or `last_error` | `non_admins_get_403`, `a_key_without_admin_scope_gets_403`, `rows_never_carry_payload_or_last_error`, `an_unreadable_documents_title_is_null` | Tested |
 | E4-6 | Information disclosure | Another user's keys and sessions | Each caller sees and ends their own | `keys_and_sessions_of_others_are_out_of_reach` | Tested |
 | E4-7 | Repudiation | Who signed in, failed, or changed a role isn't recorded, and nobody can read the audit rows | Only host recovery, job retry and cancel, and the Trash sweep write audit rows today | `a_cancel_writes_its_audit_row`, `each_batch_writes_one_audit_row` | Open: #98 (more actions), #99 (a reader) |
 | E4-8 | Elevation | A stolen Admin password is the whole CMS | One factor today | | Open: #95 (two-factor sign-in) |
@@ -368,17 +379,28 @@ Workers run inside `serve`, claim jobs with a lease, and act as the job's creato
 | X4-1 | Denial of service | A panicking or hung job stops the queue | A panic fails the job and the worker goes on; a lost lease is recorded and the job runs again | `a_panicking_handler_is_retried_and_the_worker_goes_on`, `a_lost_lease_is_recorded_as_lease_lost`, `a_locked_last_attempt_never_stalls_the_queue` | Tested |
 | X4-2 | Tampering | The Trash sweep deletes a document something still links to | The system purge keeps linked documents and writes one audit row per batch | `a_linked_document_is_kept`, `each_batch_writes_one_audit_row` | Tested |
 
+### The server log
+
+Everything the server logs goes to stderr; where it's kept after that is your platform's choice. Anyone who can read it learns what's in it, so it's a store like the others.
+
+| ID | STRIDE | Threat | Control | Test | Status |
+|---|---|---|---|---|---|
+| X5-1 | Information disclosure | A secret, a token or a search lands in the log | The request line has the method, the path, the status, the time and the request ID, never the query string, a header or the client address (`crates/tachyon-api/src/request_id.rs`). Startup lines drop credentials from the database location and the public URL. After PR #697 the log holds the setup token once, until setup | `database_location_leaves_out_the_user_and_password`, `setup_warning_points_at_the_admin`, `debug_shows_no_secret` | Tested for startup lines; the request line's fields have no test of their own, and protecting the log is yours (A1) |
+
 ## Release pipeline and dependencies
 
-These are checked by CI jobs, not by tests in the code, so their status is Accepted with the job named.
+These are checked by CI jobs and the repository's rules on GitHub, not by tests in the code, so their status is CI-enforced with the job or rule named.
 
 | ID | STRIDE | Threat | Control | Status |
 |---|---|---|---|---|
-| R-1 | Tampering | A release binary or image is swapped | `checksums.txt` and the image are signed with cosign (keyless); build provenance is attested: the `publish` job in `.github/workflows/release.yml`, rehearsed by its `dry-run` job | Accepted (A21) |
-| R-2 | Tampering | A malicious or vulnerable dependency | `cargo deny check` in the release `version` job, the `advisories` jobs in `ci.yml` and `advisories.yml`, CodeQL, OpenSSF Scorecard, Dependabot; binaries built with `cargo auditable`; `unsafe_code = "forbid"` across the workspace (`Cargo.toml`) | Accepted (A21) |
-| R-3 | Elevation | A change to the release workflow or auth code merges without a second reader | `.github/CODEOWNERS` names both maintainers on `auth/`, access rules, limits, recovery, SafeFetch, `security/` and the release workflows | Accepted (A21) |
+| R-1 | Tampering | A release binary, image or npm package is swapped | `checksums.txt` and the image are signed with cosign (keyless); build provenance is attested: the `publish` job in `.github/workflows/release.yml`, rehearsed by its `dry-run` job. The npm packages are published by `.github/workflows/packages-publish.yml` through npm trusted publishing, with `--provenance` and `--ignore-scripts` | CI-enforced |
+| R-2 | Tampering | A malicious or vulnerable Rust dependency | `cargo deny check` in the release `version` job, the `advisories` jobs in `ci.yml` and `advisories.yml`, CodeQL, OpenSSF Scorecard, Dependabot; binaries built with `cargo auditable`; `unsafe_code = "forbid"` across the workspace (`Cargo.toml`) | CI-enforced |
+| R-3 | Elevation | A change to the release workflow or auth code merges without a second reader | The `Protect main` ruleset needs a code owner's approval on every pull request, from someone other than whoever pushed last, and a new push dismisses it. `.github/CODEOWNERS` names both maintainers on everything, and again on `auth/`, access rules, limits, recovery, SafeFetch, `security/` and the release workflows | CI-enforced |
+| R-4 | Tampering | A malicious or vulnerable npm package in the admin, which is compiled into the binary | CI and the release install exact versions from `admin/package-lock.json` with `npm ci`; Dependabot security alerts read that lockfile; CodeQL analyses the admin's own code. No job fails a release on an npm advisory, and Dependabot version updates watch `packages/` only | CI-enforced for the lockfile; no advisory gate for the admin's npm tree: Open, no issue filed yet |
 
 ## Accepted risks
+
+IDs aren't reused. A10 and A15 left this list for [Planned work](#planned-work); A21 became the CI-enforced status.
 
 | ID | Risk | Why we accept it |
 |---|---|---|
@@ -391,18 +413,17 @@ These are checked by CI jobs, not by tests in the code, so their status is Accep
 | A7 | Rate counts are unlogged | Forgetting counts after a crash only resets limits; the lockout lives in a logged table |
 | A8 | A signed download link works until it expires, even if access ends sooner | Links are issued only after the read check, never stored, and last at most 7 days; set `expires_in` shorter for sensitive collections |
 | A9 | Client uploads to S3 and Azure aren't size-bound until claimed | Their signed upload URLs can't carry a limit with the current storage library. Set a size limit on the bucket; the docs say how |
-| A10 | `skipSafeFetch` turns the SSRF guard off | For development against local servers only; it's documented as such |
 | A11 | The breach check fails open | A breach service outage mustn't stop people setting passwords; it's logged |
 | A12 | The admin CSP allows inline style attributes | No script, and `img-src` limits where `url()` can load from |
 | A13 | `content push` from CI publishes as its key's account | That's what the key is for. Protect the branch as you'd protect the CMS |
 | A14 | `set-password` leaves API keys working | It reports them, so the operator decides; a host command that revoked keys silently could break a site's build |
-| A15 | Whoever reaches a fresh server first can create the first Admin | The server stays on loopback until `public_url` is set and logs the setup link. Finish setup before you open the port |
 | A16 | Constant-time comparison has no timing test | Timing tests are flaky on shared runners; the comparison is the `subtle` crate's `ct_eq` |
-| A17 | Anyone holding a share link reads that draft until it ends | That's what a share link is. It ends at 7 days, on revoke, or when the minter loses the right to publish |
+| A17 | Anyone holding a share link reads that draft until it ends, and the link carries its token in the URL | That's what a share link is: a URL you send. It ends at 7 days, on revoke, or when the minter loses the right to publish. Send it the way you'd send the draft |
 | A18 | Unique fields show that a hidden document holds a value | The known leak in the security model; refusing the write is what keeps the value unique. The oracle audit lists the decision |
 | A19 | PDFs are served inline without a sandbox | Browsers' PDF viewers don't run a document's script in the page's origin, and a sandbox would break viewing |
 | A20 | Hiding `filename` doesn't hide `sizes`; a guessed filename shows it's taken | Documented in the security model with what to do instead |
-| A21 | The release pipeline and dependency checks are CI jobs, not tests | A test can't sign a release. The jobs run on every release and pull request |
+| A22 | A `trusted_proxies` range wide enough to include clients lets them claim any address | Only you know which addresses are your proxy's. SECURITY.md says to list the proxy and nothing else |
+| A23 | Request smuggling rests on hyper's parser, with no test of our own | The server forwards nothing, and hyper follows RFC 9112 on `Content-Length` and `Transfer-Encoding`. Until PR #688 it also speaks HTTP/2 over plain text |
 
 ## Planned work
 
@@ -410,6 +431,8 @@ Each of these adds the tests its rows above are missing. All but the last two la
 
 | Name | What it adds |
 |---|---|
+| Setup token | A fresh server needs a one-time token from its log or `tachyon setup-token` to create the first Admin, PR #697. When it lands, E1-6 becomes Tested and A15 returns as a smaller accepted risk: "Anyone who can read the server's first-start log can create the first Admin until setup is done. The token is single-use and dies at setup. Set up straight away, or run `tachyon setup-token` to retire the logged link." |
+| `skipSafeFetch` server setting | A server setting, off by default, that a schema needs before `skipSafeFetch` turns the SSRF guard off (B4-4) |
 | Authorization matrix | `crates/tachyon-api/tests/authz_matrix.rs`: every route in the table times every principal (anonymous, each role, own and other's documents, each key scope, share link, preview token, expired session, revoked key, deleted user), driven by the route table |
 | Session and key lifecycle | Logout, password change, recovery, role change and user deletion take effect on the next request, on every route |
 | Cross-site | Every cookie-authenticated unsafe route refuses a foreign or missing `Origin`; no route but live preview sends CORS headers; login refuses anything but JSON |
