@@ -737,7 +737,7 @@ pub(crate) async fn update(
         let (next, own) = apply(&stored)?;
         let own = own.as_ref().unwrap_or(&next);
         let vouched = check_links(&state, &access, users, own, &link_ids(users, &stored)).await?;
-        Some((apply, vouched, access, link_ids(users, &stored)))
+        Some((apply, vouched, access))
     } else {
         None
     };
@@ -756,12 +756,14 @@ pub(crate) async fn update(
             Ok(true) | Err(ApiError::NotFound) => return Err(ApiError::Stale),
             Err(e) => return Err(e),
         }
-        if let Some((apply, vouched, access, kept)) = &profile_write {
+        if let Some((apply, vouched, access)) = &profile_write {
             let who = principal.identity().map(|i| Actor {
                 id: i.user_id,
                 own_only: false,
             });
             let mut filed_before = None;
+            // The links the locked profile holds, for `filtered_links` to keep.
+            let mut kept = Held::new();
             let doc = documents::update_in(
                 tx,
                 users.id,
@@ -774,7 +776,8 @@ pub(crate) async fn update(
                     filed_before = current.get("folder").cloned();
                     let (next, own) = apply(current)?;
                     let own = own.as_ref().unwrap_or(&next);
-                    vouched_links(access, &users, own, &link_ids(&users, current), vouched)?;
+                    kept = link_ids(&users, current);
+                    vouched_links(access, &users, own, &kept, vouched)?;
                     Ok(next)
                 },
             )
@@ -798,7 +801,7 @@ pub(crate) async fn update(
                 &users,
                 &doc.data.0,
                 sent,
-                kept,
+                &kept,
                 access.linked(),
             )
             .await?;
