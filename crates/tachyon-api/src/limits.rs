@@ -1349,6 +1349,8 @@ mod tests {
         // The first one keeps verifying, as a credential in use does; the rest never again.
         for i in PROVEN_MAX..3 * PROVEN_MAX {
             if i % (PROVEN_MAX / 2) == 0 {
+                // Still there since its last verification, however many came in since.
+                assert!(limits.is_proven(&hash(0)), "evicted by {i}");
                 limits.prove(hash(0));
             }
             limits.prove(hash(i));

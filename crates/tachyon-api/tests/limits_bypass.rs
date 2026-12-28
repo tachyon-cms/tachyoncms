@@ -1527,12 +1527,24 @@ fn flood(
     n: usize,
     lines: &[(&'static str, HeaderValue)],
 ) -> Answers {
+    flood_as(app, peers, n, (Method::GET, "/api/messages"), lines)
+}
+
+/// `flood`, with `method` to `uri`.
+fn flood_as(
+    app: &Router,
+    peers: &[String],
+    n: usize,
+    (method, uri): (Method, &str),
+    lines: &[(&'static str, HeaderValue)],
+) -> Answers {
     let mut set = tokio::task::JoinSet::new();
     for peer in peers {
         for _ in 0..n {
             let (app, peer, lines) = (app.clone(), peer.clone(), lines.to_vec());
+            let (method, uri) = (method.clone(), uri.to_owned());
             set.spawn(async move {
-                let res = call(&app, req(&peer, Method::GET, "/api/messages", &lines, None)).await;
+                let res = call(&app, req(&peer, method, &uri, &lines, None)).await;
                 let retry = res
                     .headers()
                     .get("retry-after")
@@ -1948,6 +1960,11 @@ async fn a_revoked_credential_is_refused_at_once_and_forgotten(
     assert_eq!(stuck, 12);
     let out = answered_from_memory(&app, get(&a, &with_key), &pool, 12).await;
     assert_eq!(out.status, 503, "the revoked key: {}", out.json);
+    // The signed-out cookie too: were it still proven, its lookup would wait on `sessions`.
+    let sessions = lock(&pool, "sessions").await;
+    let out = answered_from_memory(&editor, get(&a, &[]), &pool, 12).await;
+    assert_eq!(out.status, 503, "the signed-out cookie: {}", out.json);
+    sessions.rollback().await.unwrap();
     held.rollback().await.unwrap();
     set.join_all().await;
     served.close().await;
@@ -2191,6 +2208,290 @@ async fn a_verified_caller_holds_no_anonymous_slot_in_its_handler(
     assert_eq!(out.status, 200, "anonymous: {}", out.json);
     pause.resume();
     assert_eq!(creating.await.unwrap(), 201);
+    served.close().await;
+    pool.close().await;
+}
+
+/// The reserve's 8 belong to the limits' client, not the address on the socket: ten
+/// addresses of one IPv6 /64 hold 8 between them, and behind a trusted proxy each client it
+/// names holds its own 8, not the proxy's.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_reserve_is_counted_by_client_not_by_address(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let pool = heavy(opts, connect).await;
+    let served = wide(&pool).await;
+    let (app, _) = site(&served, caps(40, 4, "1000/hour")).await;
+    let held = lock(&pool, "api_keys").await;
+    let mut first = flood(&app, &peer(29, 0), 30, &guess());
+    let (_, stuck) = settle(&mut first, &pool, 30, 0).await;
+    assert_eq!(stuck, 12);
+    let same64: Vec<String> = (1..=10).map(|i| format!("2001:db8:29:2::{i:x}")).collect();
+    let mut v6 = flood(&app, &same64, 2, &guess());
+    let (done, stuck) = settle(&mut v6, &pool, 20, 12).await;
+    assert_eq!(stuck, 8, "one /64 is one client");
+    all_busy(&done);
+    held.rollback().await.unwrap();
+    first.join_all().await;
+    v6.join_all().await;
+    wait_for(&pool, 0).await;
+
+    let header = ClientIpHeader::from_name("x-forwarded-for").unwrap();
+    let proxied = another(
+        &served,
+        behind(caps(40, 4, "1000/hour"), &["10.0.0.0/8"], header),
+    )
+    .await;
+    let proxy = ["10.0.0.1".to_owned()];
+    let named = |client: &str| [("authorization", h(GUESS)), ("x-forwarded-for", h(client))];
+    let held = lock(&pool, "api_keys").await;
+    let mut floods = Vec::new();
+    let mut before = 0;
+    for (client, expect) in [("198.29.0.1", 12), ("198.29.0.2", 8)] {
+        let mut set = flood(&proxied, &proxy, 30, &named(client));
+        let (done, stuck) = settle(&mut set, &pool, 30, before).await;
+        assert_eq!(stuck, expect, "{client} through the proxy");
+        all_busy(&done);
+        before += stuck;
+        floods.push(set);
+    }
+    held.rollback().await.unwrap();
+    for set in floods {
+        set.join_all().await;
+    }
+    served.close().await;
+    pool.close().await;
+}
+
+/// A reserve slot coming back gives its client back one, not all: an address holding 8,
+/// one of them still waiting, gets 7 more once the other 7 finish.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_reserve_slot_given_back_frees_one_turn_not_all(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let pool = heavy(opts, connect).await;
+    let served = wide(&pool).await;
+    let (app, _) = site(&served, caps(40, 4, "1000/hour")).await;
+    let (a, b) = (addr(30, 0), addr(30, 1));
+    let sessions = lock(&pool, "sessions").await;
+    let keys = lock(&pool, "api_keys").await;
+    // Another address holds the anonymous share.
+    let mut fill = flood(&app, std::slice::from_ref(&b), 4, &made_up());
+    let (_, stuck) = settle(&mut fill, &pool, 4, 0).await;
+    assert_eq!(stuck, 4);
+    let mut seven = flood(&app, std::slice::from_ref(&a), 7, &guess());
+    let (_, stuck) = settle(&mut seven, &pool, 7, 4).await;
+    assert_eq!(stuck, 7);
+    let tcs = [("authorization", h("Bearer tcs_guessed"))];
+    let mut one = flood(&app, std::slice::from_ref(&a), 1, &tcs);
+    let (_, stuck) = settle(&mut one, &pool, 1, 11).await;
+    assert_eq!(stuck, 1);
+    let out = answered_from_memory(&app, get(&a, &guess()), &pool, 12).await;
+    assert_eq!(out.status, 503, "a ninth");
+    keys.rollback().await.unwrap();
+    for (status, _) in seven.join_all().await {
+        assert_eq!(status, 401);
+    }
+    wait_for(&pool, 5).await;
+    let keys = lock(&pool, "api_keys").await;
+    let mut more = flood(&app, std::slice::from_ref(&a), 30, &guess());
+    let (done, stuck) = settle(&mut more, &pool, 30, 5).await;
+    assert_eq!(stuck, 7, "one of the eight is still held");
+    all_busy(&done);
+    keys.rollback().await.unwrap();
+    sessions.rollback().await.unwrap();
+    more.join_all().await;
+    one.join_all().await;
+    fill.join_all().await;
+    served.close().await;
+    pool.close().await;
+}
+
+/// A failed credential's slot is held until its answer has been read, not only until it's
+/// counted: thirty answers left unread from one address are 12 answered and 18 refused, as
+/// 401s and then as 429s; a proven key passes all the while, and an anonymous read once
+/// they're dropped.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_failed_credential_holds_its_slot_until_its_answer_is_read(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let pool = heavy(opts, connect).await;
+    let served = wide(&pool).await;
+    let (app, admin) = site(&served, caps(40, 4, "5/hour")).await;
+    let (_, key) = new_key(&admin).await;
+    let with_key = [("authorization", h(&key))];
+    let (a, f) = (addr(31, 0), addr(31, 1));
+    assert_eq!(go(&app, get(&a, &with_key)).await.status, 200);
+    for refused in [false, true] {
+        if refused {
+            for _ in 0..6 {
+                go(&app, get(&a, &guess())).await;
+            }
+        }
+        let mut unread = Vec::new();
+        for _ in 0..30 {
+            unread.push(call(&app, get(&a, &guess())).await);
+        }
+        let answered: Vec<u16> = unread
+            .iter()
+            .map(|r| r.status().as_u16())
+            .filter(|s| *s != 503)
+            .collect();
+        assert_eq!(answered.len(), 12, "refused {refused}: {answered:?}");
+        // Five failures an hour: the first round's past five, and all the second's, are 429.
+        let want: &[u16] = if refused { &[429] } else { &[401, 429] };
+        assert!(answered.iter().all(|s| want.contains(s)), "{answered:?}");
+        assert_eq!(go(&app, get(&a, &with_key)).await.status, 200, "proven");
+        assert_eq!(go(&app, get(&f, &[])).await.status, 503, "anonymous");
+        drop(unread);
+        assert_eq!(go(&app, get(&f, &[])).await.status, 200, "anonymous, after");
+    }
+    served.close().await;
+    pool.close().await;
+}
+
+/// Admission doesn't depend on the method: guessed keys sent as `POST` and as `DELETE` are
+/// held 12 at a time from one address, as `GET`s are.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn admission_holds_for_every_method(opts: PgPoolOptions, connect: PgConnectOptions) {
+    let pool = heavy(opts, connect).await;
+    let served = wide(&pool).await;
+    let (app, _) = site(&served, caps(40, 4, "1000/hour")).await;
+    let gone = format!("/api/messages/{}", uuid::Uuid::now_v7());
+    for (n, method, uri) in [
+        (0, Method::POST, "/api/messages"),
+        (1, Method::DELETE, gone.as_str()),
+        (2, Method::PATCH, gone.as_str()),
+    ] {
+        let held = lock(&pool, "api_keys").await;
+        let mut set = flood_as(&app, &peer(32, n), 30, (method.clone(), uri), &guess());
+        let (done, stuck) = settle(&mut set, &pool, 30, 0).await;
+        assert_eq!(stuck, 12, "{method}");
+        all_busy(&done);
+        held.rollback().await.unwrap();
+        set.join_all().await;
+        wait_for(&pool, 0).await;
+    }
+    served.close().await;
+    pool.close().await;
+}
+
+/// A share link and a preview token that have worked once are proven like any verified
+/// credential: at a full reserve, from the flooding address, both still get through.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_share_link_and_a_preview_token_are_proven_once_they_work(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let pool = heavy(opts, connect).await;
+    let served = wide(&pool).await;
+    let (app, admin) = site(&served, caps(40, 4, "1000/hour")).await;
+    let page = common::send(&admin, "POST", "/api/pages", Some(r#"{"path": "a"}"#)).await;
+    assert_eq!(page.status, 201, "{}", page.json);
+    let id = page.json["doc"]["id"]
+        .as_str()
+        .or(page.json["id"].as_str())
+        .unwrap()
+        .to_owned();
+    let share = common::send(
+        &admin,
+        "POST",
+        &format!("/api/pages/{id}/share"),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(share.status, 201, "{}", share.json);
+    let share = [
+        (
+            "authorization",
+            h(&format!("Bearer {}", share.json["token"].as_str().unwrap())),
+        ),
+        ("tachyon-share", h("1")),
+    ];
+    let preview = json!({"previewToken": true}).to_string();
+    let preview = common::send(
+        &admin,
+        "POST",
+        &format!("/api/pages/{id}/preview"),
+        Some(&preview),
+    )
+    .await;
+    assert_eq!(preview.status, 200, "{}", preview.json);
+    let token = preview.json["previewToken"]["token"].as_str().unwrap();
+    let preview = [("authorization", h(&format!("Bearer {token}")))];
+    let a = addr(33, 0);
+    let read = |lines: &[(&str, HeaderValue)]| {
+        req(
+            &a,
+            Method::GET,
+            &format!("/api/pages/{id}?draft=true"),
+            lines,
+            None,
+        )
+    };
+    assert_eq!(go(&app, read(&share)).await.status, 200, "the share link");
+    assert_eq!(
+        go(&app, read(&preview)).await.status,
+        200,
+        "the preview token"
+    );
+    // A share link's lookup reads `api_keys`, a preview token's `sessions`: each is sent
+    // while the other table holds a flood.
+    for (table, flooded, lines, what) in [
+        (
+            "sessions",
+            [("authorization", h("Bearer tcs_guessed"))],
+            &share[..],
+            "the share link",
+        ),
+        ("api_keys", guess(), &preview[..], "the preview token"),
+    ] {
+        let held = lock(&pool, table).await;
+        let mut set = flood(&app, std::slice::from_ref(&a), 30, &flooded);
+        let (_, stuck) = settle(&mut set, &pool, 30, 0).await;
+        assert_eq!(stuck, 12);
+        let out = go(&app, read(lines)).await;
+        assert_eq!(out.status, 200, "{what} at a full reserve: {}", out.json);
+        held.rollback().await.unwrap();
+        set.join_all().await;
+        wait_for(&pool, 0).await;
+    }
+    served.close().await;
+    pool.close().await;
+}
+
+/// The admin's files and the 404 for no route are no one's: they take anonymous slots, so a
+/// flood of them, served answers left unread, can't refuse a proven key. (An answer turned
+/// away is read at once, as one from memory is written at once over a socket.)
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn admin_files_and_404s_cant_refuse_a_proven_key(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let pool = heavy(opts, connect).await;
+    let served = wide(&pool).await;
+    let (app, admin) = site(&served, caps(8, 2, "1000/hour")).await;
+    let (_, key) = new_key(&admin).await;
+    let with_key = [("authorization", h(&key))];
+    let d = addr(34, 0);
+    assert_eq!(go(&app, get(&d, &with_key)).await.status, 200);
+    for path in ["/admin/", "/nope", "/api/nope/x/y/z/w"] {
+        let mut unread = Vec::new();
+        for _ in 0..8 {
+            let res = call(&app, req(&d, Method::GET, path, &[], None)).await;
+            // Served (an unbuilt admin answers 503 too, with no `Retry-After`), or turned away.
+            if !res.headers().contains_key("retry-after") {
+                unread.push(res);
+            }
+        }
+        assert_eq!(unread.len(), 2, "{path}: the anonymous share");
+        let out = go(&app, get(&d, &with_key)).await;
+        assert_eq!(out.status, 200, "{path}: the proven key: {}", out.json);
+        drop(unread);
+    }
     served.close().await;
     pool.close().await;
 }
