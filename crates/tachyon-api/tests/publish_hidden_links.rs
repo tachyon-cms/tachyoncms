@@ -453,3 +453,159 @@ async fn an_own_only_draft_rule_on_the_target(pool: PgPool) {
     let res = publish(&s.editor, &post).await;
     assert_eq!(res.status, 200, "{}", res.json);
 }
+
+/// A link in a field the caller can't see is kept as it is by every write that writes a
+/// whole copy (publish, batch publish, version restore, trash restore), whatever it points
+/// at: a draft that isn't live, a document that no longer matches `filterOptions`, or one in
+/// a collection the key can't read. Judging it would tell the caller what the field holds,
+/// so twins differing only there answer alike.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_link_in_a_field_the_caller_cant_see_is_kept_by_whole_copy_writes(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let hidden = json!({"read": false});
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+                {"name": "kind", "type": "text"}
+            ]}),
+        ),
+    )
+    .await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "memos", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "hp", "type": "relationship", "relationTo": "notes", "access": hidden},
+                {"name": "hf", "type": "relationship", "relationTo": "notes", "access": hidden,
+                 "filterOptions": {"kind": {"equals": "post"}}}
+            ]}),
+        ),
+    )
+    .await;
+    let note = async |kind: &str, live: bool| {
+        let n = id_of(&ok(&admin, "POST", "/api/notes", Some(json!({"kind": kind}))).await);
+        if live {
+            ok(&admin, "POST", &format!("/api/notes/{n}/publish"), None).await;
+        }
+        n
+    };
+    let (live, draft_only, turns) = (
+        note("post", true).await,
+        note("post", false).await,
+        note("post", true).await,
+    );
+    add_user(&pool, "editor@example.com", "editor").await;
+    let editor = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "editor@example.com",
+    )
+    .await;
+    let made = ok(
+        &editor,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "k", "scopes": ["memos:write", "memos:publish"]})),
+    )
+    .await;
+    let key = with_key(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        made["key"].as_str().unwrap(),
+    );
+    let twins = [
+        json!({}),
+        json!({"hp": live}),
+        json!({"hp": draft_only}),
+        json!({"hf": turns}),
+    ];
+    for (who, app) in [("editor", &editor), ("key", &key)] {
+        let mut made = Vec::new();
+        for set in &twins {
+            let m = id_of(&ok(&admin, "POST", "/api/memos", Some(json!({"title": "M"}))).await);
+            ok(
+                &admin,
+                "PATCH",
+                &format!("/api/memos/{m}"),
+                Some(set.clone()),
+            )
+            .await;
+            ok(
+                &admin,
+                "PATCH",
+                &format!("/api/memos/{m}"),
+                Some(json!({"title": "N"})),
+            )
+            .await;
+            made.push(m);
+        }
+        // `turns` stops matching `hf`'s `filterOptions` once it was linked.
+        ok(
+            &admin,
+            "PATCH",
+            &format!("/api/notes/{turns}"),
+            Some(json!({"kind": "page"})),
+        )
+        .await;
+        ok(&admin, "POST", &format!("/api/notes/{turns}/publish"), None).await;
+        let mut answers = Vec::new();
+        for (m, set) in made.iter().zip(&twins) {
+            let one = format!("/api/memos/{m}");
+            let versions = ok(&admin, "GET", &format!("{one}/versions"), None).await;
+            let first = versions["docs"].as_array().unwrap().last().unwrap()["id"].clone();
+            let steps = [
+                call(app, "POST", &format!("{one}/publish"), None).await,
+                call(
+                    app,
+                    "POST",
+                    "/api/publish-batch",
+                    Some(json!({"documents": [{"collection": "memos", "id": m}]})),
+                )
+                .await,
+                call(
+                    app,
+                    "POST",
+                    &format!("{one}/versions/{}/restore", first.as_str().unwrap()),
+                    None,
+                )
+                .await,
+                call(app, "DELETE", &one, None).await,
+                call(app, "POST", &format!("/api/memos/trash/{m}/restore"), None).await,
+            ];
+            let statuses: Vec<u16> = steps.iter().map(|r| r.status.as_u16()).collect();
+            assert!(
+                statuses.iter().all(|s| *s < 300),
+                "{who}: {set}: {statuses:?} {}",
+                steps
+                    .iter()
+                    .map(|r| r.json.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            );
+            // Kept as it was, in the draft and in what went live.
+            for q in ["?draft=true&depth=0", "?depth=0"] {
+                let doc = ok(&admin, "GET", &format!("{one}{q}"), None).await;
+                for (k, v) in set.as_object().unwrap() {
+                    assert_eq!(&doc[k], v, "{who}: {set}: {k}{q}");
+                }
+            }
+            answers.push(statuses);
+        }
+        assert!(
+            answers.windows(2).all(|w| w[0] == w[1]),
+            "{who}: {answers:?}"
+        );
+        ok(
+            &admin,
+            "PATCH",
+            &format!("/api/notes/{turns}"),
+            Some(json!({"kind": "post"})),
+        )
+        .await;
+        ok(&admin, "POST", &format!("/api/notes/{turns}/publish"), None).await;
+    }
+}

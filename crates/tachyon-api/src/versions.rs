@@ -920,6 +920,7 @@ async fn restore_version(
             if !renamed.is_empty() {
                 doc = documents::get(&mut *tx, c.id, d.id, copy).await?;
             }
+            // What the caller can't see came back from the copy as it was: kept, not judged.
             filtered_links(
                 tx,
                 state,
@@ -927,6 +928,7 @@ async fn restore_version(
                 c,
                 &doc.data.0,
                 Sent::All,
+                &link_ids(c, &stored),
                 access.linked(),
             )
             .await?;

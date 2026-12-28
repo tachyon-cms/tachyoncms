@@ -593,6 +593,7 @@ pub(crate) async fn create(
             &users,
             &prepared.data,
             Sent::All,
+            &Held::new(),
             access.linked(),
         )
         .await?;
@@ -736,7 +737,7 @@ pub(crate) async fn update(
         let (next, own) = apply(&stored)?;
         let own = own.as_ref().unwrap_or(&next);
         let vouched = check_links(&state, &access, users, own, &link_ids(users, &stored)).await?;
-        Some((apply, vouched, access))
+        Some((apply, vouched, access, link_ids(users, &stored)))
     } else {
         None
     };
@@ -755,7 +756,7 @@ pub(crate) async fn update(
             Ok(true) | Err(ApiError::NotFound) => return Err(ApiError::Stale),
             Err(e) => return Err(e),
         }
-        if let Some((apply, vouched, access)) = &profile_write {
+        if let Some((apply, vouched, access, kept)) = &profile_write {
             let who = principal.identity().map(|i| Actor {
                 id: i.user_id,
                 own_only: false,
@@ -797,6 +798,7 @@ pub(crate) async fn update(
                 &users,
                 &doc.data.0,
                 sent,
+                kept,
                 access.linked(),
             )
             .await?;
