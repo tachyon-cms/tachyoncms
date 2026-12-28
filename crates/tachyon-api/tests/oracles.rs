@@ -20,20 +20,37 @@
 //! or array, in a linked collection, a users profile, a hidden link and a virtual field.
 //! Each `where` probe runs on the list, the draft list, the trash and a join's `where`.
 //!
-//! Then the flip: every hidden value is swapped between documents (links, lists and
-//! profiles too), and every answer a blind caller can get must stay the same, counts,
-//! pages, cursors, joins, references and access reports included. The one thing that
-//! moves is `updatedAt`, pinned in `a_hidden_only_change_moves_only_updated_at` as a
-//! known oracle (the 24.1 report says why it's accepted).
+//! The callers are the five sessions, a custom role with the Users ability, and API keys of
+//! several scopes held by the Author, the Viewer and the Editor; a share link's holder has
+//! only its one read to ask with.
 //!
-//! Unique clashes are the documented leak (`security-model.md`) and aren't re-tested.
+//! Then the flip: every hidden value moves between documents (links, lists and profiles
+//! too), and how many there are changes, so a count over hidden values would move. Every
+//! answer a blind caller can get must stay the same, headers included, counts, pages,
+//! cursors, joins, references and access reports too. The one thing that moves is
+//! `updatedAt`, pinned in `a_hidden_only_change_moves_only_updated_at` as a known oracle
+//! (threat model A24).
+//!
+//! And the absent world: the same documents in a schema without the hidden fields. A blind
+//! caller's answers there must be the answers here, so a hidden field is one that isn't
+//! there for answers as well as refusals.
+//!
+//! Writes get the same treatment through twins, two documents alike in all a caller can
+//! read: the same requests, every write route, must answer the same for both.
+//!
+//! Unique clashes (A18) and a refused delete's `linked` (A25) are the documented one-bit
+//! channels; the second is pinned here as it is.
 
 mod common;
 
 use axum::Router;
-use common::{Res, admin_app, app_as, send};
+use axum::body::Body;
+use axum::http::{HeaderValue, Request};
+use common::{Res, admin_app, app_as, send, with_key};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tachyon_api::{LivePreviewConfig, Options};
 use tachyon_core::query::{Cursor, Scalar};
 
 /// Hidden from everyone but Editors and Admins, as a role list.
@@ -49,17 +66,40 @@ fn rule(text: &str) -> Value {
     serde_json::from_str(text).unwrap()
 }
 
-/// The callers, by name. `anon` is signed out.
-const CALLERS: [&str; 5] = ["admin", "editor", "author", "viewer", "anon"];
+/// The signed-in callers and the signed-out one (`anon`), by name. `manager` holds a
+/// custom role that reads content and has the Users ability.
+const CALLERS: [&str; 6] = ["admin", "editor", "author", "viewer", "anon", "manager"];
 
-/// Who a rule hides a field from.
-fn blind(rule: &str) -> &'static [&'static str] {
-    match rule {
-        ED | EITHER => &["author", "viewer", "anon"],
-        NOBODY => &["editor", "author", "viewer", "anon"],
+/// The API keys: the name each is asked by, whose it is, and its scopes.
+const KEYS: [(&str, &str, &[&str]); 7] = [
+    ("author key posts:read", "author", &["posts:read"]),
+    ("author key *:read", "author", &["*:read"]),
+    (
+        "author key posts:read:drafts",
+        "author",
+        &["posts:read:drafts"],
+    ),
+    ("author key posts:write", "author", &["posts:write"]),
+    ("author key posts:share", "author", &["posts:share"]),
+    ("viewer key *:read", "viewer", &["*:read"]),
+    ("editor key *:write", "editor", &["*:write"]),
+];
+
+/// Who a rule hides a field from: the sessions, and the keys they hold.
+fn blind(rule: &str) -> Vec<&'static str> {
+    let owners: &[&str] = match rule {
+        ED | EITHER => &["author", "viewer", "anon", "manager"],
+        NOBODY => &["editor", "author", "viewer", "anon", "manager"],
         SIGNED => &["anon"],
         _ => unreachable!("an unknown rule"),
-    }
+    };
+    let mut out = owners.to_vec();
+    out.extend(
+        (KEYS.iter())
+            .filter(|(_, o, _)| owners.contains(o))
+            .map(|k| k.0),
+    );
+    out
 }
 
 struct World {
@@ -69,13 +109,62 @@ struct World {
     admin_id: String,
     /// Alpha, Beta, Gamma: Admin's, published. Gamma holds no hidden value.
     posts: [String; 3],
-    /// The Author's, trashed.
+    /// The Author's, trashed, and its one version.
     trashed: String,
+    trashed_version: String,
+    /// Who reaches which list (`posts`, `people`, `users`, `globals`): there a hidden
+    /// `where`, `sort` or `select` must be the `400`.
+    reaches: Vec<(&'static str, &'static str)>,
+    /// A share link of Alpha's draft, minted by the Editor, with its header.
+    share: Router,
 }
 
 impl World {
     fn app(&self, name: &str) -> &Router {
         &self.apps.iter().find(|(n, _)| *n == name).unwrap().1
+    }
+
+    /// Whether `who` reaches the list `uri` asks.
+    fn reaches(&self, who: &str, uri: &str) -> bool {
+        let list = uri
+            .trim_start_matches("/api/")
+            .split(['/', '?'])
+            .next()
+            .unwrap();
+        self.reaches.contains(&(who, list))
+    }
+}
+
+/// Whether a world's schemas hold the hidden fields, or are built without them.
+#[derive(Clone, Copy, PartialEq)]
+enum Fields {
+    All,
+    Absent,
+}
+
+/// `schema` without its hidden fields: every field with a read rule but `SIGNED`'s, the
+/// virtuals and the join that go through them, and a join's hidden default sort.
+fn absent(schema: Value) -> Value {
+    match schema {
+        Value::Object(mut o) => {
+            o.remove("defaultSort");
+            for v in o.values_mut() {
+                *v = absent(v.take());
+            }
+            Value::Object(o)
+        }
+        Value::Array(a) => Value::Array(
+            a.into_iter()
+                .filter(|f| {
+                    let ruled = f["access"]["read"].is_object() || f["access"]["read"] == false;
+                    let through = ["authorSalary", "hiddenName", "hiddenPosts"];
+                    let signed = f["access"] == rule(SIGNED);
+                    !(ruled && !signed) && !through.contains(&f["name"].as_str().unwrap_or(""))
+                })
+                .map(absent)
+                .collect(),
+        ),
+        v => v,
     }
 }
 
@@ -101,39 +190,62 @@ fn text(words: &str) -> Value {
 }
 
 async fn world(pool: PgPool) -> World {
+    world_of(pool, Fields::All).await
+}
+
+/// The world: its schemas with the hidden fields, or (`Fields::Absent`) without them and
+/// so without their values, the rest the same.
+async fn world_of(pool: PgPool, fields: Fields) -> World {
     let admin = admin_app(pool.clone()).await;
     let (ed, nobody, signed, either) = (rule(ED), rule(NOBODY), rule(SIGNED), rule(EITHER));
+    let all = fields == Fields::All;
+    let schema = |v: Value| if all { v } else { absent(v) };
+    let values = |v: Value| if all { v } else { json!({"spot": v["spot"]}) };
+    // A field a caller writes but can't read, for the write probes.
+    let wo = json!({"read": {"role": ["editor", "admin"]}, "update": true});
     ok(
         &admin,
         "PUT",
         "/api/admin/collections/users",
-        json!({"schema": {"slug": "users", "fields": [
+        schema(json!({"schema": {"slug": "users", "fields": [
             {"name": "name", "type": "text", "required": true},
             {"name": "pay", "type": "number", "access": ed}
-        ]}}),
+        ]}})),
+    )
+    .await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/roles",
+        json!({"slug": "manager", "name": "Manager",
+            "abilities": {"content": "read", "schemas": false, "users": true}}),
     )
     .await;
     ok(
         &admin,
         "POST",
         "/api/admin/collections",
-        json!({"slug": "people", "access": {"read": true}, "fields": [
-            {"name": "name", "type": "text"},
-            {"name": "salary", "type": "number", "access": ed},
-            {"name": "contact", "type": "group", "fields": [
-                {"name": "email", "type": "text"},
-                {"name": "phone", "type": "text", "access": ed}
-            ]}
-        ]}),
+        schema(
+            json!({"slug": "people", "access": {"read": true}, "fields": [
+                {"name": "name", "type": "text"},
+                {"name": "salary", "type": "number", "access": ed},
+                {"name": "contact", "type": "group", "fields": [
+                    {"name": "email", "type": "text"},
+                    {"name": "phone", "type": "text", "access": ed}
+                ]}
+            ]}),
+        ),
     )
     .await;
     ok(
         &admin,
         "POST",
         "/api/admin/collections",
-        json!({"slug": "posts", "versions": {"drafts": true}, "access": {"read": true}, "fields": [
+        schema(json!({"slug": "posts", "versions": {"drafts": true}, "access": {"read": true},
+            "admin": {"preview": {"url": "/p/{id}", "shareUrl": "/p/{id}#token={token}"}}, "fields": [
             {"name": "title", "type": "text"},
             {"name": "kind", "type": "text"},
+            {"name": "wo", "type": "text", "access": wo},
             {"name": "secret", "type": "text", "access": ed},
             {"name": "rank", "type": "number", "access": ed},
             {"name": "flag", "type": "checkbox", "access": nobody},
@@ -177,7 +289,7 @@ async fn world(pool: PgPool) -> World {
             {"name": "owner", "type": "relationship", "relationTo": "users"},
             {"name": "authorSalary", "type": "number", "virtual": "author.salary"},
             {"name": "hiddenName", "type": "text", "virtual": "hiddenAuthor.name"}
-        ]}),
+        ]})),
     )
     .await;
     // Joins back from people, one through a hidden link, one ranked by a hidden field.
@@ -185,7 +297,7 @@ async fn world(pool: PgPool) -> World {
         &admin,
         "PUT",
         "/api/admin/collections/people",
-        json!({"schema": {"slug": "people", "access": {"read": true}, "fields": [
+        schema(json!({"schema": {"slug": "people", "access": {"read": true}, "fields": [
             {"name": "name", "type": "text"},
             {"name": "salary", "type": "number", "access": ed},
             {"name": "contact", "type": "group", "fields": [
@@ -194,17 +306,19 @@ async fn world(pool: PgPool) -> World {
             ]},
             {"name": "posts", "type": "join", "collection": "posts", "on": "author", "defaultSort": "rank"},
             {"name": "hiddenPosts", "type": "join", "collection": "posts", "on": "hiddenAuthor"}
-        ]}}),
+        ]}})),
     )
     .await;
     ok(
         &admin,
         "POST",
         "/api/admin/collections",
-        json!({"slug": "site", "kind": "global", "access": {"read": true}, "fields": [
+        schema(json!({"slug": "site", "kind": "global",
+            "access": {"read": true, "update": {"role": ["editor", "admin"]}}, "fields": [
             {"name": "name", "type": "text"},
-            {"name": "apiKey", "type": "text", "access": ed}
-        ]}),
+            {"name": "apiKey", "type": "text", "access": ed},
+            {"name": "gwo", "type": "text", "access": {"read": false, "update": true}}
+        ]})),
     )
     .await;
 
@@ -214,23 +328,32 @@ async fn world(pool: PgPool) -> World {
         .or(me["id"].as_str())
         .unwrap()
         .to_owned();
-    ok(
-        &admin,
-        "PATCH",
-        &format!("/api/users/{admin_id}"),
-        json!({"pay": 100}),
-    )
-    .await;
-    let person = |name: &str, salary: i64, phone: &str| json!({"name": name, "salary": salary, "contact": {"email": "e@x.io", "phone": phone}});
+    if all {
+        ok(
+            &admin,
+            "PATCH",
+            &format!("/api/users/{admin_id}"),
+            json!({"pay": 100}),
+        )
+        .await;
+    }
+    let person = |name: &str, salary: i64, phone: &str| {
+        let mut p = json!({"name": name, "contact": {"email": "e@x.io"}});
+        if all {
+            merge(
+                &mut p,
+                &json!({"salary": salary, "contact": {"phone": phone}}),
+            );
+        }
+        p
+    };
     let ann = id(&ok(&admin, "POST", "/api/people", person("Ann", 100, "555")).await);
     let bob = id(&ok(&admin, "POST", "/api/people", person("Bob", 10, "111")).await);
-    ok(
-        &admin,
-        "PATCH",
-        "/api/globals/site",
-        json!({"name": "Site", "apiKey": "key-one"}),
-    )
-    .await;
+    let site = match all {
+        true => json!({"name": "Site", "apiKey": "key-one"}),
+        false => json!({"name": "Site"}),
+    };
+    ok(&admin, "PATCH", "/api/globals/site", site).await;
 
     let mut posts = Vec::new();
     for i in 0..3 {
@@ -244,7 +367,7 @@ async fn world(pool: PgPool) -> World {
         if i == 0 {
             body["owner"] = admin_id.clone().into();
         }
-        merge(&mut body, &hidden(i, &ann, &bob));
+        merge(&mut body, &values(hidden(i, &ann, &bob)));
         let p = id(&ok(&admin, "POST", "/api/posts", body).await);
         ok(
             &admin,
@@ -257,11 +380,43 @@ async fn world(pool: PgPool) -> World {
     }
 
     let mut apps = vec![("admin", admin.clone())];
-    for role in ["editor", "author", "viewer"] {
+    for role in ["editor", "author", "viewer", "manager"] {
         let app = app_as(&pool, &format!("{role}@example.com"), role).await;
         apps.push((role, app));
     }
-    apps.push(("anon", tachyon_api::router(pool.clone()).await.unwrap()));
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    apps.push(("anon", anon.clone()));
+    for (name, owner, scopes) in KEYS {
+        let holder = &apps.iter().find(|(n, _)| *n == owner).unwrap().1;
+        let made = ok(
+            holder,
+            "POST",
+            "/api/auth/keys",
+            json!({"name": name, "scopes": scopes}),
+        )
+        .await;
+        apps.push((name, with_key(anon.clone(), made["key"].as_str().unwrap())));
+    }
+    // A share link needs a site to preview on.
+    let options = Options {
+        live_preview: LivePreviewConfig {
+            site_url: Some("https://site.example/".into()),
+            ..LivePreviewConfig::default()
+        },
+        ..Options::default()
+    };
+    let previewing = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    let editor = common::signed_in(previewing.clone(), "editor@example.com").await;
+    let minted = ok(
+        &editor,
+        "POST",
+        &format!("/api/posts/{}/share", posts[0]),
+        Value::Null,
+    )
+    .await;
+    let share = shared(previewing, minted["token"].as_str().unwrap());
 
     // The Author's own post, with a hidden value the Admin set, in the trash.
     let author = &apps.iter().find(|(n, _)| *n == "author").unwrap().1;
@@ -272,13 +427,20 @@ async fn world(pool: PgPool) -> World {
         json!({"title": "Delta", "kind": "post"}),
     )
     .await);
-    ok(
+    // Without the hidden fields, the Admin's save changes nothing, but is a save all the same.
+    let set = match all {
+        true => json!({"secret": "sone", "rank": 1}),
+        false => json!({"kind": "post"}),
+    };
+    ok(&admin, "PATCH", &format!("/api/posts/{trashed}"), set).await;
+    let versions = ok(
         &admin,
-        "PATCH",
-        &format!("/api/posts/{trashed}"),
-        json!({"secret": "sone", "rank": 1}),
+        "GET",
+        &format!("/api/posts/{trashed}/versions"),
+        Value::Null,
     )
     .await;
+    let trashed_version = id(&versions["docs"][0]);
     ok(
         author,
         "DELETE",
@@ -287,6 +449,33 @@ async fn world(pool: PgPool) -> World {
     )
     .await;
 
+    let mut reaches = Vec::new();
+    for (name, app) in &apps {
+        for list in ["posts", "people", "users", "globals"] {
+            let uri = match list {
+                "globals" => "/api/globals/site".to_owned(),
+                l => format!("/api/{l}"),
+            };
+            if get(app, &uri).await.status == 200 {
+                reaches.push((*name, list));
+            }
+        }
+    }
+    assert!(reaches.contains(&("manager", "users")), "{reaches:?}");
+    for who in [
+        "author",
+        "viewer",
+        "anon",
+        "manager",
+        "author key posts:read",
+        "viewer key *:read",
+    ] {
+        assert!(
+            reaches.contains(&(who, "posts")),
+            "{who} can't list posts: {reaches:?}"
+        );
+    }
+
     World {
         apps,
         ann,
@@ -294,7 +483,21 @@ async fn world(pool: PgPool) -> World {
         admin_id,
         posts: posts.try_into().unwrap(),
         trashed,
+        trashed_version,
+        reaches,
+        share,
     }
+}
+
+/// `app` as a share link's holder: its token as the bearer, and the header it needs.
+fn shared(app: Router, token: &str) -> Router {
+    with_key(app, token).layer(axum::middleware::map_request(
+        |mut req: Request<Body>| async move {
+            let one = HeaderValue::from_static("1");
+            req.headers_mut().insert("tachyon-share", one);
+            req
+        },
+    ))
 }
 
 /// The hidden values of post `i`: Alpha's, Beta's, and Gamma's (none).
@@ -352,21 +555,39 @@ fn merge(target: &mut Value, patch: &Value) {
     }
 }
 
-/// `res` as compared: status and body, without the request ID.
+/// Headers that differ from one request to the next whatever is asked.
+const VOLATILE: [&str; 2] = ["date", "x-request-id"];
+
+/// Every header of `res` but the volatile ones and `skip`, sorted, one per line.
+fn headers(res: &Res, skip: &[&str]) -> String {
+    let mut out: Vec<String> = (res.headers.iter())
+        .filter(|(k, _)| !VOLATILE.contains(&k.as_str()) && !skip.contains(&k.as_str()))
+        .map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v.as_bytes())))
+        .collect();
+    out.sort();
+    out.join("\n")
+}
+
+/// `res` as compared: status, body without the request ID, and headers.
 fn shown(res: &Res) -> String {
+    shown_but(res, &[])
+}
+
+fn shown_but(res: &Res, skip: &[&str]) -> String {
     let mut json = res.json.clone();
     if let Some(o) = json.as_object_mut() {
         o.remove("requestId");
     }
-    format!("{} {json}", res.status)
+    format!("{} {json}\n{}", res.status, headers(res, skip))
 }
 
 /// `shown(res)` with the path it was asked about (dotted or in brackets), and its hidden
 /// segment on its own (in backticks or brackets), replaced by `FIELD`. A segment that differs from
-/// the missing path's must be the last, or the one marked in `cond`.
+/// the missing path's must be the last, or the one marked in `cond`. Its length goes too:
+/// the names differ in theirs.
 fn named(res: &Res, path: &str, seg: &str) -> String {
     let brackets: String = path.split('.').map(|s| format!("[{s}]")).collect();
-    shown(res)
+    shown_but(res, &["content-length"])
         .replace(&brackets, "[FIELD]")
         .replace(path, "FIELD")
         .replace(&format!("`{seg}`"), "`FIELD`")
@@ -564,7 +785,7 @@ async fn same_for_the_blind(
             "{who}: {} vs {missing}",
             hidden[0]
         );
-        if main {
+        if main && w.reaches(who, hidden[0]) {
             assert_eq!(a.status, 400, "{who}: {}: {}", hidden[0], a.json);
         }
     }
@@ -584,8 +805,11 @@ async fn admin_tells_apart(w: &World, a: &str, b: &str) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn filters_on_a_hidden_field_are_refused_or_ignored(pool: PgPool) {
-    let w = world(pool).await;
+async fn filters_on_a_hidden_field_are_refused_or_ignored(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let w = world(common::heavy(opts, connect).await).await;
     let mut sent = 0;
     for c in conds(&w) {
         let blind = blind(c.rule);
@@ -605,7 +829,7 @@ async fn filters_on_a_hidden_field_are_refused_or_ignored(pool: PgPool) {
                 );
                 same_for_the_blind(
                     &w,
-                    blind,
+                    &blind,
                     [&ha, &hb],
                     &m,
                     [&c.path, &c.missing],
@@ -632,7 +856,7 @@ async fn filters_on_a_hidden_field_are_refused_or_ignored(pool: PgPool) {
         let m = format!("/api/people?linkedFrom=posts.{NOPE}");
         same_for_the_blind(
             &w,
-            blind(ED),
+            &blind(ED),
             [&h, &h],
             &m,
             [field, NOPE],
@@ -643,6 +867,49 @@ async fn filters_on_a_hidden_field_are_refused_or_ignored(pool: PgPool) {
         assert_eq!(get(w.app("author"), &h).await.status, 400, "{h}");
         assert_eq!(get(w.app("editor"), &h).await.status, 200, "{h}");
     }
+    // A profile field hidden from a role that reaches the users list.
+    let manager = ["manager"];
+    for (op, a, b) in [
+        ("gt", "50", "500"),
+        ("equals", "100", "5"),
+        ("exists", "true", "false"),
+    ] {
+        let at = |f: &str, v: &str| format!("/api/users?where[{f}][{op}]={v}");
+        let (ha, hb, m) = (at("pay", a), at("pay", b), at(NOPE, a));
+        same_for_the_blind(
+            &w,
+            &manager,
+            [&ha, &hb],
+            &m,
+            ["pay", NOPE],
+            ["pay", NOPE],
+            true,
+        )
+        .await;
+        admin_tells_apart(&w, &ha, &hb).await;
+    }
+    for at in [
+        "/api/users?sort={}",
+        "/api/users?sort=-{}",
+        "/api/users?select[{}]=true",
+    ] {
+        let (h, m) = (at.replace("{}", "pay"), at.replace("{}", NOPE));
+        same_for_the_blind(
+            &w,
+            &manager,
+            [&h, &h],
+            &m,
+            ["pay", NOPE],
+            ["pay", NOPE],
+            true,
+        )
+        .await;
+    }
+    let me = format!("/api/users/{}?select[pay]=true", w.admin_id);
+    assert_eq!(get(w.app("admin"), &me).await.json["pay"], 100);
+    let res = get(w.app("manager"), &format!("/api/users/{}", w.admin_id)).await;
+    assert_eq!(res.status, 200, "manager: {}", res.json);
+    assert!(res.json.get("pay").is_none(), "manager: {}", res.json);
     assert!(sent > 2000, "only {sent} requests");
 }
 
@@ -793,6 +1060,22 @@ fn decoded(cursor: &str) -> String {
     String::from_utf8(hex::decode(cursor).expect("a hex cursor")).expect("a text cursor")
 }
 
+/// Two cursor values for a sort on `path`, as text, and as the field's own type where it
+/// has one: a number, a date or a boolean.
+fn guesses(path: &str) -> Vec<(Scalar, Scalar)> {
+    let text = |v: &str| Scalar::Text(v.into());
+    let mut out = vec![(text("sone"), text("zz"))];
+    match path {
+        "rank" | "author.salary" | "authorSalary" => {
+            out.push((Scalar::Number(1.into()), Scalar::Number(9.into())));
+        }
+        "when" => out.push((text("2026-01-01T00:00:00Z"), text("2020-01-01T00:00:00Z"))),
+        "flag" => out.push((Scalar::Bool(true), Scalar::Bool(false))),
+        _ => {}
+    }
+    out
+}
+
 fn forged(value: Scalar, id: &str, sort: &str) -> String {
     Cursor {
         value: Some(value),
@@ -836,8 +1119,11 @@ async fn paged(app: &Router, who: &str, first: &str) -> Vec<String> {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn sorting_on_a_hidden_field_reveals_no_order(pool: PgPool) {
-    let w = world(pool).await;
+async fn sorting_on_a_hidden_field_reveals_no_order(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let w = world(common::heavy(opts, connect).await).await;
     let p1 = w.posts[0].clone();
     for s in &SORTS {
         let blind = blind(s.rule);
@@ -856,7 +1142,7 @@ async fn sorting_on_a_hidden_field_reveals_no_order(pool: PgPool) {
             let main = i < 3;
             same_for_the_blind(
                 &w,
-                blind,
+                &blind,
                 [h, h],
                 &m,
                 [s.path, s.missing],
@@ -865,23 +1151,26 @@ async fn sorting_on_a_hidden_field_reveals_no_order(pool: PgPool) {
             )
             .await;
         }
-        // A cursor naming the hidden sort, whatever value it carries, is one naming nothing.
-        for sort in ["", "&sort=title", "&sort={key}"] {
-            let c = |v: &str, key: &str| {
-                let cursor = forged(Scalar::Text(v.into()), &p1, key);
-                format!("/api/posts?after={cursor}{}", sort.replace("{key}", key))
-            };
-            let (a, b, m) = (c("sone", s.path), c("zz", s.path), c("sone", s.missing));
-            same_for_the_blind(
-                &w,
-                blind,
-                [&a, &b],
-                &m,
-                [s.path, s.missing],
-                [s.seg, NOPE],
-                false,
-            )
-            .await;
+        // A cursor naming the hidden sort, whatever value it carries, is one naming nothing:
+        // a text, and a value of the field's own type.
+        for (va, vb) in guesses(s.path) {
+            for sort in ["", "&sort=title", "&sort={key}"] {
+                let c = |v: &Scalar, key: &str| {
+                    let cursor = forged(v.clone(), &p1, key);
+                    format!("/api/posts?after={cursor}{}", sort.replace("{key}", key))
+                };
+                let (a, b, m) = (c(&va, s.path), c(&vb, s.path), c(&va, s.missing));
+                same_for_the_blind(
+                    &w,
+                    &blind,
+                    [&a, &b],
+                    &m,
+                    [s.path, s.missing],
+                    [s.seg, NOPE],
+                    false,
+                )
+                .await;
+            }
         }
         if s.sortable {
             let admin = w.app("admin");
@@ -912,79 +1201,73 @@ async fn sorting_on_a_hidden_field_reveals_no_order(pool: PgPool) {
     };
     // Cursors carry no hidden value, and paging finds what one page does, before and after
     // every hidden value moves.
-    let mut before = Vec::new();
-    for (who, app) in w.apps.iter().filter(|(n, _)| *n != "admin") {
-        for first in PAGED {
-            let all = ids(&get(app, &first.replace("limit=1", "limit=50")).await);
-            let pages = paged(app, who, first).await;
-            assert_eq!(pages, all, "{who}: {first}");
-            before.push(pages);
+    let orders = async |check: bool| {
+        let mut out = Vec::new();
+        for (who, app) in w.apps.iter().filter(|(n, _)| *n != "admin") {
+            let mut rows = Vec::new();
+            for first in PAGED {
+                // A key scoped to posts can't list people: that answer must hold still too.
+                let one = get(app, &first.replace("limit=1", "limit=50")).await;
+                if one.status != 200 {
+                    rows.push(vec![shown(&one)]);
+                    continue;
+                }
+                let pages = paged(app, who, first).await;
+                if check {
+                    assert_eq!(pages, ids(&one), "{who}: {first}");
+                }
+                rows.push(pages);
+            }
+            let people = get(app, "/api/people?sort=name").await;
+            rows.push(match people.status.as_u16() {
+                200 => joined(&people),
+                _ => vec![shown(&people)],
+            });
+            out.push((*who, rows));
         }
-        before.push(joined(&get(app, "/api/people?sort=name").await));
-    }
+        out
+    };
+    let before = orders(true).await;
     flip(&w).await;
-    let mut after = Vec::new();
-    for (who, app) in w.apps.iter().filter(|(n, _)| *n != "admin") {
-        for first in PAGED {
-            after.push(paged(app, who, first).await);
-        }
-        after.push(joined(&get(app, "/api/people?sort=name").await));
-    }
+    let after = orders(false).await;
     // Editors read `rank`, so their join order may follow it; everyone else's mustn't.
-    let blind_rows = |v: &[Vec<String>]| v[PAGED.len() + 1..].to_vec();
-    assert_eq!(
-        blind_rows(&before),
-        blind_rows(&after),
-        "an order followed a hidden value"
-    );
-    assert_eq!(
-        before[..PAGED.len()],
-        after[..PAGED.len()],
-        "editor: an order followed a hidden value"
-    );
+    for ((who, was), (_, now)) in before.iter().zip(&after) {
+        let n = match blind(ED).contains(who) {
+            true => was.len(),
+            false => PAGED.len(),
+        };
+        assert_eq!(
+            was[..n],
+            now[..n],
+            "{who}: an order followed a hidden value"
+        );
+    }
     // And the Admin sees the flip, so it happened.
     let admin = w.app("admin");
     let ranked = ids(&get(admin, "/api/posts?sort=rank").await);
     assert_eq!(ranked[0], w.posts[2], "the flip didn't move rank");
 }
 
-/// Every hidden value moves to another document: Alpha takes Beta's, Beta takes Gamma's
-/// (none) and Gamma takes Alpha's; Ann and Bob swap salaries and phones, the Admin's pay
-/// and the site's key change. All published.
+/// Every hidden value moves, and how many there are changes: Alpha and Beta lose theirs,
+/// Gamma takes Alpha's with its `hiddenMany` link moved to Bob. So documents holding a
+/// hidden value go from two to one, and Ann's and Bob's hidden links each from two to one.
+/// Ann and Bob swap salaries and Bob loses his phone; the Admin's pay and the site's key
+/// change. All published.
 async fn flip(w: &World) {
-    let admin = w.app("admin");
-    for (i, p) in w.posts.iter().enumerate() {
-        let next = hidden((i + 1) % 3, &w.ann, &w.bob);
-        let mut doc = ok(
-            admin,
-            "GET",
-            &format!("/api/posts/{p}?draft=true&depth=0"),
-            Value::Null,
-        )
-        .await;
-        merge(&mut doc, &next);
-        let body: serde_json::Map<String, Value> = next
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(|k| (k.clone(), doc[k].clone()))
-            .collect();
-        ok(
-            admin,
-            "PATCH",
-            &format!("/api/posts/{p}"),
-            Value::Object(body),
-        )
-        .await;
-        ok(
-            admin,
-            "POST",
-            &format!("/api/posts/{p}/publish"),
-            Value::Null,
-        )
-        .await;
+    let (ann, bob) = (&w.ann, &w.bob);
+    let mut gamma = hidden(0, ann, bob);
+    gamma["hiddenMany"] = json!([bob]);
+    for (i, next) in [hidden(2, ann, bob), hidden(2, ann, bob), gamma]
+        .into_iter()
+        .enumerate()
+    {
+        set_hidden(w, i, &next).await;
     }
-    for (p, salary, phone) in [(&w.ann, 10, "111"), (&w.bob, 100, "555")] {
+    let admin = w.app("admin");
+    for (p, salary, phone) in [
+        (&w.ann, json!(10), json!("111")),
+        (&w.bob, json!(100), Value::Null),
+    ] {
         let body = json!({"salary": salary, "contact": {"email": "e@x.io", "phone": phone}});
         ok(admin, "PATCH", &format!("/api/people/{p}"), body).await;
     }
@@ -999,9 +1282,49 @@ async fn flip(w: &World) {
     .await;
 }
 
+/// The two fields hidden even from Editors move, and how many hold them: Alpha loses both,
+/// Gamma takes `flag` and a new `mail`. Two hold a `mail` before, one after.
+async fn flip_nobody(w: &World) {
+    let none = json!({"flag": null, "mail": null});
+    set_hidden(w, 0, &none).await;
+    set_hidden(w, 2, &json!({"flag": true, "mail": "three@x.io"})).await;
+}
+
+/// `next` laid over post `i`'s draft, by the Admin, and published.
+async fn set_hidden(w: &World, i: usize, next: &Value) {
+    let admin = w.app("admin");
+    let p = &w.posts[i];
+    let mut doc = ok(
+        admin,
+        "GET",
+        &format!("/api/posts/{p}?draft=true&depth=0"),
+        Value::Null,
+    )
+    .await;
+    merge(&mut doc, next);
+    let body: serde_json::Map<String, Value> = (next.as_object().unwrap().keys())
+        .map(|k| (k.clone(), doc[k].clone()))
+        .collect();
+    ok(
+        admin,
+        "PATCH",
+        &format!("/api/posts/{p}"),
+        Value::Object(body),
+    )
+    .await;
+    ok(
+        admin,
+        "POST",
+        &format!("/api/posts/{p}/publish"),
+        Value::Null,
+    )
+    .await;
+}
+
 /// Everything a caller can ask that holds a count, a page, an order or a document: lists
 /// with counts, pages, cursors, formats, depths, joins and populates; each document, its
-/// references and access report; the access summary and the global.
+/// diff, versions, schedule, references and access report; the access summary, the users
+/// list and the global.
 fn battery(w: &World) -> Vec<String> {
     let [p1, p2, p3] = &w.posts;
     let (ann, bob) = (&w.ann, &w.bob);
@@ -1042,6 +1365,8 @@ fn battery(w: &World) -> Vec<String> {
         "/api/globals/site?depth=0",
         "/api/globals/site/access",
         "/api/auth/me",
+        "/api/users",
+        "/api/users?count=true&sort=email",
     ]
     .map(str::to_owned)
     .to_vec();
@@ -1051,7 +1376,13 @@ fn battery(w: &World) -> Vec<String> {
         out.push(format!("/api/posts/{p}?draft=true"));
         out.push(format!("/api/posts/{p}/access"));
         out.push(format!("/api/posts/{p}/versions"));
+        out.push(format!("/api/posts/{p}/diff?from=published&to=draft"));
+        out.push(format!("/api/posts/{p}/schedule"));
     }
+    let (t, v) = (&w.trashed, &w.trashed_version);
+    out.push(format!("/api/posts/{t}/versions/{v}"));
+    out.push(format!("/api/posts/{t}/diff?from={v}&to=draft"));
+    out.push(format!("/api/users/{}", w.admin_id));
     out.push(format!(
         "/api/posts/access?ids={p1},{p2},{p3},{}",
         w.trashed
@@ -1088,7 +1419,8 @@ fn settled(value: &mut Value, drop: &[&str]) {
     }
 }
 
-/// The battery's answers for `who`, settled.
+/// The battery's answers for `who`, settled, with their headers. The length is left out:
+/// the body is compared without what may move.
 async fn answers(w: &World, who: &str) -> Vec<(String, String)> {
     // `spot` is hidden from signed-out callers only; everyone else may see it move.
     let drop: &[&str] = if who == "anon" { &[] } else { &["spot"] };
@@ -1097,35 +1429,102 @@ async fn answers(w: &World, who: &str) -> Vec<(String, String)> {
         let res = get(w.app(who), &url).await;
         let mut json = res.json.clone();
         settled(&mut json, drop);
-        out.push((url, format!("{} {json}", res.status)));
+        let headers = headers(&res, &["content-length"]);
+        out.push((url, format!("{} {json}\n{headers}", res.status)));
     }
     out
 }
 
-/// Who no flipped value but `spot` is shown to.
-const FLIP_BLIND: [&str; 3] = ["author", "viewer", "anon"];
+/// Who no flipped value but `spot` is shown to: those `ED` hides fields from.
+fn flip_blind() -> Vec<&'static str> {
+    blind(ED)
+}
+
+/// Those blind only to the two fields no one but an Admin reads.
+const EDITORS: [&str; 2] = ["editor", "editor key *:write"];
+
+/// What a share link's holder reads: the draft it shares, as it may ask for it.
+fn shared_reads(w: &World) -> Vec<String> {
+    let p = &w.posts[0];
+    ["", "?draft=true", "?depth=0", "?draft=true&depth=2"]
+        .map(|q| format!("/api/posts/{p}{q}"))
+        .to_vec()
+}
+
+async fn shared_answers(w: &World) -> Vec<String> {
+    let mut out = Vec::new();
+    for url in shared_reads(w) {
+        let res = get(&w.share, &url).await;
+        assert_eq!(res.status, 200, "share link: {url}: {}", res.json);
+        let mut json = res.json.clone();
+        settled(&mut json, &["spot"]);
+        out.push(format!(
+            "{url}: {json}\n{}",
+            headers(&res, &["content-length"])
+        ));
+    }
+    out
+}
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn counts_dont_change_with_a_hidden_filter(pool: PgPool) {
-    let w = world(pool).await;
+async fn counts_dont_change_with_a_hidden_filter(opts: PgPoolOptions, connect: PgConnectOptions) {
+    let w = world(common::heavy(opts, connect).await).await;
     let mut before = Vec::new();
-    for who in FLIP_BLIND {
+    for who in flip_blind() {
         before.push(answers(&w, who).await);
     }
     // The battery must reach data, or it compares refusals.
-    let viewer = &before[1];
-    let served = viewer.iter().filter(|(_, a)| a.starts_with("200")).count();
-    assert!(
-        served > 40,
-        "only {served} of the viewer's answers were 200"
-    );
+    for who in ["viewer", "viewer key *:read", "author key posts:read"] {
+        let i = flip_blind().iter().position(|n| *n == who).unwrap();
+        let served = before[i]
+            .iter()
+            .filter(|(_, a)| a.starts_with("200"))
+            .count();
+        assert!(served > 25, "only {served} of {who}'s answers were 200");
+    }
     let admin_before = answers(&w, "admin").await;
+
+    // Editors first: a flip of what only an Admin reads. Their `/versions` lists show a
+    // new save by the Admin (A24: who saved, and when).
+    let mut editors = Vec::new();
+    for who in EDITORS {
+        editors.push(answers(&w, who).await);
+    }
+    let share_before = shared_answers(&w).await;
+    flip_nobody(&w).await;
+    // A share link reads with its minter's field rules (the Editor's), and asks nothing else.
+    assert_eq!(
+        share_before,
+        shared_answers(&w).await,
+        "share link: a read changed with only hidden values"
+    );
+    for (who, was) in EDITORS.iter().zip(&editors) {
+        let now = answers(&w, who).await;
+        for ((url, a), (_, b)) in was.iter().zip(&now) {
+            if !url.ends_with("/versions") {
+                assert_eq!(a, b, "{who}: {url} changed with only hidden values");
+            }
+        }
+    }
+
     flip(&w).await;
-    for (i, who) in FLIP_BLIND.iter().enumerate() {
+    for (i, who) in flip_blind().iter().enumerate() {
         let after = answers(&w, who).await;
         for ((url, a), (_, b)) in before[i].iter().zip(&after) {
             assert_eq!(a, b, "{who}: {url} changed with only hidden values");
         }
+    }
+    let p = &w.posts[0];
+    for q in [
+        "select[secret]=true",
+        "select[nope]=true",
+        "where[secret][equals]=sone",
+        "where[nope][equals]=sone",
+        "populate[people][salary]=true",
+        "sort=secret",
+    ] {
+        let res = get(&w.share, &format!("/api/posts/{p}?{q}")).await;
+        assert_eq!(res.status, 404, "share link: ?{q}: {}", res.json);
     }
     // The Admin's answers do change, so the battery would see a leak.
     let admin_after = answers(&w, "admin").await;
@@ -1136,7 +1535,10 @@ async fn counts_dont_change_with_a_hidden_filter(pool: PgPool) {
         .count();
     assert!(moved > 30, "only {moved} of the Admin's answers changed");
     // A hidden filter is refused before anything is counted, whatever it would match.
-    for who in FLIP_BLIND {
+    for who in flip_blind()
+        .into_iter()
+        .filter(|n| w.reaches(n, "/api/posts"))
+    {
         let app = w.app(who);
         for v in ["stwo", "zz"] {
             let res = get(
@@ -1149,6 +1551,619 @@ async fn counts_dont_change_with_a_hidden_filter(pool: PgPool) {
         }
     }
 }
+
+/// `texts` with each UUID and each time replaced by the order it first appears in, so two
+/// transcripts compare by which values repeat (a time that didn't move, an ID seen before),
+/// not by what they are.
+fn norm(texts: &[String]) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut at = |tok: &str| match seen.iter().position(|s| s == tok) {
+        Some(n) => n,
+        None => {
+            seen.push(tok.to_owned());
+            seen.len() - 1
+        }
+    };
+    texts
+        .iter()
+        .map(|t| {
+            let mut out = String::new();
+            let mut i = 0;
+            while i < t.len() {
+                if let Some(len) = token(&t[i..]) {
+                    out.push_str(&format!("<{}>", at(&t[i..i + len])));
+                    i += len;
+                } else {
+                    let c = t[i..].chars().next().unwrap();
+                    out.push(c);
+                    i += c.len_utf8();
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// The length of the UUID or RFC 3339 time `s` starts with, if it does.
+fn token(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.len() >= 36
+        && s.is_char_boundary(36)
+        && b[8] == b'-'
+        && uuid::Uuid::try_parse(&s[..36]).is_ok()
+    {
+        return Some(36);
+    }
+    let digits =
+        |r: std::ops::Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    if digits(0..4)
+        && b.get(4) == Some(&b'-')
+        && digits(5..7)
+        && b.get(10) == Some(&b'T')
+        && digits(11..13)
+    {
+        let end = s
+            .find(|c: char| !(c.is_ascii_digit() || "-:T.Z+".contains(c)))
+            .unwrap_or(s.len());
+        return Some(end);
+    }
+    None
+}
+
+/// `value` with every cursor read out, so its IDs can be put in order like any other.
+fn decursor(value: &mut Value) {
+    match value {
+        Value::Object(o) => {
+            for (k, v) in o.iter_mut() {
+                match (k.as_str(), v.as_str()) {
+                    ("nextCursor" | "prevCursor", Some(c)) => *v = decoded(c).into(),
+                    _ => decursor(v),
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(decursor),
+        _ => {}
+    }
+}
+
+/// What a join through a hidden link shows a caller blind to it: there, but empty, where
+/// without the field it isn't there at all. The same whatever the link holds (the flip
+/// pins that), so it tells nothing; the battery's question that names it is left out.
+const ONLY_WITH_THE_FIELD: [&str; 1] = ["hiddenPosts"];
+
+/// Access report entries that are there only with the hidden fields, each the same
+/// whatever the hidden fields hold (the flip pins that), so they tell the schema, never a
+/// value: the two virtuals through a hidden path have no rule of their own, so they're
+/// named (their values never are); `wo` is named to those who may write it; and a list or
+/// block type holding a field the caller can't write is locked for them in the collection's
+/// report (`update: false`, `lockedBlocks`), which a document's report settles (A26).
+const REPORTED: [&str; 3] = ["authorSalary", "hiddenName", "wo"];
+const LOCKED: [&str; 4] = ["layout", "layout.heading", "rows", "rows.label"];
+
+/// `value`, an access report, without the entries `REPORTED` and `LOCKED` name.
+fn unreported(value: &mut Value) {
+    match value {
+        Value::Object(o) => {
+            if let Some(Value::Object(fields)) = o.get_mut("fields") {
+                for f in REPORTED {
+                    fields.remove(f);
+                }
+                for f in LOCKED {
+                    if let Some(Value::Object(f)) = fields.get_mut(f) {
+                        f.remove("update");
+                        f.remove("lockedBlocks");
+                    }
+                }
+            }
+            o.values_mut().for_each(unreported);
+        }
+        Value::Array(a) => a.iter_mut().for_each(unreported),
+        _ => {}
+    }
+}
+
+/// The battery as `who` sees it, normalized, the requests naming a hidden join left out.
+async fn seen(w: &World, who: &str) -> Vec<(String, String)> {
+    let mut urls = Vec::new();
+    let mut texts = Vec::new();
+    for url in battery(w) {
+        if ONLY_WITH_THE_FIELD.iter().any(|f| url.contains(f)) {
+            continue;
+        }
+        let res = get(w.app(who), &url).await;
+        let mut json = res.json.clone();
+        settled(&mut json, &ONLY_WITH_THE_FIELD);
+        decursor(&mut json);
+        if url.contains("access") {
+            unreported(&mut json);
+        }
+        texts.push(format!(
+            "{} {json}\n{}",
+            res.status,
+            headers(&res, &["content-length"])
+        ));
+        urls.push(url);
+    }
+    // The URL's IDs are put in order first, as a caller would meet them.
+    let mut all: Vec<String> = urls.clone();
+    all.extend(texts);
+    let n = urls.len();
+    let normed = norm(&all);
+    (normed[..n].iter().cloned())
+        .zip(normed[n..].iter().cloned())
+        .collect()
+}
+
+/// A hidden field is one that isn't there: every answer a blind caller gets equals the
+/// answer in a world whose schemas don't have it, the same documents and visible values in
+/// the same order. Built in a second database beside the test's.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_blind_caller_sees_the_world_without_the_hidden_fields(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let pool = common::heavy(opts.clone(), connect.clone()).await;
+    let name = format!("oracles_absent_{}", std::process::id());
+    let ddl = |sql: String| sqlx::query(sqlx::AssertSqlSafe(sql));
+    ddl(format!("DROP DATABASE IF EXISTS {name}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    ddl(format!("CREATE DATABASE {name}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other = common::heavy(opts, connect.database(&name)).await;
+    tachyon_db::MIGRATOR.run(&other).await.unwrap();
+    let here = world(pool.clone()).await;
+    let there = world_of(other.clone(), Fields::Absent).await;
+    // The signed-out caller reads `spot` in neither world.
+    let mut checked = 0;
+    for who in flip_blind() {
+        let (a, b) = (seen(&here, who).await, seen(&there, who).await);
+        assert_eq!(a.len(), b.len());
+        for ((url, x), (_, y)) in a.iter().zip(&b) {
+            assert_eq!(
+                x, y,
+                "{who}: {url} differs from the world without the hidden fields"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 500, "only {checked} answers compared");
+    other.close().await;
+    ddl(format!("DROP DATABASE {name} WITH (FORCE)"))
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// One request of a write transcript: method, URI (`{id}` is the twin's), body.
+type Step = (&'static str, &'static str, Value);
+
+/// `steps` sent by `who` on the document `id`, answers and headers normalized together
+/// (`norm`), so a time that didn't move shows as one seen before. A `{v}` in a URI is the
+/// ID of the document's newest version, read by the caller just before.
+async fn transcript(w: &World, who: &str, base: &str, id: &str, steps: &[Step]) -> Vec<String> {
+    let app = w.app(who);
+    let mut out = Vec::new();
+    for (method, uri, body) in steps {
+        let mut uri = uri.replace("{base}", base).replace("{id}", id);
+        if uri.contains("{v}") {
+            let list = get(app, &format!("{base}/{id}/versions")).await;
+            uri = uri.replace("{v}", list.json["docs"][0]["id"].as_str().unwrap_or("none"));
+        }
+        let body = match body {
+            Value::Null => None,
+            b => Some(b.to_string().replace("{id}", id)),
+        };
+        let res = send(app, method, &uri, body.as_deref()).await;
+        out.push(format!(
+            "{method} {uri} -> {}",
+            shown_but(&res, &["content-length"])
+        ));
+    }
+    norm(&out)
+}
+
+/// Asserts `who`'s transcript of `steps` is the same on each twin.
+async fn twins_alike(w: &World, who: &str, base: &str, twins: &[&str], what: &str, steps: &[Step]) {
+    let first = transcript(w, who, base, twins[0], steps).await;
+    for twin in &twins[1..] {
+        let other = transcript(w, who, base, twin, steps).await;
+        for (a, b) in first.iter().zip(&other) {
+            assert_eq!(a, b, "{who}: {what}: twins answered apart");
+        }
+        assert_eq!(first.len(), other.len());
+    }
+}
+
+/// An Author's post, `title` "Twin", saved once more by the Admin with `hidden`, or with
+/// nothing new when it's empty, so every twin has the same saves; published when `live`.
+async fn twin(w: &World, owner: &str, hidden: Value, live: bool) -> String {
+    let admin = w.app("admin");
+    let made = ok(
+        w.app(owner),
+        "POST",
+        "/api/posts",
+        json!({"title": "Twin", "kind": "post"}),
+    )
+    .await;
+    let p = id(&made);
+    let set = match hidden.as_object().is_some_and(|o| !o.is_empty()) {
+        true => hidden,
+        false => json!({"kind": "post"}),
+    };
+    ok(admin, "PATCH", &format!("/api/posts/{p}"), set).await;
+    if live {
+        ok(
+            admin,
+            "POST",
+            &format!("/api/posts/{p}/publish"),
+            Value::Null,
+        )
+        .await;
+    }
+    p
+}
+
+/// A write never tells a caller something about a field they can't read: twins that differ
+/// only there answer every write alike (`skipUnchanged`, publish, `onlyFields`, unpublish,
+/// schedule, restore, trash, delete and batch publish), and a write naming a hidden field
+/// is the one naming a missing field.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn writes_dont_confirm_a_hidden_value(opts: PgPoolOptions, connect: PgConnectOptions) {
+    let w = world(common::heavy(opts, connect).await).await;
+    let posts = "/api/posts";
+
+    // `skipUnchanged` on a field the Author writes but can't read: a right guess saves like
+    // a wrong one (documents.rs, `reads_all` in `update`).
+    let right = twin(&w, "author", json!({"wo": "right"}), false).await;
+    let wrong = twin(&w, "author", json!({"wo": "wrong"}), false).await;
+    let guess: &[Step] = &[
+        ("GET", "{base}/{id}?draft=true", Value::Null),
+        (
+            "PATCH",
+            "{base}/{id}?skipUnchanged=true",
+            json!({"wo": "right"}),
+        ),
+        ("GET", "{base}/{id}?draft=true", Value::Null),
+        (
+            "PATCH",
+            "{base}/{id}?skipUnchanged=true",
+            json!({"title": "Twin", "wo": "right"}),
+        ),
+        ("GET", "{base}/{id}/versions", Value::Null),
+    ];
+    for who in ["author", "author key posts:write"] {
+        twins_alike(
+            &w,
+            who,
+            posts,
+            &[&right, &wrong],
+            "skipUnchanged on a write-only field",
+            guess,
+        )
+        .await;
+    }
+
+    // Naming a field they can't read is naming one that isn't there, in a PATCH and a POST.
+    for (who, field) in [
+        ("author", "secret"),
+        ("author", "priv"),
+        ("editor", "flag"),
+        ("author key posts:write", "secret"),
+    ] {
+        let app = w.app(who);
+        for (method, uri) in [
+            ("PATCH", format!("{posts}/{right}")),
+            ("POST", posts.to_owned()),
+        ] {
+            let send_as = async |f: &str| {
+                send(
+                    app,
+                    method,
+                    &uri,
+                    Some(&json!({"title": "T", f: "x"}).to_string()),
+                )
+                .await
+            };
+            let (h, m) = (send_as(field).await, send_as(NOPE).await);
+            assert_eq!(h.status, 422, "{who}: {method} {field}: {}", h.json);
+            assert_eq!(
+                named(&h, field, field),
+                named(&m, NOPE, NOPE),
+                "{who}: {method} naming {field}"
+            );
+        }
+    }
+
+    // A publish with `skipUnchanged` by a caller blind to a field never skips, so a draft
+    // whose only change is hidden publishes like one with none (versions.rs, `reads_whole`).
+    let mut held = Vec::new();
+    for change in [
+        json!({}),
+        json!({"flag": false}),
+        json!({"mail": "z@x.io", "flag": false}),
+    ] {
+        let p = twin(
+            &w,
+            "author",
+            json!({"flag": true, "mail": "one@x.io"}),
+            true,
+        )
+        .await;
+        let set = match change.as_object().unwrap().is_empty() {
+            true => json!({"kind": "post"}),
+            false => change,
+        };
+        ok(w.app("admin"), "PATCH", &format!("{posts}/{p}"), set).await;
+        held.push(p);
+    }
+    let held: Vec<&str> = held.iter().map(String::as_str).collect();
+    let skip: &[Step] = &[
+        ("GET", "{base}/{id}?draft=true", Value::Null),
+        ("GET", "{base}/{id}", Value::Null),
+        (
+            "POST",
+            "{base}/{id}/publish",
+            json!({"skipUnchanged": true}),
+        ),
+        ("GET", "{base}/{id}", Value::Null),
+    ];
+    twins_alike(
+        &w,
+        "editor",
+        posts,
+        &held,
+        "publish with skipUnchanged",
+        skip,
+    )
+    .await;
+
+    // `onlyFields`: however many hidden fields changed, and whichever are named, the refusal
+    // is the same; beside a readable change, the same as with none (versions.rs, `outside`).
+    let mut drafts = Vec::new();
+    for change in [
+        json!({"flag": false}),
+        json!({"mail": "z@x.io"}),
+        json!({"flag": false, "mail": "z@x.io"}),
+    ] {
+        let p = twin(
+            &w,
+            "author",
+            json!({"flag": true, "mail": "one@x.io"}),
+            true,
+        )
+        .await;
+        ok(w.app("admin"), "PATCH", &format!("{posts}/{p}"), change).await;
+        drafts.push(p);
+    }
+    let drafts: Vec<&str> = drafts.iter().map(String::as_str).collect();
+    let only: &[Step] = &[
+        (
+            "POST",
+            "{base}/{id}/publish",
+            json!({"onlyFields": ["title"]}),
+        ),
+        (
+            "POST",
+            "{base}/{id}/publish",
+            json!({"onlyFields": ["title", "flag"]}),
+        ),
+        (
+            "POST",
+            "{base}/{id}/publish",
+            json!({"onlyFields": ["title", "mail", "flag"]}),
+        ),
+        (
+            "POST",
+            "{base}/{id}/publish",
+            json!({"onlyFields": ["title", "nope"]}),
+        ),
+        (
+            "POST",
+            "/api/publish-batch",
+            json!({"documents": [{"collection": "posts", "id": "{id}", "onlyFields": ["title"]}]}),
+        ),
+        ("GET", "{base}/{id}", Value::Null),
+    ];
+    twins_alike(
+        &w,
+        "editor",
+        posts,
+        &drafts,
+        "publish with onlyFields",
+        only,
+    )
+    .await;
+    let mut beside = Vec::new();
+    for change in [
+        json!({}),
+        json!({"flag": false}),
+        json!({"flag": false, "mail": "z@x.io"}),
+    ] {
+        let p = twin(
+            &w,
+            "author",
+            json!({"flag": true, "mail": "one@x.io"}),
+            true,
+        )
+        .await;
+        let mut set = json!({"kind": "note"});
+        merge(&mut set, &change);
+        ok(w.app("admin"), "PATCH", &format!("{posts}/{p}"), set).await;
+        beside.push(p);
+    }
+    let beside: Vec<&str> = beside.iter().map(String::as_str).collect();
+    twins_alike(
+        &w,
+        "editor",
+        posts,
+        &beside,
+        "onlyFields beside a readable change",
+        only,
+    )
+    .await;
+
+    // Everything else a document's owner does to it, on twins that differ in every hidden
+    // value; and an Editor's, on twins that differ in what Editors can't read.
+    // Rows and blocks are left out (a hidden value in a new row would add the row), and so
+    // is `spot`, which the Author reads. A group written at all shows as `{}`, whatever
+    // its hidden subfields hold, so the bare twin's groups are written empty.
+    let mut every = hidden(0, &w.ann, &w.bob);
+    every
+        .as_object_mut()
+        .unwrap()
+        .retain(|k, _| !["rows", "layout", "spot"].contains(&k.as_str()));
+    let full = twin(&w, "author", every, true).await;
+    let groups = json!({"meta": {}, "seo": {}, "deep": {"inner": {}}});
+    let bare = twin(&w, "author", groups, true).await;
+    let flagged = twin(
+        &w,
+        "author",
+        json!({"flag": true, "mail": "one@x.io"}),
+        true,
+    )
+    .await;
+    let plain = twin(&w, "author", json!({}), true).await;
+    let life: &[Step] = &[
+        ("GET", "{base}/{id}?draft=true", Value::Null),
+        (
+            "POST",
+            "{base}/{id}/publish",
+            json!({"skipUnchanged": true}),
+        ),
+        ("POST", "{base}/{id}/unpublish", Value::Null),
+        (
+            "PUT",
+            "{base}/{id}/schedule",
+            json!({"publishAt": "2099-01-01T00:00:00Z"}),
+        ),
+        ("GET", "{base}/{id}/schedule", Value::Null),
+        ("DELETE", "{base}/{id}/schedule", Value::Null),
+        ("PATCH", "{base}/{id}", json!({"title": "Twin 2"})),
+        ("GET", "{base}/{id}/versions", Value::Null),
+        (
+            "GET",
+            "{base}/{id}/diff?from=published&to=draft",
+            Value::Null,
+        ),
+        ("POST", "{base}/{id}/versions/{v}/restore", Value::Null),
+        (
+            "POST",
+            "/api/publish-batch",
+            json!({"documents": [{"collection": "posts", "id": "{id}"}]}),
+        ),
+        ("GET", "{base}/{id}/references", Value::Null),
+        ("GET", "{base}/{id}/access", Value::Null),
+        ("DELETE", "{base}/{id}", Value::Null),
+        ("GET", "{base}/trash?where[id][equals]={id}", Value::Null),
+        ("POST", "{base}/trash/{id}/restore", Value::Null),
+        ("GET", "{base}/{id}?draft=true", Value::Null),
+    ];
+    for who in ["author", "author key posts:write"] {
+        twins_alike(&w, who, posts, &[&full, &bare], "a document's life", life).await;
+    }
+    twins_alike(
+        &w,
+        "editor",
+        posts,
+        &[&flagged, &plain],
+        "a document's life",
+        life,
+    )
+    .await;
+
+    // A delete refused for links: `linked`, and nothing about how many or where, though one
+    // link is hidden from them and two are (A25: the bit itself is accepted).
+    let admin = w.app("admin");
+    let mut linked = Vec::new();
+    for n in 0..3 {
+        let person = id(&ok(
+            w.app("author"),
+            "POST",
+            "/api/people",
+            json!({"name": "Twin"}),
+        )
+        .await);
+        for i in 0..n {
+            let field = ["hiddenAuthor", "hiddenMany"][i];
+            let value = if i == 0 {
+                json!(person)
+            } else {
+                json!([person])
+            };
+            ok(admin, "POST", posts, json!({"title": "Link", field: value})).await;
+        }
+        linked.push(person);
+    }
+    let gone = send(
+        w.app("author"),
+        "DELETE",
+        &format!("/api/people/{}", linked[0]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        gone.status, 204,
+        "author: an unlinked delete: {}",
+        gone.json
+    );
+    let back = format!("/api/people/trash/{}/restore", linked[0]);
+    assert_eq!(send(w.app("author"), "POST", &back, None).await.status, 200);
+    let delete: &[Step] = &[
+        ("DELETE", "{base}/{id}", Value::Null),
+        ("GET", "{base}/{id}/references", Value::Null),
+        ("GET", "{base}/{id}", Value::Null),
+    ];
+    let twins: Vec<&str> = linked[1..].iter().map(String::as_str).collect();
+    twins_alike(
+        &w,
+        "author",
+        "/api/people",
+        &twins,
+        "a delete refused for hidden links",
+        delete,
+    )
+    .await;
+    let refused = send(
+        w.app("author"),
+        "DELETE",
+        &format!("/api/people/{}", linked[1]),
+        None,
+    )
+    .await;
+    assert_eq!(refused.status, 409, "{}", refused.json);
+    assert_eq!(refused.json["code"], "linked", "{}", refused.json);
+
+    // A global: a right guess at a field the Editor writes but can't read saves like a
+    // wrong one (globals.rs).
+    let site = "/api/globals/site";
+    let editor = w.app("editor");
+    for guess in ["right", "wrong"] {
+        ok(admin, "PATCH", site, json!({"gwo": "right"})).await;
+        let was = ok(editor, "GET", site, Value::Null).await;
+        let now = ok(
+            editor,
+            "PATCH",
+            &format!("{site}?skipUnchanged=true"),
+            json!({"gwo": guess}),
+        )
+        .await;
+        assert_ne!(
+            was["updatedAt"], now["updatedAt"],
+            "editor: a {guess} guess at gwo skipped"
+        );
+        let (mut was, mut now) = (was, now);
+        settled(&mut was, &[]);
+        settled(&mut now, &[]);
+        assert_eq!(was, now, "editor: a {guess} guess at gwo");
+    }
+}
+
+/// Who the timestamps are read as.
+const STAMPED: [&str; 3] = ["author", "viewer", "anon"];
 
 /// Each document's `updatedAt` and `publishedAt` as `who` reads them, and its `createdAt`.
 async fn stamps(w: &World, who: &str) -> Vec<(String, Value, Value)> {
@@ -1166,11 +2181,14 @@ async fn stamps(w: &World, who: &str) -> Vec<(String, Value, Value)> {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn a_hidden_only_change_moves_only_updated_at(pool: PgPool) {
-    let w = world(pool).await;
+async fn a_hidden_only_change_moves_only_updated_at(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let w = world(common::heavy(opts, connect).await).await;
     let admin = w.app("admin");
     let mut before = Vec::new();
-    for who in FLIP_BLIND {
+    for who in STAMPED {
         before.push(stamps(&w, who).await);
     }
     // A draft holding only a hidden change moves nothing in the published copy.
@@ -1182,7 +2200,7 @@ async fn a_hidden_only_change_moves_only_updated_at(pool: PgPool) {
         json!({"secret": "sthree"}),
     )
     .await;
-    for (i, who) in FLIP_BLIND.iter().enumerate() {
+    for (i, who) in STAMPED.iter().enumerate() {
         assert_eq!(
             stamps(&w, who).await[0],
             before[i][0],
@@ -1195,7 +2213,7 @@ async fn a_hidden_only_change_moves_only_updated_at(pool: PgPool) {
     // on a change to hidden fields alone. A blind caller learns that something they can't
     // see changed, and when; never what: every other answer stays the same
     // (`counts_dont_change_with_a_hidden_filter`).
-    for (i, who) in FLIP_BLIND.iter().enumerate() {
+    for (i, who) in STAMPED.iter().enumerate() {
         let after = stamps(&w, who).await;
         for ((url, was, born), (_, now, born_now)) in before[i].iter().zip(&after) {
             assert_ne!(
@@ -1214,8 +2232,11 @@ async fn a_hidden_only_change_moves_only_updated_at(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn selecting_or_populating_a_hidden_field_is_refused_like_a_missing_one(pool: PgPool) {
-    let w = world(pool).await;
+async fn selecting_or_populating_a_hidden_field_is_refused_like_a_missing_one(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let w = world(common::heavy(opts, connect).await).await;
     let p1 = &w.posts[0];
     let ann = &w.ann;
     // (path, the same with its hidden segment swapped, the segment, rule)
@@ -1255,7 +2276,7 @@ async fn selecting_or_populating_a_hidden_field_is_refused_like_a_missing_one(po
             ]
         };
         for (i, (h, m)) in urls(path).iter().zip(urls(missing)).enumerate() {
-            same_for_the_blind(&w, blind, [h, h], &m, [path, missing], [seg, NOPE], i < 4).await;
+            same_for_the_blind(&w, &blind, [h, h], &m, [path, missing], [seg, NOPE], i < 4).await;
         }
         let top = path.split('.').next().unwrap();
         for who in CALLERS.iter().filter(|n| !blind.contains(n)) {
@@ -1293,7 +2314,7 @@ async fn selecting_or_populating_a_hidden_field_is_refused_like_a_missing_one(po
         for (h, m) in urls(path).iter().zip(urls(missing)) {
             same_for_the_blind(
                 &w,
-                blind(ED),
+                &blind(ED),
                 [h, h],
                 &m,
                 [path, missing],
@@ -1312,7 +2333,7 @@ async fn selecting_or_populating_a_hidden_field_is_refused_like_a_missing_one(po
     );
     same_for_the_blind(
         &w,
-        blind(ED),
+        &blind(ED),
         [h, h],
         m,
         ["apiKey", NOPE],
