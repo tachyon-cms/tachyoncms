@@ -17,6 +17,9 @@ TAG=${1:-}
 for tool in docker cosign curl jq; do
   command -v "$tool" >/dev/null || { echo "upgrade-fixture: $tool is needed" >&2; exit 2; }
 done
+if command -v sha256sum >/dev/null; then sha() { sha256sum | cut -d' ' -f1; }
+elif command -v shasum >/dev/null; then sha() { shasum -a 256 | cut -d' ' -f1; }
+else echo "upgrade-fixture: sha256sum or shasum is needed" >&2; exit 2; fi
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT="$ROOT/crates/tachyon/tests/upgrade-fixtures/$TAG"
@@ -24,17 +27,29 @@ IMAGE=ghcr.io/tachyon-cms/tachyoncms
 IDENTITY=https://github.com/tachyon-cms/tachyoncms/.github/workflows/release.yml@refs/heads/main
 ISSUER=https://token.actions.githubusercontent.com
 MAX_BYTES=1048576
+# What the old server ran with: upload URLs, and so the hashes, carry PUBLIC_URL.
+PUBLIC_URL=http://localhost:3000
+SITE_URL=http://localhost:4321
 
 say() { echo "upgrade-fixture: $*" >&2; }
 
-NAME=${FIXTURE_NAME:-upgrade-fixture-$$}
+# Unique per run, so the cleanup below only ever removes this run's containers.
+NAME=${FIXTURE_NAME:-upgrade-fixture}-$$-$RANDOM
 WORK=$(mktemp -d)
 cleanup() {
-  docker rm -f "$NAME-cms" "$NAME-pg" >/dev/null 2>&1 || true
+  docker rm -f -v "$NAME-cms" "$NAME-pg" >/dev/null 2>&1 || true
   docker network rm "$NAME" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+
+# until TRIES COMMAND...: runs COMMAND once a second until it passes; fails after TRIES.
+until_ok() {
+  local tries=$1; shift
+  for _ in $(seq 1 "$tries"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done
+  return 1
+}
+pg_failed() { echo "upgrade-fixture: Postgres didn't start" >&2; docker logs "$NAME-pg" >&2; exit 1; }
 
 say "pulling $IMAGE:$TAG"
 docker pull -q "$IMAGE:$TAG" >/dev/null
@@ -49,50 +64,58 @@ docker network create "$NAME" >/dev/null
 docker run -d --name "$NAME-pg" --network "$NAME" \
   -e POSTGRES_USER=tachyon -e POSTGRES_PASSWORD=fixture -e POSTGRES_DB=tachyon \
   postgres:16 >/dev/null
-for _ in $(seq 1 60); do
-  docker exec "$NAME-pg" pg_isready -q -U tachyon -d tachyon 2>/dev/null && break
-  sleep 1
-done
+until_ok 60 docker exec "$NAME-pg" pg_isready -q -U tachyon -d tachyon || pg_failed
 # pg_isready passes once during the image's first-start restart; wait for a real query.
-for _ in $(seq 1 60); do
-  docker exec "$NAME-pg" psql -q -U tachyon -d tachyon -c 'select 1' >/dev/null 2>&1 && break
-  sleep 1
-done
+until_ok 60 docker exec "$NAME-pg" psql -q -U tachyon -d tachyon -c 'select 1' || pg_failed
 
 docker run -d --name "$NAME-cms" --network "$NAME" -p 127.0.0.1::3000 \
   -e TACHYON_DATABASE_URL="postgres://tachyon:fixture@$NAME-pg:5432/tachyon" \
-  -e TACHYON_PUBLIC_URL=http://localhost:3000 \
+  -e TACHYON_PUBLIC_URL=$PUBLIC_URL \
   -e TACHYON_AUTH__BREACH_CHECK=false \
-  -e TACHYON_LIVE_PREVIEW__SITE_URL=http://localhost:4321 \
+  -e TACHYON_LIVE_PREVIEW__SITE_URL=$SITE_URL \
   "$IMAGE@$DIGEST" >/dev/null
 PORT=$(docker port "$NAME-cms" 3000/tcp | head -n1 | sed 's/.*://')
 URL="http://127.0.0.1:$PORT"
 
 say "seeding $URL"
-TACHYON_URL=$URL SEED_VERSION=${TAG#v} "$ROOT/security/test-instance/seed.sh" >"$WORK/creds.json"
+TACHYON_URL=$URL SEED_VERSION=${TAG#v} SITE_URL=$SITE_URL \
+  "$ROOT/security/test-instance/seed.sh" >"$WORK/creds.json" ||
+  { echo "upgrade-fixture: seed.sh failed; the server said:" >&2; docker logs --tail 50 "$NAME-cms" >&2; exit 1; }
 TOKEN=$(jq -r .admin.token "$WORK/creds.json")
 get() { curl -sSf -H "Authorization: Bearer $TOKEN" "$URL$1"; }
 
-# Every collection's documents as the old server answers them, drafts where it
-# has them. Each hash is of the JSON with its keys sorted.
+# Every collection's documents as the old server answers them to the Admin's
+# session, drafts where it has them. Each hash is of the JSON with its keys sorted;
+# the second also has PUBLIC_URL cut out of every string, for a server on another URL.
 say "recording what $TAG answers"
+# Listed first, not through a process substitution, so a failed listing stops the run.
+list=$(get /api/admin/collections |
+  jq -er '.docs[].schema | select(.kind == "collection")
+    | "\(.slug) \(.versions.drafts // false | . != false)"')
+{ grep -q '^kitchen true$' <<<"$list" && grep -q '^users ' <<<"$list"; } ||
+  { echo "upgrade-fixture: the collection list lacks kitchen or users: $list" >&2; exit 1; }
 collections='{}'
 while read -r slug drafts; do
   q=; [ "$drafts" = true ] && q='&draft=true'
   page=$(get "/api/$slug?limit=100$q")
   [ "$(jq -r .hasNextPage <<<"$page")" = false ] || { echo "upgrade-fixture: $slug has over 100 documents" >&2; exit 1; }
-  docs='{}'
+  docs='{}' cut='{}'
   for id in $(jq -r '.docs[].id' <<<"$page"); do
-    sum=$(get "/api/$slug/$id${q:+?draft=true}" | jq -cS . | shasum -a 256 | cut -d' ' -f1)
+    get "/api/$slug/$id${q:+?draft=true}" >"$WORK/doc.json"
+    sum=$(jq -cS . "$WORK/doc.json" | sha)
+    sum_cut=$(jq -cS --arg u "$PUBLIC_URL" \
+      'walk(if type == "string" then split($u) | join("") else . end)' "$WORK/doc.json" | sha)
     docs=$(jq -c --arg i "$id" --arg s "$sum" '. + {($i): $s}' <<<"$docs")
+    cut=$(jq -c --arg i "$id" --arg s "$sum_cut" '. + {($i): $s}' <<<"$cut")
   done
   trash='[]'
   [ "$slug" != users ] && trash=$(get "/api/$slug/trash?limit=100" | jq -c '[.docs[].id] | sort')
-  collections=$(jq -c --arg c "$slug" --argjson d "$docs" --argjson t "$trash" --argjson dr "$drafts" \
-    '. + {($c): {count: ($d|length), ids: ($d|keys), sha256: $d, drafts: $dr, trash: $t}}' <<<"$collections")
-done < <(get /api/admin/collections |
-  jq -r '.docs[].schema | select(.kind == "collection")
-    | "\(.slug) \(.versions.drafts // false | . != false)"')
+  collections=$(jq -c --arg c "$slug" --argjson d "$docs" --argjson u "$cut" --argjson t "$trash" \
+    --argjson dr "$drafts" '. + {($c): {count: ($d|length), ids: ($d|keys), sha256: $d,
+      sha256WithoutPublicUrl: $u, drafts: $dr, trash: $t}}' <<<"$collections")
+done <<<"$list"
+[ "$(jq -r '.kitchen.count' <<<"$collections")" -gt 0 ] ||
+  { echo "upgrade-fixture: no kitchen documents were recorded" >&2; exit 1; }
 
 DOC=$(jq -r .schedule.document "$WORK/creds.json")
 JOB=$(docker exec "$NAME-pg" psql -U tachyon -d tachyon -tA -F ' ' -c \
@@ -112,9 +135,12 @@ docker run --rm -v "$WORK:/w" -w /w postgres:16 sh -c \
   >"$WORK/uploads.tar.gz"
 
 jq -n --arg tag "$TAG" --arg image "$IMAGE@$DIGEST" --argjson c "$collections" \
-  --slurpfile creds "$WORK/creds.json" --arg job "${JOB% *}" --arg at "${JOB#* }" '{
-  tag: $tag, image: $image,
+  --slurpfile creds "$WORK/creds.json" --arg job "${JOB% *}" --arg at "${JOB#* }" \
+  --arg pub "$PUBLIC_URL" --arg site "$SITE_URL" '{
+  tag: $tag, image: $image, publicUrl: $pub, siteUrl: $site,
   admin: {email: $creds[0].admin.email, password: $creds[0].admin.password},
+  readAs: {role: "admin", email: $creds[0].admin.email,
+    via: "session: POST /api/auth/login with bearer true, then Authorization: Bearer"},
   scheduledJob: {id: $job, kind: "publish", collection: $creds[0].schedule.collection,
     document: $creds[0].schedule.document, runAt: $at},
   collections: $c

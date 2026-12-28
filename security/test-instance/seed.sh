@@ -7,20 +7,26 @@
 # TACHYON_URL   the server, default http://127.0.0.1:3000
 # SEED_VERSION  the server's version, such as 0.6.0; features a version lacks are
 #               skipped. Default: main, which seeds everything.
+# SITE_URL      the server's [live_preview] site_url, default http://localhost:4321
 #
-# The server must run with [auth] breach_check = false (the passwords below are
-# throwaway) and [live_preview] site_url set (share links and preview tokens need
-# it), for example TACHYON_AUTH__BREACH_CHECK=false and
-# TACHYON_LIVE_PREVIEW__SITE_URL=http://localhost:4321.
+# The server must run with [live_preview] site_url set (share links and preview
+# tokens need it), which is probed before anything is written, and with
+# [auth] breach_check = false, since the passwords below are throwaway. For
+# example TACHYON_LIVE_PREVIEW__SITE_URL=http://localhost:4321 and
+# TACHYON_AUTH__BREACH_CHECK=false.
 #
 # Setup is the first write, so a second run stops at its 409 ("already seeded")
-# before it changes anything. Needs curl and jq. Progress goes to stderr.
+# before it changes anything. A run that fails after setup leaves a partly seeded
+# instance: start again from a fresh database. Needs curl and jq. Progress goes
+# to stderr.
 set -euo pipefail
 
 URL=${TACHYON_URL:-http://127.0.0.1:3000}
 URL=${URL%/}
 VERSION=${SEED_VERSION:-main}
 VERSION=${VERSION#v}
+SITE=${SITE_URL:-http://localhost:4321}
+SITE=${SITE%/}
 
 for tool in curl jq; do
   command -v "$tool" >/dev/null || { echo "seed.sh: $tool is needed" >&2; exit 2; }
@@ -40,9 +46,10 @@ trap 'rm -rf "$WORK"' EXIT
 
 # call METHOD PATH [BODY] [TOKEN]: the response body on stdout; any status but
 # 2xx fails the run, with the server's answer on stderr. BODY is JSON, or empty.
+# TOKEN defaults to $TOKEN; an empty TOKEN means none (`-`, not `:-`).
 STATUS=0
 call() {
-  local method=$1 path=$2 body=${3:-} token=${4:-${TOKEN:-}}
+  local method=$1 path=$2 body=${3:-} token=${4-${TOKEN:-}}
   local args=(-sS -o "$WORK/out" -w '%{http_code}' -X "$method" "$URL$path")
   [ -n "$token" ] && args+=(-H "Authorization: Bearer $token")
   [ -n "$body" ] && args+=(-H 'Content-Type: application/json' --data-binary "$body")
@@ -77,6 +84,14 @@ for _ in $(seq 1 120); do
 done
 [ -n "${needed:-}" ] || die "no answer from $URL/api/setup"
 [ "$needed" = true ] || die "already seeded: $URL has accounts"
+
+# The live preview routes answer a preflight from site_url's origin before any
+# sign-in, and only when site_url is set: proof that shares and previews will work.
+allowed=$(curl -sS -o /dev/null -X OPTIONS -w '%header{access-control-allow-origin}' \
+  -H "Origin: $SITE" -H 'Access-Control-Request-Method: POST' \
+  "$URL/api/probe/00000000-0000-0000-0000-000000000000/live-preview")
+[ "$allowed" = "$SITE" ] ||
+  die "the server's [live_preview] site_url isn't $SITE; set it (or SITE_URL) before seeding"
 
 ADMIN_EMAIL=admin@example.com
 ADMIN_PASSWORD=fixture-admin-password-1
@@ -208,6 +223,8 @@ call PATCH "/api/kitchen/$k1" '{"title":"Everything at once, edited"}' >/dev/nul
 k2=$(call POST /api/kitchen "$(jq -nc --arg p "$k1" '{title:"A child, published",parent:$p}')" | id_of)
 call POST "/api/kitchen/$k2/publish" '' >/dev/null
 k3=$(call POST /api/kitchen '{"title":"Waiting for its date"}' | id_of)
+# Fixed, so fixtures agree. schedule.rs refuses a time over 10 years ahead, so not
+# 2099; from 2035-01-01 this is in the past and must move later.
 PUBLISH_AT=2035-01-01T00:00:00Z
 call PUT "/api/kitchen/$k3/schedule" "{\"publishAt\":\"$PUBLISH_AT\"}" >/dev/null
 say "drafts, history and schedule made"

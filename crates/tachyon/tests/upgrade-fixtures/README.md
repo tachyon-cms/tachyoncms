@@ -8,15 +8,21 @@ Each folder here is a database a released version really wrote, so an upgrade te
 - `uploads.tar.gz`: the image's local storage root, `/home/nonroot/uploads`, as `uploads/<collection>/<file id>/<name>`. Sorted, dated 1970 and owned by 0:0, so only its contents tell two archives apart.
 - `expect.json`: what the old server answered, for the new one to match:
   - `tag` and `image`, the digest that was run.
+  - `publicUrl` and `siteUrl`: the server's `public_url` and `[live_preview] site_url`.
   - `admin`: the seeded Admin's email and password, to sign in with after the upgrade.
-  - `scheduledJob`: the pending publish's job `id`, its document and `runAt` (2035-01-01, as far out as a schedule may be set; see the seed).
-  - `collections`: for each collection, `count`, `ids`, `trash` (the trashed ids) and `sha256`, which maps each id to the SHA-256 of `GET /api/{collection}/{id}` (with `?draft=true` where `drafts` is true) after `jq -cS .` sorts its keys.
+  - `readAs`: who the hashes were read as. That's always the Admin, by a session from `POST /api/auth/login` with `"bearer": true`. The answers depend on the reader: the Admin sees fields that Viewers and Authors don't.
+  - `scheduledJob`: the pending publish's job `id`, its document and `runAt`. That's 2035-01-01, a fixed date inside the server's 10-year scheduling cap; see the seed.
+  - `collections`: for each collection, `count`, `ids`, `trash` (the trashed ids) and two hashes per id. Both are the SHA-256 of `GET /api/{collection}/{id}` (with `?draft=true` where `drafts` is true) after `jq -cS .` sorts its keys:
+    - `sha256` hashes the answer as given. It matches only a server that runs with the same `publicUrl`, because upload documents and the documents that populate them carry file URLs built from it.
+    - `sha256WithoutPublicUrl` hashes it after `publicUrl` is cut out of every string (`walk(if type == "string" then split($u) | join("") else . end)`). It matches a server on any URL.
+
+To reproduce a hash after the upgrade, sign in as `readAs` says and read the same way. Start the new server with `publicUrl` to compare `sha256`; on any other URL, compare `sha256WithoutPublicUrl`.
 
 Nothing else is kept. The credentials `seed.sh` printed (keys, the share link, the preview token) live only in the dump as hashes.
 
 ## Synthetic data only
 
-Everything in these files was made by `seed.sh`: `@example.com` accounts with throwaway passwords, made-up documents, an orange SVG square, a one-pixel PNG and a short text file. No real person's data, and no secret that guards anything. The dump holds no `rate_counts` rows (`--no-unlogged-table-data`, and versions before the table have none). Keep it that way: a fixture is reviewed like code, and anything that isn't obviously fake doesn't go in.
+Everything in these files was made by `seed.sh`: `@example.com` accounts with throwaway passwords, made-up documents (one sent by a signed-out visitor, so its `created_by` is null), an orange SVG square, a one-pixel PNG and a short text file. No real person's data, and no secret that guards anything. The dump holds no `rate_counts` rows (`--no-unlogged-table-data`, and versions before the table have none). Keep it that way: a fixture is reviewed like code, and anything that isn't obviously fake doesn't go in.
 
 Each file must stay under 1 MB; the script refuses to write a bigger one.
 
@@ -28,7 +34,7 @@ After a release is published, from the repo root:
 scripts/upgrade-fixture.sh v0.7.0
 ```
 
-It needs Docker, cosign, curl and jq, and takes about a minute. Then open a normal pull request with the new folder. A seed step a release can't run is gated by `SEED_VERSION` in `seed.sh`; add the gate there, not here.
+It needs Docker, cosign, curl, jq and `sha256sum` or `shasum`, and takes about a minute. Each run names its containers and network uniquely, and removes them and their volumes when it's done. Then open a normal pull request with the new folder. A seed step a release can't run is gated by `SEED_VERSION` in `seed.sh`; add the gate there, not here.
 
 | Folder | State |
 | --- | --- |

@@ -6,9 +6,6 @@ name: Release
 # On a pull request that touches the release, it builds everything and
 # publishes nothing. Every job checks out github.sha, which is the commit
 # the tag points at.
-#
-# After publishing: run `scripts/upgrade-fixture.sh <tag>` and open a normal PR
-# with the fixture (see crates/tachyon/tests/upgrade-fixtures/README.md).
 on:
   workflow_dispatch:
     inputs:
