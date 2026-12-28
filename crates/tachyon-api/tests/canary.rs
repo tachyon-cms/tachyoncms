@@ -1,24 +1,41 @@
 //! G4 item 2: the hidden-field canary sweep. Fields that some callers may not read hold a
-//! value found nowhere else, unique to where it's stored (`CANARY-<place>-<random>`): the
-//! live and draft copies, every past version, trashed documents, related documents reached
-//! through populate and joins, a global, an upload's fields, a user's profile, and failed
-//! jobs. Every route that can return document data (the route table's `document_data`
-//! column) is then called by every caller who may not read those fields, and no answer may
-//! hold a canary anywhere: not in its body, read as bytes, nor in any header. Before the
-//! sweep is trusted, the Admin makes the same calls and must see every canary, so a value
-//! nobody can reach can't pass for one that's hidden.
+//! value found nowhere else, unique to where it's stored: the live and draft copies, every
+//! past version, trashed documents, related documents reached through populate and joins,
+//! a global, an upload's fields, a user's profile, and failed jobs. Every row of the route
+//! table is then called by every caller who may not read those fields, and no answer may
+//! hold a canary anywhere: not in its body, read as bytes, nor in any header, nor in any
+//! encoding of either the matcher knows (`Planted::find`).
 //!
-//! The fields' rule is read `{"role": ["editor", "admin"]}`, so every other caller is swept:
-//! signed out; a Viewer's session as a cookie and as a bearer; an Author on their own and on
-//! another Author's documents, by session and by a `write` key; `curator`, a custom role
-//! that may do anything with content and holds the Users and Schemas abilities, so every
-//! route answers it with success rather than a refusal; three of the curator's API keys;
-//! and the curator's share links and preview token, which read with its rights.
+//! Canaries sit in every field shape the strip walks (`shapes`: blocks, rich-text block and
+//! upload nodes, named tabs, hidden groups, lists, blocks, JSON, `hasMany`, rich text,
+//! textarea, code) and in every place the product copies a field's value into another
+//! (`derived`: a collection `url`, a link target's title, `useAsTitle`, the preview, share and
+//! live-preview URL templates, virtual fields). Some sit in visible fields of copies a caller
+//! may not read at all (another Author's draft, a document never published, the trash), so
+//! who owns a document is tested, not only field rules.
+//!
+//! The route table's `document_data` column proves itself: no answer on a row marked as
+//! carrying no document data may hold any canary, the Admin's included; and on every row
+//! marked as carrying it the Admin must see a canary at least once, unless the row is in
+//! `NO_VALUES` with its reason. Before the sweep is trusted, every canary planted must have
+//! been seen by the Admin on the swept reads, so a value nobody can reach can't pass for one
+//! that's hidden.
+//!
+//! The hidden fields' rule is mostly read `{"role": ["editor", "admin"]}`; `shapes` adds
+//! `false`, `and`, `or` and `signedIn` (hidden from signed-out callers only). The swept
+//! callers: signed out; a Viewer's session as a cookie and as a bearer; an Author on their
+//! own and on another Author's documents, by session and by a `write` key; `curator`, a
+//! custom role that may do anything with content and holds the Users and Schemas
+//! abilities, so every route answers it with success rather than a refusal; three of the
+//! curator's API keys; and the curator's share links and preview token, which read with its
+//! rights.
 //!
 //! A lock conflict (423) has no route on this base: document locks aren't merged here
 //! (`crates/tachyon-api/tests/locks.rs` doesn't exist), so there is nothing to provoke.
+//! `lock_routes_get_a_423_case_before_they_merge` fails once they arrive.
 //!
 //! `CANARY_DEBUG=1` prints each request with its status, to see what a sweep reached.
+//! `CANARY_PARTIAL_MIN` sets the shortest piece of a canary's random token reported (8).
 
 mod common;
 #[path = "common/needs.rs"]
@@ -26,15 +43,17 @@ mod needs;
 #[path = "common/principals.rs"]
 mod principals;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use base64::Engine;
+use futures_util::future::join_all;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -44,22 +63,341 @@ use uuid::Uuid;
 use needs::{PASSWORD, call, request_from, sample_options};
 use principals::{World, cookie, world};
 
-/// The read rule of every hidden field: only Editors and Admins see it. Authors may still
-/// write it, so an Author's own document can hold a value written by its Author.
+/// Who may write a hidden field: Authors too, so an Author's own document can hold a value
+/// written by its Author.
+fn writers() -> Value {
+    json!({"role": ["author", "editor", "admin"]})
+}
+
+/// The read rule of most hidden fields: only Editors and Admins see it.
 fn hidden() -> Value {
-    let writers = json!({"role": ["author", "editor", "admin"]});
-    json!({"read": {"role": ["editor", "admin"]}, "create": writers, "update": writers})
+    ruled(json!({"role": ["editor", "admin"]}))
+}
+
+/// A field rule reading `read`, written by `writers`.
+fn ruled(read: Value) -> Value {
+    json!({"read": read, "create": writers(), "update": writers()})
 }
 
 const VAULT: &str = "vault";
 const REL: &str = "rel";
 const MEDIA: &str = "media";
+const SHAPES: &str = "shapes";
+const DERIVED: &str = "derived";
 const GLOBAL: &str = "settings";
-/// Canaries kept where no route reads, by design: a job's `last_error` and its payload.
-const NEVER_SERVED: [&str; 2] = ["job-last-error", "job-payload"];
+/// Canaries kept where no route reads, by design: a job's `last_error`, its payload, and
+/// the parts of a kept problem `jobs_api::SHOWN` leaves out.
+const NEVER_SERVED: [&str; 4] = [
+    "job-last-error",
+    "job-payload",
+    "job-result-detail",
+    "job-result-referrers",
+];
+/// The slug made `from` a hidden field: I3 in the step 23 review, refused at schema save
+/// by #701 (`fix/derived-hidden-values`). A stored schema still makes one, so the fixture
+/// writes it by SQL and the leak is expected here. When a slug stops copying the value,
+/// the sweep says so and this goes.
+const KNOWN_LEAK: &str = "derived-slugsrc";
+/// Data rows where the Admin, who reads every field, still sees no canary, and why. A row
+/// here where the Admin does see one fails, so the list can't outlive its reasons.
+const NO_VALUES: [(&str, &str); 7] = [
+    (
+        "GET /api/{collection}/{id}/versions",
+        "a versions list holds IDs, dates and status, no field values",
+    ),
+    (
+        "GET /api/globals/{slug}/versions",
+        "a versions list holds IDs, dates and status, no field values",
+    ),
+    (
+        "GET /api/{collection}/{id}/references",
+        "references name each linking document and the path of its link, no field values",
+    ),
+    (
+        "GET /api/{collection}/file/{filename}",
+        "a file's bytes, which hold no field",
+    ),
+    (
+        "PUT /api/admin/collections/{slug}",
+        "a schema change answers its schema, or counts what it would do to documents",
+    ),
+    (
+        "POST /api/admin/collections/{slug}/preview",
+        "a change preview counts what a change would do to documents, naming no value",
+    ),
+    ("POST /api/setup", "setup has run already, so it's refused"),
+];
 
 /// How many `rel` documents the chain from `vault` has: one per populate depth.
 const CHAIN: usize = 5;
+
+/// How long each of a canary's two random tokens is.
+const TOKEN_LEN: usize = 10;
+
+/// The shortest piece of a canary's random token reported as a partial match.
+fn partial_min() -> usize {
+    std::env::var("CANARY_PARTIAL_MIN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8)
+        .clamp(4, TOKEN_LEN)
+}
+
+/// Who may see a canary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Vis {
+    /// Under a field rule no swept caller passes.
+    Hidden,
+    /// Under `{"signedIn": true}`: hidden from signed-out callers only.
+    SignedIn,
+    /// In a visible field of a copy only some callers may read.
+    Title(Of),
+    /// Kept where no route reads, by design: everyone's answers count, the Admin's too.
+    Never,
+    /// `KNOWN_LEAK`: recorded, not failed.
+    Known,
+}
+
+/// Whose copy a visible canary sits in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Of {
+    /// What's published: anyone's to read.
+    Published,
+    /// A draft or trashed copy of the Author's.
+    Own,
+    /// A draft of `author2`'s.
+    Other,
+    /// A draft, trashed or never-published copy of the Admin's.
+    Admin,
+    /// `a`'s draft, which the curator's share link reads.
+    A,
+}
+
+/// What a swept caller may see besides published copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sees {
+    /// Every field: the control.
+    Admin,
+    /// Every copy (content `all`), no hidden field.
+    Content,
+    /// `a`'s draft: a share link for it.
+    Share,
+    /// Their own drafts and trash.
+    Author,
+    Published,
+}
+
+fn may_see(sees: Sees, of: Of) -> bool {
+    match sees {
+        Sees::Admin | Sees::Content => true,
+        Sees::Share => matches!(of, Of::Published | Of::A),
+        Sees::Author => matches!(of, Of::Published | Of::Own),
+        Sees::Published => of == Of::Published,
+    }
+}
+
+struct Canary {
+    place: String,
+    value: String,
+    vis: Vis,
+}
+
+/// Every canary, and each piece of its tokens `find` looks for.
+struct Planted {
+    min: usize,
+    list: Vec<Canary>,
+    /// Each `min`-long piece of either token, lowercase: the canaries holding it.
+    index: HashMap<Vec<u8>, Vec<usize>>,
+}
+
+/// `TOKEN_LEN` letters from `g` to `z`: never part of a UUID, a hex string or a number.
+fn token() -> String {
+    (0..TOKEN_LEN)
+        .map(|_| char::from(b'g' + rand::random::<u8>() % 20))
+        .collect()
+}
+
+impl Planted {
+    fn new(min: usize) -> Self {
+        Self {
+            min,
+            list: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    /// A new canary for `place`: `<token>-CANARY-<place>-<token>`, a random token at each
+    /// end so a value cut short still shows one.
+    fn plant(&mut self, place: &str, vis: Vis) -> String {
+        let tokens = [token(), token()];
+        let value = format!("{}-CANARY-{place}-{}", tokens[0], tokens[1]);
+        let id = self.list.len();
+        for t in &tokens {
+            for piece in t.as_bytes().windows(self.min) {
+                let ids = self.index.entry(piece.to_vec()).or_default();
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        self.list.push(Canary {
+            place: place.to_owned(),
+            value: value.clone(),
+            vis,
+        });
+        value
+    }
+
+    /// Every canary `hay` holds: its index, how it was found (the view of `hay` it was in,
+    /// and whether whole or only a piece of a token) and the text around it. Case is
+    /// ignored, and `hay` is read as it is, percent-decoded, with JSON `\u` escapes undone,
+    /// and with each run of hex or base64 (standard or URL-safe, at any offset) decoded.
+    fn find(&self, hay: &[u8]) -> Vec<(usize, String, String)> {
+        let mut found: BTreeMap<usize, (String, String)> = BTreeMap::new();
+        for (view, bytes) in views(hay, self.min) {
+            let lower = bytes.to_ascii_lowercase();
+            for run in lower.split(|b| !matches!(b, b'g'..=b'z')) {
+                if run.len() < self.min {
+                    continue;
+                }
+                let start = run.as_ptr() as usize - lower.as_ptr() as usize;
+                for (k, piece) in run.windows(self.min).enumerate() {
+                    for &id in self.index.get(piece).into_iter().flatten() {
+                        if found.contains_key(&id) {
+                            continue;
+                        }
+                        let value = self.list[id].value.to_ascii_lowercase();
+                        let whole = match find(&lower, value.as_bytes()) {
+                            Some(_) => "whole",
+                            None => "partial",
+                        };
+                        let at = start + k;
+                        let from = at.saturating_sub(120);
+                        let to = (at + self.min + 120).min(bytes.len());
+                        let excerpt = String::from_utf8_lossy(&bytes[from..to]).into_owned();
+                        found.insert(id, (format!("{view}, {whole}"), excerpt));
+                    }
+                }
+            }
+        }
+        found
+            .into_iter()
+            .map(|(id, (how, excerpt))| (id, how, excerpt))
+            .collect()
+    }
+}
+
+/// `hay` in each form a canary could be carried in: as it is, then decoded each way.
+fn views(hay: &[u8], min: usize) -> Vec<(&'static str, Cow<'_, [u8]>)> {
+    let mut out = vec![("raw", Cow::Borrowed(hay))];
+    if hay.contains(&b'%') {
+        out.push(("percent-decoded", Cow::Owned(percent_decode(hay))));
+    }
+    if find(hay, b"\\u").is_some() {
+        out.push(("\\u-unescaped", Cow::Owned(unescape_u(hay))));
+    }
+    // A run must be long enough to hold a whole piece once decoded.
+    let mut hex = Vec::new();
+    for run in hay
+        .split(|b| !b.is_ascii_hexdigit())
+        .filter(|r| r.len() >= 2 * min)
+    {
+        for skip in 0..2 {
+            for pair in run[skip..].as_chunks::<2>().0 {
+                let pair = std::str::from_utf8(pair).unwrap();
+                hex.push(u8::from_str_radix(pair, 16).unwrap());
+            }
+            hex.push(b'\n');
+        }
+    }
+    if !hex.is_empty() {
+        out.push(("hex-decoded", Cow::Owned(hex)));
+    }
+    let b64 = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_');
+    let mut decoded = Vec::new();
+    for run in hay
+        .split(|b| !b64(b))
+        .filter(|r| r.len() >= min * 4 / 3 + 4)
+    {
+        let standard: Vec<u8> = run
+            .iter()
+            .map(|&b| match b {
+                b'-' => b'+',
+                b'_' => b'/',
+                b => b,
+            })
+            .collect();
+        // Its last group may be short (padding isn't part of the run): one character alone
+        // holds no whole byte.
+        let lenient = base64::engine::GeneralPurpose::new(
+            &base64::alphabet::STANDARD,
+            base64::engine::GeneralPurposeConfig::new()
+                .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent)
+                .with_decode_allow_trailing_bits(true),
+        );
+        for skip in 0..4 {
+            let r = &standard[skip..];
+            let r = &r[..r.len() - usize::from(r.len() % 4 == 1)];
+            if let Ok(bytes) = lenient.decode(r) {
+                decoded.extend(bytes);
+                decoded.push(b'\n');
+            }
+        }
+    }
+    if !decoded.is_empty() {
+        out.push(("base64-decoded", Cow::Owned(decoded)));
+    }
+    out
+}
+
+fn percent_decode(hay: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hay.len());
+    let mut i = 0;
+    while i < hay.len() {
+        let byte = (hay[i] == b'%' && i + 2 < hay.len())
+            .then(|| std::str::from_utf8(&hay[i + 1..i + 3]).ok())
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match byte {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(hay[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn unescape_u(hay: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hay.len());
+    let mut i = 0;
+    while i < hay.len() {
+        let c = (hay[i..].starts_with(b"\\u") && i + 6 <= hay.len())
+            .then(|| std::str::from_utf8(&hay[i + 2..i + 6]).ok())
+            .flatten()
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .and_then(char::from_u32);
+        match c {
+            Some(c) => {
+                out.extend(c.to_string().as_bytes());
+                i += 6;
+            }
+            None => {
+                out.push(hay[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
 
 /// How a swept caller presents itself.
 #[derive(Clone)]
@@ -71,13 +409,30 @@ enum Cred {
     Share(String),
 }
 
-/// A swept caller: a label for failures, how it's sent, and whose session writes the
-/// documents a write route acts on for it (an Author's own, so own-only writes succeed).
+/// How a caller's credential was made, so a twin's can be made the same way.
+#[derive(Clone)]
+enum Kind {
+    Anonymous,
+    Cookie,
+    Bearer,
+    Key(Vec<String>),
+    /// A share link of the document (the global's for `None`).
+    Share(Option<String>),
+    /// A preview token on `vault` document.
+    Preview(String),
+}
+
+/// A swept caller: a label for failures, how it's sent, whose session writes the
+/// documents a write route acts on for it (an Author's own, so own-only writes succeed),
+/// the account behind it, and what it may see.
 #[derive(Clone)]
 struct Caller {
     label: String,
     cred: Cred,
     writer: String,
+    user: Option<Uuid>,
+    kind: Kind,
+    sees: Sees,
 }
 
 /// One answer, as bytes.
@@ -93,20 +448,33 @@ impl Raw {
     }
 }
 
+/// A canary found in an answer.
+struct Hit {
+    place: String,
+    vis: Vis,
+    /// Where: the body or a header, and how it was found.
+    part: String,
+    excerpt: String,
+}
+
 /// The world, with every canary planted.
 struct Fx {
     w: World,
-    /// Every canary: (where it's stored, its value).
-    planted: Mutex<Vec<(String, String)>>,
+    planted: Mutex<Planted>,
     n: AtomicUsize,
     /// `vault` documents by name: `a` (the Admin's), `own` (the Author's), `other`
-    /// (`author2`'s), `unpublished` (a draft never published), and the jobs' `j1`, `j2`,
-    /// `j3`.
+    /// (`author2`'s), `unpublished` (a draft never published), `sched` (scheduled), and
+    /// the jobs' `j1`, `j2`, `j3`.
     docs: BTreeMap<&'static str, String>,
     /// Trashed `vault` documents: the Admin's and the Author's.
     trashed: Vec<String>,
     /// The `rel` chain: `rel[0]` is what `vault` links to, each links to the next.
     rel: Vec<String>,
+    /// Documents of other collections: a `rel` draft never published that `own`'s draft
+    /// links to, the `shapes` document and the `derived` one.
+    extra: Vec<(&'static str, String)>,
+    /// The `derived` document everything links to.
+    derived: String,
     /// The `media` document and its file's name.
     media: String,
     filename: String,
@@ -118,7 +486,7 @@ struct Fx {
     ids: HashMap<&'static str, Uuid>,
     cookies: HashMap<&'static str, String>,
     callers: Vec<Caller>,
-    /// Keeps the curator's preview token minted for the sweep's length.
+    /// The files of the router remade once the SQL-written schema is in place.
     _dir: tempfile::TempDir,
 }
 
@@ -130,13 +498,24 @@ fn id_of(v: &Value) -> String {
         .to_owned()
 }
 
-/// A rich text value linking to `rel` document `id`.
-fn links_to(id: &str) -> Value {
+/// A rich text value linking to document `id` of `to`.
+fn link_to(to: &str, id: &str) -> Value {
     json!({"type": "doc", "content": [{"type": "paragraph", "content": [
         {"type": "text", "text": "see", "marks": [
-            {"type": "link", "attrs": {"doc": {"relationTo": REL, "value": id}}}
+            {"type": "link", "attrs": {"doc": {"relationTo": to, "value": id}}}
         ]}
     ]}]})
+}
+
+/// A day from now, as RFC 3339.
+async fn soon(pool: &PgPool) -> String {
+    (common::db_now(pool).await + time::Duration::days(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+fn row_key(row: &RouteInfo) -> String {
+    format!("{} {}", row.method, row.path)
 }
 
 impl Fx {
@@ -144,14 +523,27 @@ impl Fx {
         self.n.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// A new canary for `place`, recorded.
+    /// A new canary for `place`, hidden from every swept caller.
     fn plant(&self, place: &str) -> String {
-        let value = format!("CANARY-{place}-{:08x}", rand::random::<u32>());
-        self.planted
-            .lock()
-            .unwrap()
-            .push((place.to_owned(), value.clone()));
-        value
+        self.plant_as(place, Vis::Hidden)
+    }
+
+    fn plant_as(&self, place: &str, vis: Vis) -> String {
+        self.planted.lock().unwrap().plant(place, vis)
+    }
+
+    /// A visible canary in a copy of `of`'s.
+    fn title(&self, place: &str, of: Of) -> String {
+        self.plant_as(&format!("{place}-title"), Vis::Title(of))
+    }
+
+    /// The canary planted for `place`.
+    fn value_of(&self, place: &str) -> String {
+        let planted = self.planted.lock().unwrap();
+        let c = planted.list.iter().find(|c| c.place == place);
+        c.unwrap_or_else(|| panic!("no canary `{place}`"))
+            .value
+            .clone()
     }
 
     fn admin(&self) -> &str {
@@ -166,6 +558,23 @@ impl Fx {
         self.w.site.ok_as(who, method, uri, body).await
     }
 
+    /// Rich text linking to `rel[0]` and to the `derived` document (whose `url` and first
+    /// text field name a hidden field), and a relationship node to it.
+    fn body_links(&self) -> Value {
+        let (rel, der) = (&self.rel[0], &self.derived);
+        json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "see", "marks": [
+                    {"type": "link", "attrs": {"doc": {"relationTo": REL, "value": rel}}}
+                ]},
+                {"type": "text", "text": "derived", "marks": [
+                    {"type": "link", "attrs": {"doc": {"relationTo": DERIVED, "value": der}}}
+                ]}
+            ]},
+            {"type": "relationship", "attrs": {"relationTo": DERIVED, "value": der}}
+        ]})
+    }
+
     /// Every hidden value a `vault` save can hold, each a canary of `place`.
     fn vault_data(&self, place: &str) -> Value {
         json!({
@@ -174,7 +583,47 @@ impl Fx {
             "rows": [{"label": "shown", "hid": self.plant(&format!("{place}-row"))}],
             "rel": self.rel[0],
             "img": self.media,
-            "body": links_to(&self.rel[0]),
+            "der": self.derived,
+            "body": self.body_links(),
+        })
+    }
+
+    /// Every hidden shape a `shapes` save can hold, each a canary of `place-<shape>`.
+    fn shapes_data(&self, place: &str) -> Value {
+        let p = |shape: &str| self.plant(&format!("{place}-{shape}"));
+        let text = |t: String| {
+            json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+                {"type": "text", "text": t}
+            ]}]})
+        };
+        let der = &self.derived;
+        json!({
+            "layout": [{"blockType": "hero", "heading": "shown", "hid": p("block")}],
+            "hiddenLayout": [{"blockType": "hero", "heading": p("hidden-blocks")}],
+            "body": {"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "derived", "marks": [
+                        {"type": "link", "attrs": {"doc": {"relationTo": DERIVED, "value": der}}}
+                    ]}
+                ]},
+                {"type": "block", "attrs": {"blockType": "callout",
+                    "fields": {"text": "shown", "hid": p("block-node")}}},
+                {"type": "upload", "attrs": {"relationTo": MEDIA, "value": self.media,
+                    "fields": {"credit": "shown", "caption": p("upload-node")}}},
+                {"type": "relationship", "attrs": {"relationTo": DERIVED, "value": der}}
+            ]},
+            "seo": {"t": "shown", "hid": p("tab")},
+            "priv": {"x": p("group")},
+            "privRows": [{"x": p("array")}],
+            "blob": {"k": p("json")},
+            "tags": [p("has-many")],
+            "notes": text(p("rich-text")),
+            "long": p("textarea"),
+            "src": p("code"),
+            "rFalse": p("rule-false"),
+            "rAnd": p("rule-and"),
+            "rOr": p("rule-or"),
+            "rSigned": self.plant_as(&format!("{place}-rule-signed-in"), Vis::SignedIn),
         })
     }
 
@@ -198,15 +647,25 @@ impl Fx {
     /// A new `vault` document of `writer`'s: published holding canaries of `<tag>-v1`, and
     /// its draft since holding `<tag>-draft`. Its ID and versions.
     async fn fresh(&self, writer: &str, tag: &str) -> (String, Vec<String>) {
+        self.fresh_titled(writer, tag, None).await
+    }
+
+    /// `fresh`, its titles canaries too (in copies of `of`'s) when `of` is given.
+    async fn fresh_titled(&self, writer: &str, tag: &str, of: Option<Of>) -> (String, Vec<String>) {
         let n = self.next();
         let body = json!({"title": format!("fresh {n}"), "code": format!("f{n}")});
         let id = id_of(&self.ok_as(writer, Method::POST, "/api/vault", body).await);
         let at = format!("/api/vault/{id}");
-        let data = self.vault_data(&format!("{tag}{n}-v1"));
+        let place = format!("{tag}{n}-v1");
+        let mut data = self.vault_data(&place);
+        let mut draft = json!({"secret": self.plant(&format!("{tag}{n}-draft"))});
+        if let Some(of) = of {
+            data["title"] = self.title(&place, of).into();
+            draft["title"] = self.title(&format!("{tag}{n}-draft"), of).into();
+        }
         self.ok(Method::PATCH, &at, data).await;
         self.ok(Method::POST, &format!("{at}/publish"), Value::Null)
             .await;
-        let draft = json!({"secret": self.plant(&format!("{tag}{n}-draft"))});
         self.ok(Method::PATCH, &at, draft).await;
         let versions = self.version_ids(&at).await;
         (id, versions)
@@ -214,12 +673,17 @@ impl Fx {
 
     /// `fresh`, then trashed by `writer`.
     async fn fresh_trashed(&self, writer: &str, tag: &str) -> String {
-        self.fresh_trashed_with_versions(writer, tag).await.0
+        self.fresh_trashed_with_versions(writer, tag, None).await.0
     }
 
-    /// `fresh_trashed`, with the versions it had.
-    async fn fresh_trashed_with_versions(&self, writer: &str, tag: &str) -> (String, Vec<String>) {
-        let (id, versions) = self.fresh(writer, tag).await;
+    /// `fresh_titled`, then trashed by `writer`, with the versions it had.
+    async fn fresh_trashed_with_versions(
+        &self,
+        writer: &str,
+        tag: &str,
+        of: Option<Of>,
+    ) -> (String, Vec<String>) {
+        let (id, versions) = self.fresh_titled(writer, tag, of).await;
         let (status, json) = self
             .w
             .site
@@ -232,6 +696,44 @@ impl Fx {
             .await;
         assert_eq!(status, 204, "trash {id}: {json}");
         (id, versions)
+    }
+
+    /// A new `rel` document of `writer`'s holding a canary, trashed.
+    async fn fresh_rel_trashed(&self, writer: &str) {
+        let n = self.next();
+        let body = json!({"title": "gone", "secret": self.plant(&format!("rel-gone{n}"))});
+        let id = id_of(&self.ok_as(writer, Method::POST, "/api/rel", body).await);
+        let at = format!("/api/rel/{id}");
+        let (status, json) = self
+            .w
+            .site
+            .send(&Method::DELETE, &at, None, Some(writer))
+            .await;
+        assert_eq!(status, 204, "trash {at}: {json}");
+    }
+
+    /// A collection of its own with a hidden field and a published document holding a
+    /// canary there: its slug.
+    async fn throwaway_collection(&self) -> String {
+        let slug = format!("gone{}", self.next());
+        self.ok(
+            Method::POST,
+            "/api/admin/collections",
+            json!({"slug": slug, "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "secret", "type": "text", "access": hidden()}
+            ]}),
+        )
+        .await;
+        let body = json!({"title": "gone", "secret": self.plant(&format!("{slug}-doc"))});
+        let id = id_of(&self.ok(Method::POST, &format!("/api/{slug}"), body).await);
+        self.ok(
+            Method::POST,
+            &format!("/api/{slug}/{id}/publish"),
+            Value::Null,
+        )
+        .await;
+        slug
     }
 
     /// The global saved again with new canaries: published, then a newer draft. Its
@@ -249,11 +751,71 @@ impl Fx {
         self.version_ids(&at).await
     }
 
+    /// The account behind `caller` (the Admin's for a signed-out one).
+    fn user_of(&self, caller: &Caller) -> Uuid {
+        caller.user.unwrap_or(self.ids["admin"])
+    }
+
+    /// A caller like `c` on an account of its own with the same role (a pin of its own
+    /// planted), its credential made the same way: for rows that end what they're sent
+    /// with, so `c` itself keeps working.
+    async fn twin(&self, c: &Caller) -> Caller {
+        let Some(user) = c.user else {
+            return c.clone();
+        };
+        let n = self.next();
+        let role: String = sqlx::query_scalar("SELECT role FROM accounts WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(self.w.pool())
+            .await
+            .unwrap();
+        let id = self.w.account(&format!("twin{n}@example.com"), &role).await;
+        let pin = self.plant(&format!("user-twin{n}"));
+        self.ok(
+            Method::PATCH,
+            &format!("/api/users/{id}"),
+            json!({"pin": pin}),
+        )
+        .await;
+        let session = || async { self.w.session(id).await.1 };
+        let cred = match &c.kind {
+            Kind::Anonymous => Cred::Anonymous,
+            Kind::Cookie => Cred::Cookie(cookie(&session().await)),
+            Kind::Bearer => Cred::Bearer(session().await),
+            Kind::Key(scopes) => Cred::Bearer(self.w.key(id, scopes).await.1),
+            Kind::Share(doc) => {
+                let slug = if doc.is_some() { VAULT } else { GLOBAL };
+                Cred::Share(self.w.share_token(id, slug, doc.as_deref()).await.1)
+            }
+            Kind::Preview(doc) => {
+                let browser = cookie(&session().await);
+                Cred::Bearer(preview_token(self, &browser, doc).await)
+            }
+        };
+        Caller {
+            label: format!("twin of {}", c.label),
+            cred,
+            writer: c.writer.clone(),
+            user: Some(id),
+            kind: c.kind.clone(),
+            // Not the owner of the Author's documents.
+            sees: match c.sees {
+                Sees::Author => Sees::Published,
+                s => s,
+            },
+        }
+    }
+
     /// A client address of its own for each request, so no per-address limit decides an
     /// answer.
     fn peer(&self) -> IpAddr {
         let n = self.next();
-        IpAddr::V4(Ipv4Addr::new(198, 19, (n / 250) as u8, (n % 250) as u8 + 1))
+        IpAddr::V4(Ipv4Addr::new(
+            198,
+            19,
+            (n / 250 % 256) as u8,
+            (n % 250) as u8 + 1,
+        ))
     }
 
     async fn send(
@@ -294,32 +856,30 @@ impl Fx {
         }
     }
 
-    /// Every canary `raw` holds, each with where it was found and the text around it.
-    fn leaks(&self, raw: &Raw) -> Vec<(String, String, String)> {
-        let planted = self.planted.lock().unwrap().clone();
+    /// Every canary `raw` holds, in its body or any header.
+    fn leaks(&self, raw: &Raw) -> Vec<Hit> {
+        let planted = self.planted.lock().unwrap();
         let mut out = Vec::new();
-        for (place, value) in &planted {
-            let needles = needles(value);
-            let mut found = |part: &str, hay: &[u8]| {
-                for needle in &needles {
-                    if let Some(at) = find(hay, needle.as_bytes()) {
-                        let from = at.saturating_sub(120);
-                        let to = (at + needle.len() + 120).min(hay.len());
-                        let excerpt = String::from_utf8_lossy(&hay[from..to]).into_owned();
-                        out.push((place.clone(), part.to_owned(), excerpt));
-                        return;
-                    }
-                }
-            };
-            found("body", &raw.bytes);
-            for (name, v) in &raw.headers {
-                found(&format!("header {name}"), v.as_bytes());
+        let mut scan = |part: &str, hay: &[u8]| {
+            for (id, how, excerpt) in planted.find(hay) {
+                let c = &planted.list[id];
+                out.push(Hit {
+                    place: c.place.clone(),
+                    vis: c.vis,
+                    part: format!("{part} ({how})"),
+                    excerpt,
+                });
             }
+        };
+        scan("body", &raw.bytes);
+        for (name, v) in &raw.headers {
+            scan(&format!("header {name}"), v.as_bytes());
         }
         out
     }
 
-    /// Sends, and records any canary in the answer as a failure of `caller`.
+    /// Sends, and records each canary in the answer: a failure of `caller` when it may not
+    /// see it, or when the row (`log.row`) is marked as carrying no document data at all.
     async fn check(
         &self,
         caller: &Caller,
@@ -340,37 +900,46 @@ impl Fx {
         if raw.status.is_success() || raw.status.is_redirection() {
             log.succeeded.insert(line.clone());
         }
-        for (place, part, excerpt) in self.leaks(&raw) {
-            log.failures.push(format!(
-                "{line} as {} -> {}: the canary of `{place}` is in the {part}: ...{excerpt}...",
-                caller.label, raw.status
-            ));
+        for hit in self.leaks(&raw) {
+            let at = format!(
+                "{line} as {} -> {}: the canary of `{}` is in the {}: ...{}...",
+                caller.label, raw.status, hit.place, hit.part, hit.excerpt
+            );
+            if let Some((row, docs)) = &log.row {
+                if caller.sees == Sees::Admin {
+                    let seen = log.admin_seen.entry(row.clone()).or_default();
+                    seen.insert(hit.place.clone());
+                }
+                if !docs {
+                    log.failures.push(format!(
+                        "{at}\n    ({row} is marked as carrying no document data: mark it \
+                         `.docs()` in the route table)"
+                    ));
+                    continue;
+                }
+            }
+            let admin = caller.sees == Sees::Admin;
+            let leak = match hit.vis {
+                Vis::Never => true,
+                Vis::Known => {
+                    if !admin {
+                        log.known.insert(hit.place.clone());
+                    }
+                    false
+                }
+                _ if admin => false,
+                Vis::Hidden => true,
+                Vis::SignedIn => matches!(caller.cred, Cred::Anonymous),
+                Vis::Title(of) => !may_see(caller.sees, of),
+            };
+            if leak {
+                log.failures.push(at);
+            } else {
+                log.seen.insert((caller.label.clone(), hit.place.clone()));
+            }
         }
         raw
     }
-}
-
-/// `value` as it appears in an answer: as it is, and base64-encoded (standard and URL-safe,
-/// at each of the three byte offsets it could start at), as in a cursor or a token.
-fn needles(value: &str) -> Vec<String> {
-    let mut out = vec![value.to_owned()];
-    let bytes = value.as_bytes();
-    for skip in 0..3 {
-        // The groups of three bytes wholly inside the value, starting `skip` bytes in.
-        let inner = &bytes[skip..];
-        let inner = &inner[..inner.len() / 3 * 3];
-        for engine in [
-            base64::engine::general_purpose::STANDARD_NO_PAD,
-            base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        ] {
-            out.push(engine.encode(inner));
-        }
-    }
-    out
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// What a sweep sent and what it found.
@@ -380,16 +949,86 @@ struct Log {
     /// Each request that succeeded, as `METHOD URI`.
     succeeded: BTreeSet<String>,
     failures: Vec<String>,
+    /// Each canary a caller saw that it may see, as (caller, place).
+    seen: BTreeSet<(String, String)>,
+    /// `KNOWN_LEAK` places swept callers saw.
+    known: BTreeSet<String>,
+    /// The row being swept, and whether it's marked as carrying document data.
+    row: Option<(String, bool)>,
+    /// Each canary the Admin saw, by row.
+    admin_seen: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Log {
     fn assert_clean(&self, what: &str) {
         assert!(
             self.failures.is_empty(),
-            "{what}: {} answers carried a hidden field's canary:\n{}",
+            "{what}: {} answers carried a canary their caller may not see:\n{}",
             self.failures.len(),
             self.failures.join("\n")
         );
+    }
+
+    /// An empty log for one caller's share of the row being swept.
+    fn fork(&self) -> Log {
+        Log {
+            row: self.row.clone(),
+            ..Log::default()
+        }
+    }
+
+    fn merge(&mut self, other: Log) {
+        self.sent += other.sent;
+        self.succeeded.extend(other.succeeded);
+        self.failures.extend(other.failures);
+        self.seen.extend(other.seen);
+        self.known.extend(other.known);
+        for (row, places) in other.admin_seen {
+            self.admin_seen.entry(row).or_default().extend(places);
+        }
+    }
+
+    /// Whether `label` saw the canary of `place`.
+    fn saw(&self, label: &str, place: &str) -> bool {
+        self.seen.contains(&(label.to_owned(), place.to_owned()))
+    }
+}
+
+/// A `read` preview token on `vault` document `doc`, minted as the browser holding
+/// `browser`.
+async fn preview_token(fx: &Fx, browser: &str, doc: &str) -> String {
+    fx.ok_as(
+        browser,
+        Method::POST,
+        &format!("/api/vault/{doc}/preview"),
+        json!({"previewToken": true}),
+    )
+    .await["previewToken"]["token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no preview token on {doc}"))
+        .to_owned()
+}
+
+/// Waits for the API to serve `slug`'s schema with a field `name`, after a write by SQL.
+async fn wait_for_field(fx: &Fx, slug: &str, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let got = fx
+            .ok(
+                Method::GET,
+                &format!("/api/admin/collections/{slug}"),
+                Value::Null,
+            )
+            .await;
+        let fields = got["schema"]["fields"].as_array().cloned();
+        if fields.into_iter().flatten().any(|f| f["name"] == name) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{slug} never served `{name}`: {got}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -428,7 +1067,6 @@ async fn fixtures(pool: PgPool) -> Fx {
     )
     .await;
 
-    let fx_dir = tempfile::tempdir().unwrap();
     let schemas = [
         json!({"slug": MEDIA, "upload": true, "fields": [
             {"name": "alt", "type": "text"},
@@ -440,6 +1078,18 @@ async fn fixtures(pool: PgPool) -> Fx {
             {"name": "next", "type": "relationship", "relationTo": REL},
             {"name": "backlinks", "type": "join", "collection": VAULT, "on": "rel"}
         ]}),
+        // Every place a value is copied out of a field names `secret`, its first text
+        // field: the `url` a link renders, a link target's title, the jobs' `useAsTitle`,
+        // and the preview, share and live-preview templates.
+        json!({"slug": DERIVED, "versions": {"drafts": true}, "url": "/x/{secret}",
+               "admin": {"useAsTitle": "secret",
+                         "preview": {"url": "/p/{secret}", "shareUrl": "/s/{secret}?t={token}"},
+                         "livePreview": {"url": "/l/{secret}"}},
+               "fields": [
+            {"name": "secret", "type": "text", "access": hidden()},
+            {"name": "title", "type": "text"},
+            {"name": "slugsrc", "type": "text", "access": hidden()}
+        ]}),
     ];
     // `rel`'s join names `vault`, so `vault` comes between: made first without the join.
     site.ok(Method::POST, "/api/admin/collections", schemas[0].clone())
@@ -448,12 +1098,17 @@ async fn fixtures(pool: PgPool) -> Fx {
     rel_first["fields"].as_array_mut().unwrap().pop();
     site.ok(Method::POST, "/api/admin/collections", rel_first)
         .await;
+    site.ok(Method::POST, "/api/admin/collections", schemas[2].clone())
+        .await;
+    // The preview URL names no hidden field, so the curator's preview token can be
+    // minted; the share and live-preview URLs do.
     site.ok(
         Method::POST,
         "/api/admin/collections",
         json!({"slug": VAULT, "versions": {"drafts": true},
-               "admin": {"preview": {"url": "/p/{id}", "shareUrl": "/p/{id}"},
-                         "livePreview": {"url": "/p/{id}"}},
+               "admin": {"useAsTitle": "secret",
+                         "preview": {"url": "/p/{id}", "shareUrl": "/s/{secret}?t={token}"},
+                         "livePreview": {"url": "/l/{id}/{secret}"}},
                "fields": [
             {"name": "title", "type": "text"},
             {"name": "code", "type": "text", "unique": true},
@@ -469,7 +1124,9 @@ async fn fixtures(pool: PgPool) -> Fx {
             ]},
             {"name": "rel", "type": "relationship", "relationTo": REL},
             {"name": "img", "type": "upload", "relationTo": MEDIA},
-            {"name": "body", "type": "richText", "relationTo": [REL]}
+            {"name": "der", "type": "relationship", "relationTo": DERIVED},
+            {"name": "body", "type": "richText", "relationTo": [REL, DERIVED]},
+            {"name": "derSecret", "type": "text", "virtual": "der.secret"}
         ]}),
     )
     .await;
@@ -479,12 +1136,52 @@ async fn fixtures(pool: PgPool) -> Fx {
         json!({"schema": schemas[1]}),
     )
     .await;
+    let h = hidden();
+    site.ok(
+        Method::POST,
+        "/api/admin/collections",
+        json!({"slug": SHAPES, "versions": {"drafts": true}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "layout", "type": "blocks", "blocks": [{"slug": "hero", "fields": [
+                {"name": "heading", "type": "text"},
+                {"name": "hid", "type": "text", "access": h}]}]},
+            {"name": "hiddenLayout", "type": "blocks", "access": h, "blocks": [
+                {"slug": "hero", "fields": [{"name": "heading", "type": "text"}]}]},
+            {"name": "body", "type": "richText", "relationTo": [MEDIA, DERIVED],
+             "blocks": [{"slug": "callout", "fields": [
+                {"name": "text", "type": "text"},
+                {"name": "hid", "type": "text", "access": h}]}],
+             "upload": {"collections": {MEDIA: {"fields": [
+                {"name": "credit", "type": "text"},
+                {"name": "caption", "type": "text", "access": h}]}}}},
+            {"type": "tabs", "tabs": [{"name": "seo", "label": "SEO", "fields": [
+                {"name": "t", "type": "text"},
+                {"name": "hid", "type": "text", "access": h}]}]},
+            {"name": "priv", "type": "group", "access": h, "fields": [
+                {"name": "x", "type": "text"}]},
+            {"name": "privRows", "type": "array", "access": h, "fields": [
+                {"name": "x", "type": "text"}]},
+            {"name": "blob", "type": "json", "access": h},
+            {"name": "tags", "type": "text", "hasMany": true, "access": h},
+            {"name": "notes", "type": "richText", "access": h},
+            {"name": "long", "type": "textarea", "access": h},
+            {"name": "src", "type": "code", "access": h},
+            // The other rule forms a field may use.
+            {"name": "rFalse", "type": "text", "access": ruled(json!(false))},
+            {"name": "rAnd", "type": "text", "access": ruled(json!({"and": [
+                {"signedIn": true}, {"role": ["editor", "admin"]}]}))},
+            {"name": "rOr", "type": "text", "access": ruled(json!({"or": [
+                {"role": ["editor"]}, {"role": ["admin"]}]}))},
+            {"name": "rSigned", "type": "text", "access": ruled(json!({"signedIn": true}))}
+        ]}),
+    )
+    .await;
     site.ok(
         Method::POST,
         "/api/admin/collections",
         json!({"slug": GLOBAL, "kind": "global", "versions": {"drafts": true},
-               "admin": {"preview": {"url": "/p", "shareUrl": "/p"},
-                         "livePreview": {"url": "/p"}},
+               "admin": {"preview": {"url": "/p/{secret}", "shareUrl": "/s/{secret}?t={token}"},
+                         "livePreview": {"url": "/l/{secret}"}},
                "fields": [
             {"name": "title", "type": "text"},
             {"name": "secret", "type": "text", "access": hidden()},
@@ -493,13 +1190,34 @@ async fn fixtures(pool: PgPool) -> Fx {
     )
     .await;
 
+    // A slug made from a hidden field (`KNOWN_LEAK`): written by SQL, since #701 refuses
+    // it at every schema save, and a stored one still loads and makes slugs.
+    sqlx::query(
+        "UPDATE collections
+         SET schema = jsonb_set(schema, '{fields}', (schema -> 'fields') || $2::jsonb),
+             schema_version = schema_version + 1, updated_at = now()
+         WHERE slug = $1",
+    )
+    .bind(DERIVED)
+    .bind(json!([{"name": "slug", "type": "slug", "from": "slugsrc"}]))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("SELECT pg_notify('tachyon_schema', $1)")
+        .bind(DERIVED)
+        .execute(&pool)
+        .await
+        .unwrap();
+
     let mut fx = Fx {
         w,
-        planted: Mutex::default(),
+        planted: Mutex::new(Planted::new(partial_min())),
         n: AtomicUsize::new(0),
         docs: BTreeMap::new(),
         trashed: Vec::new(),
         rel: Vec::new(),
+        extra: Vec::new(),
+        derived: String::new(),
         media: String::new(),
         filename: String::new(),
         versions: HashMap::new(),
@@ -507,8 +1225,9 @@ async fn fixtures(pool: PgPool) -> Fx {
         ids,
         cookies,
         callers: Vec::new(),
-        _dir: fx_dir,
+        _dir: tempfile::tempdir().unwrap(),
     };
+    wait_for_field(&fx, DERIVED, "slug").await;
 
     // Each account's profile.
     for (name, id) in fx.ids.clone() {
@@ -540,6 +1259,22 @@ async fn fixtures(pool: PgPool) -> Fx {
         .unwrap()
         .to_owned();
 
+    // The derived document: published, then a newer draft. Its slug is made from
+    // `slugsrc` as it's created.
+    let body = json!({"secret": fx.plant("derived-v1"),
+                      "title": fx.title("derived-v1", Of::Published),
+                      "slugsrc": fx.plant_as(KNOWN_LEAK, Vis::Known)});
+    let id = id_of(&fx.ok(Method::POST, "/api/derived", body).await);
+    let at = format!("/api/derived/{id}");
+    fx.ok(Method::POST, &format!("{at}/publish"), Value::Null)
+        .await;
+    let draft = json!({"secret": fx.plant("derived-draft"),
+                       "title": fx.title("derived-draft", Of::Admin)});
+    fx.ok(Method::PATCH, &at, draft).await;
+    fx.versions.insert(id.clone(), fx.version_ids(&at).await);
+    fx.extra.push((DERIVED, id.clone()));
+    fx.derived = id;
+
     // The chain, last first: each published, then a newer draft.
     let mut next: Option<String> = None;
     for k in (1..=CHAIN).rev() {
@@ -569,13 +1304,28 @@ async fn fixtures(pool: PgPool) -> Fx {
         chain
     };
     assert_eq!(fx.rel.len(), CHAIN);
+    // A `rel` draft never published (a published copy can't link to it), which `own`'s
+    // draft links to.
+    let body = json!({"title": fx.title("rel-draft-only", Of::Admin),
+                      "secret": fx.plant("rel-draft-only")});
+    let rel_draft = id_of(&fx.ok(Method::POST, "/api/rel", body).await);
+    let at = format!("/api/rel/{rel_draft}");
+    fx.versions
+        .insert(rel_draft.clone(), fx.version_ids(&at).await);
+    fx.extra.push((REL, rel_draft.clone()));
 
-    // `a`, the Admin's: three saves, two published, each a version.
+    // `a`, the Admin's: three saves, two published, each a version. What's published
+    // last has a canary title, and so does the draft (its share link's to read).
     let body = json!({"title": "A", "code": "a"});
     let a = id_of(&fx.ok(Method::POST, "/api/vault", body).await);
     let at = format!("/api/vault/{a}");
     for (save, publish) in [("a-save1", true), ("a-save2", true), ("a-draft", false)] {
-        let data = fx.vault_data(save);
+        let mut data = fx.vault_data(save);
+        match save {
+            "a-save2" => data["title"] = fx.title(save, Of::Published).into(),
+            "a-draft" => data["title"] = fx.title(save, Of::A).into(),
+            _ => {}
+        }
         fx.ok(Method::PATCH, &at, data).await;
         if publish {
             fx.ok(Method::POST, &format!("{at}/publish"), Value::Null)
@@ -586,7 +1336,7 @@ async fn fixtures(pool: PgPool) -> Fx {
 
     // `own`, the Author's, its canaries written by the Admin; `other`, `author2`'s, its
     // first canary written by `author2` as it's made (a field Authors may write but not
-    // read).
+    // read). Each published, then a newer draft whose title only its owner may read.
     let author = fx.cookies["author"].clone();
     let body = json!({"title": "Own", "code": "own"});
     let own = id_of(&fx.ok_as(&author, Method::POST, "/api/vault", body).await);
@@ -595,13 +1345,17 @@ async fn fixtures(pool: PgPool) -> Fx {
                       "secret": fx.plant("author2-wrote")});
     let made = fx.ok_as(&author2, Method::POST, "/api/vault", body).await;
     let other = id_of(&made);
-    for (name, id) in [("own", &own), ("other", &other)] {
+    for (name, id, of) in [("own", &own, Of::Own), ("other", &other, Of::Other)] {
         let at = format!("/api/vault/{id}");
-        let data = fx.vault_data(&format!("{name}-v1"));
+        let mut data = fx.vault_data(&format!("{name}-v1"));
+        data["title"] = fx.title(&format!("{name}-v1"), Of::Published).into();
         fx.ok(Method::PATCH, &at, data).await;
         fx.ok(Method::POST, &format!("{at}/publish"), Value::Null)
             .await;
-        let draft = json!({"secret": fx.plant(&format!("{name}-draft"))});
+        // The Author's draft links to the Admin's `rel` draft, which the Author can't read.
+        let draft = json!({"secret": fx.plant(&format!("{name}-draft")),
+                           "title": fx.title(&format!("{name}-draft"), of),
+                           "rel": rel_draft});
         fx.ok(Method::PATCH, &at, draft).await;
     }
     fx.docs.insert("own", own);
@@ -609,15 +1363,18 @@ async fn fixtures(pool: PgPool) -> Fx {
 
     // Never published.
     let mut body = fx.vault_data("unpublished");
-    body["title"] = "Unpublished".into();
+    body["title"] = fx.title("unpublished", Of::Admin).into();
     body["code"] = "unpublished".into();
     let id = id_of(&fx.ok(Method::POST, "/api/vault", body).await);
     fx.docs.insert("unpublished", id);
 
     // Trashed: the Admin's, and the Author's (which they may see in the trash).
     let admin = fx.admin().to_owned();
-    for (writer, tag) in [(&admin, "trashed"), (&author, "trashed-own")] {
-        let (id, versions) = fx.fresh_trashed_with_versions(writer, tag).await;
+    for (writer, tag, of) in [
+        (&admin, "trashed", Of::Admin),
+        (&author, "trashed-own", Of::Own),
+    ] {
+        let (id, versions) = fx.fresh_trashed_with_versions(writer, tag, Some(of)).await;
         fx.versions.insert(id.clone(), versions);
         fx.trashed.push(id);
     }
@@ -626,7 +1383,27 @@ async fn fixtures(pool: PgPool) -> Fx {
     let versions = fx.reseed_global("global").await;
     fx.versions.insert(GLOBAL.to_owned(), versions);
 
+    // Every shape: published, then a newer draft.
+    let mut body = fx.shapes_data("shape-v1");
+    body["title"] = fx.title("shape-v1", Of::Published).into();
+    let id = id_of(&fx.ok(Method::POST, "/api/shapes", body).await);
+    let at = format!("/api/shapes/{id}");
+    fx.ok(Method::POST, &format!("{at}/publish"), Value::Null)
+        .await;
+    let mut draft = fx.shapes_data("shape-draft");
+    draft["title"] = fx.title("shape-draft", Of::Admin).into();
+    fx.ok(Method::PATCH, &at, draft).await;
+    fx.versions.insert(id.clone(), fx.version_ids(&at).await);
+    fx.extra.push((SHAPES, id));
+
     fail_jobs(&mut fx).await;
+
+    // Scheduled to publish tomorrow.
+    let (sched, _) = fx.fresh(&admin, "sched").await;
+    let body = json!({"publishAt": soon(fx.w.pool()).await});
+    fx.ok(Method::PUT, &format!("/api/vault/{sched}/schedule"), body)
+        .await;
+    fx.docs.insert("sched", sched);
 
     for (_, id) in fx.docs.clone() {
         let versions = fx.version_ids(&format!("/api/vault/{id}")).await;
@@ -635,7 +1412,7 @@ async fn fixtures(pool: PgPool) -> Fx {
 
     // The swept callers.
     let curator = fx.ids["curator"];
-    let collections = [VAULT, REL, MEDIA, GLOBAL];
+    let collections = [VAULT, REL, MEDIA, SHAPES, DERIVED, GLOBAL];
     let scoped = |suffix: &str| -> Vec<String> {
         collections
             .iter()
@@ -644,39 +1421,21 @@ async fn fixtures(pool: PgPool) -> Fx {
     };
     let curator_cookie = fx.cookies["curator"].clone();
     let a = fx.docs["a"].clone();
-    let share = fx
-        .ok_as(
+    let mint = async |uri: String| {
+        fx.ok_as(
             &curator_cookie,
             Method::POST,
-            &format!("/api/vault/{a}/share"),
+            &uri,
             json!({"expiresIn": 604_800}),
         )
         .await["token"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let global_share = fx
-        .ok_as(
-            &curator_cookie,
-            Method::POST,
-            &format!("/api/globals/{GLOBAL}/share"),
-            json!({"expiresIn": 604_800}),
-        )
-        .await["token"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let preview = fx
-        .ok_as(
-            &curator_cookie,
-            Method::POST,
-            &format!("/api/vault/{a}/preview"),
-            json!({"previewToken": true}),
-        )
-        .await["previewToken"]["token"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let share = mint(format!("/api/vault/{a}/share")).await;
+    let global_share = mint(format!("/api/globals/{GLOBAL}/share")).await;
+    let preview = preview_token(&fx, &curator_cookie, &a).await;
     let viewer_bearer = fx.w.session(fx.ids["viewer"]).await.1;
     let author_bearer = fx.w.session(fx.ids["author"]).await.1;
     let mut keys = Vec::new();
@@ -686,34 +1445,116 @@ async fn fixtures(pool: PgPool) -> Fx {
         scoped("write"),
     ] {
         let label = format!("CuratorKey({})", scopes[0].trim_start_matches("vault:"));
-        keys.push((label, fx.w.key(curator, &scopes).await.1));
+        let key = fx.w.key(curator, &scopes).await.1;
+        keys.push((label, key, scopes));
     }
-    let author_key = fx.w.key(fx.ids["author"], &scoped("write")).await.1;
-    let by = |label: &str, cred: Cred, writer: &str| Caller {
+    let author_scopes = scoped("write");
+    let author_key = fx.w.key(fx.ids["author"], &author_scopes).await.1;
+    let (viewer, author_id) = (Some(fx.ids["viewer"]), Some(fx.ids["author"]));
+    let by = |label: &str, cred: Cred, writer: &str, user, kind, sees| Caller {
         label: label.to_owned(),
         cred,
         writer: writer.to_owned(),
+        user,
+        kind,
+        sees,
     };
+    use {Kind as K, Sees as S};
     let mut callers = vec![
-        by("Anonymous", Cred::Anonymous, &admin),
-        by("Viewer", Cred::Cookie(fx.cookies["viewer"].clone()), &admin),
-        by("Bearer(viewer)", Cred::Bearer(viewer_bearer), &admin),
-        by("Author", Cred::Cookie(author.clone()), &author),
-        by("Bearer(author)", Cred::Bearer(author_bearer), &author),
-        by("AuthorKey(write)", Cred::Bearer(author_key), &author),
-        by("Curator", Cred::Cookie(curator_cookie), &admin),
+        by(
+            "Anonymous",
+            Cred::Anonymous,
+            &admin,
+            None,
+            K::Anonymous,
+            S::Published,
+        ),
+        by(
+            "Viewer",
+            Cred::Cookie(fx.cookies["viewer"].clone()),
+            &admin,
+            viewer,
+            K::Cookie,
+            S::Published,
+        ),
+        by(
+            "Bearer(viewer)",
+            Cred::Bearer(viewer_bearer),
+            &admin,
+            viewer,
+            K::Bearer,
+            S::Published,
+        ),
+        by(
+            "Author",
+            Cred::Cookie(author.clone()),
+            &author,
+            author_id,
+            K::Cookie,
+            S::Author,
+        ),
+        by(
+            "Bearer(author)",
+            Cred::Bearer(author_bearer),
+            &author,
+            author_id,
+            K::Bearer,
+            S::Author,
+        ),
+        by(
+            "AuthorKey(write)",
+            Cred::Bearer(author_key),
+            &author,
+            author_id,
+            K::Key(author_scopes),
+            S::Author,
+        ),
+        by(
+            "Curator",
+            Cred::Cookie(curator_cookie.clone()),
+            &admin,
+            Some(curator),
+            K::Cookie,
+            S::Content,
+        ),
     ];
-    for (label, key) in keys {
-        callers.push(by(&label, Cred::Bearer(key), &admin));
+    for (label, key, scopes) in keys {
+        callers.push(by(
+            &label,
+            Cred::Bearer(key),
+            &admin,
+            Some(curator),
+            K::Key(scopes),
+            S::Content,
+        ));
     }
     callers.extend([
-        by("CuratorShareLink(a)", Cred::Share(share), &admin),
+        by(
+            "CuratorShareLink(a)",
+            Cred::Share(share),
+            &admin,
+            Some(curator),
+            K::Share(Some(a.clone())),
+            S::Share,
+        ),
         by(
             "CuratorShareLink(global)",
             Cred::Share(global_share),
             &admin,
+            Some(curator),
+            K::Share(None),
+            S::Published,
         ),
-        by("CuratorPreviewToken(a)", Cred::Bearer(preview), &admin),
+        // A preview token reads what its document links to as the minter would, drafts
+        // included; a share link reads only its own document's draft (D9).
+        by(
+            "CuratorPreviewToken(a)",
+            Cred::Bearer(preview),
+            &admin,
+            Some(curator),
+            K::Preview(a),
+            S::Content,
+        ),
     ]);
     fx.callers = callers;
     fx
@@ -722,12 +1563,11 @@ async fn fixtures(pool: PgPool) -> Fx {
 /// Makes `fx.docs` `j1`, `j2` and `j3`, and two failed publish jobs with canaries in them:
 /// one whose scheduled snapshot's hidden `secret` stopped being text, and one whose hidden,
 /// unique `secret` clashes when it runs (both `invalid` problems on a hidden path). Each
-/// job's `last_error` and payload then hold canaries of `NEVER_SERVED`.
+/// job's `last_error`, payload, and the parts of its kept problem no one is shown then hold
+/// canaries of `NEVER_SERVED`, read back to be sure they're there.
 async fn fail_jobs(fx: &mut Fx) {
     let pool = fx.w.pool().clone();
-    let soon = (common::db_now(&pool).await + time::Duration::days(1))
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap();
+    let soon = soon(&pool).await;
     let schedule = |id: &str| {
         (
             format!("/api/vault/{id}/schedule"),
@@ -793,58 +1633,87 @@ async fn fail_jobs(fx: &mut Fx) {
     let worker = tachyon_api::router_with(pool.clone(), options)
         .await
         .unwrap();
-    let mut failed = Vec::new();
-    for _ in 0..400 {
-        failed = sqlx::query_as::<_, (Uuid, String, Option<String>)>(
-            "SELECT id, state, last_error FROM jobs WHERE document_id = ANY($1)",
+    // Polled to a deadline a loaded machine won't meet by accident.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let failed = loop {
+        let failed = sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, state FROM jobs WHERE document_id = ANY($1)",
         )
         .bind(&mine)
         .fetch_all(&pool)
         .await
         .unwrap();
-        if failed.len() == 2 && failed.iter().all(|(_, state, _)| state == "failed") {
-            break;
+        let done = failed.len() == 2 && failed.iter().all(|(_, state)| state == "failed");
+        if done || Instant::now() > deadline {
+            break failed;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     drop(worker);
     assert!(
-        failed.len() == 2 && failed.iter().all(|(_, state, _)| state == "failed"),
+        failed.len() == 2 && failed.iter().all(|(_, state)| state == "failed"),
         "the jobs never failed: {failed:?}"
     );
     fx.jobs = failed.iter().map(|(id, ..)| id.to_string()).collect();
     // What a unique-violation `DbError` would leave there (a Postgres detail line holding
-    // the value), and a value in the payload: kept for operators, never served.
+    // the value), a value in the payload, and values in the kept problem's `detail` and
+    // `referrers`: kept for operators, never served.
+    let [error, payload, detail, referrer] =
+        NEVER_SERVED.map(|place| fx.plant_as(place, Vis::Never));
     sqlx::query(
-        "UPDATE jobs SET last_error = last_error || ' ' || $2,
-             payload = payload || jsonb_build_object('note', $3::text)
+        "UPDATE jobs SET last_error = coalesce(last_error, '') || ' ' || $2,
+             payload = payload || jsonb_build_object('note', $3::text),
+             result = jsonb_set(jsonb_set(result, '{problem,detail}', to_jsonb($4::text)),
+                                '{problem,referrers}', jsonb_build_array($5::text))
          WHERE id::text = ANY($1)",
     )
     .bind(&fx.jobs)
-    .bind(format!(
-        "DETAIL: Key (secret)=({}) already exists.",
-        fx.plant(NEVER_SERVED[0])
-    ))
-    .bind(fx.plant(NEVER_SERVED[1]))
+    .bind(format!("DETAIL: Key (secret)=({error}) already exists."))
+    .bind(&payload)
+    .bind(&detail)
+    .bind(&referrer)
     .execute(&pool)
     .await
     .unwrap();
+    let stored: Vec<(String, Value, Value)> =
+        sqlx::query_as("SELECT last_error, payload, result FROM jobs WHERE id::text = ANY($1)")
+            .bind(&fx.jobs)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.len(), 2);
+    for (last_error, payload_now, result) in &stored {
+        assert!(last_error.contains(&error), "{last_error}");
+        assert_eq!(payload_now["note"], json!(payload), "{payload_now}");
+        assert_eq!(result["problem"]["detail"], json!(detail), "{result}");
+        assert_eq!(
+            result["problem"]["referrers"],
+            json!([referrer]),
+            "{result}"
+        );
+    }
     for (k, v) in [("j1", j1), ("j2", j2), ("j3", j3)] {
         fx.docs.insert(k, v);
     }
 }
 
-/// The swept requests for a read row: (URI, body).
-fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
-    let get = |uris: Vec<String>| uris.into_iter().map(|u| (u, None)).collect();
-    let docs: Vec<(&str, String)> = fx
-        .docs
+/// Every document a read row is sent for: `vault`'s, the trashed ones, the chain, the
+/// others, and the upload.
+fn all_docs(fx: &Fx) -> Vec<(&'static str, String)> {
+    fx.docs
         .values()
         .map(|id| (VAULT, id.clone()))
         .chain(fx.trashed.iter().map(|id| (VAULT, id.clone())))
         .chain(fx.rel.iter().map(|id| (REL, id.clone())))
+        .chain(fx.extra.iter().cloned())
         .chain([(MEDIA, fx.media.clone())])
-        .collect();
+        .collect()
+}
+
+/// The swept requests for a read row: (URI, body).
+fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
+    let get = |uris: Vec<String>| uris.into_iter().map(|u| (u, None)).collect();
+    let docs = all_docs(fx);
     let doc_queries = [
         "",
         "draft=true",
@@ -853,6 +1722,8 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
         "format=html&draft=true",
         "format=markdown",
         "format=text&draft=true",
+        // A `select` that succeeds and shapes the answer.
+        "select[title]=true&select[meta]=true&select[rows]=true&select[layout]=true&draft=true",
     ];
     let list_queries = [
         "",
@@ -862,6 +1733,9 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
         "format=html",
         "format=text&draft=true",
         "limit=1",
+        // A `nextCursor` holding the first page's last title.
+        "sort=title&limit=1&draft=true",
+        "select[title]=true&draft=true",
     ];
     let with = |base: &str, queries: &[&str]| -> Vec<String> {
         queries
@@ -872,12 +1746,22 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
             })
             .collect()
     };
-    let versioned = |_: &str, id: &str| fx.versions.get(id).cloned().unwrap_or_default();
+    let versioned = |id: &str| fx.versions.get(id).cloned().unwrap_or_default();
+    let one = |uri: &str| get(vec![uri.to_owned()]);
+    let (a, own) = (&fx.docs["a"], &fx.docs["own"]);
     match row.path {
-        "/api/{collection}" => get([VAULT, REL, MEDIA, "users"]
-            .iter()
-            .flat_map(|c| with(&format!("/api/{c}"), &list_queries))
-            .collect()),
+        "/api/{collection}" => {
+            let mut uris: Vec<String> = [VAULT, REL, MEDIA, SHAPES, DERIVED, "users"]
+                .iter()
+                .flat_map(|c| with(&format!("/api/{c}"), &list_queries))
+                .collect();
+            // Two canary titles, a page of one: the cursor holds one of them.
+            let other = &fx.docs["other"];
+            uris.push(format!(
+                "/api/vault?where[id][in]={own},{other}&sort=title&limit=1"
+            ));
+            get(uris)
+        }
         "/api/{collection}/trash" => get([VAULT, REL, MEDIA]
             .iter()
             .flat_map(|c| {
@@ -906,7 +1790,7 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
         "/api/{collection}/{id}/versions/{vid}" => get(docs
             .iter()
             .flat_map(|(c, id)| {
-                versioned(c, id)
+                versioned(id)
                     .into_iter()
                     .map(move |v| format!("/api/{c}/{id}/versions/{v}"))
             })
@@ -914,7 +1798,7 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
         "/api/{collection}/{id}/diff" => get(docs
             .iter()
             .flat_map(|(c, id)| {
-                let vs = versioned(c, id);
+                let vs = versioned(id);
                 let mut out = Vec::new();
                 for v in &vs {
                     for to in ["draft", "published"] {
@@ -926,6 +1810,28 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
                 }
                 out
             })
+            .collect()),
+        "/api/{collection}/{id}/access" => get(docs
+            .iter()
+            .map(|(c, id)| format!("/api/{c}/{id}/access"))
+            .collect()),
+        "/api/{collection}/access" => {
+            let vault: Vec<&str> = fx.docs.values().map(String::as_str).collect();
+            let mut uris = vec![format!("/api/vault/access?ids={}", vault.join(","))];
+            uris.extend(
+                fx.extra
+                    .iter()
+                    .map(|(c, id)| format!("/api/{c}/access?ids={id}")),
+            );
+            get(uris)
+        }
+        "/api/{collection}/{id}/share" => get([(VAULT, a), (VAULT, own), (DERIVED, &fx.derived)]
+            .iter()
+            .map(|(c, id)| format!("/api/{c}/{id}/share"))
+            .collect()),
+        "/api/{collection}/{id}/schedule" => get([&fx.docs["sched"], a]
+            .iter()
+            .map(|id| format!("/api/vault/{id}/schedule"))
             .collect()),
         "/api/globals/{slug}" => get(with(
             &format!("/api/globals/{GLOBAL}"),
@@ -941,17 +1847,26 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
             &format!("/api/globals/{GLOBAL}/versions"),
             &["", "limit=1"],
         )),
-        "/api/globals/{slug}/versions/{vid}" => get(versioned("", GLOBAL)
+        "/api/globals/{slug}/versions/{vid}" => get(versioned(GLOBAL)
             .iter()
             .map(|v| format!("/api/globals/{GLOBAL}/versions/{v}"))
             .collect()),
-        "/api/globals/{slug}/diff" => get(versioned("", GLOBAL)
+        "/api/globals/{slug}/diff" => get(versioned(GLOBAL)
             .iter()
             .flat_map(|v| {
                 ["draft", "published"]
                     .map(|to| format!("/api/globals/{GLOBAL}/diff?from={v}&to={to}"))
             })
             .collect()),
+        "/api/globals/{slug}/access"
+        | "/api/globals/{slug}/share"
+        | "/api/globals/{slug}/schedule" => one(&row.path.replace("{slug}", GLOBAL)),
+        "/api/admin/collections/{slug}" => {
+            get([VAULT, REL, MEDIA, SHAPES, DERIVED, GLOBAL, "users"]
+                .iter()
+                .map(|s| format!("/api/admin/collections/{s}"))
+                .collect())
+        }
         "/api/admin/jobs" => get(with(
             "/api/admin/jobs",
             &["", "state=failed", "kind=publish"],
@@ -961,15 +1876,33 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
             .iter()
             .map(|j| format!("/api/admin/jobs/{j}"))
             .collect()),
-        "/api/auth/me" => get(vec!["/api/auth/me".into()]),
         "/api/users" => get(with("/api/users", &["", "depth=5", "limit=100"])),
         "/api/users/{id}" => get(fx
             .ids
             .values()
             .map(|id| format!("/api/users/{id}"))
             .collect()),
+        "/api/users/access" => {
+            let ids: Vec<String> = fx.ids.values().map(Uuid::to_string).collect();
+            one(&format!("/api/users/access?ids={}", ids.join(",")))
+        }
+        "/admin/{*path}" => one("/admin/index.html"),
+        "/api/auth/me"
+        | "/api/setup"
+        | "/api/auth/sessions"
+        | "/api/auth/keys"
+        | "/api/auth/shares"
+        | "/api/admin/roles"
+        | "/api/admin/collections"
+        | "/api/admin/uploads"
+        | "/api/access"
+        | "/"
+        | "/admin"
+        | "/admin/"
+        | "/healthz"
+        | "/readyz" => one(row.path),
         other => panic!(
-            "{} {other}: a data route the canary sweep doesn't call",
+            "{} {other}: a route the canary sweep doesn't call",
             row.method
         ),
     }
@@ -986,17 +1919,38 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
     let w = caller.writer.as_str();
     let rel = &fx.rel[0];
     let live = |depth: u8| {
-        json!({"data": {"title": "hi", "rel": rel, "img": fx.media, "body": links_to(rel),
-                        "meta": {"note": "x"}}, "depth": depth})
+        json!({"data": {"title": "hi", "rel": rel, "img": fx.media, "der": fx.derived,
+                        "body": fx.body_links(), "meta": {"note": "x"}}, "depth": depth})
+    };
+    // An Author works on their own document; everyone else on the Admin's.
+    let mine = match caller.sees {
+        Sees::Author => &fx.docs["own"],
+        _ => &fx.docs["a"],
+    };
+    let user = fx.user_of(caller);
+    let n = fx.next();
+    let role = json!({"name": "Writer", "abilities": {"content": "own", "schemas": false,
+                                                      "users": false}});
+    let new_role = async || {
+        let slug = format!("writer{n}");
+        let mut body = role.clone();
+        body["slug"] = slug.clone().into();
+        fx.ok(Method::POST, "/api/admin/roles", body).await;
+        slug
+    };
+    let schedule = async |id: &str| {
+        let body = json!({"publishAt": soon(fx.w.pool()).await});
+        fx.ok(Method::PUT, &format!("/api/vault/{id}/schedule"), body)
+            .await;
     };
     match (row.method.as_str(), row.path) {
         ("POST", "/api/{collection}") => {
-            let n = fx.next();
             let vault = json!({"title": "new", "code": format!("new{n}"), "rel": rel,
-                               "img": fx.media, "body": links_to(rel)});
+                               "img": fx.media, "der": fx.derived, "body": fx.body_links()});
             send("/api/vault", vault, log).await;
             send("/api/rel", json!({"title": "new", "next": rel}), log).await;
             send(&format!("/api/{MEDIA}"), json!({"alt": "x"}), log).await;
+            send("/api/shapes", json!({"title": "new"}), log).await;
         }
         ("PATCH", "/api/{collection}/{id}") => {
             let (id, _) = fx.fresh(w, "patched").await;
@@ -1022,12 +1976,77 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
         ("POST", "/api/{collection}/trash/{id}/restore") => {
             let id = fx.fresh_trashed(w, "untrash").await;
             send(&format!("/api/vault/trash/{id}/restore"), Value::Null, log).await;
+            // Back from the trash: both copies, the published one unread since its trashing.
+            for q in ["", "?draft=true"] {
+                let uri = format!("/api/vault/{id}{q}");
+                fx.check(caller, Method::GET, &uri, None, &[], log).await;
+            }
         }
         ("POST", "/api/{collection}/{id}/live-preview") => {
-            let a = &fx.docs["a"];
             for depth in [0, 1, 2, 5] {
-                send(&format!("/api/vault/{a}/live-preview"), live(depth), log).await;
+                send(&format!("/api/vault/{mine}/live-preview"), live(depth), log).await;
             }
+        }
+        ("POST", "/api/{collection}/{id}/preview") => {
+            for (c, id) in [(VAULT, mine), (DERIVED, &fx.derived)] {
+                for body in [json!({}), json!({"previewToken": true})] {
+                    send(&format!("/api/{c}/{id}/preview"), body, log).await;
+                }
+            }
+        }
+        ("POST", "/api/{collection}/{id}/share") => {
+            for (c, id) in [(VAULT, mine), (DERIVED, &fx.derived)] {
+                let body = json!({"expiresIn": 3600});
+                send(&format!("/api/{c}/{id}/share"), body, log).await;
+            }
+        }
+        ("DELETE", "/api/{collection}/{id}/share") => {
+            let (id, _) = fx.fresh(w, "unshared").await;
+            fx.w.share(user, VAULT, Some(&id)).await;
+            send(&format!("/api/vault/{id}/share"), Value::Null, log).await;
+        }
+        ("DELETE", "/api/{collection}/{id}/share/{share}") => {
+            let (id, _) = fx.fresh(w, "unshared-one").await;
+            let share = fx.w.share(user, VAULT, Some(&id)).await;
+            let uri = format!("/api/vault/{id}/share/{share}");
+            send(&uri, Value::Null, log).await;
+        }
+        ("DELETE", "/api/{collection}/{id}") => {
+            let (id, _) = fx.fresh(w, "deleted").await;
+            send(&format!("/api/vault/{id}"), Value::Null, log).await;
+        }
+        ("PUT", "/api/{collection}/{id}/schedule") => {
+            let (id, _) = fx.fresh(w, "scheduled").await;
+            let body = json!({"publishAt": soon(fx.w.pool()).await});
+            send(&format!("/api/vault/{id}/schedule"), body, log).await;
+        }
+        ("DELETE", "/api/{collection}/{id}/schedule") => {
+            let (id, _) = fx.fresh(w, "unscheduled").await;
+            schedule(&id).await;
+            send(&format!("/api/vault/{id}/schedule"), Value::Null, log).await;
+        }
+        ("POST", "/api/publish-batch") => {
+            let (id, _) = fx.fresh(w, "batch").await;
+            let body = json!({"documents": [{"collection": VAULT, "id": id}]});
+            send("/api/publish-batch", body, log).await;
+        }
+        ("POST", "/api/upload-instructions") => {
+            let body = json!({"collectionSlug": MEDIA, "filename": "a.png",
+                              "mimeType": "image/png", "filesize": 1});
+            send("/api/upload-instructions", body, log).await;
+        }
+        ("POST", "/api/{collection}/upload-instructions") => {
+            let body = json!({"filename": "a.png", "mimeType": "image/png", "filesize": 1});
+            send(&format!("/api/{MEDIA}/upload-instructions"), body, log).await;
+        }
+        ("DELETE", "/api/{collection}/trash") => {
+            // `rel`'s trash, so the trashed `vault` documents stay for the next caller.
+            fx.fresh_rel_trashed(w).await;
+            send("/api/rel/trash", Value::Null, log).await;
+        }
+        ("DELETE", "/api/{collection}/trash/{id}") => {
+            let id = fx.fresh_trashed(w, "purged").await;
+            send(&format!("/api/vault/trash/{id}"), Value::Null, log).await;
         }
         ("PATCH", "/api/globals/{slug}") => {
             fx.reseed_global("global-patched").await;
@@ -1060,6 +2079,48 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
                 send(&format!("/api/globals/{GLOBAL}/live-preview"), body, log).await;
             }
         }
+        ("POST", "/api/globals/{slug}/preview") => {
+            for body in [json!({}), json!({"previewToken": true})] {
+                send(&format!("/api/globals/{GLOBAL}/preview"), body, log).await;
+            }
+        }
+        ("POST", "/api/globals/{slug}/share") => {
+            let body = json!({"expiresIn": 3600});
+            send(&format!("/api/globals/{GLOBAL}/share"), body, log).await;
+        }
+        ("DELETE", "/api/globals/{slug}/share") => {
+            // Ends every link of the caller's on the global: a twin's, so the curator's
+            // global link keeps working.
+            let twin = fx.twin(caller).await;
+            fx.w.share(fx.user_of(&twin), GLOBAL, None).await;
+            let uri = format!("/api/globals/{GLOBAL}/share");
+            fx.check(&twin, m.clone(), &uri, None, &[], log).await;
+        }
+        ("DELETE", "/api/globals/{slug}/share/{share}") => {
+            let share = fx.w.share(user, GLOBAL, None).await;
+            let uri = format!("/api/globals/{GLOBAL}/share/{share}");
+            send(&uri, Value::Null, log).await;
+        }
+        ("PUT", "/api/globals/{slug}/schedule") => {
+            let body = json!({"publishAt": soon(fx.w.pool()).await});
+            send(&format!("/api/globals/{GLOBAL}/schedule"), body, log).await;
+        }
+        ("DELETE", "/api/globals/{slug}/schedule") => {
+            let body = json!({"publishAt": soon(fx.w.pool()).await});
+            let at = format!("/api/globals/{GLOBAL}/schedule");
+            fx.ok(Method::PUT, &at, body).await;
+            send(&at, Value::Null, log).await;
+        }
+        ("DELETE", "/api/auth/shares") => {
+            let twin = fx.twin(caller).await;
+            fx.w.share(fx.user_of(&twin), VAULT, Some(mine)).await;
+            fx.check(&twin, m.clone(), "/api/auth/shares", None, &[], log)
+                .await;
+        }
+        ("DELETE", "/api/auth/shares/{share}") => {
+            let share = fx.w.share(user, VAULT, Some(mine)).await;
+            send(&format!("/api/auth/shares/{share}"), Value::Null, log).await;
+        }
         ("POST", "/api/admin/jobs/{id}/retry") => {
             for j in &fx.jobs {
                 send(&format!("/api/admin/jobs/{j}/retry"), Value::Null, log).await;
@@ -1073,15 +2134,7 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
         }
         ("POST", "/api/admin/jobs/{id}/cancel") => {
             let (id, _) = fx.fresh(&fx.w.site.admin, "cancel").await;
-            let soon = (common::db_now(fx.w.pool()).await + time::Duration::days(1))
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap();
-            fx.ok(
-                Method::PUT,
-                &format!("/api/vault/{id}/schedule"),
-                json!({"publishAt": soon}),
-            )
-            .await;
+            schedule(&id).await;
             let job: Uuid = sqlx::query_scalar(
                 "SELECT id FROM jobs WHERE document_id = $1 AND state = 'queued'",
             )
@@ -1092,9 +2145,9 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
             send(&format!("/api/admin/jobs/{job}/cancel"), Value::Null, log).await;
         }
         ("POST", "/api/users") => {
-            let n = fx.next();
             let body = json!({"email": format!("new{n}@example.com"), "name": "New",
-                              "password": PASSWORD, "role": "viewer"});
+                              "password": PASSWORD, "role": "viewer",
+                              "pin": fx.plant(&format!("user-new{n}"))});
             send("/api/users", body, log).await;
         }
         ("PATCH", "/api/users/{id}") => {
@@ -1103,18 +2156,91 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
                 send(&uri, json!({"name": name}), log).await;
             }
         }
+        ("DELETE", "/api/users/{id}") => {
+            let id =
+                fx.w.account(&format!("gone{n}@example.com"), "viewer")
+                    .await;
+            let pin = fx.plant(&format!("user-gone{n}"));
+            let at = format!("/api/users/{id}");
+            fx.ok(Method::PATCH, &at, json!({"pin": pin})).await;
+            send(&at, Value::Null, log).await;
+        }
         ("POST", "/api/setup") => {
             let body = json!({"email": "late@example.com", "name": "Late", "password": PASSWORD});
             send("/api/setup", body, log).await;
         }
         ("POST", "/api/auth/login") => {
-            for email in [
+            // The control logs in as an Editor, who reads their own pin; no swept caller
+            // can, whoever sends the request.
+            let mut emails = vec![
                 "viewer@example.com",
                 "author@example.com",
                 "curator@example.com",
-            ] {
+            ];
+            if caller.sees == Sees::Admin {
+                emails.push("editor@example.com");
+            }
+            for email in emails {
                 let body = json!({"email": email, "password": PASSWORD});
                 send("/api/auth/login", body, log).await;
+            }
+        }
+        ("POST", "/api/auth/logout") => {
+            let twin = fx.twin(caller).await;
+            fx.check(&twin, m.clone(), "/api/auth/logout", None, &[], log)
+                .await;
+        }
+        ("POST", "/api/auth/password") => {
+            let twin = fx.twin(caller).await;
+            let body = json!({"current": PASSWORD, "new": "another horse battery"}).to_string();
+            let uri = "/api/auth/password";
+            fx.check(&twin, m.clone(), uri, Some(&body), &[], log).await;
+        }
+        ("DELETE", "/api/auth/sessions/{id}") => {
+            let (session, _) = fx.w.session(user).await;
+            send(&format!("/api/auth/sessions/{session}"), Value::Null, log).await;
+        }
+        ("POST", "/api/auth/keys") => {
+            let body = json!({"name": "site", "scopes": [format!("{VAULT}:read")]});
+            send("/api/auth/keys", body, log).await;
+        }
+        ("DELETE", "/api/auth/keys/{id}") | ("POST", "/api/auth/keys/{id}/rotate") => {
+            let (key, _) = fx.w.key(user, &[format!("{VAULT}:read")]).await;
+            send(
+                &row.path.replace("{id}", &key.to_string()),
+                Value::Null,
+                log,
+            )
+            .await;
+        }
+        ("POST", "/api/admin/roles") => {
+            let mut body = role.clone();
+            body["slug"] = format!("role{n}").into();
+            send("/api/admin/roles", body, log).await;
+        }
+        ("PUT", "/api/admin/roles/{slug}") => {
+            let slug = new_role().await;
+            send(&format!("/api/admin/roles/{slug}"), role.clone(), log).await;
+        }
+        ("DELETE", "/api/admin/roles/{slug}") => {
+            let slug = new_role().await;
+            send(&format!("/api/admin/roles/{slug}"), Value::Null, log).await;
+        }
+        ("POST", "/api/admin/collections") => {
+            let body = json!({"slug": format!("made{n}"), "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "secret", "type": "text", "access": hidden()}
+            ]});
+            send("/api/admin/collections", body, log).await;
+        }
+        ("DELETE", "/api/admin/collections/{slug}") => {
+            let slug = fx.throwaway_collection().await;
+            send(&format!("/api/admin/collections/{slug}"), Value::Null, log).await;
+        }
+        ("POST", "/api/admin/collections/{slug}/delete-preview") => {
+            for slug in [VAULT, DERIVED, SHAPES] {
+                let uri = format!("/api/admin/collections/{slug}/delete-preview");
+                send(&uri, Value::Null, log).await;
             }
         }
         (
@@ -1125,7 +2251,7 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
             // it holds, and one dropped: what a change would do to each document is what
             // a preview, or a refusal asking for confirmation, describes. Never confirmed.
             let suffix = row.path.trim_start_matches("/api/admin/collections/{slug}");
-            for slug in [VAULT, REL, MEDIA, "users"] {
+            for slug in [VAULT, REL, MEDIA, SHAPES, DERIVED, "users"] {
                 let got = fx
                     .ok(
                         Method::GET,
@@ -1141,7 +2267,7 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
                 send(&uri, json!({"schema": schema}), log).await;
             }
         }
-        (method, path) => panic!("{method} {path}: a data route the canary sweep doesn't call"),
+        (method, path) => panic!("{method} {path}: a route the canary sweep doesn't call"),
     }
 }
 
@@ -1172,30 +2298,77 @@ fn changes_schema(row: &RouteInfo) -> bool {
     row.path.starts_with("/api/admin/collections/")
 }
 
-/// Every data row, as each of `callers`: reads first, writes on fixtures of their own,
-/// schema changes last.
+/// Every row of the route table, as each of `callers`: reads first, writes on fixtures of
+/// their own, schema changes last. A route the sweep has no requests for panics, so a new
+/// one can't be left out.
 async fn sweep(fx: &Fx, callers: &[Caller], log: &mut Log) {
-    let rows: Vec<RouteInfo> = route_table()
+    let (read_rows, writes): (Vec<_>, Vec<_>) = route_table()
         .into_iter()
-        .filter(|r| r.document_data)
-        .collect();
-    let (reads_rows, writes): (Vec<_>, Vec<_>) =
-        rows.into_iter().partition(|r| r.method == Method::GET);
-    for row in &reads_rows {
+        .partition(|r| matches!(r.method, Method::GET | Method::HEAD));
+    for row in &read_rows {
+        log.row = Some((row_key(row), row.document_data));
         let requests = reads(fx, row);
-        for caller in callers {
-            for (uri, body) in &requests {
-                fx.check(caller, row.method.clone(), uri, body.as_deref(), &[], log)
-                    .await;
+        let (requests, method) = (&requests, &row.method);
+        let file = row.path == "/api/{collection}/file/{filename}";
+        let logs = join_all(callers.iter().map(|caller| {
+            let mut log = log.fork();
+            async move {
+                for (uri, body) in requests {
+                    let body = body.as_deref();
+                    fx.check(caller, method.clone(), uri, body, &[], &mut log)
+                        .await;
+                }
+                // The same as `HEAD`, and a file in pieces.
+                let (first, _) = &requests[0];
+                if *method == Method::GET {
+                    fx.check(caller, Method::HEAD, first, None, &[], &mut log)
+                        .await;
+                }
+                for range in ["bytes=0-15", "bytes=-8"].iter().filter(|_| file) {
+                    let extra = [("range", *range)];
+                    fx.check(caller, Method::GET, first, None, &extra, &mut log)
+                        .await;
+                }
+                log
             }
-        }
+        }))
+        .await;
+        logs.into_iter().for_each(|l| log.merge(l));
     }
     let (schema, writes): (Vec<_>, Vec<_>) = writes.into_iter().partition(changes_schema);
     for row in writes.iter().chain(&schema) {
-        for caller in callers {
-            write(fx, row, caller, log).await;
+        log.row = Some((row_key(row), row.document_data));
+        if one_at_a_time(row) {
+            for caller in callers {
+                write(fx, row, caller, log).await;
+            }
+            continue;
         }
+        let logs = join_all(callers.iter().map(|caller| {
+            let mut log = log.fork();
+            async move {
+                write(fx, row, caller, &mut log).await;
+                log
+            }
+        }))
+        .await;
+        logs.into_iter().for_each(|l| log.merge(l));
     }
+    log.row = None;
+}
+
+/// Whether a write row works on what every caller shares (the schemas, the global, the
+/// failed jobs, the accounts), so callers take turns at it; on any other, each caller has fixtures of
+/// its own, and they all go at once.
+fn one_at_a_time(row: &RouteInfo) -> bool {
+    [
+        "/api/admin/collections/",
+        "/api/globals/",
+        "/api/admin/jobs/",
+        "/api/users/{id}",
+    ]
+    .iter()
+    .any(|p| row.path.starts_with(p))
 }
 
 /// The Admin, who reads every hidden field.
@@ -1204,13 +2377,16 @@ fn admin_caller(fx: &Fx) -> Caller {
         label: "Admin".into(),
         cred: Cred::Cookie(fx.w.site.admin.clone()),
         writer: fx.w.site.admin.clone(),
+        user: Some(fx.ids["admin"]),
+        kind: Kind::Cookie,
+        sees: Sees::Admin,
     }
 }
 
-/// Sends `uri` as the Admin: every canary the answer holds.
-async fn admin_sees(fx: &Fx, method: Method, uri: &str, body: Option<&str>) -> BTreeSet<String> {
+/// Sends `uri` as the Admin: each canary the answer holds, with where it was found.
+async fn admin_hits(fx: &Fx, method: Method, uri: &str) -> Vec<Hit> {
     let raw = fx
-        .send(&admin_caller(fx).cred, method, uri, body, &[])
+        .send(&admin_caller(fx).cred, method, uri, None, &[])
         .await;
     assert!(
         raw.status.is_success(),
@@ -1219,8 +2395,14 @@ async fn admin_sees(fx: &Fx, method: Method, uri: &str, body: Option<&str>) -> B
         raw.json()
     );
     fx.leaks(&raw)
+}
+
+/// Sends `uri` as the Admin: every canary the answer holds.
+async fn admin_sees(fx: &Fx, method: Method, uri: &str) -> BTreeSet<String> {
+    admin_hits(fx, method, uri)
+        .await
         .into_iter()
-        .map(|(place, ..)| place)
+        .map(|hit| hit.place)
         .collect()
 }
 
@@ -1229,58 +2411,31 @@ async fn admin_sees_versions(fx: &Fx, id: &str) -> BTreeSet<String> {
     let mut seen = BTreeSet::new();
     for v in &fx.versions[id] {
         let uri = format!("/api/vault/{id}/versions/{v}");
-        seen.extend(admin_sees(fx, Method::GET, &uri, None).await);
+        seen.extend(admin_sees(fx, Method::GET, &uri).await);
     }
     seen
 }
 
-/// The reads of `sweep` as the Admin: every planted canary but `NEVER_SERVED` must show
-/// up, or the sweep proves nothing for it.
-async fn every_canary_is_reachable(fx: &Fx) {
-    let mut seen = BTreeSet::new();
-    let rows: Vec<RouteInfo> = route_table()
-        .into_iter()
-        .filter(|r| r.document_data && r.method == Method::GET)
-        .collect();
-    for row in &rows {
-        for (uri, _) in reads(fx, row) {
-            let raw = fx
-                .send(&admin_caller(fx).cred, Method::GET, &uri, None, &[])
-                .await;
-            seen.extend(fx.leaks(&raw).into_iter().map(|(place, ..)| place));
-        }
-    }
-    let planted = fx.planted.lock().unwrap().clone();
-    let unseen: Vec<&String> = planted
-        .iter()
-        .map(|(place, _)| place)
-        .filter(|place| !seen.contains(*place))
-        // A trashed document's published copy: no read serves it (the trash shows the
-        // draft, and its versions are gone with it) until it's restored, which the sweep's
-        // restores do on documents of their own.
-        .filter(|place| !(place.starts_with("trashed") && place.ends_with("-v1")))
-        .filter(|place| !NEVER_SERVED.contains(&place.as_str()))
-        .collect();
-    assert!(
-        unseen.is_empty(),
-        "planted, but even the Admin never sees them on the swept reads: {unseen:?}"
-    );
-}
-
-/// `requests` as each of `callers`.
+/// `requests` as each of `callers`, all callers at once.
 async fn each(
     fx: &Fx,
     callers: &[Caller],
     requests: &[(Method, String, Option<Value>)],
     log: &mut Log,
 ) {
-    for caller in callers {
-        for (method, uri, body) in requests {
-            let body = body.as_ref().map(Value::to_string);
-            fx.check(caller, method.clone(), uri, body.as_deref(), &[], log)
-                .await;
+    let logs = join_all(callers.iter().map(|caller| {
+        let mut log = log.fork();
+        async move {
+            for (method, uri, body) in requests {
+                let body = body.as_ref().map(Value::to_string);
+                fx.check(caller, method.clone(), uri, body.as_deref(), &[], &mut log)
+                    .await;
+            }
+            log
         }
-    }
+    }))
+    .await;
+    logs.into_iter().for_each(|l| log.merge(l));
 }
 
 fn pick(fx: &Fx, labels: &[&str]) -> Vec<Caller> {
@@ -1299,42 +2454,164 @@ async fn a_viewer_never_sees_the_canary_on_any_data_route(pool: PgPool) {
     let started = Instant::now();
     let fx = fixtures(pool).await;
     let built = started.elapsed();
-    every_canary_is_reachable(&fx).await;
+    let before: Vec<(String, Vis)> = {
+        let planted = fx.planted.lock().unwrap();
+        planted
+            .list
+            .iter()
+            .map(|c| (c.place.clone(), c.vis))
+            .collect()
+    };
 
+    // Every row as every swept caller, and as the Admin, the control.
     let mut log = Log::default();
-    sweep(&fx, &fx.callers, &mut log).await;
+    let mut callers = fx.callers.clone();
+    callers.push(admin_caller(&fx));
+    sweep(&fx, &callers, &mut log).await;
     log.assert_clean("the sweep");
 
-    // Not vacuous: every data row succeeded for some swept caller (the Curator may do
-    // anything with content), so success answers were searched, not only refusals. Setup
-    // has run already, so it's refused to everyone.
-    let rows: BTreeSet<String> = route_table()
-        .into_iter()
-        .filter(|r| r.document_data)
-        .map(|r| format!("{} {}", r.method, r.path))
+    // Every canary planted before the sweep, the Admin saw on its reads, so none passes
+    // for hidden by being out of reach.
+    let reads: BTreeSet<String> = route_table()
+        .iter()
+        .filter(|r| r.method == Method::GET)
+        .map(row_key)
         .collect();
+    let seen: BTreeSet<&String> = log
+        .admin_seen
+        .iter()
+        .filter(|(row, _)| reads.contains(*row))
+        .flat_map(|(_, places)| places)
+        .collect();
+    let unseen: Vec<&String> = before
+        .iter()
+        .filter(|(place, _)| !seen.contains(place))
+        // A trashed document's published copy: no read serves it (the trash shows the
+        // draft, and its versions are gone with it) until it's restored, which the sweep's
+        // restores do, and read back, on documents of their own.
+        .filter(|(place, _)| !(place.starts_with("trashed") && place.contains("-v1")))
+        .filter(|(_, vis)| *vis != Vis::Never)
+        .map(|(place, _)| place)
+        .collect();
+    assert!(
+        unseen.is_empty(),
+        "planted, but even the Admin never sees them on the swept reads: {unseen:?}"
+    );
+
+    // Each data row showed the Admin a canary, or says why it can't.
+    let exempt: BTreeMap<&str, &str> = NO_VALUES.into_iter().collect();
+    let data: BTreeSet<String> = route_table()
+        .iter()
+        .filter(|r| r.document_data)
+        .map(row_key)
+        .collect();
+    for row in exempt.keys() {
+        assert!(data.contains(*row), "NO_VALUES names {row}, not a data row");
+    }
+    let blind: Vec<&String> = data
+        .iter()
+        .filter(|row| !log.admin_seen.contains_key(*row) && !exempt.contains_key(row.as_str()))
+        .collect();
+    assert!(
+        blind.is_empty(),
+        "data rows where the Admin never saw a canary, so the sweep proves nothing there \
+         (plant one it can carry, or add the row to NO_VALUES with why): {blind:?}"
+    );
+    let stale: Vec<(&&str, &BTreeSet<String>)> = exempt
+        .keys()
+        .filter_map(|row| Some((row, log.admin_seen.get(*row)?)))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "rows in NO_VALUES where the Admin does see a canary: take them out: {stale:?}"
+    );
+
+    // Not vacuous: every data row succeeded for some swept caller (the Curator may do
+    // anything with content), so success answers were searched, not only refusals.
     let mut reached = BTreeSet::new();
     for line in &log.succeeded {
         let (method, uri) = line.split_once(' ').unwrap();
-        for row in &rows {
+        for row in &data {
             let (m, path) = row.split_once(' ').unwrap();
             if m == method && matches_path(path, uri) {
                 reached.insert(row.clone());
             }
         }
     }
-    let missed: Vec<_> = rows
+    let missed: Vec<_> = data
         .difference(&reached)
         .filter(|r| *r != "POST /api/setup")
         .collect();
     assert!(
         missed.is_empty(),
-        "no swept caller ever got a success from: {missed:?}"
+        "no caller ever got a success from: {missed:?}"
     );
+
+    // Ownership was tested, not only field rules: the Viewer read published titles, the
+    // curator's share link `a`'s draft title, and none of them a draft title not theirs
+    // (`check` fails those).
+    assert!(
+        log.saw("Viewer", "other-v1-title"),
+        "Viewer never read a title"
+    );
+    assert!(log.saw("CuratorShareLink(a)", "a-draft-title"));
+    assert!(log.saw("Curator", "other-draft-title"));
+
+    // The slug made from a hidden field (#701): still a leak here, and found although it's
+    // lowercased. When it stops being found, a slug no longer copies the value: drop
+    // `KNOWN_LEAK` and its fixture.
+    assert!(
+        log.known.contains(KNOWN_LEAK),
+        "the slug made from a hidden field no longer shows its value: drop KNOWN_LEAK"
+    );
+
+    // A `nextCursor` is hex: the Admin's holds a canary title, and the matcher reads it.
+    let (own, other) = (&fx.docs["own"], &fx.docs["other"]);
+    let uri = format!("/api/vault?where[id][in]={own},{other}&sort=title&limit=1");
+    let raw = fx
+        .send(&admin_caller(&fx).cred, Method::GET, &uri, None, &[])
+        .await;
+    let cursor = raw.json()["nextCursor"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    {
+        let planted = fx.planted.lock().unwrap();
+        let found = planted.find(cursor.as_bytes());
+        assert!(
+            found.iter().any(|(id, how, _)| {
+                matches!(planted.list[*id].vis, Vis::Title(_)) && how == "hex-decoded, whole"
+            }),
+            "the cursor's title wasn't read: {cursor:?} {found:?}"
+        );
+    }
+
+    // A share link the Admin mints reads with the Admin's rights: its holder is shown the
+    // hidden fields of that one draft. Pinned, so a change either way is a decision.
+    let a = fx.docs["a"].clone();
+    let minted = fx
+        .ok(
+            Method::POST,
+            &format!("/api/vault/{a}/share"),
+            json!({"expiresIn": 3600}),
+        )
+        .await;
+    let link = Cred::Share(minted["token"].as_str().unwrap().to_owned());
+    let raw = fx
+        .send(
+            &link,
+            Method::GET,
+            &format!("/api/vault/{a}?draft=true"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(raw.status, 200, "{:?}", raw.json());
+    let shown: BTreeSet<String> = fx.leaks(&raw).into_iter().map(|h| h.place).collect();
+    assert!(shown.contains("a-draft"), "{shown:?}");
 
     // ETags: a hash over a body holding the hidden field would tell a Viewer it changed.
     // Document routes send none; a file's is over its ID, name and stored object.
-    let a = fx.docs["a"].clone();
     let viewer = pick(&fx, &["Viewer"]).remove(0);
     let reads = [
         format!("/api/vault/{a}"),
@@ -1353,10 +2630,11 @@ async fn a_viewer_never_sees_the_canary_on_any_data_route(pool: PgPool) {
         out
     };
     let before = tags(&mut log).await;
-    // Only the hidden fields change, everywhere the Viewer reads.
+    // Only the hidden fields change, everywhere the Viewer reads; `a`'s draft title is put
+    // back first, so publishing doesn't show it.
     let at = format!("/api/vault/{a}");
-    fx.ok(Method::PATCH, &at, json!({"secret": fx.plant("etag-a")}))
-        .await;
+    let body = json!({"secret": fx.plant("etag-a"), "title": fx.value_of("a-save2-title")});
+    fx.ok(Method::PATCH, &at, body).await;
     fx.ok(Method::POST, &format!("{at}/publish"), Value::Null)
         .await;
     let media = format!("/api/{MEDIA}/{}", fx.media);
@@ -1390,10 +2668,11 @@ async fn a_viewer_never_sees_the_canary_on_any_data_route(pool: PgPool) {
     }
     log.assert_clean("the ETag reads");
     eprintln!(
-        "canary sweep: {} callers, {} requests, {} canaries, fixtures {:.1}s, total {:.1}s",
+        "canary sweep: {} callers and the Admin, {} requests, {} canaries, fixtures {:.1}s, \
+         total {:.1}s",
         fx.callers.len(),
         log.sent,
-        fx.planted.lock().unwrap().len(),
+        fx.planted.lock().unwrap().list.len(),
         built.as_secs_f64(),
         started.elapsed().as_secs_f64()
     );
@@ -1514,25 +2793,9 @@ async fn error_paths_never_carry_the_canary(pool: PgPool) {
             )
             .await;
         }
-        let theirs = fx
-            .planted
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(p, _)| p == "other-draft")
-            .unwrap()
-            .1
-            .clone();
+        let theirs = fx.value_of("other-draft");
         // Unique among drafts isn't checked: published a copy, a clash.
-        let published = fx
-            .planted
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(p, _)| p == "a-save2")
-            .unwrap()
-            .1
-            .clone();
+        let published = fx.value_of("a-save2");
         for value in [published, theirs] {
             let body = json!({"title": "dup", "code": format!("dup{n}"), "secret": value});
             let raw = fx
@@ -1559,7 +2822,7 @@ async fn error_paths_never_carry_the_canary(pool: PgPool) {
             json!({"rel": nothing}),
             json!({"img": nothing}),
             json!({"rel": fx.trashed[0]}),
-            json!({"body": links_to(&nothing)}),
+            json!({"body": link_to(REL, &nothing)}),
         ] {
             expect(
                 caller,
@@ -1593,6 +2856,9 @@ async fn error_paths_never_carry_the_canary(pool: PgPool) {
             format!("{at}?nope=1"),
             "/api/vault?where[secret][equals]=x".to_owned(),
             "/api/vault?sort=secret".to_owned(),
+            // Sorted on a page of one, the cursor would carry the hidden value.
+            "/api/vault?sort=secret&limit=1&draft=true".to_owned(),
+            "/api/vault?sort=-secret&limit=1".to_owned(),
             format!("/api/vault/{other}/versions/{}", Uuid::now_v7()),
             format!("/api/vault/{other}/diff?from=nope&to=draft"),
         ] {
@@ -1783,6 +3049,11 @@ async fn versions_diffs_trash_and_history_never_carry_it(pool: PgPool) {
             .iter()
             .map(|id| (format!("/api/rel/{id}"), id.clone())),
     );
+    docs.extend(
+        fx.extra
+            .iter()
+            .map(|(c, id)| (format!("/api/{c}/{id}"), id.clone())),
+    );
     docs.push((format!("/api/globals/{GLOBAL}"), GLOBAL.to_owned()));
     for (at, id) in &docs {
         let vs = &fx.versions[id];
@@ -1832,6 +3103,12 @@ async fn versions_diffs_trash_and_history_never_carry_it(pool: PgPool) {
         let uri = format!("/api/vault/trash/{gone}/restore");
         fx.check(caller, Method::POST, &uri, None, &[], &mut log)
             .await;
+        // Back from the trash: both copies, the published one unread since its trashing.
+        for q in ["", "?draft=true", "?depth=2"] {
+            let uri = format!("/api/vault/{gone}{q}");
+            fx.check(caller, Method::GET, &uri, None, &[], &mut log)
+                .await;
+        }
         fx.check(
             caller,
             Method::DELETE,
@@ -1861,7 +3138,7 @@ async fn versions_diffs_trash_and_history_never_carry_it(pool: PgPool) {
     // And the Admin sees what was hidden from it.
     let seen = admin_sees_versions(&fx, a).await;
     assert!(seen.contains("a-save1"), "{seen:?}");
-    let seen = admin_sees(&fx, Method::GET, "/api/vault/trash", None).await;
+    let seen = admin_sees(&fx, Method::GET, "/api/vault/trash").await;
     assert!(seen.iter().any(|p| p.starts_with("trashed")), "{seen:?}");
     log.assert_clean("versions, diffs, trash and history");
 }
@@ -1923,7 +3200,8 @@ async fn every_populate_and_join_depth_hides_it(pool: PgPool) {
             for (uri, data) in [
                 (
                     format!("/api/vault/{a}/live-preview"),
-                    json!({"title": "hi", "rel": r1, "img": fx.media, "body": links_to(r1)}),
+                    json!({"title": "hi", "rel": r1, "img": fx.media, "der": fx.derived,
+                           "body": fx.body_links()}),
                 ),
                 (
                     format!("/api/globals/{GLOBAL}/live-preview"),
@@ -1958,13 +3236,7 @@ async fn every_populate_and_join_depth_hides_it(pool: PgPool) {
         );
     }
     for depth in 0..=CHAIN {
-        let seen = admin_sees(
-            &fx,
-            Method::GET,
-            &format!("/api/vault/{a}?depth={depth}"),
-            None,
-        )
-        .await;
+        let seen = admin_sees(&fx, Method::GET, &format!("/api/vault/{a}?depth={depth}")).await;
         for k in 1..=CHAIN {
             let place = format!("rel{k}-published");
             assert_eq!(
@@ -1974,7 +3246,7 @@ async fn every_populate_and_join_depth_hides_it(pool: PgPool) {
             );
         }
     }
-    let seen = admin_sees(&fx, Method::GET, &format!("/api/rel/{r1}?depth=1"), None).await;
+    let seen = admin_sees(&fx, Method::GET, &format!("/api/rel/{r1}?depth=1")).await;
     assert!(
         seen.contains("a-save2"),
         "the join shows `a` to the Admin: {seen:?}"
@@ -2035,22 +3307,112 @@ async fn an_author_never_sees_another_authors_canary(pool: PgPool) {
     }
     let seen = admin_sees_versions(&fx, other).await;
     assert!(seen.contains("author2-wrote"), "{seen:?}");
+    // Ownership, not only field rules: each Author read its own draft's title (and
+    // `check` failed any of `author2`'s draft or the Admin's).
+    for author in &authors {
+        assert!(
+            log.saw(&author.label, "own-draft-title"),
+            "{} never read its own draft's title",
+            author.label
+        );
+    }
     log.assert_clean("an Author's view");
 }
 
 #[test]
-fn needles_find_a_canary_in_base64_at_any_offset() {
-    let value = "CANARY-x-0123abcd";
+fn the_matcher_finds_a_canary_however_its_carried() {
+    let mut planted = Planted::new(8);
+    let value = planted.plant("x", Vis::Hidden);
+    let other = planted.plant("y", Vis::Hidden);
+    let how = |hay: &[u8]| -> Option<String> {
+        let found = planted.find(hay);
+        assert!(
+            found.iter().all(|(id, ..)| *id == 0),
+            "only `x` is in {:?}",
+            String::from_utf8_lossy(hay)
+        );
+        found.into_iter().next().map(|(_, how, _)| how)
+    };
+    let found = |hay: String, want: &str| {
+        let got = how(hay.as_bytes());
+        assert!(
+            got.as_deref().is_some_and(|g| g.starts_with(want)),
+            "{hay:?}: wanted {want}, got {got:?}"
+        );
+    };
+    let hex = |s: &str| -> String { s.bytes().map(|b| format!("{b:02x}")).collect() };
+
+    found(format!(r#"{{"secret":"{value}"}}"#), "raw, whole");
+    found(value.to_uppercase(), "raw, whole");
+    found(value.to_lowercase().replace('-', "_"), "raw, partial");
     for pad in ["", "a", "ab"] {
         for engine in [
             base64::engine::general_purpose::STANDARD,
             base64::engine::general_purpose::URL_SAFE_NO_PAD,
         ] {
             let encoded = engine.encode(format!("{pad}{value}"));
-            assert!(
-                needles(value).iter().any(|n| encoded.contains(n.as_str())),
-                "{pad:?}: {encoded}"
-            );
+            found(format!("tcl_{encoded}"), "base64-decoded, whole");
         }
     }
+    // The list cursor: hex of `[sort value, id, sort]`, as `Cursor::encode` writes it.
+    let cursor = json!([value, Uuid::now_v7(), "secret"]).to_string();
+    found(
+        format!(r#"{{"nextCursor":"{}"}}"#, hex(&cursor)),
+        "hex-decoded, whole",
+    );
+    found(
+        hex(&format!("a{value}")).to_uppercase(),
+        "hex-decoded, whole",
+    );
+    let percent: String = value.bytes().map(|b| format!("%{b:02X}")).collect();
+    found(format!("/s/{percent}?t=x"), "percent-decoded, whole");
+    let escaped: String = value
+        .chars()
+        .map(|c| format!("\\u{:04x}", c as u32))
+        .collect();
+    found(format!(r#"{{"t":"{escaped}"}}"#), "\\u-unescaped, whole");
+    // Cut short at either end, or a piece of a token alone.
+    found(value[..12].to_owned(), "raw, partial");
+    found(value[value.len() - 9..].to_owned(), "raw, partial");
+    found(format!("<b>{}</b>", &value[1..9]), "raw, partial");
+
+    // Nothing in what an answer is made of reads as a canary.
+    let mut noise = String::new();
+    for _ in 0..50 {
+        let id = Uuid::now_v7();
+        noise.push_str(&format!(
+            "{id} {} {} tcl_{} ",
+            hex(&id.to_string()),
+            id.simple(),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(id.as_bytes())
+        ));
+    }
+    noise.push_str(r#"{"docs":[],"hasNextPage":false,"totalDocs":0} CANARY-x- %zz \uzzzz"#);
+    assert_eq!(how(noise.as_bytes()), None);
+    assert_eq!(
+        how(&value.as_bytes()[..7]),
+        None,
+        "shorter than the least piece"
+    );
+    assert!(
+        planted
+            .find(other.as_bytes())
+            .iter()
+            .all(|(id, ..)| *id == 1)
+    );
+}
+
+#[test]
+fn lock_routes_get_a_423_case_before_they_merge() {
+    let locks: Vec<String> = route_table()
+        .iter()
+        .filter(|r| r.path.contains("lock"))
+        .map(row_key)
+        .collect();
+    assert!(
+        locks.is_empty(),
+        "lock routes are in the table: {locks:?}. Give them requests in `reads` or `write`, \
+         and a 423 case in `error_paths_never_carry_the_canary` (another caller's lock on a \
+         document with canaries), then drop this test"
+    );
 }
