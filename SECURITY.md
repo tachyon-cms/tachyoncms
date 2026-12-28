@@ -27,7 +27,9 @@ A live preview share link lets anyone who has it read one draft until it
 expires. Send it the way you'd send the draft itself.
 
 Pasting an upload from a URL refuses private and metadata addresses.
-`skipSafeFetch` turns that check off, and it's for development only. Behind
+A collection's `skipSafeFetch` turns that check off, but only once you set
+`[uploads] allow_skip_safe_fetch = true` on the host; without it the option is
+ignored and a schema that sets it is refused. It's for development only. Behind
 a proxy, list it in `trusted_proxies`, and nothing else: a connection from a
 listed address can claim to be any client.
 
