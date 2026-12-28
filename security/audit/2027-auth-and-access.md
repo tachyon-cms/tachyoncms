@@ -256,10 +256,12 @@ anonymous share and a 64-slot reserve, of which one client holds at most 8), so 
 callers always keep 64. A follow-up found the admin's own
 files and the 404 for an unknown path were outside that share; they're inside it now.
 
-Accepted by design: a signed-in editor behind an address an attacker has locked out can still
-be refused on the two routes that check a password, sign-in and password change, so that a
-stolen session can't be used to guess the password. The editor test allows exactly those two
-routes and nothing else. Rotation across a /48 is accepted as A2; a range in
+Accepted as A31: a signed-in editor behind an address an attacker has locked out can still be
+refused where a password is checked (sign-in, password change, and an email change, which asks
+for the current password), so that a stolen session can't be used to guess the password. The
+lockout is keyed by account and address, never by session, so it can't tell the owner from
+someone holding their session. Their session keeps working everywhere else: the editor test
+allows refusals on sign-in and password change only, and nothing else. Rotation across a /48 is accepted as A2; a range in
 `trusted_proxies` wide enough to include clients is A22.
 
 | What it proves | Test |
@@ -370,6 +372,7 @@ report. Fixes on pull requests that haven't merged are described by effect only.
 | A trash restore of a hidden link to a trashed or purged document is refused | 3 | Accepted | A30 |
 | A junk-credential flood could fill every in-flight slot and keep editors from being verified | 6 | Fixed here | None |
 | Admin files and 404s sat outside the anonymous share | 6 | Fixed here | None |
+| A locked-out address can refuse a signed-in owner's password checks | 6 | Accepted | A31 |
 | A field width past the server's check could add style declarations in the admin | 8 | Fixed on another branch | None: not reachable through the server |
 | One stolen Schemas password could turn off the SSRF guard | 9 | Fix approved, not merged | PR #702 |
 | A client upload could exceed its size limit until claimed | 9 | Fix approved, not merged | PR #704 |
@@ -404,6 +407,7 @@ is where each came from.
 | A28 | A hidden required field left empty | 3 |
 | A29 | A write-only link | 3 |
 | A30 | A trash restore of a hidden link to a gone document | 3 |
+| A31 | A locked-out address can refuse a signed-in owner's password checks | 6 |
 
 ## The unique-clash decision
 
