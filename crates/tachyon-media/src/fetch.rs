@@ -140,6 +140,12 @@ impl SafeFetch {
             .map_err(|_| FetchError::Timeout)?
     }
 
+    /// Whether `u`'s `skipSafeFetch` would skip the guard for `url`, which passes every other
+    /// check, but is ignored because the host doesn't allow it. Nothing is fetched.
+    pub fn skip_ignored(&self, url: &Url, u: &Upload) -> bool {
+        !self.allow_skip && matches!(guarded(url, u, true), Ok(false))
+    }
+
     async fn fetch(
         &self,
         url: &Url,
@@ -669,6 +675,19 @@ mod tests {
             Ok(false)
         ));
         assert_eq!(refusal_for("http://127.0.0.1:8080/", &skip_one), PRIVATE);
+        // The list form too is ignored without the host's consent, for the host it lists.
+        assert!(matches!(
+            guarded(&Url::parse("http://127.0.0.1/").unwrap(), &skip_one, false),
+            Err(FetchError::Refused(m)) if m == PRIVATE
+        ));
+        let strict = SafeFetch::new(Duration::from_secs(1)).unwrap();
+        let open = strict.clone().allowing_skip(true);
+        let listed = Url::parse("http://127.0.0.1/").unwrap();
+        assert!(strict.skip_ignored(&listed, &skip_one));
+        assert!(strict.skip_ignored(&listed, &skip));
+        assert!(!open.skip_ignored(&listed, &skip_one));
+        assert!(!strict.skip_ignored(&Url::parse("http://127.0.0.1:8080/").unwrap(), &skip_one));
+        assert!(!strict.skip_ignored(&listed, &Upload::default()));
         // Skipping the guard never skips the allowList.
         let listed = Upload {
             paste_url: PasteUrl::AllowList(pattern(serde_json::json!({"hostname": "example.com"}))),

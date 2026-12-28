@@ -313,6 +313,7 @@ pub async fn run(
             renames: renames.get(&s.slug).unwrap_or(&none),
             new: is_new(&s.slug),
             version: None,
+            allow_skip_safe_fetch: uploads.allow_skip_safe_fetch,
         })
         .collect();
     let refused = |e: ChangeError| -> anyhow::Error {
@@ -707,6 +708,7 @@ mod tests {
             renames: &none,
             new: true,
             version: None,
+            allow_skip_safe_fetch: true,
         };
         let saves = [save("tags", &tags), save("notes", &notes)];
         match schema_change::preview_all(&pool, &saves).await {

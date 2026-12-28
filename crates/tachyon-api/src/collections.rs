@@ -137,12 +137,14 @@ fn parse_schema(value: &Value) -> Result<CollectionSchema, ApiError> {
 /// Every schema as it would be with `schema` saved (see `Schemas::with_saved`), after
 /// checking `schema` with its shared blocks in place, since a select or condition may
 /// reach into one. Unknown keys were refused first: a typo such as `nmae` should be named,
-/// not reported as a bad name. `new` when `schema` is to be created.
+/// not reported as a bad name. `at` is the route's slug of the stored schema it changes,
+/// `None` when `schema` is to be created.
 fn saved(
     state: &AppState,
     schema: &CollectionSchema,
-    new: bool,
+    at: Option<&str>,
 ) -> Result<Vec<CollectionSchema>, ApiError> {
+    let new = at.is_none();
     // Folders can't be on while the slug is taken by a collection or global of the owner's.
     if schema.folders
         && state
@@ -164,11 +166,10 @@ fn saved(
     }
     let world = state.schemas.with_saved(schema).map_err(schema_error)?;
     world[0].check_as(builtin).map_err(schema_error)?;
-    let stored = if new {
-        None
-    } else {
-        state.schemas.get(&schema.slug)
-    };
+    // By the route's slug, not the body's, so a body naming another collection can't
+    // borrow its value. From the cache, for an early answer: the change compares with its
+    // locked row again (`Save::allow_skip_safe_fetch`), which is what counts.
+    let stored = at.and_then(|slug| state.schemas.get(slug));
     check_upload(
         &state.media.limits(),
         schema,
@@ -178,8 +179,7 @@ fn saved(
     Ok(world)
 }
 
-/// Why a schema write setting a new `skipSafeFetch` is refused while the host doesn't allow it.
-pub const SKIP_REFUSED: &str = "The server doesn't allow skipSafeFetch. Set [uploads] allow_skip_safe_fetch on the host to use it.";
+pub use tachyon_core::uploads::SKIP_REFUSED;
 
 /// The parts of `upload` that depend on this server: the storage it names, `skipSafeFetch`,
 /// `staticDir` and the pixel cap. `stored` is the schema as saved, if it is. The error is at
@@ -490,10 +490,21 @@ pub async fn create(
     let room = state.schemas.write().await?;
     let (pool, new) = (state.pool.clone(), schema.clone());
     let indexing = state.schemas.indexing.clone();
+    let allow_skip_safe_fetch = state.media.allow_skip_safe_fetch;
     let (created, pending) = in_room(room, async move {
-        let created = schema_change::create(&pool, &new)
+        let save = Save {
+            slug: &new.slug,
+            schema: &new,
+            renames: &Renames::new(),
+            new: true,
+            version: None,
+            allow_skip_safe_fetch,
+        };
+        let created = schema_change::apply_all(&pool, &[save], true)
             .await
-            .map_err(change_error)?;
+            .map_err(change_error)?
+            .remove(0)
+            .collection;
         // The schema is saved either way, so it's served even while its indexes aren't.
         let pending = index_after_change(&pool, &indexing, created.id, &new.slug).await;
         Ok((created, pending))
@@ -525,7 +536,7 @@ async fn check_create(state: &AppState, schema: &CollectionSchema) -> Result<(),
         Err(DbError::NotFound) => {}
         Err(e) => return Err(e.into()),
     }
-    let world = saved(state, schema, true)?;
+    let world = saved(state, schema, None)?;
     for target in world[0].relation_targets() {
         let ok = (target == schema.slug && schema.kind != CollectionKind::Block)
             || world
@@ -888,7 +899,7 @@ pub async fn preview(
     authorize(&principal, Action::Schemas, "")?;
     let (slug, req, schema) = change_request(path, body)?;
     check_version(&state, &slug, req.schema_version).await?;
-    let world = saved(&state, &schema, false)?;
+    let world = saved(&state, &schema, Some(&slug))?;
     check_virtuals(&world)?;
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_status_referrers(&world[0], &world[1..]).map_err(schema_error)?;
@@ -919,7 +930,7 @@ pub async fn update(
     authorize(&principal, Action::Schemas, "")?;
     let (slug, req, schema) = change_request(path, body)?;
     check_version(&state, &slug, req.schema_version).await?;
-    let world = saved(&state, &schema, false)?;
+    let world = saved(&state, &schema, Some(&slug))?;
     check_virtuals(&world)?;
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_status_referrers(&world[0], &world[1..]).map_err(schema_error)?;
@@ -939,10 +950,21 @@ pub async fn update(
         req.renames.clone(),
         req.schema_version,
     );
+    let allow_skip_safe_fetch = state.media.allow_skip_safe_fetch;
     let (c, p, pending) = in_room(room, async move {
-        let (c, p) = schema_change::apply(&pool, &at, &new, &renames, req.confirm, version)
+        let save = Save {
+            slug: &at,
+            schema: &new,
+            renames: &renames,
+            new: false,
+            version,
+            allow_skip_safe_fetch,
+        };
+        let o = schema_change::apply_all(&pool, &[save], req.confirm)
             .await
-            .map_err(change_error)?;
+            .map_err(change_error)?
+            .remove(0);
+        let (c, p) = (o.collection, o.preview);
         let pending = index_after_change(&pool, &indexing, c.id, &at).await;
         Ok((c, p, pending))
     })
@@ -1170,7 +1192,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
     if creating {
         check_create(state, &schema).await.map_err(api)?;
     } else {
-        let world = saved(state, &schema, false).map_err(api)?;
+        let world = saved(state, &schema, Some(slug)).map_err(api)?;
         check_virtuals(&world).map_err(api)?;
         check_dependents(&world).map_err(api)?;
         check_rules(state, &world).await.map_err(api)?;
@@ -1192,6 +1214,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
                 renames: &req.renames,
                 new: creating,
                 version: req.schema_version,
+                allow_skip_safe_fetch: state.media.allow_skip_safe_fetch,
             };
             schema_change::prebuild(&state.pool, &[save])
                 .await
@@ -1221,23 +1244,24 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         in_tx(&state.pool, async |tx: &mut PgConnection| {
             let (result, changed) = if let Some(p) = preview {
                 (p, None)
-            } else if creating {
-                let c = schema_change::create_in(tx, &schema, &built)
-                    .await
-                    .map_err(change)?;
-                (to_json(&c), Some(c.id))
             } else {
-                let (c, p) = schema_change::apply_in(
-                    tx,
+                let save = Save {
                     slug,
-                    &schema,
-                    &req.renames,
-                    req.confirm,
-                    req.schema_version,
-                )
-                .await
-                .map_err(change)?;
-                let result = json!({ "collection": to_json(&c), "preview": p });
+                    schema: &schema,
+                    renames: &req.renames,
+                    new: creating,
+                    version: (!creating).then_some(req.schema_version).flatten(),
+                    allow_skip_safe_fetch: state.media.allow_skip_safe_fetch,
+                };
+                let o = schema_change::apply_all_in(tx, &[save], req.confirm || creating, &built)
+                    .await
+                    .map_err(change)?
+                    .remove(0);
+                let c = o.collection;
+                let result = match creating {
+                    true => to_json(&c),
+                    false => json!({ "collection": to_json(&c), "preview": o.preview }),
+                };
                 (result, Some(c.id))
             };
             drop(leased);

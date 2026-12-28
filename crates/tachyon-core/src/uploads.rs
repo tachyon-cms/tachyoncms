@@ -238,6 +238,10 @@ impl From<PasteUrl> for PasteUrlShape {
     }
 }
 
+/// Why a schema write setting a new `skipSafeFetch` is refused while the host doesn't allow
+/// it (`[uploads] allow_skip_safe_fetch`).
+pub const SKIP_REFUSED: &str = "The server doesn't allow skipSafeFetch. Set [uploads] allow_skip_safe_fetch on the host to use it.";
+
 /// `skipSafeFetch`: `false`, `true`, or a list of the URLs the fetch guard skips.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "SkipShape", into = "SkipShape")]

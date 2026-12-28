@@ -933,7 +933,7 @@ mod tests {
                     work(1_000).await;
                     return ApiError::Forbidden("no".into()).into_response();
                 }
-                match file.spool(&state, &u).await {
+                match file.spool(&state, &route, &u).await {
                     Ok(_) => {
                         let ms = match route.as_str() {
                             "work" => 1_000,

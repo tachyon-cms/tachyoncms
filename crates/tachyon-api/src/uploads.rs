@@ -81,7 +81,12 @@ impl Incoming {
     /// The file spooled in `[uploads] temp_dir`, fetched first if it's a URL: a 400 when `u`
     /// takes no URLs, a 422 at `file.url` when this one can't be fetched, a 413 past the
     /// collection's limit.
-    pub(crate) async fn spool(self, state: &AppState, u: &Upload) -> Result<Spool, ApiError> {
+    pub(crate) async fn spool(
+        self,
+        state: &AppState,
+        slug: &str,
+        u: &Upload,
+    ) -> Result<Spool, ApiError> {
         let (raw, limit) = match self {
             Self::Spooled(spool) => return Ok(spool),
             Self::Url(raw, limit) => (raw, limit),
@@ -92,6 +97,11 @@ impl Incoming {
             }
         };
         let url = pasted_url(&raw, u)?;
+        if state.fetch.skip_ignored(&url, u) && first_warning(slug) {
+            tracing::warn!(
+                "skipSafeFetch on {slug} is ignored: set [uploads] allow_skip_safe_fetch to allow it"
+            );
+        }
         let cap = u.filesize_limit.unwrap_or(state.media.max_file_size);
         let fetch = state.fetch.to_spool(&url, u, cap, &state.media.temp_dir);
         let fetched = match &limit {
@@ -156,27 +166,15 @@ impl Incoming {
                 claimed(state, access, c, u, &f, limit.as_ref(), document).await
             }
             other => {
-                if matches!(other, Self::Url(..)) {
-                    warn_skip_ignored(state, &c.schema.slug, u);
-                }
-                let spool = other.spool(state, u).await?;
+                let spool = other.spool(state, &c.schema.slug, u).await?;
                 check_and_process(state, u, spool).await
             }
         }
     }
 }
 
-/// Logs, the first time per collection in this process, that `slug`'s `skipSafeFetch` is
-/// ignored because the host doesn't allow it (the fetch itself ignores it regardless).
-fn warn_skip_ignored(state: &AppState, slug: &str, u: &Upload) {
-    if !state.media.allow_skip_safe_fetch && u.skip_safe_fetch.is_set() && first_warning(slug) {
-        tracing::warn!(
-            "skipSafeFetch on {slug} is ignored: set [uploads] allow_skip_safe_fetch to allow it"
-        );
-    }
-}
-
-/// Whether this is the first time `slug` is asked about in this process.
+/// Whether this is the first time `slug` is asked about in this process: an ignored
+/// `skipSafeFetch` is logged once per collection, as a paste is judged against the guard.
 fn first_warning(slug: &str) -> bool {
     static WARNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::LazyLock::new(Default::default);
