@@ -1,0 +1,38 @@
+# Upgrade fixtures
+
+Each folder here is a database a released version really wrote, so an upgrade test can start from what users have rather than from what today's code would make. `scripts/upgrade-fixture.sh <tag>` builds one: it pulls that release's image, checks its cosign signature as the Docker docs tell users to, runs it by digest on Postgres 16 (the oldest we support, so the dump restores into 16 and later), seeds it with `security/test-instance/seed.sh`, and saves what it ends up with.
+
+## What's in a folder
+
+- `dump.sql.gz`: `pg_dump --format=plain --no-owner --no-unlogged-table-data` of the whole database, gzipped without a timestamp. Restore it with `gzip -dc dump.sql.gz | psql -v ON_ERROR_STOP=1 <database>`.
+- `uploads.tar.gz`: the image's local storage root, `/home/nonroot/uploads`, as `uploads/<collection>/<file id>/<name>`. Sorted, dated 1970 and owned by 0:0, so only its contents tell two archives apart.
+- `expect.json`: what the old server answered, for the new one to match:
+  - `tag` and `image`, the digest that was run.
+  - `admin`: the seeded Admin's email and password, to sign in with after the upgrade.
+  - `scheduledJob`: the pending publish's job `id`, its document and `runAt` (2035-01-01, as far out as a schedule may be set; see the seed).
+  - `collections`: for each collection, `count`, `ids`, `trash` (the trashed ids) and `sha256`, which maps each id to the SHA-256 of `GET /api/{collection}/{id}` (with `?draft=true` where `drafts` is true) after `jq -cS .` sorts its keys.
+
+Nothing else is kept. The credentials `seed.sh` printed (keys, the share link, the preview token) live only in the dump as hashes.
+
+## Synthetic data only
+
+Everything in these files was made by `seed.sh`: `@example.com` accounts with throwaway passwords, made-up documents, an orange SVG square, a one-pixel PNG and a short text file. No real person's data, and no secret that guards anything. The dump holds no `rate_counts` rows (`--no-unlogged-table-data`, and versions before the table have none). Keep it that way: a fixture is reviewed like code, and anything that isn't obviously fake doesn't go in.
+
+Each file must stay under 1 MB; the script refuses to write a bigger one.
+
+## Making one
+
+After a release is published, from the repo root:
+
+```sh
+scripts/upgrade-fixture.sh v0.7.0
+```
+
+It needs Docker, cosign, curl and jq, and takes about a minute. Then open a normal pull request with the new folder. A seed step a release can't run is gated by `SEED_VERSION` in `seed.sh`; add the gate there, not here.
+
+| Folder | State |
+| --- | --- |
+| `v0.6.0` | Made 2026-12-28. |
+| `v0.7.0` | Not yet: the release is due 2026-12-29. Run the script once it's published. |
+
+To rebuild one, delete its folder and run the script again. The ids and hashes change every run, so do that only when an old fixture is wrong.

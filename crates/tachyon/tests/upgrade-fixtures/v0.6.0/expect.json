@@ -1,0 +1,115 @@
+{
+  "tag": "v0.6.0",
+  "image": "ghcr.io/tachyon-cms/tachyoncms@sha256:c3c7f50a7d48c809cccb07a3b41411185c657565640ec1e0e531fade13776779",
+  "admin": {
+    "email": "admin@example.com",
+    "password": "fixture-admin-password-1"
+  },
+  "scheduledJob": {
+    "id": "01a2bc79-34f7-73ed-ae23-5a66fa2b924e",
+    "kind": "publish",
+    "collection": "kitchen",
+    "document": "01a2bc79-34e8-74b2-9eaf-fd4fd73311e0",
+    "runAt": "2035-01-01T00:00:00Z"
+  },
+  "collections": {
+    "contact": {
+      "count": 1,
+      "ids": [
+        "01a2bc79-356a-7081-af1b-a4661ba4b469"
+      ],
+      "sha256": {
+        "01a2bc79-356a-7081-af1b-a4661ba4b469": "906e01716d6c106f342436c8aae05b669fca89928d09f397dda8cfd942270cfc"
+      },
+      "drafts": false,
+      "trash": []
+    },
+    "folders": {
+      "count": 0,
+      "ids": [],
+      "sha256": {},
+      "drafts": false,
+      "trash": []
+    },
+    "kitchen": {
+      "count": 4,
+      "ids": [
+        "01a2bc79-3464-74f4-90e8-60b71a7bcc5d",
+        "01a2bc79-34bf-7271-be9f-3a25bde34269",
+        "01a2bc79-34e8-74b2-9eaf-fd4fd73311e0",
+        "01a2bc79-3559-7209-9855-77db3eccbe84"
+      ],
+      "sha256": {
+        "01a2bc79-3559-7209-9855-77db3eccbe84": "9d2bd292364b9ad66551b2400e7df5e185b2b493129f62d9b659c92da6193b1b",
+        "01a2bc79-34e8-74b2-9eaf-fd4fd73311e0": "de66d7715460224945e55e47dd832280e709899e0eee43d9d8a3210d42ae2e9b",
+        "01a2bc79-34bf-7271-be9f-3a25bde34269": "da16945408cf0060745e3817463ac19b32eaca4cc7a09aca397156da73079946",
+        "01a2bc79-3464-74f4-90e8-60b71a7bcc5d": "f1cbeb09e7387eee58051d190b6594c04d5d17ca4a6bb51f815a8ed1a2cf0ecc"
+      },
+      "drafts": true,
+      "trash": [
+        "01a2bc79-3579-736a-9fec-3edf34b1ad6b",
+        "01a2bc79-3596-717f-983a-f27fc4537175"
+      ]
+    },
+    "media": {
+      "count": 2,
+      "ids": [
+        "01a2bc79-342a-77ff-8f89-3d7da9a8c417",
+        "01a2bc79-343d-7035-b646-0a4c48dcf931"
+      ],
+      "sha256": {
+        "01a2bc79-343d-7035-b646-0a4c48dcf931": "b147c7505cf632e9db75eb531c7f4e40305c4976d278cf625ff7359c69087900",
+        "01a2bc79-342a-77ff-8f89-3d7da9a8c417": "6100f143cdb57b7aefe64ca356f8b3a044678acffebca05d168bbf0e96f1fc7b"
+      },
+      "drafts": false,
+      "trash": []
+    },
+    "private_files": {
+      "count": 1,
+      "ids": [
+        "01a2bc79-3450-7050-bfcd-748d05cb4d59"
+      ],
+      "sha256": {
+        "01a2bc79-3450-7050-bfcd-748d05cb4d59": "a31df886c44673aaf333bfb202048a2d33351fa250b1e3e1bcac3ecd43e252a9"
+      },
+      "drafts": false,
+      "trash": []
+    },
+    "tags": {
+      "count": 3,
+      "ids": [
+        "01a2bc79-33f3-7339-88fd-d5354da6aeaa",
+        "01a2bc79-3403-72cc-a680-642c1d6756ef",
+        "01a2bc79-3411-7569-95a2-445930d71a1f"
+      ],
+      "sha256": {
+        "01a2bc79-3411-7569-95a2-445930d71a1f": "d1645dfe308ad09f65a29bbdcf9f21574f093742aa36723c0bb3deb674d916ef",
+        "01a2bc79-3403-72cc-a680-642c1d6756ef": "a7c26ad1a37a0857e661d7a87ddd11800bb0d00a1dd2966d3652386e21efd92b",
+        "01a2bc79-33f3-7339-88fd-d5354da6aeaa": "bc7ece6b9d7a159e8968e49fa0f8cfe20e4b9fdd355e8a96f07627db701c7842"
+      },
+      "drafts": false,
+      "trash": [
+        "01a2bc79-35ad-7190-84e6-ca15f915798a"
+      ]
+    },
+    "users": {
+      "count": 5,
+      "ids": [
+        "01a2bc79-31d2-731d-b343-e82d28cf2011",
+        "01a2bc79-3237-720f-a726-3469f6c52991",
+        "01a2bc79-3261-76c7-8f8f-beea980c4f3d",
+        "01a2bc79-328d-7115-994c-01c740cd41a8",
+        "01a2bc79-32b8-7067-9718-8c05381ae806"
+      ],
+      "sha256": {
+        "01a2bc79-32b8-7067-9718-8c05381ae806": "99a3f5f8e63cefdd68c8133571519251aca9613cf64ab66eeb791e8df8f5a8ef",
+        "01a2bc79-328d-7115-994c-01c740cd41a8": "fae93bd5221b4c4c97a6e575bd59158dbace2330a1069367c25ceffdcf9ab5a4",
+        "01a2bc79-3261-76c7-8f8f-beea980c4f3d": "a67482e561a16402e0d7793509343d887e9fc91f6f30eb0eb0f8b319dc65f9e7",
+        "01a2bc79-3237-720f-a726-3469f6c52991": "60a198605c89f6533837f40ef765638c7d128c12f87d22219ebd0b670faaf403",
+        "01a2bc79-31d2-731d-b343-e82d28cf2011": "bb6b8265b83f1bca8f89081d60e3a67582af4b18358e5069caa3100c1eed5a05"
+      },
+      "drafts": false,
+      "trash": []
+    }
+  }
+}
