@@ -11,7 +11,6 @@ use axum::routing::{delete, get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tachyon_core::access::{Caller, strip_unreadable};
-use tachyon_core::auth::check_password;
 use tachyon_core::{FieldError, is_email};
 use tachyon_db::DocCopy;
 use tachyon_db::auth::{self, Attempt, NewAccount};
@@ -22,7 +21,6 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use super::client::Client;
-use super::password::Breach;
 use super::principal::{Principal, SESSION_COOKIE};
 use super::{new_session_token, token_hash};
 use crate::access::{caller_of, signed_in_as};
@@ -81,23 +79,17 @@ fn field(path: &str, message: &str) -> FieldError {
 }
 
 /// A new password must pass `check_password` for the account's `email`, and not be known
-/// from a breach.
+/// from a breach (`AuthState::refusal`).
 pub(crate) async fn check_new_password(
     state: &AppState,
     path: &str,
     password: &str,
     email: &str,
 ) -> Result<(), ApiError> {
-    check_password(password, email).map_err(|m| ApiError::Validation(vec![field(path, m)]))?;
-    if let Some(breach) = &state.auth.breach
-        && breach.check(password).await == Breach::Found
-    {
-        return Err(ApiError::Validation(vec![field(
-            path,
-            "This password has appeared in a data breach. Choose another.",
-        )]));
+    match state.auth.refusal(password, email).await {
+        Some(message) => Err(ApiError::Validation(vec![field(path, message)])),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// A user as the API shows `caller` them: their profile document, without the fields the

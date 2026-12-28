@@ -127,7 +127,7 @@ fn client_help_hides_the_server_address() {
     assert!(stdout.contains("TACHYON_SERVER"), "{stdout}");
     assert!(!stdout.contains("hunter2"), "{stdout}");
     assert!(
-        stdout.contains("Config file for serve, migrate and schema"),
+        stdout.contains("Config file for serve, migrate, schema and users"),
         "{stdout}"
     );
 }

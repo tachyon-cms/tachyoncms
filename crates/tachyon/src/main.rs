@@ -5,6 +5,7 @@ mod config;
 mod content;
 mod health_cmd;
 mod schema_cmd;
+mod users_cmd;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,7 +22,7 @@ use config::Config;
 #[derive(Parser)]
 #[command(name = "tachyon", version, about = "TachyonCMS server")]
 struct Cli {
-    /// Config file for serve, migrate and schema. Without it, they read tachyon.toml if it
+    /// Config file for serve, migrate, schema and users. Without it, they read tachyon.toml if it
     /// exists. Every setting can also come from a TACHYON_* environment variable.
     #[arg(long, global = true)]
     config: Option<String>,
@@ -55,6 +56,30 @@ enum Command {
         #[command(subcommand)]
         command: ContentCommand,
     },
+    /// See, recover and promote accounts from the host, such as an Admin locked out. Never
+    /// migrates: the database must be at this binary's version.
+    Users {
+        #[command(subcommand)]
+        command: UsersCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum UsersCommand {
+    /// Every account, with its role and whether it's locked out.
+    List {
+        /// Only accounts with this role, such as admin.
+        #[arg(long)]
+        role: Option<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set an account's password, end its sessions and clear its lockout. Asks for the
+    /// password on a terminal, or reads one line from stdin.
+    SetPassword { email: String },
+    /// Make an account an Admin.
+    MakeAdmin { email: String },
 }
 
 #[derive(Subcommand)]
@@ -182,12 +207,53 @@ async fn main() -> anyhow::Result<()> {
         let (jobs, inline_rows) = jobs.expect("checked before connecting");
         return serve(&config, connect, jobs, inline_rows).await;
     }
-    let pool = connect_and_migrate(&config, PgPoolOptions::new(), connect).await?;
+    let pool = connect_pool(&config, PgPoolOptions::new(), connect).await?;
+    if matches!(cli.command, Command::Users { .. }) {
+        // A recovery tool mustn't change the schema under a server of another version.
+        if !tachyon_db::migrations_match(&pool).await? {
+            anyhow::bail!(
+                "the database's migrations don't match this binary; run the same version as the server"
+            );
+        }
+    } else {
+        migrate(&pool).await?;
+    }
 
     match cli.command {
         Command::Serve => unreachable!("served above"),
         Command::Migrate => {}
         Command::Health { .. } => unreachable!("health returns before Config::load"),
+        Command::Users { command } => match command {
+            UsersCommand::List { role, json } => {
+                // A typo mustn't read as "nobody has this role". Custom roles live in the
+                // database, so the check waits for it.
+                if let Some(role) = &role {
+                    let known: Vec<String> = tachyon_db::auth::roles_list(&pool)
+                        .await?
+                        .into_iter()
+                        .map(|r| r.slug)
+                        .collect();
+                    if !known.contains(role) {
+                        Cli::command()
+                            .error(
+                                clap::error::ErrorKind::InvalidValue,
+                                format!(
+                                    "invalid value '{role}' for '--role <ROLE>'; the roles are {}",
+                                    known.join(", ")
+                                ),
+                            )
+                            .exit();
+                    }
+                }
+                users_cmd::list(&pool, role.as_deref(), json).await?;
+            }
+            UsersCommand::SetPassword { email } => {
+                let auth = config.auth_config().map_err(anyhow::Error::msg)?;
+                let auth = tachyon_api::AuthState::new(auth).map_err(anyhow::Error::msg)?;
+                users_cmd::set_password(&pool, &auth, &email).await?;
+            }
+            UsersCommand::MakeAdmin { email } => users_cmd::make_admin(&pool, &email).await?,
+        },
         Command::Content { .. } => unreachable!("client commands return before Config::load"),
         Command::Schema { command } => match command {
             SchemaCommand::Export { out } => {
@@ -225,7 +291,18 @@ async fn connect_and_migrate(
     base: PgPoolOptions,
     connect: PgConnectOptions,
 ) -> anyhow::Result<PgPool> {
-    let pool = config
+    let pool = connect_pool(config, base, connect).await?;
+    migrate(&pool).await?;
+    Ok(pool)
+}
+
+/// Connects to the database without touching its schema.
+async fn connect_pool(
+    config: &Config,
+    base: PgPoolOptions,
+    connect: PgConnectOptions,
+) -> anyhow::Result<PgPool> {
+    config
         .pool_options(base)
         .connect_with(connect)
         .await
@@ -234,17 +311,19 @@ async fn connect_and_migrate(
                 "couldn't connect to Postgres at {}; for local development, start it with `docker compose up -d`",
                 database_location(&config.database_url)
             )
-        })?;
-    {
-        // A migration may rewrite a big table; the connection, unlimited, ends after it.
-        let mut conn = pool.acquire().await?;
-        conn.close_on_drop();
-        sqlx::query("SET statement_timeout = 0")
-            .execute(&mut *conn)
-            .await?;
-        tachyon_db::MIGRATOR.run(&mut *conn).await?;
-    }
-    Ok(pool)
+        })
+}
+
+/// Runs pending migrations.
+async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
+    // A migration may rewrite a big table; the connection, unlimited, ends after it.
+    let mut conn = pool.acquire().await?;
+    conn.close_on_drop();
+    sqlx::query("SET statement_timeout = 0")
+        .execute(&mut *conn)
+        .await?;
+    tachyon_db::MIGRATOR.run(&mut *conn).await?;
+    Ok(())
 }
 
 /// Listens first, answering the probes and a 503 elsewhere, then connects, migrates and
