@@ -79,6 +79,17 @@ fn entry_json(c: &Collection, data_only: &[Field]) -> Value {
 /// Answers `e` at its place in the schema sent (`fields.1.fields.0.maxLength`), or at no
 /// path when it's about another schema or has no place.
 fn schema_error(e: SchemaError) -> ApiError {
+    // Each `At` its own path.
+    if let SchemaError::Several(all) = e {
+        let errors = all.into_iter().map(|e| match e {
+            SchemaError::At { path, message } => FieldError { path, message },
+            e => FieldError {
+                path: e.path().unwrap_or_default().to_owned(),
+                message: e.into_unlocated().to_string(),
+            },
+        });
+        return ApiError::Validation(errors.collect());
+    }
     let (place, e) = match e {
         SchemaError::Located { path, source } => (Some(path), source.into_unlocated()),
         e => (None, e),
@@ -142,6 +153,7 @@ fn saved(
     state: &AppState,
     schema: &CollectionSchema,
     new: bool,
+    renames: &Renames,
 ) -> Result<Vec<CollectionSchema>, ApiError> {
     // Folders can't be on while the slug is taken by a collection or global of the owner's.
     if schema.folders
@@ -166,7 +178,7 @@ fn saved(
     world[0].check_as(builtin).map_err(schema_error)?;
     let stored = state.schemas.get(&schema.slug).filter(|_| !new);
     world[0]
-        .check_slug_sources(stored.as_ref().map(|c| &c.schema.0))
+        .check_slug_sources(stored.as_ref().map(|c| &c.schema.0), renames)
         .map_err(schema_error)?;
     check_upload(&state.media.limits(), schema).map_err(|e| ApiError::Validation(vec![e]))?;
     Ok(world)
@@ -503,7 +515,7 @@ async fn check_create(state: &AppState, schema: &CollectionSchema) -> Result<(),
         Err(DbError::NotFound) => {}
         Err(e) => return Err(e.into()),
     }
-    let world = saved(state, schema, true)?;
+    let world = saved(state, schema, true, &Renames::new())?;
     for target in world[0].relation_targets() {
         let ok = (target == schema.slug && schema.kind != CollectionKind::Block)
             || world
@@ -866,7 +878,7 @@ pub async fn preview(
     authorize(&principal, Action::Schemas, "")?;
     let (slug, req, schema) = change_request(path, body)?;
     check_version(&state, &slug, req.schema_version).await?;
-    let world = saved(&state, &schema, false)?;
+    let world = saved(&state, &schema, false, &req.renames)?;
     check_virtuals(&world)?;
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_status_referrers(&world[0], &world[1..]).map_err(schema_error)?;
@@ -897,7 +909,7 @@ pub async fn update(
     authorize(&principal, Action::Schemas, "")?;
     let (slug, req, schema) = change_request(path, body)?;
     check_version(&state, &slug, req.schema_version).await?;
-    let world = saved(&state, &schema, false)?;
+    let world = saved(&state, &schema, false, &req.renames)?;
     check_virtuals(&world)?;
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_status_referrers(&world[0], &world[1..]).map_err(schema_error)?;
@@ -1148,7 +1160,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
     if creating {
         check_create(state, &schema).await.map_err(api)?;
     } else {
-        let world = saved(state, &schema, false).map_err(api)?;
+        let world = saved(state, &schema, false, &req.renames).map_err(api)?;
         check_virtuals(&world).map_err(api)?;
         check_dependents(&world).map_err(api)?;
         check_rules(state, &world).await.map_err(api)?;

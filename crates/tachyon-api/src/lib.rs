@@ -158,7 +158,8 @@ pub struct Options {
 
 /// Why the API couldn't start.
 /// One warning per slug made from a field with a read rule, saved before that was refused:
-/// it loads, and its slugs still generate, but they show the field to every reader.
+/// it loads, but makes no slug from that field, and slugs it made already still show it.
+/// Logged each time the schemas are read: at startup and on every reload.
 pub fn slug_source_warnings<'a>(
     schemas: impl IntoIterator<Item = &'a tachyon_core::CollectionSchema>,
 ) -> Vec<String> {
@@ -167,7 +168,7 @@ pub fn slug_source_warnings<'a>(
         .flat_map(|s| {
             s.slugs_from_ruled_fields().into_iter().map(|(slug, from)| {
                 format!(
-                    "slug {}.{slug} is made from {from}, which has a read rule: its value shows in the slug",
+                    "slug {}.{slug} is made from {from}, which has a read rule: its value shows in the slug, so no slug is made from it until `from` changes",
                     s.slug
                 )
             })
@@ -232,9 +233,6 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     preview::warn_unknown(&options.live_preview, &schemas);
     let all = schemas.all();
     for warning in preview::token_warnings(all.iter().map(|c| &c.schema.0)) {
-        tracing::warn!("{warning}");
-    }
-    for warning in slug_source_warnings(all.iter().map(|c| &c.schema.0)) {
         tracing::warn!("{warning}");
     }
     schemas.fit_writes(pool.options().get_max_connections(), options.jobs.workers);
