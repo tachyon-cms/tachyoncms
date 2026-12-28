@@ -154,6 +154,16 @@ const WARN_EVERY: Duration = Duration::from_secs(60);
 /// How often a limiter warns of the proxy trap, per client.
 const PROXY_WARN_EVERY: Duration = Duration::from_secs(3_600);
 
+/// How many reserve slots one client (an IPv4 address or IPv6 /64) may hold at once: enough
+/// for a browser's parallel first requests, while one address can't fill the reserve.
+const RESERVE_PER_CLIENT: usize = 8;
+
+/// The reserve when `max_in_flight` is off: what the default caps leave it.
+const RESERVE_UNCAPPED: usize = 64;
+
+/// The most credentials this server remembers as verified.
+const PROVEN_MAX: usize = 10_000;
+
 type Key = (Rule, String);
 
 /// This server's side of the rate limits. Postgres keeps the counts every server shares;
@@ -172,8 +182,11 @@ pub(crate) struct Limiter {
     warned: Mutex<Option<Instant>>,
     /// When it last warned of the proxy trap, per client.
     proxy_warned: Mutex<HashMap<String, Instant>>,
-    /// The credential lookups running, per client; gone at none.
-    lookups: Mutex<HashMap<String, usize>>,
+    /// The reserve slots held, per client; gone at none.
+    reserved: Mutex<HashMap<String, usize>>,
+    /// The hashes of credentials verified on this server, each with the tick of its last
+    /// verification; at most `PROVEN_MAX`. A hint for admission only, never an answer.
+    proven: Mutex<Proven>,
     #[cfg(test)]
     hits_now: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -267,6 +280,37 @@ impl Limiter {
         }
     }
 
+    /// Whether a credential with this hash has verified on this server.
+    fn is_proven(&self, hash: &[u8; 32]) -> bool {
+        let proven = self.proven.lock().unwrap_or_else(PoisonError::into_inner);
+        proven.ticks.contains_key(hash)
+    }
+
+    /// Remembers that a credential with this hash just verified. When full, a new hash
+    /// takes the place of the one verified longest ago.
+    pub(crate) fn prove(&self, hash: [u8; 32]) {
+        let mut proven = self.proven.lock().unwrap_or_else(PoisonError::into_inner);
+        proven.tick += 1;
+        let tick = proven.tick;
+        if proven.ticks.len() >= PROVEN_MAX && !proven.ticks.contains_key(&hash) {
+            let oldest = proven
+                .ticks
+                .iter()
+                .min_by_key(|(_, t)| **t)
+                .map(|(h, _)| *h);
+            if let Some(oldest) = oldest {
+                proven.ticks.remove(&oldest);
+            }
+        }
+        proven.ticks.insert(hash, tick);
+    }
+
+    /// Forgets a credential that no longer verifies.
+    pub(crate) fn forget(&self, hash: &[u8; 32]) {
+        let mut proven = self.proven.lock().unwrap_or_else(PoisonError::into_inner);
+        proven.ticks.remove(hash);
+    }
+
     /// Warns of the proxy trap for `client`, at most once an hour each. Past `DENIED_MAX`
     /// clients warned of this hour, the rest go unwarned until some lapse.
     fn warn_proxy(&self, client: &str) {
@@ -357,67 +401,98 @@ impl Limiter {
     }
 }
 
-/// A client's turn at a credential lookup, given back when dropped: done, failed, panicked
-/// or cancelled alike.
-pub(crate) struct LookupTurn<'a> {
-    lookups: &'a Mutex<HashMap<String, usize>>,
+/// The proven set's entries and its clock, which ticks once per verification.
+#[derive(Debug, Default)]
+struct Proven {
+    ticks: HashMap<[u8; 32], u64>,
+    tick: u64,
+}
+
+/// A client's hold on a reserve slot, given back when dropped: done, failed, panicked or
+/// cancelled alike.
+struct ReserveTurn {
+    limits: Arc<Limiter>,
     client: String,
 }
 
-impl Drop for LookupTurn<'_> {
+impl Drop for ReserveTurn {
     fn drop(&mut self) {
-        let mut lookups = self.lookups.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(n) = lookups.get_mut(&self.client) {
+        let mut reserved = self
+            .limits
+            .reserved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = reserved.get_mut(&self.client) {
             *n -= 1;
             if *n == 0 {
-                lookups.remove(&self.client);
+                reserved.remove(&self.client);
             }
         }
     }
 }
 
-/// What a request carrying a credential holds while it's looked up: the client's turn, and
-/// a slot of the unverified share, since until it's verified it's no one [S7 amendment].
-pub(crate) struct Unverified<'a> {
-    _turn: LookupTurn<'a>,
-    slot: Option<OwnedSemaphorePermit>,
-}
-
-impl Unverified<'_> {
-    /// The lookup is over: the turn goes back, and the slot is the caller's, to hold while a
-    /// failed credential is answered, or to drop.
-    pub(crate) fn done(self) -> Option<OwnedSemaphorePermit> {
-        self.slot
-    }
+/// What an unproven credential holds while it's looked up, and while a failed one is
+/// counted and answered: a slot of the anonymous share, or of the reserve with its client's
+/// turn. Both go back when it's dropped.
+pub(crate) struct Admitted {
+    _slot: OwnedSemaphorePermit,
+    _turn: Option<ReserveTurn>,
 }
 
 /// What `before_lookup` decided.
-pub(crate) enum Lookup<'a> {
-    /// Look it up, holding this.
-    Go(Unverified<'a>),
+pub(crate) enum Lookup {
+    /// Look it up, holding this (nothing when the credential is proven, or the anonymous
+    /// cap is off).
+    Go(Option<Admitted>),
     /// Answered from memory, with no slot and no query.
     Answered(Response),
 }
 
-/// On a request that carries a credential, before `resolve` looks it up: its slot of the
-/// unverified share, or 503 from memory when the share is full.
-pub(crate) fn before_lookup<'a>(state: &'a AppState, parts: &Parts) -> Lookup<'a> {
-    let key = Client::of(parts, state).key;
+/// On a request that carries a credential, before `resolve` looks it up [S7 amendment]. A
+/// credential that has verified here (`hash` in the proven set) needs nothing. Anything else
+/// is no one until it verifies: it takes a slot of the anonymous share, else one of the
+/// reserve while its client holds fewer than `RESERVE_PER_CLIENT`, else 503 from memory.
+/// `hash` is `None` for a value that can't be a credential, which is never proven.
+pub(crate) fn before_lookup(state: &AppState, parts: &Parts, hash: Option<&[u8; 32]>) -> Lookup {
     let limits = &state.limits;
-    let turn = {
-        let mut lookups = limits
-            .lookups
+    let (Some(anonymous), Some(reserve)) = (&limits.permits.anonymous, &limits.permits.reserve)
+    else {
+        return Lookup::Go(None);
+    };
+    if hash.is_some_and(|h| limits.is_proven(h)) {
+        return Lookup::Go(None);
+    }
+    if let Ok(slot) = anonymous.clone().try_acquire_owned() {
+        return Lookup::Go(Some(Admitted {
+            _slot: slot,
+            _turn: None,
+        }));
+    }
+    let client = Client::of(parts, state).key;
+    let slot = {
+        let mut reserved = limits
+            .reserved
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *lookups.entry(key.clone()).or_default() += 1;
-        LookupTurn {
-            lookups: &limits.lookups,
-            client: key,
+        let n = reserved.get(&client).copied().unwrap_or(0);
+        let slot = (n < RESERVE_PER_CLIENT)
+            .then(|| reserve.clone().try_acquire_owned().ok())
+            .flatten();
+        if slot.is_some() {
+            reserved.insert(client.clone(), n + 1);
         }
+        slot
     };
-    match take(limits.permits.unverified.as_ref()) {
-        Ok(slot) => Lookup::Go(Unverified { _turn: turn, slot }),
-        Err(_) => Lookup::Answered(busy()),
+    // Decided under the lock, answered outside it.
+    match slot {
+        Some(slot) => Lookup::Go(Some(Admitted {
+            _slot: slot,
+            _turn: Some(ReserveTurn {
+                limits: Arc::clone(limits),
+                client,
+            }),
+        })),
+        None => Lookup::Answered(busy()),
     }
 }
 
@@ -493,8 +568,21 @@ impl Counted {
 pub(crate) struct Permits {
     pub(crate) all: Option<Arc<Semaphore>>,
     pub(crate) anonymous: Option<Arc<Semaphore>>,
-    /// Credentials being looked up, not yet anyone's: as many as `anonymous`.
-    pub(crate) unverified: Option<Arc<Semaphore>>,
+    /// For credentials not yet verified when `anonymous` is full: `reserve_size`. `None`
+    /// when `anonymous` is off, and then there's no admission step at all.
+    pub(crate) reserve: Option<Arc<Semaphore>>,
+}
+
+/// The reserve's size: half of what the anonymous share leaves of `max`, at least 1 while it
+/// leaves any, so anonymous plus reserve stays under `max` and verified callers keep the rest.
+/// `None` with the anonymous cap off.
+fn reserve_size(max: usize, anonymous: usize) -> Option<usize> {
+    match (max, anonymous) {
+        (_, 0) => None,
+        (0, _) => Some(RESERVE_UNCAPPED),
+        _ if max <= anonymous => Some(0),
+        _ => Some(((max - anonymous) / 2).max(1)),
+    }
 }
 
 impl Permits {
@@ -503,7 +591,8 @@ impl Permits {
         Self {
             all: cap(config.max_in_flight),
             anonymous: cap(config.anonymous_in_flight),
-            unverified: cap(config.anonymous_in_flight),
+            reserve: reserve_size(config.max_in_flight, config.anonymous_in_flight)
+                .map(|n| Arc::new(Semaphore::new(n))),
         }
     }
 }
@@ -524,7 +613,7 @@ fn busy() -> Response {
 }
 
 /// `response`, holding `permit` until its body has been sent or dropped.
-pub(crate) fn held(response: Response, permit: Option<OwnedSemaphorePermit>) -> Response {
+pub(crate) fn held<P: Send + Unpin + 'static>(response: Response, permit: Option<P>) -> Response {
     match permit {
         Some(permit) => response.map(|inner| {
             Body::new(HeldBody {
@@ -554,12 +643,12 @@ pub(crate) async fn in_flight(
 
 /// A response body that holds its request's slots until it ends, fails or is dropped
 /// [M12]: a streamed download keeps its slot for as long as it streams.
-pub(crate) struct HeldBody<B> {
+pub(crate) struct HeldBody<B, P> {
     inner: B,
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<P>,
 }
 
-impl<B: HttpBody + Unpin> HttpBody for HeldBody<B> {
+impl<B: HttpBody + Unpin, P: Unpin> HttpBody for HeldBody<B, P> {
     type Data = B::Data;
     type Error = B::Error;
 
