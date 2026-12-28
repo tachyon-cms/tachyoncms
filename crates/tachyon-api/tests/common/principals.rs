@@ -9,7 +9,7 @@
 //! `AuthorOther`, whose belong to another Author. Documents are an Author's own for
 //! `AuthorOwn`, another Author's for `AuthorOther`, and the Admin's for everyone else.
 
-#![allow(dead_code)] // the matrix uses all of it, other binaries none
+#![allow(dead_code)] // a test binary that includes it may use only part of it
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -55,19 +55,19 @@ pub enum P {
     /// bearer token. Owned by an Admin, so only the scope narrows it.
     Key(&'static str),
     /// An API key of this account (`viewer` or `author`, see `USER_KEYS`) with this scope,
-    /// sent as a bearer token: its owner's role still bounds it, so a scope can't widen it
-    /// (Fable review I3). An Author's acts on the Author's own documents.
+    /// sent as a bearer token: its owner's role still bounds it, so a scope can't widen it.
+    /// An Author's acts on the Author's own documents.
     UserKey(&'static str, &'static str),
     /// An `admin`-scoped key of an Editor (`keyowner`), made through the keys route while
     /// they were an Admin: the scope reaches `Users` routes, the owner's role doesn't.
     EditorAdminKey,
-    /// A session of `manager`, a custom role that reads content and manages users
-    /// (Fable review M3): the `Users` routes open, content stays a Viewer's, and accounts
+    /// A session of `manager`, a custom role that reads content and manages users: the
+    /// `Users` routes open, content stays a Viewer's, and accounts
     /// out of its reach stay closed.
     Custom,
     /// A share link to a draft, minted by an Editor, sent with its `Tachyon-Share: 1`. In
     /// the matrix (`World::send_made`), minted for the row's own document or global, so a
-    /// 404 is the route refusing it, not a wrong document (Fable review M2).
+    /// 404 is the route refusing it, not a wrong document.
     ShareLink,
     /// A `read` preview token, minted by an Editor for this request alone (they last
     /// five minutes); in the matrix, for the row's own document or global, as `ShareLink`.
@@ -79,7 +79,7 @@ pub enum P {
     /// The cookie of a session of an Admin since deleted.
     DeletedUser,
     /// A credential that worked once, sent as a bearer token (a share link with its
-    /// header): see `DEAD` (Fable review M6). A 401 on every route behind the session
+    /// header): see `DEAD`. A 401 on every route behind the session
     /// layer.
     Dead(&'static str),
 }
@@ -536,7 +536,7 @@ impl World {
         }
         self.dead.insert("demoted-share", token);
 
-        // An email change ends the links too (Fable re-review N7); a password change
+        // An email change ends the links too; a password change
         // doesn't, by design, so it has no dead link of its own.
         let renamed = self.ids["renamed"];
         let (_, token) = self.share_token(renamed, POSTS, Some(doc)).await;
@@ -1056,7 +1056,7 @@ pub enum Grant {
 /// drafts and history of only what they created, and never publishes or changes a global;
 /// an Editor and an Admin do everything.
 ///
-/// The independent contract is the README, not the code's comments (Fable review M1):
+/// The independent contract is the README, not the code's comments:
 /// "Who can do what" (README.md lines 163-172: "anyone can read", Viewer "read", Author
 /// "create content, and change or delete what they created", Editor "change all content
 /// and globals") and "Who may do what" (lines 469-481: `readDrafts`, `readVersions` and
@@ -1077,7 +1077,7 @@ pub fn role_grant(role: Option<&str>, act: Act) -> Grant {
 }
 
 /// What a key's scope lets it do on the row's collection or global, as the README says
-/// (README.md line 483, the independent contract beside `Scope`'s docs, Fable review M1):
+/// (README.md line 483, the independent contract beside `Scope`'s docs):
 /// `read` reads; `read:drafts` reads drafts too; `write` creates, changes and deletes,
 /// reading drafts and versions too, but never publishes; `publish` publishes and nothing
 /// else; `share` reads drafts and shares; `admin` anything. A scope naming another
@@ -1510,7 +1510,7 @@ fn content(info: &RouteInfo, p: &P, caller: &Caller) -> Option<u16> {
         }
         // A route whose collection or global decides must have its rules written above:
         // `Who::Rules` names no identity, so falling through would expect every caller,
-        // signed out included, to succeed (Fable review C1).
+        // signed out included, to succeed.
         _ if decided_by_rules(info) => panic!(
             "{} {}: no rules written for this route in `principals::content`",
             info.method, info.path
@@ -1530,7 +1530,7 @@ pub fn decided_by_rules(info: &RouteInfo) -> bool {
 /// The only rows anyone without a live credential (signed out, a stale cookie, a dead
 /// token) may get a 2xx from, each with why. Every other 2xx such a caller gets fails the
 /// matrix, whatever `expected` says: a new row is open to visitors only once it's added
-/// here by hand, which is the review the route deserves (Fable review C1).
+/// here by hand, which is the review the route deserves.
 pub const ANONYMOUS_MAY: &[(&str, &str, &str)] = &[
     (
         "GET",

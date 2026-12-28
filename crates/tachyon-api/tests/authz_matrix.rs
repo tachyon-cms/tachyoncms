@@ -3,13 +3,10 @@
 //! may call a route is its `Who`, never a list kept here.
 //!
 //! The twelve heavy tests (the six table tests and the six ruled passes) connect their own
-//! pool (`heavy`, after `src/jobs.rs`) with a 120-second acquire timeout, so a slow connect
-//! is a wait, not a red security test. It's also off the semaphore sqlx's test pools
-//! borrow from: every `#[sqlx::test]` in a binary shares the 20 connections of one setup
-//! pool, and each test pool takes up to 5 of them for as long as its test runs, so four
-//! long tests left every test starting behind them 30 seconds to connect, then
-//! `PoolTimedOut` (Fable re-review N2), whatever the load. None is retried: a failure is
-//! always an answer. Run locally beside other builds, cap the threads anyway:
+//! pool (`common::heavy`, after `src/jobs.rs`), off the semaphore sqlx's test pools borrow
+//! from, with a 120-second acquire timeout: four long tests on the shared pools left every
+//! test starting behind them 30 seconds to connect, then `PoolTimedOut`, whatever the
+//! load. None is retried: a failure is always an answer. Run locally beside other builds, cap the threads anyway:
 //! `cargo test -p tachyon-api --test authz_matrix -- --test-threads=4`.
 
 mod common;
@@ -21,7 +18,7 @@ mod principals;
 mod ruled;
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::http::{HeaderValue, Method};
 use serde_json::{Value, json};
@@ -34,19 +31,6 @@ use principals::{
     ANONYMOUS_MAY, Area, P, POSTS, SUCCESS, World, anonymous_may, answer, area, cookie,
     decided_by_rules, expected, holds_document_value, lists_user, reads_document, world,
 };
-
-/// A heavy test's pool, to the database sqlx made for it: as many connections as sqlx's
-/// own test pools, an acquire timeout long enough for a loaded machine, and sqlx's
-/// options (`opts`) left out for the shared semaphore they borrow from (see the module's
-/// comment). The test closes it, so sqlx can drop the database.
-async fn heavy(_opts: PgPoolOptions, connect: PgConnectOptions) -> PgPool {
-    PgPoolOptions::new()
-        .max_connections(5)
-        .acquire_timeout(Duration::from_secs(120))
-        .connect_with(connect)
-        .await
-        .unwrap()
-}
 
 /// What a password change or the recovery sets.
 const NEW_PASSWORD: &str = "another horse battery";
@@ -230,7 +214,7 @@ enum Want {
     Allowed(bool),
 }
 
-/// A row's second samples, where the decision depends on the input (Fable review I4): kept
+/// A row's second samples, where the decision depends on the input: kept
 /// here beside the matrix rather than in the route table, whose one sample per row is what
 /// the inventory sends and `routes.md` documents. Where `p` got a 2xx from the row's own
 /// sample, the same request with another collection's document ID (with its version and
@@ -355,7 +339,7 @@ async fn variants(
             Some(body),
             Want::Allowed(promotes(&p)),
         ));
-        // An email or a password (Fable re-review N7). Whoever changes someone else's
+        // An email or a password. Whoever changes someone else's
         // account manages users, and needs no password of theirs; the account's own holder
         // confirms a new email with `currentPassword`, and changes their password only by
         // `POST /api/auth/password`, with it or without.
@@ -443,7 +427,7 @@ async fn variants(
     sent
 }
 
-/// The trash of a collection without drafts (Fable re-review N1, mutation J), where no
+/// The trash of a collection without drafts, where no
 /// own-only `readDrafts` narrows it: a document its writer trashed is found, restored and
 /// purged, one at a time or by emptying the trash, exactly by `delete` (an own-only one on
 /// what `p` wrote, so never `AuthorOther`). Returns how many requests it sent.
@@ -578,7 +562,7 @@ fn check_variant(
 }
 
 /// Invariants across the matrix's own answers, which need no expectation table and none of
-/// the product's comments (Fable review M1), on each row:
+/// the product's comments, on each row:
 ///
 /// - A key never gets a 2xx its owner's session doesn't: a scope only narrows (README line
 ///   483). An Admin's keys against an Admin's bearer session, a Viewer's and an Editor's
@@ -644,7 +628,7 @@ async fn auth_routes_answer_each_principal_as_the_table_says(
     opts: PgPoolOptions,
     connect: PgConnectOptions,
 ) {
-    matrix(heavy(opts, connect).await, Area::Auth, (0, 1)).await;
+    matrix(common::heavy(opts, connect).await, Area::Auth, (0, 1)).await;
 }
 
 /// A collection's document routes, the batch publish and the upload instructions, on
@@ -654,7 +638,7 @@ async fn content_routes_answer_each_principal_as_the_table_says(
     opts: PgPoolOptions,
     connect: PgConnectOptions,
 ) {
-    matrix(heavy(opts, connect).await, Area::Content, (0, 2)).await;
+    matrix(common::heavy(opts, connect).await, Area::Content, (0, 2)).await;
 }
 
 /// The other half of the Content rows, in parallel with the first.
@@ -663,7 +647,7 @@ async fn more_content_routes_answer_each_principal_as_the_table_says(
     opts: PgPoolOptions,
     connect: PgConnectOptions,
 ) {
-    matrix(heavy(opts, connect).await, Area::Content, (1, 2)).await;
+    matrix(common::heavy(opts, connect).await, Area::Content, (1, 2)).await;
 }
 
 /// A global's routes, on globals with no access rules.
@@ -672,7 +656,7 @@ async fn global_routes_answer_each_principal_as_the_table_says(
     opts: PgPoolOptions,
     connect: PgConnectOptions,
 ) {
-    matrix(heavy(opts, connect).await, Area::Global, (0, 2)).await;
+    matrix(common::heavy(opts, connect).await, Area::Global, (0, 2)).await;
 }
 
 /// The other half of the Global rows.
@@ -681,7 +665,7 @@ async fn more_global_routes_answer_each_principal_as_the_table_says(
     opts: PgPoolOptions,
     connect: PgConnectOptions,
 ) {
-    matrix(heavy(opts, connect).await, Area::Global, (1, 2)).await;
+    matrix(common::heavy(opts, connect).await, Area::Global, (1, 2)).await;
 }
 
 /// Schemas, jobs, upload limits, roles, the admin app's files and the probes.
@@ -690,7 +674,7 @@ async fn admin_routes_answer_each_principal_as_the_table_says(
     opts: PgPoolOptions,
     connect: PgConnectOptions,
 ) {
-    matrix(heavy(opts, connect).await, Area::Admin, (0, 1)).await;
+    matrix(common::heavy(opts, connect).await, Area::Admin, (0, 1)).await;
 }
 
 /// The ruled world (`ruled`'s comment) as each of `principals`, one after another on the
@@ -725,7 +709,7 @@ async fn ruled_rows_reach_nothing_hidden_signed_out(
     connect: PgConnectOptions,
 ) {
     ruled_pass(
-        heavy(opts, connect).await,
+        common::heavy(opts, connect).await,
         &[P::Anonymous, P::ExpiredSession],
     )
     .await;
@@ -737,7 +721,11 @@ async fn ruled_rows_reach_nothing_hidden_as_viewer_and_author(
     opts: PgPoolOptions,
     connect: PgConnectOptions,
 ) {
-    ruled_pass(heavy(opts, connect).await, &[P::Viewer, P::AuthorOwn]).await;
+    ruled_pass(
+        common::heavy(opts, connect).await,
+        &[P::Viewer, P::AuthorOwn],
+    )
+    .await;
 }
 
 /// An Editor, whom the filter and the Admin-only rules still hold, and the Admin.
@@ -746,7 +734,7 @@ async fn ruled_rows_reach_nothing_hidden_as_editor_and_admin(
     opts: PgPoolOptions,
     connect: PgConnectOptions,
 ) {
-    ruled_pass(heavy(opts, connect).await, &[P::Editor, P::Admin]).await;
+    ruled_pass(common::heavy(opts, connect).await, &[P::Editor, P::Admin]).await;
 }
 
 /// An Admin's `*:read` key, and an Editor's `admin` key (its owner's rules still apply).
@@ -756,7 +744,7 @@ async fn ruled_rows_reach_nothing_hidden_by_read_and_editor_keys(
     connect: PgConnectOptions,
 ) {
     ruled_pass(
-        heavy(opts, connect).await,
+        common::heavy(opts, connect).await,
         &[P::Key("*:read"), P::EditorAdminKey],
     )
     .await;
@@ -769,7 +757,7 @@ async fn ruled_rows_reach_nothing_hidden_by_non_admin_write_keys(
     connect: PgConnectOptions,
 ) {
     ruled_pass(
-        heavy(opts, connect).await,
+        common::heavy(opts, connect).await,
         &[
             P::UserKey("viewer", "*:write"),
             P::UserKey("author", "*:write"),
@@ -786,7 +774,7 @@ async fn ruled_rows_reach_nothing_hidden_by_share_and_publish_keys(
     connect: PgConnectOptions,
 ) {
     ruled_pass(
-        heavy(opts, connect).await,
+        common::heavy(opts, connect).await,
         &[P::UserKey("author", "*:share"), P::Key("*:publish")],
     )
     .await;
@@ -1361,7 +1349,7 @@ async fn tokens_reach_only_their_document(pool: PgPool) {
     ];
     let mut wrong = Vec::new();
     // A document that links to a draft never published and to a document only an Admin
-    // reads (Fable re-review N4): a share link shows what it links to as published, so
+    // reads: a share link shows what it links to as published, so
     // never that draft (README, "Share links"), and no token shows what its minter, an
     // Editor, can't read.
     let tdraft = json!({"slug": "tdraft", "versions": {"drafts": true},
@@ -1513,7 +1501,7 @@ async fn a_route_without_a_matrix_row_fails(pool: PgPool) {
             .count();
         assert_eq!(rows, 1, "{} {} in SUCCESS", row.method, row.path);
         // A row its rules decide has them written (`expected` panics where not), for
-        // every principal, or it's expected to let everyone in (Fable review C1).
+        // every principal, or it's expected to let everyone in.
         if decided_by_rules(row) {
             for p in P::all() {
                 expected(row, &p);

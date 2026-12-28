@@ -1,4 +1,4 @@
-//! The matrix's ruled world (Fable review I1, I2, M4, M5): collections and a global with
+//! The matrix's ruled world: collections and a global with
 //! rules of every kind the product has (a filter, roles, drafts by role, own-only, signed
 //! in only, a restricted collection linked into and joined back, a public form, a
 //! drafts-off collection, an upload collection), and every Content and Global row of the
@@ -19,7 +19,7 @@
 //!   `draft=true` list, the trash and the access report show exactly (the trash: only) the
 //!   documents the caller can `GET`, every `totalDocs` equals the documents shown when
 //!   `hasNextPage` is false, and no `id` or join anywhere names a document they can't read.
-//! - **What they can read, they act on by exactly their rights** (Fable re-review N1): a
+//! - **What they can read, they act on by exactly their rights**: a
 //!   table read off the schemas (`holds`) says who reads each document's history, changes
 //!   it, deletes it, and finds, restores and purges it in the trash, and every list,
 //!   `where` included, and every trash empty follows it.
@@ -208,12 +208,12 @@ pub async fn ruled(world: &World) -> Ruled {
                           "update": rule(ADMINS), "delete": rule(ADMINS),
                           "publish": rule(ADMINS)}}),
         // Signed in only; only public documents are changed or deleted, a write rule that
-        // is a filter (Fable re-review N1).
+        // is a filter.
         json!({"slug": "rsigned", "versions": drafts, "admin": preview, "fields": fields(&[]),
                "access": {"read": {"signedIn": true}, "update": rule(PUBLIC),
                           "delete": rule(PUBLIC)}}),
         // History wider than drafts: an Editor reads the published versions, never the
-        // draft ones (Fable re-review N6).
+        // draft ones.
         json!({"slug": "rhist", "versions": drafts, "fields": fields(&[]),
                "access": {"readDrafts": rule(ADMINS), "readVersions": rule(EDITORS)}}),
         // Drafts off, versions on: a write is live at once (M4).
@@ -562,7 +562,7 @@ fn queries(row: &RouteInfo) -> Vec<Option<String>> {
             all.extend(["depth=2", "draft=true&depth=2"].map(|q| Some(q.to_owned())));
         }
         // A version against what's published: the version side alone decides whether a
-        // draft version shows (Fable re-review N6). `version` is the newest, a draft.
+        // draft version shows. `version` is the newest, a draft.
         "/api/{collection}/{id}/diff" | "/api/globals/{slug}/diff" => {
             all.extend(
                 ["from=published&to=draft", "from={vid}&to=published"].map(|q| Some(q.to_owned())),
@@ -730,7 +730,7 @@ async fn lists(world: &World, r: &Ruled, s: &Sight, p: P, wrong: &mut Vec<String
                 "access report",
             ),
         ];
-        // A `where` on a field shows what the list does, cut down (Fable re-review N5).
+        // A `where` on a field shows what the list does, cut down.
         if *c != "rfiles" {
             let staff = |i: &&usize| r.docs[**i].audience == "staff";
             checks.push((
@@ -790,7 +790,7 @@ async fn lists(world: &World, r: &Ruled, s: &Sight, p: P, wrong: &mut Vec<String
 }
 
 /// A create is open to whoever the rules or role defaults let in, a key's scope narrowing
-/// it, and to anyone on the public form (Fable review I1 item 8). A drafts-off write is
+/// it, and to anyone on the public form. A drafts-off write is
 /// live at once, so it takes exactly the `update` right (M4). Whatever's made is cleared
 /// away, so the next caller's lists aren't changed.
 async fn creates(world: &World, r: &Ruled, p: P, wrong: &mut Vec<String>) {
@@ -906,7 +906,7 @@ async fn clear(world: &World, c: &str, id: &str) {
     }
 }
 
-/// The rights narrower than read (Fable re-review N1, N3), on what the caller can `GET`:
+/// The rights narrower than read, on what the caller can `GET`:
 /// each document's history takes `readVersions`; a change and a delete take `update` and
 /// `delete` with its draft; and each trashed one's restore and purge take `delete` with its
 /// draft (as the trash list does, in `lists`), each exactly as `holds` reads it off the
