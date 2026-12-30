@@ -6,4 +6,7 @@ disallowed-methods = [
     { path = "sqlx::Pool::try_begin", reason = "use tachyon_db::in_tx, which commits or rolls back on every way out" },
     { path = "sqlx::Connection::begin", reason = "use tachyon_db::in_tx, or end the transaction on every way out" },
     { path = "sqlx::Acquire::begin", reason = "use tachyon_db::in_tx, or end the transaction on every way out" },
+    { path = "sqlx::Pool::begin_with", reason = "use tachyon_db::in_tx, which commits or rolls back on every way out" },
+    { path = "sqlx::Pool::try_begin_with", reason = "use tachyon_db::in_tx, which commits or rolls back on every way out" },
+    { path = "sqlx::Connection::begin_with", reason = "use tachyon_db::in_tx, or end the transaction on every way out" },
 ]

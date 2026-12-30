@@ -9,6 +9,9 @@ export const listHref = (slug: string, query: "" | `?${string}` = ""): ResolvedP
   // The pathname form, as the route id form drops the trailing slash every admin path has.
   resolve(`collections/${encodeURIComponent(slug)}/${query}`);
 
+/** A collection's Trash tab (D1). */
+export const trashHref = (slug: string): ResolvedPathname => listHref(slug, "?status=trash");
+
 /** A document's edit screen; `"new"` is the create screen. */
 export const docHref = (slug: string, id: string): ResolvedPathname => {
   if (id === "." || id === "..") throw new Error(`not a document id: ${id}`);

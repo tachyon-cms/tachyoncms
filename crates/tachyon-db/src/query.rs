@@ -223,7 +223,8 @@ fn ways(read: &Readable) -> impl Iterator<Item = (&Readable, Option<&Readable>)>
 fn status_expr(columns: &str) -> String {
     format!(
         "CASE WHEN {columns}status = 'draft' AND {columns}id IN (SELECT document_id FROM jobs \
-         WHERE kind = 'publish' AND state IN ('queued', 'running')) THEN 'scheduled' \
+         WHERE tenant_id = '{DEFAULT_TENANT}' AND kind = 'publish' \
+         AND state IN ('queued', 'running')) THEN 'scheduled' \
          ELSE {columns}status END"
     )
 }

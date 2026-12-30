@@ -1835,3 +1835,65 @@ async fn scheduled_is_read_only(pool: PgPool) {
     assert_eq!(res.json["code"], nope.json["code"], "{}", res.json);
     assert!(jobs(&pool, &id).await.is_empty());
 }
+/// A scheduled publish runs as whoever scheduled it, and judges the snapshot's links with
+/// their rights: a link to a draft never published, in a field the Editor who scheduled it
+/// can neither read nor write, goes live as it is, as their own publish would let it. The
+/// same link in a field they write but can't read is judged, and so is the hidden field
+/// when the Admin, who reads it, schedules the publish.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_scheduled_publish_judges_links_with_the_schedulers_rights(pool: PgPool) {
+    let admin = blog(&pool).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "hidden", "type": "relationship", "relationTo": "authors",
+                 "access": {"read": false}},
+                {"name": "writeOnly", "type": "relationship", "relationTo": "authors",
+                 "access": {"read": false, "update": true}}
+            ]}),
+        ),
+    )
+    .await;
+    add_user(&pool, "editor@example.com", "editor").await;
+    let editor = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "editor@example.com",
+    )
+    .await;
+    let _worker = worker(&pool).await;
+    let made = async |slug: &str, body: Value| {
+        ok(&admin, "POST", &format!("/api/{slug}"), Some(body)).await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let unpublished = made("authors", json!({"name": "D"})).await;
+    let kept = made("notes", json!({"title": "K", "hidden": unpublished})).await;
+    let judged = made("notes", json!({"title": "J", "writeOnly": unpublished})).await;
+    let by_admin = made("notes", json!({"title": "A", "hidden": unpublished})).await;
+    for (app, id) in [(&editor, &kept), (&editor, &judged), (&admin, &by_admin)] {
+        ok(
+            app,
+            "PUT",
+            &format!("/api/notes/{id}/schedule"),
+            Some(json!({"publishAt": at(1)})),
+        )
+        .await;
+    }
+    run_due(&pool).await;
+
+    assert_eq!(jobs(&pool, &kept).await, [job("publish", "done")]);
+    let note = ok(&admin, "GET", &format!("/api/notes/{kept}?depth=0"), None).await;
+    assert_eq!(note["hidden"], json!(unpublished), "{note}");
+    // The Editor's refusal is about a field they can't read, so it doesn't say why.
+    failed_with(&pool, &judged, tachyon_core::validate::HIDDEN_ERRORS).await;
+    failed_with(&pool, &by_admin, MISSING_LINK).await;
+    for id in [&judged, &by_admin] {
+        let res = call(&admin, "GET", &format!("/api/notes/{id}"), None).await;
+        assert_problem(&res, 404);
+    }
+}
