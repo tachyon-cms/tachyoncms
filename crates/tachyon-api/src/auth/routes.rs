@@ -158,6 +158,8 @@ async fn setup(
     let stored = auth::setup_token_hash(&state.pool).await?;
     let token_hash = match &stored {
         Some(hash) if super::setup_token::matches(&req.token, hash) => hash.as_slice(),
+        // A setup that won since the check above took its token with it.
+        _ if auth::has_accounts(&state.pool).await? => return Err(setup_done()),
         _ => return Err(ApiError::setup_token()),
     };
     let email = req.email.trim();
