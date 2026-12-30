@@ -4,7 +4,6 @@ use serde_json::json;
 use tachyon_core::FieldError;
 use tachyon_db::DbError;
 use tachyon_db::documents::is_missing_link;
-use uuid::Uuid;
 
 /// What a write whose `updatedAt` no longer matches the copy it writes is told: a publish's
 /// draft, or what a PATCH with `Tachyon-If-Updated-At` saves.
@@ -21,10 +20,11 @@ pub(crate) const ID_TAKEN: &str = "that id is taken; leave `id` out to get a new
 pub(crate) const SCHEMA_CHANGED: &str =
     "This collection's fields just changed. Reload and try again.";
 
-/// Put on the answer to a `SchemaChanged` write, with the collection's ID, so a layer can
-/// tell it from other conflicts (`folders::retry_stale`).
+/// Put on the answer to a `SchemaChanged` write, with the collection and the version the
+/// write was judged against, so a layer can tell it from other conflicts
+/// (`schemas::retry_stale`).
 #[derive(Clone, Copy)]
-pub(crate) struct SchemaChangedIn(pub Uuid);
+pub(crate) struct SchemaChangedIn(pub tachyon_db::SchemaAt);
 
 /// On a coded error's response: its `code`, so a layer can tell refusals apart without
 /// reading the body.
@@ -65,8 +65,8 @@ pub enum ApiError {
     /// A `Range` that starts past the end of a file of this many bytes.
     RangeNotSatisfiable(u64),
     Conflict(String),
-    /// `SCHEMA_CHANGED`, from a write to the collection with this ID.
-    SchemaChanged(Uuid),
+    /// `SCHEMA_CHANGED`, from a write judged against this version of the collection.
+    SchemaChanged(tachyon_db::SchemaAt),
     Validation(Vec<FieldError>),
     /// A unique index rejected the write; handlers turn this into a field error when they can.
     Unique(String),
