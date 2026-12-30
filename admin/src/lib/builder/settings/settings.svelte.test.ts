@@ -460,6 +460,9 @@ test("the Danger zone deletes the stored type, whatever the draft's unsaved name
     this.open = false;
   };
   vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+  // The Danger zone imports its dialog on the first click. Loaded here, that import is
+  // already settled, so a slow runner compiling it can't outlast findByRole's wait.
+  await import("../DeleteDialog.svelte");
   try {
     const draft = open(posts({ labels: { singular: "Post", plural: "Posts" } }));
     draft.set(draft.schema, "labels", { singular: "Story", plural: "Stories" });

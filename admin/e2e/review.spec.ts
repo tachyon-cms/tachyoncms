@@ -461,7 +461,7 @@ test.describe("review and save", () => {
     const own = await ownInstall();
     let api: APIRequestContext | undefined;
     try {
-      const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD }, headers: { origin: own.base } });
+      const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD, token: own.setupToken }, headers: { origin: own.base } });
       expect(made.status()).toBe(201);
       api = await apiAs(ADMIN.email, PASSWORD, own.base);
       await signIn(page, { email: ADMIN.email }, own.base);
@@ -496,7 +496,7 @@ test.describe("review and save", () => {
     const own = await ownInstall();
     let api: APIRequestContext | undefined;
     try {
-      const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD }, headers: { origin: own.base } });
+      const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD, token: own.setupToken }, headers: { origin: own.base } });
       expect(made.status()).toBe(201);
       api = await apiAs(ADMIN.email, PASSWORD, own.base);
       const MARK = "<img src=x onerror=alert(1)>";
@@ -545,6 +545,9 @@ test.describe("review and save", () => {
       // A type named by one long word: the review's title.
       await page.goto(`${own.base}/admin/content-types/edit/longest/?tab=fields`);
       await add(page, "Text", "Extra");
+      // Under 960 px the view sits under the list, and drawing the new field there brings it
+      // into sight by moving the page: done before [Review and save] is clicked, not during it.
+      await expect(page.getByRole("region", { name: /^Editor view: / }).getByRole("button", { name: "Edit field Extra" })).toBeVisible();
       let box = await review(page);
       await expect(box.getByRole("heading", { level: 2 })).toHaveText(`Review changes to ${LONG}`);
       expect(await boxFits()).toBe(true);

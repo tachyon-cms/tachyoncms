@@ -626,6 +626,27 @@ impl Access {
         error_visible(c.schema.data(), path, &self.caller(), doc)
     }
 
+    /// Whether the field at `path` of `c`'s document `doc` is one the caller can neither
+    /// read, create or update. A link there wasn't put there by them, and judging it would
+    /// answer by what it holds; one they write but can't read, at create or after, may hold
+    /// a link they added.
+    pub(crate) fn blind_to(
+        &self,
+        c: &Collection,
+        path: &str,
+        doc: Option<&Map<String, Value>>,
+    ) -> bool {
+        // A global has no create: it's only ever updated.
+        let writes: &[Action] = match c.schema.kind {
+            CollectionKind::Global => &[Action::UpdateGlobal],
+            _ => &[Action::Create, Action::Update],
+        };
+        let (fields, caller) = (c.schema.data(), self.caller());
+        !error_visible(fields, path, &caller, doc)
+            && !(writes.iter())
+                .any(|&a| tachyon_core::access::path_writable(fields, path, a, &caller, doc))
+    }
+
     /// A 403 naming each field in `input` the caller may not write with `action`, over
     /// `existing` (the stored document) when it's known.
     pub(crate) fn writes(
@@ -1187,6 +1208,27 @@ impl Access {
             .pop()
             .map(|(_, doc)| doc)
             .ok_or(ApiError::NotFound)
+    }
+
+    /// How the caller reads `c`'s drafts, whatever this request works on: `None` when they
+    /// may read none (or `c` has none). Asking changes nothing about the request.
+    pub(crate) fn draft_read(&self, c: &Collection) -> Option<Readable> {
+        self.readable_in(c, true)
+            .filter(|r| r.copy == DocCopy::Draft)
+    }
+
+    /// Those of `ids` whose draft the caller may read (see `draft_read`).
+    pub(crate) async fn draft_readable_ids(
+        &self,
+        pool: &PgPool,
+        c: &Collection,
+        ids: &[Uuid],
+    ) -> Result<HashSet<Uuid>, ApiError> {
+        let Some(read) = self.draft_read(c) else {
+            return Ok(HashSet::new());
+        };
+        let one = HashMap::from([(c.id, read)]);
+        Ok(readable_ids(pool, ids, &one).await?.into_iter().collect())
     }
 
     /// Whether the caller may read the published copy of document `id` of `c`.
@@ -2467,7 +2509,7 @@ mod tests {
             password_hash: "x",
             role: "viewer",
         };
-        let me = create_account(&pool, &users, &new, false).await.unwrap();
+        let me = create_account(&pool, &users, &new, None).await.unwrap();
         let schema = |v: Value| -> CollectionSchema { serde_json::from_value(v).unwrap() };
         for s in [
             json!({"slug": "boards", "access": {"read": {"title": "$user.name"}},
@@ -2481,6 +2523,7 @@ mod tests {
             collections::create(&pool, &schema(s)).await.unwrap();
         }
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -2543,7 +2586,7 @@ mod tests {
             password_hash: "x",
             role: "viewer",
         };
-        let me = create_account(&pool, &users, &new, false).await.unwrap();
+        let me = create_account(&pool, &users, &new, None).await.unwrap();
         // Only an update rule reads the profile, which references never need.
         let tasks = json!({"slug": "tasks", "access": {"update": {"title": "$user.name"}},
                            "fields": [{"name": "title", "type": "text"}]});
@@ -2551,6 +2594,7 @@ mod tests {
             .await
             .unwrap();
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -2595,6 +2639,7 @@ mod tests {
                 .unwrap();
         }
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),

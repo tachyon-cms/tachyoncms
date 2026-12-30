@@ -9,6 +9,7 @@ pub mod folders;
 pub mod indexes;
 pub mod jobs;
 pub mod query;
+pub mod rates;
 pub mod schema_change;
 pub mod tx;
 pub mod versions;
@@ -126,6 +127,9 @@ pub enum DbError {
     /// or max. Which of those is never said.
     #[error("id taken")]
     IdTaken,
+    /// A first account whose setup token is missing, wrong or replaced.
+    #[error("the setup token is missing or wrong")]
+    SetupToken,
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
 }
