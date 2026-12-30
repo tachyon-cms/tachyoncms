@@ -76,7 +76,7 @@ async fn setup(pool: &PgPool, dirs: &tempfile::TempDir) -> Router {
     let app = tachyon_api::router_with(pool.clone(), options(dirs, 0, 0))
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     let admin = signed_in(app, ADMIN).await;
