@@ -337,10 +337,15 @@ test.describe("the list", { tag: "@cross" }, () => {
     await loaded(100);
     expect(reads).toHaveLength(201);
 
-    // A double click reads the next page once, and appends it once.
+    // Two clicks in a row read the next page once, and append it once. Both are sent before
+    // the page can answer: a real dblclick's second click can land on the F101 row that took
+    // the button's place, if the first read came back between them.
     const errors: string[] = [];
     page.on("pageerror", (e) => errors.push(e.message));
-    await page.getByRole("button", { name: "Show 1 more folder" }).dblclick();
+    await page.getByRole("button", { name: "Show 1 more folder" }).evaluate((b: HTMLElement) => {
+      b.click();
+      b.click();
+    });
     await loaded(101);
     expect(reads.filter((u) => u.includes("sort=name"))).toHaveLength(2);
     expect(errors).toEqual([]);

@@ -230,31 +230,30 @@ async fn unique_values_are_field_errors(pool: PgPool) {
     );
 }
 
+/// Changed behind the server's back, on a server that never listens: its cache keeps the
+/// old version, so every save fails its version check, the server catches up and runs it
+/// again, and it lands, once. A save racing a change on a server that had heard stays a
+/// 409 (tests/stale_server.rs).
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn saves_against_a_changed_schema_are_409(pool: PgPool) {
+async fn saves_on_a_server_behind_a_changed_schema_land(pool: PgPool) {
+    tachyon_api::deafen_next_listener(&pool);
     let app = app_with_posts(pool.clone()).await;
-    // Changed behind the server's back: no NOTIFY, so its cache keeps the old version. The
-    // listener's startup reload, or the one for the create's NOTIFY, can still land after the
-    // bump and catch up; once those have run, nothing else reloads, so bump again.
-    let mut res = None;
-    for _ in 0..50 {
+    for _ in 0..10 {
         sqlx::query("UPDATE collections SET schema_version = schema_version + 1")
             .execute(&pool)
             .await
             .unwrap();
         let sent = send(&app, "POST", "/api/posts", Some(r#"{"title": "x"}"#)).await;
-        if sent.status != 201 {
-            res = Some(sent);
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(sent.status, 201, "{}", sent.json);
     }
-    let res = res.expect("the cache never went stale");
-    assert_problem(&res, 409);
-    assert_eq!(
-        res.json["detail"],
-        "This collection's fields just changed. Reload and try again."
-    );
+    let made: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM documents d JOIN collections c ON c.id = d.collection_id
+         WHERE c.schema->>'slug' = 'posts'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(made, 10);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

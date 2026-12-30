@@ -5,7 +5,7 @@ test("after five wrong passwords, the sixth try is refused even when it's right"
   const own = await ownInstall({ lockoutAttempts: null });
   try {
     const made = await page.request.post(`${own.base}/api/setup`, {
-      data: { ...ADMIN, password: PASSWORD },
+      data: { ...ADMIN, password: PASSWORD, token: own.setupToken },
       headers: { origin: own.base },
     });
     expect(made.status()).toBe(201);

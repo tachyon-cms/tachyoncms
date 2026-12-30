@@ -10,7 +10,7 @@ use serde::Deserialize;
 use sqlx::postgres::PgPoolOptions;
 use tachyon_api::auth::AuthConfig;
 use tachyon_api::auth::client::{ClientIpHeader, IpNet};
-use tachyon_api::{JobsConfig, LivePreviewConfig, UploadLimits, UploadsConfig};
+use tachyon_api::{JobsConfig, LimitsConfig, LivePreviewConfig, UploadLimits, UploadsConfig};
 use tachyon_db::files::PENDING_GRACE;
 use tachyon_media::storage::{Adapter, SignedDownloads, StorageConfig, Storages, credential_var};
 
@@ -50,6 +50,8 @@ pub struct Config {
     /// `[live_preview]` (or `TACHYON_LIVE_PREVIEW__*` in the environment).
     #[serde(default)]
     pub live_preview: LivePreviewConfig,
+    #[serde(default)]
+    pub limits: LimitsSettings,
 }
 
 /// `[auth]` in the config file (or `TACHYON_AUTH__*` in the environment).
@@ -103,6 +105,31 @@ impl Default for JobsSettings {
     }
 }
 
+/// `[limits]` in the config file (or `TACHYON_LIMITS__*` in the environment).
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitsSettings {
+    /// Writes per client from callers who aren't signed in: `N/min`, `N/hour` or `off`.
+    pub anonymous_writes: String,
+    /// Failed sign-ins and bad keys per client: `N/min`, `N/hour` or `off`.
+    pub credential_failures: String,
+    /// Requests this server handles at once; 0 for no cap.
+    pub max_in_flight: usize,
+    /// Of those, the most from callers who aren't signed in; 0 for no cap.
+    pub anonymous_in_flight: usize,
+}
+
+impl Default for LimitsSettings {
+    fn default() -> Self {
+        Self {
+            anonymous_writes: "20/min".into(),
+            credential_failures: "30/min".into(),
+            max_in_flight: 512,
+            anonymous_in_flight: 384,
+        }
+    }
+}
+
 /// `[uploads]` in the config file (or `TACHYON_UPLOADS__*` in the environment).
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -116,6 +143,9 @@ pub struct UploadsSettings {
     pub decodes: usize,
     /// Of those, the most size jobs may hold, so uploads keep one of their own.
     pub job_decodes: usize,
+    /// Whether a collection's `skipSafeFetch` may turn off the private-address guard on URL
+    /// pastes. Host-only, so a schema writer alone can't open an SSRF.
+    pub allow_skip_safe_fetch: bool,
 }
 
 impl Default for UploadsSettings {
@@ -127,6 +157,7 @@ impl Default for UploadsSettings {
             timeout: "10m".into(),
             decodes: UploadsConfig::DECODES,
             job_decodes: UploadsConfig::JOB_DECODES,
+            allow_skip_safe_fetch: false,
         }
     }
 }
@@ -236,10 +267,103 @@ fn settable_only(e: figment::Error) -> figment::Error {
         .expect("an error is at least itself")
 }
 
-/// Environment variables that are storage credentials, which the settings never read.
+/// Environment variables that are storage credentials, or name a file holding one, which the
+/// settings never read.
 fn is_credential_var(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
+    let key = key.strip_suffix("_file").unwrap_or(&key);
     key.starts_with("storage__") && CREDENTIALS.iter().any(|c| key.ends_with(&format!("__{c}")))
+}
+
+/// What `FileEnv` calls itself in errors.
+const FILE_ENV: &str = "`TACHYON_*_FILE` secret file(s)";
+
+/// Each `TACHYON_*_FILE` naming a file whose contents are the setting `TACHYON_*` would give,
+/// for a secret that shouldn't sit in the environment.
+struct FileEnv;
+
+impl figment::Provider for FileEnv {
+    fn metadata(&self) -> figment::Metadata {
+        figment::Metadata::named(FILE_ENV)
+    }
+
+    fn data(
+        &self,
+    ) -> Result<figment::value::Map<figment::Profile, figment::value::Dict>, figment::Error> {
+        use figment::value::{Dict, Value};
+        // `live_preview.site_url` is `site_url` in a `live_preview` dict, made if missing.
+        fn insert(dict: &mut Dict, path: &[&str], value: Value) {
+            match path {
+                [] => {}
+                [last] => drop(dict.insert((*last).into(), value)),
+                [first, rest @ ..] => {
+                    let entry = dict
+                        .entry((*first).into())
+                        .or_insert_with(|| Dict::new().into());
+                    if !matches!(entry, Value::Dict(..)) {
+                        *entry = Dict::new().into();
+                    }
+                    if let Value::Dict(_, inner) = entry {
+                        insert(inner, rest, value);
+                    }
+                }
+            }
+        }
+        let known = field_names::<Config>();
+        let mut dict = Dict::new();
+        for (var, _) in std::env::vars_os() {
+            let Some(name) = var
+                .to_str()
+                .and_then(|v| v.strip_suffix("_FILE"))
+                .filter(|n| n.starts_with("TACHYON_"))
+            else {
+                continue;
+            };
+            let key = name["TACHYON_".len()..]
+                .to_ascii_lowercase()
+                .replace("__", ".");
+            // A credential's is the storage's to read; a variable that names no setting is
+            // another program's, such as the CLI's `TACHYON_API_KEY_FILE`.
+            if is_credential_var(&name["TACHYON_".len()..])
+                || key.split('.').any(str::is_empty)
+                || !known.contains(&key.split('.').next().unwrap_or_default())
+            {
+                continue;
+            }
+            if let Some(value) = tachyon_core::env::env_value(name)? {
+                // Parsed as `Env` parses a variable, so the file works as the variable would.
+                let value: Value = value.parse().expect("infallible");
+                insert(&mut dict, &key.split('.').collect::<Vec<_>>(), value);
+            }
+        }
+        Ok(figment::Profile::Default.collect(dict))
+    }
+}
+
+/// `e` with any value from a secret file left out, so a mistyped one isn't printed.
+fn redact_secret_files(e: figment::Error) -> figment::Error {
+    use figment::error::{Actual, Kind};
+    let errors: Vec<figment::Error> = e
+        .into_iter()
+        .map(|mut e| {
+            if e.metadata.as_ref().is_some_and(|m| m.name == FILE_ENV) {
+                let hidden = || Actual::Other("the contents of a secret file".into());
+                match &mut e.kind {
+                    Kind::InvalidType(actual, _)
+                    | Kind::InvalidValue(actual, _)
+                    | Kind::Unsupported(actual) => *actual = hidden(),
+                    _ => {}
+                }
+            }
+            e
+        })
+        .collect();
+    // Iterated newest first; chained back oldest first.
+    errors
+        .into_iter()
+        .rev()
+        .reduce(|older, newer| older.chain(newer))
+        .expect("an error is at least itself")
 }
 
 /// `25MB`, `25MiB`, `512KB`, `1GB` or plain bytes. `MB` is 1,000,000 bytes, `MiB` 1,048,576.
@@ -603,16 +727,27 @@ fn check_origin(origin: &str) -> Result<(), String> {
     }
 }
 
+/// The admin's setup screen with `token` filled in. Only the origin: the admin is served at
+/// its root, and userinfo has no place in a log. The token goes in the fragment, which the
+/// browser never sends: no server, proxy access log or Referer ever sees it.
+pub fn setup_link(public_url: &str, token: &str) -> String {
+    let origin = url::Url::parse(public_url)
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|_| public_url.to_owned());
+    let base = origin.trim_end_matches('/');
+    format!("{base}/admin/setup#token={token}")
+}
+
 /// While no account exists the API is waiting for its first Admin; point the owner at the
-/// admin's setup, so they get there before anyone else does. Only the origin: the admin is
-/// served at its root, and userinfo has no place in a log.
-pub fn setup_warning(has_accounts: bool, public_url: &str) -> Option<String> {
-    (!has_accounts).then(|| {
-        let origin = url::Url::parse(public_url)
-            .map(|u| u.origin().ascii_serialization())
-            .unwrap_or_else(|_| public_url.to_owned());
-        let base = origin.trim_end_matches('/');
-        format!("setup needed: open {base}/admin/ to create the first Admin")
+/// admin's setup. `token` is the setup token when this server stored it, the one time it's
+/// logged; another server's is never known here, so the owner is sent to the CLI for it.
+pub fn setup_warning(has_accounts: bool, public_url: &str, token: Option<&str>) -> Option<String> {
+    (!has_accounts).then(|| match token {
+        Some(token) => format!(
+            "setup needed: open {} to create the first Admin",
+            setup_link(public_url, token)
+        ),
+        None => "setup needed: run tachyon setup-token on the host for the link".to_owned(),
     })
 }
 
@@ -636,6 +771,7 @@ impl Config {
             );
         }
         self.schema_inline_rows()?;
+        self.limits_config()?;
         Ok(())
     }
 
@@ -728,7 +864,7 @@ impl Config {
     }
 
     /// Where people reach the CMS: `public_url`, else this machine on the listening port.
-    fn cms_url(&self) -> String {
+    pub fn cms_url(&self) -> String {
         self.public_url
             .clone()
             .unwrap_or_else(|| format!("http://localhost:{}", self.listen.port()))
@@ -836,6 +972,7 @@ impl Config {
         Ok(UploadLimits {
             storages,
             max_pixels: self.uploads.max_pixels,
+            allow_skip_safe_fetch: self.uploads.allow_skip_safe_fetch,
         })
     }
 
@@ -892,6 +1029,7 @@ impl Config {
             timeout,
             decodes: u.decodes,
             job_decodes: u.job_decodes,
+            allow_skip_safe_fetch: u.allow_skip_safe_fetch,
             storages: Arc::new(Storages::open(&configs)?),
         })
     }
@@ -927,7 +1065,31 @@ impl Config {
         Ok(lp)
     }
 
-    /// Defaults, then the TOML file, then `TACHYON_*` environment variables. With no
+    /// `[limits]`, checked: each rate parses, and the anonymous in-flight limit is no more
+    /// than the total when both are on (0 is off).
+    pub fn limits_config(&self) -> Result<LimitsConfig, String> {
+        let l = &self.limits;
+        let rate = |key: &str, s: &str| {
+            tachyon_api::parse_rate(s).map_err(|m| format!("limits.{key}: {m}"))
+        };
+        if l.max_in_flight > 0 && l.anonymous_in_flight > l.max_in_flight {
+            return Err(format!(
+                "limits.anonymous_in_flight is {}; it must be at most max_in_flight ({}), or 0 for off",
+                l.anonymous_in_flight, l.max_in_flight
+            ));
+        }
+        Ok(LimitsConfig {
+            anonymous_writes: rate("anonymous_writes", &l.anonymous_writes)?,
+            credential_failures: rate("credential_failures", &l.credential_failures)?,
+            max_in_flight: l.max_in_flight,
+            anonymous_in_flight: l.anonymous_in_flight,
+            // A slow count is refused after this; tests and embedders default to longer.
+            check_bound: std::time::Duration::from_secs(1),
+        })
+    }
+
+    /// Defaults, then the TOML file, then `TACHYON_*` environment variables, each of which
+    /// can instead be `TACHYON_*_FILE` naming a file that holds it. With no
     /// `--config`, `tachyon.toml` is read if it exists; a file named with `--config` must exist.
     // figment's own error type; this runs once at startup.
     #[allow(clippy::result_large_err)]
@@ -943,12 +1105,17 @@ impl Config {
             // TACHYON_AUTH__BREACH_CHECK=false sets [auth] breach_check.
             .merge(
                 Env::prefixed("TACHYON_")
-                    // Read by the storage itself, never kept with the settings.
-                    .filter(|k| !is_credential_var(k.as_str()))
+                    // Read by the storage itself, never kept with the settings; a `_FILE`
+                    // is `FileEnv`'s.
+                    .filter(|k| {
+                        !is_credential_var(k.as_str())
+                            && !k.as_str().to_ascii_lowercase().ends_with("_file")
+                    })
                     .split("__"),
             )
+            .merge(FileEnv)
             .extract()
-            .map_err(settable_only)?;
+            .map_err(|e| settable_only(redact_secret_files(e)))?;
         if config.database_url.trim().is_empty() {
             return Err("database_url is empty".to_owned().into());
         }
@@ -1074,6 +1241,58 @@ mod tests {
                 .check_serve()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn the_binary_checks_rates_within_a_second() {
+        let bound = |toml| load(toml).limits_config().unwrap().check_bound;
+        assert_eq!(bound(""), std::time::Duration::from_secs(1));
+        assert_eq!(
+            bound("[limits]\nanonymous_writes = \"5/hour\""),
+            std::time::Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn limits_settings_are_checked() {
+        assert_eq!(
+            load("").limits_config().unwrap(),
+            tachyon_api::LimitsConfig {
+                check_bound: std::time::Duration::from_secs(1),
+                ..tachyon_api::LimitsConfig::default()
+            }
+        );
+        let l = load(
+            "[limits]\nanonymous_writes = \"5/hour\"\ncredential_failures = \"off\"\n\
+             max_in_flight = 10\nanonymous_in_flight = 10",
+        )
+        .limits_config()
+        .unwrap();
+        assert_eq!(l.anonymous_writes.unwrap().limit, 5);
+        assert_eq!(l.credential_failures, None);
+        assert_eq!((l.max_in_flight, l.anonymous_in_flight), (10, 10));
+        for (toml, message) in [
+            (
+                "anonymous_writes = \"10/sec\"",
+                "limits.anonymous_writes: `10/sec` isn't a rate; use N/min or N/hour with N at least 1, or off",
+            ),
+            (
+                "anonymous_in_flight = 600",
+                "limits.anonymous_in_flight is 600; it must be at most max_in_flight (512), or 0 for off",
+            ),
+        ] {
+            let config = load(&format!("[limits]\n{toml}"));
+            assert_eq!(config.limits_config().unwrap_err(), message, "{toml}");
+        }
+        // 0 turns a cap off; with the total off, the anonymous cap has no ceiling.
+        for (toml, caps) in [
+            ("max_in_flight = 0\nanonymous_in_flight = 0", (0, 0)),
+            ("max_in_flight = 0\nanonymous_in_flight = 600", (0, 600)),
+            ("anonymous_in_flight = 0", (512, 0)),
+        ] {
+            let l = load(&format!("[limits]\n{toml}")).limits_config().unwrap();
+            assert_eq!((l.max_in_flight, l.anonymous_in_flight), caps, "{toml}");
+        }
     }
 
     #[test]
@@ -1278,16 +1497,32 @@ mod tests {
     }
 
     #[test]
-    fn setup_warning_points_at_the_admin() {
-        let want = "setup needed: open http://localhost:3000/admin/ to create the first Admin";
+    fn setup_warning_links_the_token() {
+        let want = "setup needed: open http://localhost:3000/admin/setup#token=abc-_9 to create the first Admin";
         for url in ["http://localhost:3000/", "http://localhost:3000"] {
-            assert_eq!(super::setup_warning(false, url).as_deref(), Some(want));
+            assert_eq!(
+                super::setup_warning(false, url, Some("abc-_9")).as_deref(),
+                Some(want)
+            );
         }
         assert_eq!(
-            super::setup_warning(false, "https://user:secret@cms.example.com/base/").as_deref(),
-            Some("setup needed: open https://cms.example.com/admin/ to create the first Admin")
+            super::setup_warning(
+                false,
+                "https://user:secret@cms.example.com/base/",
+                Some("t")
+            )
+            .as_deref(),
+            Some(
+                "setup needed: open https://cms.example.com/admin/setup#token=t to create the first Admin"
+            )
         );
-        assert!(super::setup_warning(true, "http://localhost:3000").is_none());
+        // Another server stored the token, so this one can only point at the CLI.
+        assert_eq!(
+            super::setup_warning(false, "http://localhost:3000", None).as_deref(),
+            Some("setup needed: run tachyon setup-token on the host for the link")
+        );
+        assert!(super::setup_warning(true, "http://localhost:3000", Some("t")).is_none());
+        assert!(super::setup_warning(true, "http://localhost:3000", None).is_none());
     }
 
     #[test]
@@ -1362,7 +1597,7 @@ mod tests {
             let err = Config::load(None).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, storage, live_preview"
+                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, storage, live_preview, limits"
             );
             // A variable that isn't a setting, such as one for another tool, is left alone.
             jail.create_file(
@@ -1585,6 +1820,27 @@ mod tests {
             Ok(())
         });
         out.unwrap()
+    }
+
+    /// `[uploads] allow_skip_safe_fetch` is off unless the file or the environment sets it,
+    /// and `tachyon schema` checks against the same value.
+    #[test]
+    fn allow_skip_safe_fetch_is_off_by_default() {
+        assert!(!uploads("").unwrap().allow_skip_safe_fetch);
+        assert!(
+            uploads("[uploads]\nallow_skip_safe_fetch = true")
+                .unwrap()
+                .allow_skip_safe_fetch
+        );
+        let env = [("TACHYON_UPLOADS__ALLOW_SKIP_SAFE_FETCH", "true")];
+        assert!(uploads_with("", &env).unwrap().allow_skip_safe_fetch);
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            assert!(!Config::load(None)?.upload_limits()?.allow_skip_safe_fetch);
+            jail.set_env("TACHYON_UPLOADS__ALLOW_SKIP_SAFE_FETCH", "true");
+            assert!(Config::load(None)?.upload_limits()?.allow_skip_safe_fetch);
+            Ok(())
+        });
     }
 
     #[test]
@@ -2056,6 +2312,130 @@ mod tests {
             );
             assert!(!err.contains("in-the-file"), "the secret isn't echoed");
         }
+    }
+
+    /// Writes `contents` to `name` in the jail and returns its full path.
+    fn secret(jail: &mut Jail, name: &str, contents: &str) -> String {
+        jail.create_file(name, contents).unwrap();
+        jail.directory().join(name).to_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn the_database_url_comes_from_a_file() {
+        Jail::expect_with(|jail| {
+            let path = secret(jail, "db", "postgres://from-file\n");
+            jail.set_env("TACHYON_DATABASE_URL_FILE", &path);
+            assert_eq!(Config::load(None)?.database_url, "postgres://from-file");
+            // A value of the wrong type is refused without being printed.
+            let path = secret(jail, "pool", "hunter2");
+            jail.set_env("TACHYON_DATABASE_POOL_FILE", &path);
+            let err = Config::load(None).unwrap_err().to_string();
+            assert!(err.contains("database_pool"), "{err}");
+            assert!(!err.contains("hunter2"), "the file isn't echoed: {err}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_nested_key_comes_from_a_file() {
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            let path = secret(jail, "site", "https://www.example.com");
+            jail.set_env("TACHYON_LIVE_PREVIEW__SITE_URL_FILE", &path);
+            let config = Config::load(None)?;
+            assert_eq!(
+                config.live_preview.site_url.as_deref(),
+                Some("https://www.example.com")
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn both_forms_set_stop_loading() {
+        Jail::expect_with(|jail| {
+            let path = secret(jail, "db", "postgres://from-file");
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            jail.set_env("TACHYON_DATABASE_URL_FILE", &path);
+            let err = Config::load(None).unwrap_err().to_string();
+            assert!(
+                err.contains("set TACHYON_DATABASE_URL or TACHYON_DATABASE_URL_FILE, not both"),
+                "{err}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_unreadable_secret_file_stops_loading() {
+        Jail::expect_with(|jail| {
+            let missing = jail
+                .directory()
+                .join("missing")
+                .to_str()
+                .unwrap()
+                .to_owned();
+            jail.set_env("TACHYON_DATABASE_URL_FILE", &missing);
+            let err = Config::load(None).unwrap_err().to_string();
+            assert!(err.contains("TACHYON_DATABASE_URL_FILE"), "{err}");
+            assert!(err.contains(&missing), "{err}");
+            // Not UTF-8, so unreadable as text: the error names the file, not what's in it.
+            let path = jail.directory().join("binary");
+            std::fs::write(&path, b"hunter2\xff").unwrap();
+            let path = path.to_str().unwrap().to_owned();
+            jail.set_env("TACHYON_DATABASE_URL_FILE", &path);
+            let err = Config::load(None).unwrap_err().to_string();
+            assert!(err.contains(&path), "{err}");
+            assert!(!err.contains("hunter2"), "{err}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn no_config_key_ends_in_file() {
+        use super::field_names;
+        use super::{AuthSettings, JobsSettings, SignedOptions, StorageSettings, UploadsSettings};
+        // `TACHYON_X_FILE` names the file for `x`, so a key `x_file` couldn't be set.
+        for names in [
+            field_names::<Config>(),
+            field_names::<AuthSettings>(),
+            field_names::<JobsSettings>(),
+            field_names::<UploadsSettings>(),
+            field_names::<StorageSettings>(),
+            field_names::<SignedOptions>(),
+            field_names::<tachyon_api::LivePreviewConfig>(),
+        ] {
+            assert!(!names.is_empty());
+            for name in names {
+                assert!(!name.ends_with("_file"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_storage_credential_file_stays_out_of_the_settings() {
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            // Unreadable: the settings would stop on it if they read it.
+            jail.set_env(
+                "TACHYON_STORAGE__R2__SECRET_ACCESS_KEY_FILE",
+                "/nowhere/secret-file",
+            );
+            jail.set_env(
+                "TACHYON_STORAGE__R2__ACCESS_KEY_ID_FILE",
+                "/nowhere/id-file",
+            );
+            jail.create_file(
+                "tachyon.toml",
+                "[storage.r2]\nadapter = \"s3\"\nbucket = \"m\"\n",
+            )?;
+            let config = Config::load(None)?;
+            assert!(
+                !format!("{config:?}").contains("/nowhere"),
+                "credential files aren't settings"
+            );
+            Ok(())
+        });
     }
 
     #[test]

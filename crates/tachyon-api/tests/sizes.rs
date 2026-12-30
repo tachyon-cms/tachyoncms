@@ -26,7 +26,7 @@ use tachyon_media::storage::Storage;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{ADMIN, PASSWORD, Res, send, signed_in, upload};
+use common::{ADMIN, PASSWORD, Res, send, setup_json, signed_in, upload};
 use http_body_util::BodyExt;
 use image::{DynamicImage, Rgb, RgbImage};
 use serde_json::{Value, json};
@@ -91,7 +91,7 @@ async fn admin_with(pool: &PgPool, d: &Dirs, workers: usize, timeout: Duration) 
     let app = tachyon_api::router_with(pool.clone(), options(d, workers, timeout))
         .await
         .unwrap();
-    let setup = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let setup = setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&setup.to_string())).await;
     if res.status != 201 {
         // Already set up by an earlier router over the same database.
@@ -743,7 +743,7 @@ async fn gated_as(
         Arc::new(storage),
     )])));
     let app = tachyon_api::router_with(pool.clone(), o).await.unwrap();
-    let setup = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let setup = setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&setup.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     (gate, signed_in(app, ADMIN).await)

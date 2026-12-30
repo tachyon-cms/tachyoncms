@@ -491,7 +491,15 @@ async fn a_shown_schema_names_nothing_the_caller_cant_read(pool: PgPool) {
             {"name": "body", "type": "richText", "relationTo": ["authors", "payroll"]}
         ]
     });
-    post(&admin, "/api/admin/collections", posts.clone()).await;
+    // A slug made from `secret` is refused now; one stored before that still loads.
+    let mut allowed = posts.clone();
+    allowed["fields"][1]["from"] = json!("title");
+    post(&admin, "/api/admin/collections", allowed).await;
+    sqlx::query("UPDATE collections SET schema = $1 WHERE slug = 'posts'")
+        .bind(&posts)
+        .execute(&pool)
+        .await
+        .unwrap();
     post(
         &admin,
         "/api/admin/collections",
@@ -607,6 +615,7 @@ async fn a_write_meeting_an_index_built_for_a_change_gets_the_unique_error(pool:
         renames: &renames,
         new: false,
         version: None,
+        allow_skip_safe_fetch: true,
     };
     let built = tachyon_db::schema_change::prebuild(&pool, &[save])
         .await
@@ -656,6 +665,7 @@ async fn a_write_meeting_an_index_built_for_a_renamed_field_gets_the_unique_erro
         renames: &renames,
         new: false,
         version: None,
+        allow_skip_safe_fetch: true,
     };
     let built = tachyon_db::schema_change::prebuild(&pool, &[save])
         .await
