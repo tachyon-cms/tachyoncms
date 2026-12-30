@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { accountHref, builderHref, docHref, globalHref, navItems, newTypeHref, rolesHref, trashHref, typesHref, usersHref } from "./nav.ts";
+import { accountHref, builderHref, docHref, globalHref, navItems, newTypeHref, rolesHref, trashedHref, trashHref, typesHref, usersHref } from "./nav.ts";
 import type { Access, Schema, SchemaEntry } from "./session.svelte.ts";
 
 const entry = (schema: Partial<Schema> & { slug: string }, builtin = false): SchemaEntry => ({
@@ -148,3 +148,9 @@ test("Roles follows the globals in Settings for user managers", () => {
 });
 
 test("the trash href", () => expect(trashHref("posts")).toBe("/admin/collections/posts/?status=trash"));
+
+test("trashedHref keeps the id inside one segment", () => {
+  expect(trashedHref("posts", "a1")).toBe("/admin/collections/posts/trash/a1/");
+  expect(trashedHref("a/b", "x?y")).toBe("/admin/collections/a%2Fb/trash/x%3Fy/");
+  for (const bad of ["..", "."]) expect(() => trashedHref("posts", bad)).toThrow("not a document id");
+});

@@ -3,6 +3,7 @@ import { cleanup, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { t } from "#lib/i18n/t.ts";
 import { session, type SchemaEntry } from "#lib/session.svelte.ts";
+import { goto } from "$app/navigation";
 import ListPage from "./collections/[slug]/+page.svelte";
 import { page } from "./test-page.svelte.ts";
 
@@ -222,8 +223,8 @@ test("trash rows show Deleted, not Status, newest first", async () => {
   expect(
     within(table).getByRole("link", { name: /Title/ }).getAttribute("href"),
   ).toContain("sort=title");
-  // Titles are plain text, with the full time on the age.
-  expect(within(table).queryByRole("link", { name: "Spring sale" })).toBeNull();
+  // Titles open the read-only view, never the edit screen; the full time is on the age.
+  expect(within(table).getByRole("link", { name: "Spring sale" }).getAttribute("href")).toBe("/admin/collections/posts/trash/s1/");
   const time = within(table).getAllByText("3h ago")[0];
   expect(time.getAttribute("title")).toMatch(/\d{4}/);
   expect(
@@ -403,9 +404,8 @@ test("a bulk restore's See why opens RestoreProblem with the server's words", as
   const dialog = await screen.findByRole("dialog", { name: "Old news" });
   const row = within(dialog).getByRole("listitem");
   expect(row.textContent?.replace(/\s+/g, " ").trim()).toBe("Title Published must be unique");
-  expect(within(dialog).queryByRole("button", { name: "Open read only" })).toBeNull();
-  within(dialog).getByRole("button", { name: "Close" }).click();
-  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  within(dialog).getByRole("button", { name: "Open read only" }).click();
+  expect(goto).toHaveBeenCalledWith("/admin/collections/posts/trash/s2/");
 });
 
 test("a refusal coded missing-link adds the missing-link line", async () => {
