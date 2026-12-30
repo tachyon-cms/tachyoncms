@@ -93,8 +93,8 @@ test("the WordPress test by keyboard alone, with bulk actions", { tag: "@cross" 
   };
   let api: Awaited<ReturnType<typeof apiAs>> | undefined;
   try {
-    // Setup, step 1: Enter in the last field sends the form.
-    await page.goto(`${base}/admin/`);
+    // Setup, step 1, from the link the server logs: Enter in the last field sends the form.
+    await page.goto(own.setupLink);
     await expect(page).toHaveURL(`${base}/admin/setup/`);
     await tabTo(page, page.getByLabel("Name"));
     await page.keyboard.type(ADMIN.name);

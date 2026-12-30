@@ -547,6 +547,38 @@ async fn restore_reports_both_copies(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn restore_refused_for_missing_links_alone_says_so(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let schema = json!({"slug": "pins", "fields": [
+        {"name": "category", "type": "relationship", "relationTo": "categories"}]});
+    ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    let cat = create(&admin, "categories", json!({"name": "News"})).await;
+    let post = create(&admin, "posts", json!({"title": "Hello", "category": cat})).await;
+    ok(&admin, "POST", &format!("/api/posts/{post}/publish"), None).await;
+    let pin = create(&admin, "pins", json!({"category": cat})).await;
+    trash(&admin, "posts", &post).await;
+    trash(&admin, "pins", &pin).await;
+    trash(&admin, "categories", &cat).await;
+    let purge = call(
+        &admin,
+        "DELETE",
+        &format!("/api/categories/trash/{cat}"),
+        None,
+    )
+    .await;
+    assert_eq!(purge.status, 204, "{}", purge.json);
+
+    // With drafts, each copy says which it is, and the refusal is still a missing link.
+    let res = restore(&admin, "posts", &post).await;
+    both_copies(&res, "category", MISSING);
+    assert_eq!(res.json["code"], "missing-link", "{}", res.json);
+    // Without drafts, the bare message.
+    let res = restore(&admin, "pins", &pin).await;
+    errors(&res, "category", MISSING);
+    assert_eq!(res.json["code"], "missing-link", "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn trash_lists_like_a_list(pool: PgPool) {
     let admin = blog(&pool).await;
     ok(

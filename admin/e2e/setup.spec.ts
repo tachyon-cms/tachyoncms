@@ -1,4 +1,4 @@
-import { ADMIN, BASE, PASSWORD, accountMenu, apiAs, createAccount, expect, expectAccessible, ownInstall, signIn, signOut, test } from "./fixtures.ts";
+import { ADMIN, BASE, PASSWORD, accountMenu, apiAs, createAccount, expect, expectAccessible, ownInstall, sharedSetupToken, signIn, signOut, test } from "./fixtures.ts";
 import { png } from "./media.ts";
 
 
@@ -11,8 +11,16 @@ test("an empty install opens on setup, and setup signs you in", { tag: "@cross" 
     await page.goto(`${base}/admin/`);
     await expect(page).toHaveURL(`${base}/admin/setup/`);
     await expect(page.getByRole("heading", { name: "Your account" })).toBeVisible();
+    // Opened without the link, it asks for the token, and a wrong one is refused at its field.
+    const token = page.getByLabel("Setup token");
+    await expect(token).toHaveAccessibleDescription("It's in the server log, in the line that starts with setup needed.");
     await expectAccessible(page);
-    await createAccount(page);
+    await createAccount(page, "not the token");
+    await expect(token).toBeFocused();
+    await expect(token).toHaveAttribute("aria-invalid", "true");
+    await expect(token).toHaveAccessibleDescription("It's in the server log, in the line that starts with setup needed.");
+    await expectAccessible(page);
+    await createAccount(page, own?.setupToken ?? sharedSetupToken());
 
     // Step 2: the install has nothing of its own yet. The shared one gets schema.json next.
     await expect(page.getByRole("heading", { name: "Start with" })).toBeFocused();
@@ -44,9 +52,15 @@ test("the WordPress test: setup, the Blog starter, an image, a post with links, 
   const sidebar = page.getByRole("navigation", { name: "Main" });
   let api: Awaited<ReturnType<typeof apiAs>> | undefined;
   try {
-    await page.goto(`${base}/admin/`);
+    // From the link the server logs: the token leaves the address at once, and isn't asked for.
+    await page.goto(own.setupLink);
+    await expect(page).toHaveURL(`${base}/admin/setup/`);
+    await expect(page.getByRole("heading", { name: "Your account" })).toBeVisible();
+    await expect(page.getByLabel("Setup token")).toHaveCount(0);
     await createAccount(page);
     await expect(page.getByRole("heading", { name: "Start with" })).toBeFocused();
+    const stored = await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, history.state]));
+    expect(stored.includes(own.setupToken), "the setup token was stored").toBe(false);
     // The Finish button goes away as the starter starts: focus must move to its progress, never
     // fall back to the page, at any point while it runs.
     await page.evaluate(() => {

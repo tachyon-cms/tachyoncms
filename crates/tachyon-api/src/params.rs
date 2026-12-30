@@ -179,14 +179,25 @@ pub(crate) fn move_params(raw: Option<&str>) -> Result<Option<Option<Uuid>>, Api
     })
 }
 
-/// `?limit&page` for a list without filters, such as a document's versions.
+/// `?limit&page` for a list without filters.
 pub(crate) fn page_params(raw: Option<&str>) -> Result<(i64, i64), ApiError> {
-    let params = params(raw, &["limit", "page"])?;
-    let limit = number(&params, "limit")?.unwrap_or(DEFAULT_LIMIT);
+    page_of(&params(raw, &["limit", "page"])?)
+}
+
+/// `?limit&page&count` for a document's versions: `(limit, page, count)`.
+pub(crate) fn version_page_params(raw: Option<&str>) -> Result<(i64, i64, bool), ApiError> {
+    let params = params(raw, &["limit", "page", "count"])?;
+    let (limit, page) = page_of(&params)?;
+    Ok((limit, page, flag(&params, "count")?))
+}
+
+/// `limit` (clamped) and `page` out of already-checked `params`.
+fn page_of(params: &Map<String, Value>) -> Result<(i64, i64), ApiError> {
+    let limit = number(params, "limit")?.unwrap_or(DEFAULT_LIMIT);
     if limit < 1 {
         return Err(bad("limit must be at least 1"));
     }
-    let page = number(&params, "page")?.unwrap_or(1);
+    let page = number(params, "page")?.unwrap_or(1);
     if page < 1 {
         return Err(bad("page must be at least 1"));
     }

@@ -259,8 +259,10 @@ test.describe("publish box", { tag: "@cross" }, () => {
     );
     await signIn(page, "editor");
     await page.goto(doc.href);
-    await expect(page.getByRole("alert")).toContainText("Boom");
-    await expect(page.getByRole("alert")).toContainText("Request ID: req-access");
+    // The load error's own alert: a type another test deletes meanwhile can add the content-model banner.
+    const failed = page.getByRole("alert").filter({ hasText: "Boom" });
+    await expect(failed).toBeVisible();
+    await expect(failed).toContainText("Request ID: req-access");
     await expect(title(page)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Save" })).toHaveCount(0);
   });

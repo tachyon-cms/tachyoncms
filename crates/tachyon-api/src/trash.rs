@@ -30,7 +30,7 @@ use crate::access::Access;
 use crate::documents::{collection, mode_for, parse_id, respond, shaped, unique_error};
 use crate::params::{no_params, trash_one_params, trash_params};
 use crate::populate::{
-    Held, Sent, Vouched, check_links, filtered_links, link_targets, prepare, to_value,
+    Sent, Vouched, check_links, filtered_links, link_targets, prepare, to_value, unseen_fields,
     vouched_links,
 };
 use crate::{ApiError, AppState};
@@ -139,7 +139,7 @@ async fn rows(
 
 /// Takes a document out of the trash once each copy still validates against the current
 /// schema (422), links only to documents that are there and the caller may read (422 at
-/// the link), and clashes with no live document's unique value (422 at the field, Ruling
+/// the link; a link in a field the caller can't see stays as it was), and clashes with no live document's unique value (422 at the field, Ruling
 /// T5-1). With drafts, each error says which copy it's about, and both copies are checked
 /// (Ruling T8-2). It's a write (Ruling T8-1): `updatedAt` moves, and a copy validation
 /// changed is recorded as a version of its kind. Answers with the document as a write
@@ -165,8 +165,10 @@ pub async fn restore(
     drop(conn);
     let mut vouched = Vouched::new();
     let mut errors = Errors::default();
+    // A link in a field the caller can't see comes back as it was, as an update keeps
+    // what it can't see: judging it would tell them what the field holds.
     for (copy, p, _) in &stored {
-        match check_links(&state, &access, &c, p, &Held::new()).await {
+        match check_links(&state, &access, &c, p, &unseen_fields(&access, &c, p)).await {
             Ok(v) => vouched.extend(v),
             Err(e) => errors.add(&c, *copy, e)?,
         }
@@ -189,11 +191,20 @@ pub async fn restore(
             }
             let locked = stored_in(tx, &access, &c, &read, &targets, id, true).await?;
             for (copy, p, _) in &locked {
-                if let Err(e) = vouched_links(&access, &c, p, &Held::new(), &vouched) {
+                let unseen = unseen_fields(&access, &c, p);
+                if let Err(e) = vouched_links(&access, &c, p, &unseen, &vouched) {
                     errors.add(&c, *copy, e)?;
-                } else if let Err(e) =
-                    filtered_links(tx, &state, &access, &c, &p.data, Sent::All, access.linked())
-                        .await
+                } else if let Err(e) = filtered_links(
+                    tx,
+                    &state,
+                    &access,
+                    &c,
+                    &p.data,
+                    Sent::All,
+                    &unseen,
+                    access.linked(),
+                )
+                .await
                 {
                     errors.add(&c, *copy, e)?;
                 }
