@@ -9,6 +9,7 @@
   import { editorFor } from "#lib/fields/registry.ts";
   import { conditionHolds } from "#lib/form/conditions.ts";
   import { createForm } from "#lib/form/form.svelte.ts";
+  import { t } from "#lib/i18n/t.ts";
   import { session, type Field, type SchemaEntry } from "#lib/session.svelte.ts";
 
   let { entry, data, children }: { entry: SchemaEntry; data: Record<string, unknown>; children?: Snippet } = $props();
@@ -17,10 +18,12 @@
   const noneWritable = {};
   // svelte-ignore state_referenced_locally (a new document mounts a new view)
   const form = createForm(entry, data, "edit", () => session.schemas, noneWritable);
-  // Read without depth (S28, P27): a link the read didn't title shows by its id, not as "(no access)".
+  // Read without depth (S28, P27): a link the read didn't title shows by its id, not as "(no access)";
+  // a profile as "A user", as the edit screen names one, never by its id.
   class ById extends Map<string, { title: string; thumbnail?: string }> {
     override get(key: string) {
-      return super.get(key) ?? { title: key.slice(key.indexOf(":") + 1) };
+      const at = key.indexOf(":");
+      return super.get(key) ?? { title: key.slice(0, at) === "users" ? t("fields.aUser") : key.slice(at + 1) };
     }
   }
   const context: FormContext = {

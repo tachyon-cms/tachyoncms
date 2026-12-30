@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { goto } from "$app/navigation";
 import { page } from "$app/state";
@@ -21,6 +21,12 @@ vi.mock("$app/state", () => ({
   },
 }));
 vi.mock("$app/navigation", () => ({ goto: vi.fn(), beforeNavigate: vi.fn(), afterNavigate: vi.fn() }));
+// The file panel's two writes as buttons, and their requests answered as a save's.
+vi.mock("#lib/media/FilePanel.svelte", async () => ({ default: (await import("#lib/edit/fixtures/FilePanelStub.svelte")).default }));
+vi.mock("#lib/edit/save.ts", async (real) => {
+  const doc = { id: "a1", title: "T", filename: "dog.png", status: "draft", updatedAt: "2026-12-03T00:00:00.000Z" };
+  return { ...(await real<typeof import("#lib/edit/save.ts")>()), replaceFile: vi.fn(async () => doc), editImage: vi.fn(async () => doc) };
+});
 
 const answer = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
 const all = { read: true, create: true, update: true, delete: true };
@@ -103,4 +109,112 @@ test("the edit screen shows a restored banner once", async () => {
   // Taken off the history entry at once, so Back or a reload doesn't say it again.
   expect(goto).toHaveBeenCalledWith("https://cms.test/admin/x/posts/", { shallow: true, replace: true, state: {} });
   page.state = {};
+});
+
+let patched = 0;
+const withVersions = (readVersions: boolean | undefined, versions: boolean | object = true, total: number | "fail" = 7) => {
+  session.access = { ...access(false), collections: { posts: { ...all, readVersions } } } as unknown as Access;
+  if (versions) (session.schemas[0].schema as { versions?: object }).versions = typeof versions === "object" ? versions : { drafts: true };
+  at.slug = "posts";
+  const counts: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init: RequestInit = {}) => {
+      const u = new URL(url, "https://cms.test");
+      if (u.pathname.endsWith("/versions")) {
+        counts.push(u.search);
+        return total === "fail" ? new Response("{}", { status: 500 }) : answer({ docs: [], totalDocs: total });
+      }
+      if (init.method === "PATCH") return answer({ id: "a1", title: "Typed", status: "draft", updatedAt: `2026-12-02T00:00:0${++patched}.000Z` });
+      if (u.pathname.endsWith("/access")) return answer({ update: true, delete: true, publish: true, readVersions, readDrafts: true, fields: { title: { read: true, create: true, update: true } } });
+      if (u.pathname.endsWith("/schedule")) return answer({});
+      return answer({ id: "a1", title: "T", status: "draft", updatedAt: "2026-12-01T00:00:00.000Z" });
+    }),
+  );
+  return counts;
+};
+
+test("the edit screen counts revisions for a reader of versions", async () => {
+  const counts = withVersions(true);
+  render(Edit, { props: { mode: "edit", slug: "posts", id: "a1" } });
+  expect(await screen.findByText("Revisions: 7")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Browse revisions" }).getAttribute("href")).toBe("/admin/collections/posts/a1/history/");
+  expect(counts).toEqual(["?limit=1&count=true"]);
+});
+
+test.each([
+  ["no readVersions", false, true, "edit"],
+  ["no versions", true, false, "edit"],
+  ["a new document", true, true, "create"],
+] as const)("%s: no Revisions line and no count", async (_, read, versions, mode) => {
+  const counts = withVersions(read, versions);
+  render(Edit, { props: { mode, slug: "posts", id: mode === "edit" ? "a1" : undefined } });
+  await screen.findByRole("heading", { name: "Publish" });
+  await new Promise((r) => setTimeout(r, 20));
+  expect(screen.queryByRole("link", { name: "Browse revisions" })).toBeNull();
+  expect(counts).toEqual([]);
+});
+
+test("a global's line links to the global history", async () => {
+  withVersions(true, false);
+  (session.schemas[2].schema as { versions?: object }).versions = { drafts: true };
+  session.access = { ...access(false), globals: { site: { ...all, readVersions: true } } } as unknown as Access;
+  at.slug = "site";
+  render(Edit, { props: { mode: "edit", slug: "site", global: true } });
+  await screen.findByText("Revisions: 7");
+  expect(screen.getByRole("link", { name: "Browse revisions" }).getAttribute("href")).toBe("/admin/globals/site/history/");
+});
+
+test("a save by hand counts again; an autosave doesn't", async () => {
+  const counts = withVersions(true, { drafts: { autosave: { interval: 40 } } });
+  render(Edit, { props: { mode: "edit", slug: "posts", id: "a1" } });
+  await screen.findByText("Revisions: 7");
+  const title = (await screen.findByRole("textbox", { name: "Title" })) as HTMLInputElement;
+  await fireEvent.input(title, { target: { value: "Typed" } });
+  // The autosave fires on its own; nothing is counted for it.
+  await vi.waitFor(() => expect(screen.getByText(/\(autosaved\)/)).toBeTruthy(), { timeout: 2000 });
+  expect(counts).toHaveLength(1);
+  await fireEvent.input(title, { target: { value: "Typed again" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+  await vi.waitFor(() => expect(counts).toHaveLength(2));
+});
+
+test("no versions yet: the line is hidden", async () => {
+  withVersions(true, true, 0);
+  render(Edit, { props: { mode: "edit", slug: "posts", id: "a1" } });
+  await screen.findByRole("heading", { name: "Publish" });
+  await new Promise((r) => setTimeout(r, 20));
+  expect(screen.queryByRole("link", { name: "Browse revisions" })).toBeNull();
+});
+
+test("a count that fails leaves the line without a number", async () => {
+  withVersions(true, true, "fail");
+  render(Edit, { props: { mode: "edit", slug: "posts", id: "a1" } });
+  expect(await screen.findByRole("link", { name: "Browse revisions" })).toBeTruthy();
+  expect(screen.queryByText(/Revisions:/)).toBeNull();
+  expect(screen.getByText("Revisions")).toBeTruthy();
+});
+
+test("a schedule counts again, as its draft version is recorded (B13)", async () => {
+  const counts = withVersions(true);
+  render(Edit, { props: { mode: "edit", slug: "posts", id: "a1" } });
+  await screen.findByText("Revisions: 7");
+  await fireEvent.click(screen.getByRole("button", { name: "Edit publish time" }));
+  await fireEvent.input(screen.getAllByLabelText("Date")[0], { target: { value: "2030-12-06" } });
+  await fireEvent.input(screen.getAllByLabelText("Time")[0], { target: { value: "09:00" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Schedule" }));
+  await vi.waitFor(() => expect(counts).toHaveLength(2));
+});
+
+test.each([["Replace file", "Stub replace"], ["Edit image", "Stub edit"]])("%s counts again: it records a version", async (_, button) => {
+  const counts = withVersions(true);
+  (session.schemas[0].schema as { upload?: unknown }).upload = { mimeTypes: ["image/*"] };
+  try {
+    render(Edit, { props: { mode: "edit", slug: "posts", id: "a1" } });
+    await screen.findByText("Revisions: 7");
+    await fireEvent.click(await screen.findByRole("button", { name: button }));
+    await vi.waitFor(() => expect(counts).toHaveLength(2));
+  } finally {
+    delete (session.schemas[0].schema as { upload?: unknown }).upload;
+  }
 });

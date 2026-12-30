@@ -42,7 +42,8 @@
   import { createForm, type Form } from "#lib/form/form.svelte.ts";
   import { defaultsToCaller } from "#lib/form/values.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { accountHref, builderHref, docHref, listHref } from "#lib/nav.ts";
+  import { accountHref, builderHref, docHref, historyHref, listHref } from "#lib/nav.ts";
+  import { countVersions } from "#lib/history/versions.ts";
   import FilePanel from "#lib/media/FilePanel.svelte";
   import { uploadOf } from "#lib/media/upload.ts";
   import { labelOf } from "#lib/schema/labels.ts";
@@ -566,6 +567,27 @@
   }
 
   const target = $derived<Target>({ slug, id, global });
+
+  // The Revisions line (D2): on a stored document whose versions the caller may read. null
+  // while counted; 0 hides it. Counted again after each write that records a version (`recount`):
+  // a save by hand, Replace file, Edit image, Publish, Unpublish and Schedule (B13); not an
+  // autosave, which would ask every interval. A failed count keeps the last.
+  const countable = $derived(mode === "edit" && !!schema?.versions && access?.readVersions === true && !account && !users);
+  const revKey = $derived(`${global ? "g" : "c"}/${slug}/${id}`);
+  let recount = $state(0);
+  let counted = $state<{ key: string; n: number } | null>(null);
+  $effect(() => {
+    if (!countable) return;
+    void recount;
+    const key = untrack(() => revKey);
+    const ctl = new AbortController();
+    countVersions(untrack(() => target), ctl.signal).then(
+      (n) => (counted = { key, n }),
+      () => {},
+    );
+    return () => ctl.abort();
+  });
+  const revisions = $derived(counted?.key === revKey ? counted.n : null);
   context.read = (query) => readDoc(target, drafts && can(slug, "readDrafts"), query);
 
   // Autosave (D15), where the collection asks for it.
@@ -625,7 +647,7 @@
           // editing", or taken this screen away: then there's nothing for it to do.
           if (!form?.dirty || held || gone || leaving) return false;
           if (mode === "create") return await created();
-          await saved(await saveForm(form, { slug, id, draft: drafts, global, autosave: true }));
+          await saved(await saveForm(form, { slug, id, draft: drafts, global, autosave: true }), true);
           return true;
         }),
       );
@@ -726,7 +748,8 @@
   }
   /** Takes a draft save's answer: a published document's draft may now differ, and a scheduled
    * publish won't ship it. */
-  async function saved(answer: Obj) {
+  async function saved(answer: Obj, autosave = false) {
+    if (!autosave) recount++;
     // A save by hand landed (Save, or the save before Publish, Unpublish or Schedule):
     // autosave held after "Keep editing" can go on.
     held = false;
@@ -804,6 +827,7 @@
       diff = { changes: [] };
       [waiting, diffUnknown, done] = [false, false, true];
       status = t("publish.published");
+      recount++;
       // The server cancels a pending publish on a manual one (#460); an unpublish time stays.
       if (sched) sched = { ...sched, publishAt: null };
       if (!unpublishAt) return;
@@ -829,6 +853,7 @@
       diff = null;
       done = true;
       status = t("publish.unpublished");
+      recount++;
       // An unpublish may cancel what's scheduled (#460), so what the box shows is read again.
       try {
         sched = await getSchedule(target);
@@ -850,6 +875,7 @@
         await knowSchedule();
         await saveFirst();
         sched = await putSchedule(target, { publishAt, unpublishAt });
+        recount++;
         [waiting, done] = [false, true];
         status = t("publish.scheduled");
       } catch (err) {
@@ -1107,6 +1133,7 @@
                 problem={failures.length ? undefined : problem}
                 mayTrash={!global && access?.delete === true}
                 ontrash={trash}
+                revisions={countable && revisions !== 0 ? { count: revisions, href: global ? historyHref(slug) : historyHref(slug, id) } : undefined}
                 drafts={drafts
                   ? {
                       state: where,

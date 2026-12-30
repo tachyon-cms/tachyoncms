@@ -59,6 +59,14 @@ test("Roles is its own screen kind (D10)", () => {
   expect(screenOf("/\\/admin\\/settings\\/roles\\/$/", "")).toBe("roles");
 });
 
+test("a document's History and a global's History are one screen kind (D1)", () => {
+  expect(screenOf("`/admin/collections/${slug}/${id}/history/`", "")).toBe("history");
+  expect(screenOf("/\\/admin\\/collections\\/hist_x\\/[^/]+\\/history\\/$/", "")).toBe("history");
+  expect(screenOf("`/admin/globals/${slug}/history/`", "")).toBe("history");
+  expect(screenOf("`/admin/globals/${slug}/`", "")).toBe("global");
+  expect(screenOf("`/admin/collections/${slug}/${id}/`", "")).toBe("edit screen");
+});
+
 test("Your account's API keys tab is its own screen kind", () => {
   expect(screenOf("/\\/admin\\/account\\/keys\\/$/", "")).toBe("account keys");
   expect(screenOf('"/admin/account/keys/"', "")).toBe("account keys");
