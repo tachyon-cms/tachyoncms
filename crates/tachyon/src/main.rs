@@ -197,6 +197,9 @@ async fn main() -> anyhow::Result<()> {
                 health: Some(health.clone()),
             };
             let app = tachyon_api::router_with(pool.clone(), options).await?;
+            // Before the port opens: a stop sent once it takes connections waits for the
+            // drain rather than killing the process mid-start.
+            let signals = StopSignals::new();
             let listener = tokio::net::TcpListener::bind(config.listen).await?;
             let count = tachyon_db::auth::wipe_deleted_logins(&pool).await?;
             if count > 0 {
@@ -218,7 +221,7 @@ async fn main() -> anyhow::Result<()> {
             // The peer's address, which wrong passwords are counted against.
             let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
             axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown(health, delay))
+                .with_graceful_shutdown(shutdown(health, delay, signals))
                 .await?;
             // Gives the job workers a while to finish what they're running; they stop with the
             // pool. Cutting one off is safe: its transaction rolls back, its lease runs out,
@@ -298,8 +301,11 @@ fn database_location(database_url: &str) -> String {
 /// Waits for SIGTERM or Ctrl+C, then fails readiness and keeps serving for `delay`, so a
 /// load balancer stops sending requests before graceful shutdown stops taking them. A
 /// second signal ends the delay at once.
-async fn shutdown(health: std::sync::Arc<tachyon_api::health::Health>, delay: Duration) {
-    let mut signals = StopSignals::new();
+async fn shutdown(
+    health: std::sync::Arc<tachyon_api::health::Health>,
+    delay: Duration,
+    mut signals: StopSignals,
+) {
     signals.next().await;
     health.drain();
     if delay.is_zero() {
