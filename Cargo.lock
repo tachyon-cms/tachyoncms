@@ -3557,6 +3557,7 @@ dependencies = [
  "dhat",
  "futures-util",
  "hex",
+ "http-body",
  "http-body-util",
  "httpdate",
  "image",
