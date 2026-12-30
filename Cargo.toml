@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/tachyon-cms/tachyoncms"
@@ -24,6 +24,7 @@ async-trait = "0.1.92"
 base64 = "0.23.1"
 futures-util = "0.3.34"
 hex = "0.4.3"
+hmac = "0.13.0"
 infer = "0.22.0"
 ipnet = "2.12.2"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "tiff", "bmp", "ico", "avif"] }

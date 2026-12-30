@@ -266,7 +266,8 @@ async fn s3_round_trip() {
 
 /// A client's put through a signed URL to a staging key, with the headers its instructions
 /// carry; the sweeper's one-level listing of it; a signed read of it. With `type_signed`, a
-/// put of another type is refused by the bucket too.
+/// put of another type, or of another length than the one signed, is refused by the bucket
+/// too.
 async fn client_put_round_trip(storage: &Storage, type_signed: bool) {
     let key = staging_key();
     let ten = Duration::from_secs(600);
@@ -285,6 +286,15 @@ async fn client_put_round_trip(storage: &Storage, type_signed: bool) {
     if type_signed {
         let wrong = send("text/html", "<p>").await.unwrap();
         assert!(!wrong.status().is_success(), "another type is refused");
+        for body in ["0123456789a", "012345678"] {
+            let wrong = send("image/png", body).await.unwrap();
+            assert!(
+                !wrong.status().is_success(),
+                "{} bytes are refused",
+                body.len()
+            );
+        }
+        assert!(storage.head(&key).await.unwrap_err().is_not_found());
     }
     let done = send("image/png", "0123456789").await.unwrap();
     assert!(done.status().is_success(), "{}", done.status());
@@ -436,8 +446,8 @@ async fn azure_instructions_carry_blob_type() {
         .unwrap();
     assert_eq!(
         query(&put, "X-Amz-SignedHeaders").as_deref(),
-        Some("content-disposition;content-type;host"),
-        "the type and the download are signed"
+        Some("content-disposition;content-length;content-type;host"),
+        "the type, the download and the length are signed"
     );
 }
 

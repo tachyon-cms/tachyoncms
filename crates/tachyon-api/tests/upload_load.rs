@@ -86,7 +86,7 @@ async fn many_large_uploads_stay_bounded(pool: PgPool) {
     let app = tachyon_api::router_with(pool.clone(), options)
         .await
         .unwrap();
-    let setup = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let setup = common::setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&setup.to_string())).await;
     assert_eq!(res.status, 201, "{}", res.json);
     let app = signed_in(app, ADMIN).await;
