@@ -47,6 +47,7 @@ use tachyon_media::storage::Storages;
 use tower_http::catch_panic::CatchPanicLayer;
 
 pub use admin::{AdminFile, AdminFiles};
+pub use auth::{AuthConfig, AuthState};
 pub use collections::{SKIP_REFUSED, check_upload};
 #[doc(hidden)]
 pub use documents::{Pause, pause_next_create, pause_next_update};
@@ -281,6 +282,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     health.watch_listener(schemas::spawn_listener(pool.clone(), schemas.clone()));
     let probes = health::router(health.clone());
     let limiter = Arc::new(limits::Limiter::new(options.limits.clone()));
+    let all = limiter.permits.all.clone();
     tokio::spawn(limits::keep_sweeping(
         pool.clone(),
         Duration::from_secs(300),
@@ -482,7 +484,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     // Over https, browsers keep to https from then on.
     let hsts = state.auth.config.public_url.starts_with("https://");
     let site = preview::site_origin(&state.live_preview);
-    let app = layers(routes, limits, hsts, site);
+    let app = layers(routes, limits, hsts, site, all);
     health.finish_starting();
     Ok(app.with_state(state))
 }
@@ -546,6 +548,7 @@ fn layers<S: Clone + Send + Sync + 'static>(
     limit: TimeLimits,
     hsts: bool,
     site: Option<HeaderValue>,
+    all: Option<Arc<tokio::sync::Semaphore>>,
 ) -> Router<S> {
     routes
         .fallback(|| async { ApiError::NotFound })
@@ -563,6 +566,9 @@ fn layers<S: Clone + Send + Sync + 'static>(
         // time limit's or panic's too; inside the request ID and security headers, so its
         // preflight gets them.
         .layer(axum::middleware::from_fn_with_state(site, preview::cors))
+        // Outside everything a request's work runs in, so a full cap turns it away before
+        // any; inside the request ID and security headers, so its 503 gets them.
+        .layer(axum::middleware::from_fn_with_state(all, limits::in_flight))
         .layer(axum::middleware::from_fn(request_id::middleware))
         // Outermost: also decorate responses created by panic/timeout guards.
         .layer(axum::middleware::map_response_with_state(
@@ -783,7 +789,7 @@ mod tests {
         };
         // No `resolve` here, so every caller is signed out.
         let routes = routes.layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        layers(routes, limits, false, None)
+        layers(routes, limits, false, None, None)
     }
 
     #[tokio::test]
@@ -873,7 +879,7 @@ mod tests {
                     async move { req }
                 },
             ));
-        let app = layers(routes, limits, false, None);
+        let app = layers(routes, limits, false, None, None);
         for (uri, status) in [
             ("/api/images?wait=true", StatusCode::OK),
             ("/api/images", StatusCode::SERVICE_UNAVAILABLE),
@@ -900,7 +906,7 @@ mod tests {
         let routes = Router::new()
             .route("/api/{collection}", post(left))
             .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        let app = layers(routes, limits, false, None);
+        let app = layers(routes, limits, false, None, None);
         for (uri, most) in [("/api/images?wait=true", 50), ("/api/images", 5_000)] {
             let req = Request::builder()
                 .method("POST")
@@ -1007,7 +1013,7 @@ mod tests {
             .route("/api/{collection}", post(pasted.clone()))
             .route("/api/{collection}/{id}", axum::routing::patch(pasted))
             .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        let app = layers(routes, limits, false, None);
+        let app = layers(routes, limits, false, None, None);
         let json =
             |addr: std::net::SocketAddr| format!(r#"{{"file": {{"url": "http://{addr}/a.txt"}}}}"#);
         let named_part = |name: &str, addr| {
