@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { goto } from "$app/navigation";
+import { page } from "$app/state";
+import Edit from "#lib/edit/Edit.svelte";
 import { session, type Access } from "#lib/session.svelte.ts";
 import ListPage from "./collections/[slug]/+page.svelte";
 import GlobalPage from "./globals/[slug]/+page.svelte";
@@ -36,6 +39,20 @@ beforeEach(() => {
     { id: "site", schemaVersion: 1, builtin: false, dataOnly: [], schema: { slug: "site", kind: "global", fields: [{ name: "siteName", type: "text" }] } },
   ] as typeof session.schemas;
 });
+
+/** The status regions as each was inserted, with the words it held then: a region read out
+ * must arrive empty and gain its words after (D12). */
+function watchStatus() {
+  const seen: { el: Element; text: string }[] = [];
+  const watch = new MutationObserver((records) => {
+    for (const r of records)
+      for (const n of r.addedNodes)
+        if (n instanceof Element) for (const el of [n, ...n.querySelectorAll("[role=status]")]) if (el.getAttribute("role") === "status") seen.push({ el, text: el.textContent?.trim() ?? "" });
+  });
+  watch.observe(document.body, { childList: true, subtree: true });
+  return { seen, stop: () => watch.disconnect() };
+}
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -65,4 +82,25 @@ test("the folders list has no Edit fields: folders stay out of the builder", asy
   render(ListPage);
   await screen.findByRole("heading", { level: 1 });
   expect(editFields()).toBeNull();
+});
+
+test("the edit screen shows a restored banner once", async () => {
+  at.slug = "posts";
+  session.access = access(false);
+  page.state = { restored: "“Spring sale” is back." };
+  const status = watchStatus();
+  render(Edit, { mode: "edit", slug: "posts", id: "p1" });
+  // Read out: its status region arrives empty and gains the words after (D12).
+  let region: Element | undefined;
+  await vi.waitFor(() => {
+    region = screen.getAllByRole("status").find((s) => s.textContent?.trim() === "“Spring sale” is back.");
+    expect(region).toBeTruthy();
+  });
+  status.stop();
+  expect(status.seen.find((s) => s.el === region)?.text).toBe("");
+  // Focus starts on the title, as after Create's handover.
+  expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1 }));
+  // Taken off the history entry at once, so Back or a reload doesn't say it again.
+  expect(goto).toHaveBeenCalledWith("https://cms.test/admin/x/posts/", { shallow: true, replace: true, state: {} });
+  page.state = {};
 });

@@ -12,9 +12,11 @@ mod globals;
 pub mod health;
 mod jobs;
 mod joins;
+mod limits;
 mod media_jobs;
 #[cfg(test)]
 mod multipart_fuzz;
+mod names;
 mod params;
 mod populate;
 mod preview;
@@ -50,6 +52,7 @@ pub use collections::{SKIP_REFUSED, check_upload};
 pub use documents::{Pause, pause_next_create, pause_next_update};
 pub use error::ApiError;
 pub use jobs::{JobsConfig, RunningJobs};
+pub use limits::{LimitsConfig, Rate, parse_rate};
 #[doc(hidden)]
 pub use media_jobs::{keep_requeuing_hashes, requeue_hashes};
 pub use preview::LivePreviewConfig;
@@ -76,6 +79,7 @@ pub(crate) struct AppState {
     /// See `Options::allow_id_on_create`.
     pub allow_id_on_create: bool,
     pub admin: Arc<admin::AdminState>,
+    pub limits: Arc<limits::Limiter>,
 }
 
 /// `[uploads]` and the `[storage.*]` they go to.
@@ -165,6 +169,8 @@ pub struct Options {
     /// What `/readyz` reports. `None` makes one on the pool's database; the binary passes
     /// its own so it can drain it on shutdown.
     pub health: Option<Arc<health::Health>>,
+    /// Rate and in-flight limits; `Default` is the production limits.
+    pub limits: LimitsConfig,
 }
 
 /// Why the API couldn't start.
@@ -274,6 +280,12 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .unwrap_or_else(|| health::Health::new((*pool.connect_options()).clone()));
     health.watch_listener(schemas::spawn_listener(pool.clone(), schemas.clone()));
     let probes = health::router(health.clone());
+    let limiter = Arc::new(limits::Limiter::new(options.limits.clone()));
+    tokio::spawn(limits::keep_sweeping(
+        pool.clone(),
+        Duration::from_secs(300),
+        limiter.sweep_after(),
+    ));
     let routes = Router::new()
         .route(
             "/api/admin/collections",
@@ -362,7 +374,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             "/api/{collection}/trash",
             get(trash::list).delete(trash::empty),
         )
-        .route("/api/{collection}/trash/{id}", delete(trash::purge))
+        .route(
+            "/api/{collection}/trash/{id}",
+            get(trash::get_one).delete(trash::purge),
+        )
         .route("/api/{collection}/access", get(access::documents_report))
         // `GET` answers `HEAD` too.
         .route("/api/{collection}/file/{filename}", get(files::serve))
@@ -434,6 +449,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         admin: Arc::new(
             admin::AdminState::new(options.admin, origins).map_err(StartError::Config)?,
         ),
+        limits: limiter,
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
@@ -448,6 +464,11 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             folders::retry_stale,
         ))
         .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait))
+        // Directly inside `resolve`, which it reads the caller from (P1).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            limits::guard,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::principal::resolve,
@@ -917,6 +938,7 @@ mod tests {
             uploads: Duration::from_millis(2_000),
         };
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(auth::AuthState::new(Default::default()).unwrap()),

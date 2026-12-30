@@ -195,6 +195,7 @@ async fn main() -> anyhow::Result<()> {
                 allow_id_on_create: config.allow_id_on_create,
                 admin: tachyon_api::AdminFiles::default(),
                 health: Some(health.clone()),
+                limits: config.limits_config().map_err(anyhow::Error::msg)?,
             };
             let app = tachyon_api::router_with(pool.clone(), options).await?;
             // Before the port opens: a stop sent once it takes connections waits for the
