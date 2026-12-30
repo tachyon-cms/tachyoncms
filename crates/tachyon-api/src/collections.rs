@@ -1668,7 +1668,8 @@ mod tests {
         waiting(&pool, 2).await;
 
         held.rollback().await.unwrap();
-        assert!(run_a.await.unwrap().is_ok(), "A loses at the fence");
+        let ran_a = run_a.await.unwrap();
+        assert!(ran_a.is_ok(), "A loses at the fence: {ran_a:?}");
         assert!(run_b.await.unwrap().is_ok());
         assert_eq!(version(&pool).await, 2, "the change went in once");
         let done = jobs::status(&pool, id).await.unwrap().unwrap();
