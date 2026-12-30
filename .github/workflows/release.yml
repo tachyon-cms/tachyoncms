@@ -62,7 +62,7 @@ jobs:
           echo "version=$INPUT" >> "$GITHUB_OUTPUT"
       # A release never ships a lockfile with a known vulnerability, whenever it was found,
       # or a dependency under a license deny.toml doesn't allow.
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-deny
       - run: cargo deny check
@@ -126,7 +126,7 @@ jobs:
           if-no-files-found: error
       # The license notices of every crate and npm package the binary carries, from the
       # build above and Cargo.lock. A license that can't be read or isn't accepted fails.
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-about@0.9.3
       - run: cargo fetch --locked
@@ -167,7 +167,7 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-auditable
       - name: Install musl

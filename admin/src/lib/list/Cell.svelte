@@ -3,7 +3,7 @@
   import { titleOf } from "#lib/schema/title.ts";
   import { session, type Schema } from "#lib/session.svelte.ts";
   import { uploadOf } from "#lib/media/upload.ts";
-  import { fieldOf, plainText } from "./columns.ts";
+  import { fieldOf, optionLabel, plainText } from "./columns.ts";
 
   type Doc = { id: string } & Record<string, unknown>;
   let { schema, column, doc }: { schema: Schema; column: string; doc: Doc } = $props();
@@ -38,12 +38,6 @@
     return { title: filename ?? (target ? titleOf(target, linkedDoc) : linkedDoc.id), thumb };
   }
 
-  function label(v: unknown): string {
-    const options = (field?.options ?? []) as (string | { label?: string; value: string })[];
-    const o = options.find((o) => (typeof o === "string" ? o : o.value) === v);
-    return typeof o === "object" ? (o.label ?? o.value) : String(v);
-  }
-
   const kind = $derived(field?.type ?? (column === "status" ? "status" : column.endsWith("At") ? "date" : "text"));
 </script>
 
@@ -68,7 +62,7 @@
     .map((v) => (typeof v === "number" ? numbers.format(v) : String(v)))
     .join(", ")}
 {:else if kind === "select" || kind === "radio"}
-  {many(value).map(label).join(", ")}
+  {many(value).map((v) => optionLabel(field, v)).join(", ")}
 {:else if kind === "richText"}
   {plainText(value, 80)}
 {:else if kind === "array" || kind === "blocks"}

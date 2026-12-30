@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use axum::http::HeaderMap;
 use serde_json::{Map, Value};
 use tachyon_core::query::{
-    Cursor, Filter, Sort, check_status, parse_filter_with, parse_query, parse_sort,
+    Cursor, Filter, Sort, Target, check_status, parse_filter_with, parse_query, parse_sort,
 };
 use tachyon_core::schema::NEAR_IN_JOIN;
 use tachyon_core::select::{Select, parse_select};
@@ -179,14 +179,25 @@ pub(crate) fn move_params(raw: Option<&str>) -> Result<Option<Option<Uuid>>, Api
     })
 }
 
-/// `?limit&page` for a list without filters, such as a document's versions.
+/// `?limit&page` for a list without filters.
 pub(crate) fn page_params(raw: Option<&str>) -> Result<(i64, i64), ApiError> {
-    let params = params(raw, &["limit", "page"])?;
-    let limit = number(&params, "limit")?.unwrap_or(DEFAULT_LIMIT);
+    page_of(&params(raw, &["limit", "page"])?)
+}
+
+/// `?limit&page&count` for a document's versions: `(limit, page, count)`.
+pub(crate) fn version_page_params(raw: Option<&str>) -> Result<(i64, i64, bool), ApiError> {
+    let params = params(raw, &["limit", "page", "count"])?;
+    let (limit, page) = page_of(&params)?;
+    Ok((limit, page, flag(&params, "count")?))
+}
+
+/// `limit` (clamped) and `page` out of already-checked `params`.
+fn page_of(params: &Map<String, Value>) -> Result<(i64, i64), ApiError> {
+    let limit = number(params, "limit")?.unwrap_or(DEFAULT_LIMIT);
     if limit < 1 {
         return Err(bad("limit must be at least 1"));
     }
-    let page = number(&params, "page")?.unwrap_or(1);
+    let page = number(params, "page")?.unwrap_or(1);
     if page < 1 {
         return Err(bad("page must be at least 1"));
     }
@@ -558,6 +569,15 @@ pub(crate) fn trash_params(
     )
 }
 
+/// The parameters of one trashed document: `select` only, as the trash list's rows take it.
+pub(crate) fn trash_one_params(
+    raw: Option<&str>,
+    c: &Collection,
+    access: &Access,
+) -> Result<ListParams, ApiError> {
+    list_params_of(raw, c, access, &["select"], true)
+}
+
 /// `list_params`, taking only the parameters in `allowed`, and with `trash` sorting by
 /// `deletedAt` too.
 fn list_params_of(
@@ -596,6 +616,21 @@ fn list_params_of(
     let (sort, oldest_first) = match single(&params, "sort")? {
         Some("deletedAt") if trash => (None, true),
         Some("-deletedAt") if trash => (None, false),
+        Some(s @ ("_publishAt" | "-_publishAt")) if !trash => {
+            let Some(read) = access.draft_read(c) else {
+                return Err(bad(
+                    "sorting by `_publishAt` needs permission to read drafts",
+                ));
+            };
+            // Every draft theirs to read: no row's pending publish needs hiding (P17).
+            let draft = (read.filter.is_some() || read.owner.is_some()).then(|| Box::new(read));
+            let sort = Sort {
+                target: Target::PublishAt { draft },
+                descending: s.starts_with('-'),
+                indexed: false,
+            };
+            (Some(sort), false)
+        }
         sort => (
             sort.map(|s| parse_sort(&visible, s).map_err(|e| bad(e.to_string())))
                 .transpose()?,
@@ -608,6 +643,14 @@ fn list_params_of(
     if let Some(cursor) = &after {
         if page.is_some() {
             return Err(bad("use either page or after, not both"));
+        }
+        if sort
+            .as_ref()
+            .is_some_and(|s| matches!(s.target, Target::PublishAt { .. }))
+        {
+            return Err(bad(
+                "sorting by `_publishAt` pages by number only; use page, not after",
+            ));
         }
         if !cursor.fits(sort.as_ref()) {
             return Err(bad("after doesn't match this sort; start again without it"));

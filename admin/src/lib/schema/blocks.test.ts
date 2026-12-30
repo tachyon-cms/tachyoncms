@@ -1,7 +1,7 @@
 import { beforeEach, expect, test } from "vitest";
 import { conditionOf } from "#lib/form/conditions.ts";
 import { session, type Field } from "#lib/session.svelte.ts";
-import { copyRow, newRow, resolveBlocks } from "./blocks.ts";
+import { copyRow, newRow, resolveBlocks, rowTitle } from "./blocks.ts";
 
 const callout: Field[] = [
   { name: "tone", type: "select", options: ["info", "warning"] },
@@ -65,4 +65,11 @@ test("new rows take defaults, not $user.id", () => {
   ];
   expect(newRow(fields, session.schemas)).toEqual({ label: "Read more", plain: "$user.id", n: 3 });
   expect(newRow(fields, session.schemas, "cta")).toEqual({ blockType: "cta", label: "Read more", plain: "$user.id", n: 3 });
+});
+
+test("a row's title: its type and first text, or that its type is unknown", () => {
+  const blocks = [{ slug: "hero", labels: { singular: "Hero" }, fields: [{ name: "heading", type: "text" }] }];
+  expect(rowTitle(blocks, { blockType: "hero", heading: " Big " })).toBe("Hero: Big");
+  expect(rowTitle(blocks, { blockType: "hero" })).toBe("Hero");
+  expect(rowTitle(blocks, { blockType: "gone" })).toBe("Unknown block type “gone”");
 });

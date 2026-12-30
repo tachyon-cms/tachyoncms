@@ -257,6 +257,35 @@ async fn only_a_publisher_of_the_document_may_share_it(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_share_url_never_carries_a_field_the_minter_cant_read(pool: PgPool) {
+    let admin = shared(&pool).await;
+    let memos = json!({"slug": "memos", "versions": {"drafts": true},
+                       "admin": {"preview": {"url": "/m/{id}", "shareUrl": "/m/{path}?t={token}"}},
+                       "fields": [{"name": "path", "type": "text",
+                                   "access": {"read": {"role": ["admin"]}}}]});
+    ok(&admin, "POST", "/api/admin/collections", Some(memos)).await;
+    let editor = on(&admin, "editor").await;
+    let doc = ok(
+        &admin,
+        "POST",
+        "/api/memos",
+        Some(json!({"path": "SECRET"})),
+    )
+    .await;
+    let share = format!("/api/memos/{}/share", doc["id"].as_str().unwrap());
+    // The Editor may share it, but can't read `path`: the link is minted, with no URL.
+    let res = call(&editor, "POST", &share, None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(res.json["url"], Value::Null);
+    assert!(!res.json.to_string().contains("SECRET"), "{}", res.json);
+    // Who reads it gets it.
+    let res = call(&admin, "POST", &share, None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let token = res.json["token"].as_str().unwrap();
+    assert_eq!(res.json["url"], format!("{SITE}/m/SECRET?t={token}"));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_publish_rule_that_filters_decides_each_mint_and_read(pool: PgPool) {
     let admin = shared(&pool).await;
     let rule = json!({"publish": {"path": "ok"}});
@@ -1538,7 +1567,7 @@ async fn only_the_shared_uploads_file_url_asks_for_its_draft(pool: PgPool) {
     let setup = tachyon_api::router_with(pool.clone(), options)
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&setup, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "{}", res.json);
     let admin = common::signed_in(setup, ADMIN).await;
