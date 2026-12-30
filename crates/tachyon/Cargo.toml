@@ -40,6 +40,7 @@ image.workspace = true
 # A pseudo-terminal for the password prompt's tests.
 rustix = { workspace = true, features = ["pty", "process", "termios"] }
 sha1.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 
 [lints]
