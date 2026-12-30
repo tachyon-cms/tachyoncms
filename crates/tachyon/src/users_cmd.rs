@@ -92,7 +92,12 @@ pub async fn list(pool: &PgPool, role: Option<&str>, as_json: bool) -> anyhow::R
     Ok(())
 }
 
-pub async fn set_password(pool: &PgPool, auth: &AuthState, email: &str) -> anyhow::Result<()> {
+pub async fn set_password(
+    pool: &PgPool,
+    auth: &AuthState,
+    email: &str,
+    keep_keys: bool,
+) -> anyhow::Result<()> {
     let account = account(pool, email).await?;
     let password = read_password().await?;
     let hash = auth
@@ -107,12 +112,20 @@ pub async fn set_password(pool: &PgPool, auth: &AuthState, email: &str) -> anyho
         let was_locked = auth::clear_account_failures(&mut *tx, id).await?;
         let sessions = auth::revoke_all_sessions(&mut *tx, id).await?;
         let keys = auth::live_key_count(&mut *tx, id).await?;
+        if !keep_keys {
+            auth::revoke_api_keys(&mut *tx, id).await?;
+        }
+        let mut detail = host_detail();
+        detail.insert(
+            "keys_revoked".into(),
+            (if keep_keys { 0 } else { keys }).into(),
+        );
         let entry = Entry {
             actor: Actor::Host,
             action: "user.password_set",
             subject: Some(("user", id)),
             client: None,
-            detail: Value::Object(host_detail()),
+            detail: Value::Object(detail),
         };
         audit::write(tx, &entry).await?;
         Ok(End::Commit((sessions, was_locked, keys)))
@@ -124,13 +137,15 @@ pub async fn set_password(pool: &PgPool, auth: &AuthState, email: &str) -> anyho
         said.push_str(" Cleared the lockout.");
     }
     println!("{said}");
-    if keys > 0 {
+    if keys > 0 && keep_keys {
         let says = if keys == 1 {
             "live API key; it still works"
         } else {
             "live API keys; they still work"
         };
         println!("This account has {keys} {says}.");
+    } else if keys > 0 {
+        println!("Revoked {}.", plural(keys, "API key", "API keys"));
     }
     Ok(())
 }
