@@ -78,10 +78,10 @@ pub enum ApiError {
     /// The cause is logged, never sent to the client.
     Internal(String),
     /// A publish whose draft differs from the published copy outside its `onlyFields`:
-    /// those the caller can read, and how many others.
+    /// those the caller can read, and `hidden` when only fields they can't read differ.
     OutsideFields {
         fields: Vec<String>,
-        hidden: usize,
+        hidden: bool,
     },
     /// A publish whose `updatedAt`, or a PATCH whose `Tachyon-If-Updated-At`, no longer
     /// matches the copy it writes.
@@ -137,6 +137,7 @@ impl From<DbError> for ApiError {
                 Self::Forbidden("An access rule doesn't let you change this document.".into())
             }
             DbError::IdTaken => Self::Conflict(ID_TAKEN.into()),
+            DbError::SetupToken => Self::setup_token(),
             DbError::SchemaInUse(why) => Self::Conflict(why).coded("referenced"),
             DbError::Stale { label } => Self::Conflict(format!(
                 "{label} changed since you opened it. Reload it and try again."
@@ -165,6 +166,15 @@ impl From<DbError> for ApiError {
 }
 
 impl ApiError {
+    /// A setup whose token is missing or wrong.
+    pub(crate) fn setup_token() -> Self {
+        Self::Forbidden(
+            "The setup token is missing or wrong. It's in the server log, or run tachyon setup-token on the host."
+                .into(),
+        )
+        .coded("setup_token")
+    }
+
     /// This error answered with `code`.
     pub(crate) fn coded(self, code: &'static str) -> Self {
         Self::Coded {
@@ -195,7 +205,7 @@ impl ApiError {
         let mut extra = None;
         // A machine word for refusals a client acts on, so it never matches message text.
         let mut code = None;
-        let mut hidden_n = None;
+        let mut hidden_only = None;
         let (status, title, detail, errors) = match self {
             Self::NeedsConfirmation { detail, preview } => {
                 code = Some("confirm");
@@ -212,11 +222,11 @@ impl ApiError {
             Self::OutsideFields { fields, hidden } => {
                 code = Some("outside");
                 extra = Some(("fields", json!(fields)));
-                hidden_n = Some(hidden);
-                let unread = match hidden {
-                    0 => String::new(),
-                    1 => " (and 1 field you can't read)".to_owned(),
-                    n => format!(" (and {n} fields you can't read)"),
+                hidden_only = Some(hidden);
+                let unread = if hidden {
+                    ", in fields you can't read"
+                } else {
+                    ""
                 };
                 (
                     StatusCode::CONFLICT,
@@ -349,7 +359,7 @@ impl ApiError {
         if let Some(code) = code {
             body["code"] = code.into();
         }
-        if let Some(hidden) = hidden_n {
+        if let Some(hidden) = hidden_only {
             body["hidden"] = hidden.into();
         }
         if let Some((key, value)) = extra {

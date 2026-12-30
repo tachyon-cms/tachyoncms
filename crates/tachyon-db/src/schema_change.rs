@@ -75,11 +75,15 @@ pub struct Preview {
     /// For a shared block: the change in each schema that names it, by slug.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub collections: BTreeMap<String, Preview>,
+    /// For each field the change gives a read rule that a stored slug was made from, the
+    /// live documents holding a slug, which keep it: the change doesn't rewrite them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub slug_copies: BTreeMap<String, i64>,
 }
 
 /// What a confirmation prompt is actually about: data the change costs, old versions it
 /// deletes, or both. A lowered `maxVersions` costs neither fields nor documents.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfirmationScope {
     /// Fields go or change type, or live documents stop validating.
     pub fields: bool,
@@ -87,15 +91,22 @@ pub struct ConfirmationScope {
     pub versions: i64,
     /// Documents whose files the change removes, as a collection stops holding files.
     pub files: i64,
+    /// Live documents keeping a slug copied from a field the change gives a read rule, by
+    /// that field (`Preview::slug_copies`).
+    pub slug_copies: BTreeMap<String, i64>,
 }
 
 impl ConfirmationScope {
     /// Both scopes in one: either of them asking for data means asking.
-    pub fn combine(self, other: Self) -> Self {
+    pub fn combine(mut self, other: Self) -> Self {
+        for (field, n) in other.slug_copies {
+            *self.slug_copies.entry(field).or_default() += n;
+        }
         Self {
             fields: self.fields || other.fields,
             versions: self.versions + other.versions,
             files: self.files + other.files,
+            slug_copies: self.slug_copies,
         }
     }
 
@@ -109,11 +120,21 @@ impl ConfirmationScope {
             (true, n) => format!("{FIELDS}, and deletes {n} old {}.", versions(n)),
             (false, n) => format!("This change deletes {n} old {}.", versions(n)),
         };
-        match self.files {
+        let rest = match self.files {
             0 => rest,
             1 => format!("1 document holds files; they'll be removed. {rest}"),
             n => format!("{n} documents hold files; they'll be removed. {rest}"),
-        }
+        };
+        let slugs = self.slug_copies.iter().map(|(field, n)| {
+            let held = match n {
+                1 => "1 document already has a slug".to_owned(),
+                n => format!("{n} documents already have slugs"),
+            };
+            format!(
+                "{held} copied from {field}. The read rule doesn't change them: they stay visible to everyone who reads the slug until they're edited or cleared. "
+            )
+        });
+        slugs.chain([rest]).collect()
     }
 }
 
@@ -129,6 +150,7 @@ impl Preview {
             fields: self.diff.is_destructive() || self.invalid > 0,
             versions: 0,
             files: self.holding_files,
+            slug_copies: self.slug_copies.clone(),
         };
         if self.collections.is_empty() {
             scope.versions = self.pruned;
@@ -197,6 +219,11 @@ pub struct Save<'a> {
     /// The `schema_version` the caller last read, refused as stale when the stored row is
     /// at another; `None` doesn't check.
     pub version: Option<i32>,
+    /// Whether the host allows `skipSafeFetch` (`[uploads] allow_skip_safe_fetch`). Off, a
+    /// write that sets it to a value its locked stored row doesn't hold is refused; the
+    /// stored value, sent back unchanged, passes. Helpers that build their own `Save` (such
+    /// as `apply` and `create`) leave it off, so a caller is checked unless it opts in.
+    pub allow_skip_safe_fetch: bool,
 }
 
 /// How a stale refusal names a schema, as the API names it: a collection by its plural
@@ -230,6 +257,7 @@ pub async fn preview(
         renames,
         new: false,
         version,
+        allow_skip_safe_fetch: false,
     };
     let mut out = run(pool, &[save], None).await?;
     Ok(out.remove(0).preview)
@@ -249,6 +277,7 @@ pub async fn apply(
         renames,
         new: false,
         version,
+        allow_skip_safe_fetch: false,
     };
     let o = run(pool, &[save], Some(confirm)).await?.remove(0);
     Ok((o.collection, o.preview))
@@ -271,6 +300,7 @@ pub async fn apply_in(
         renames,
         new: false,
         version,
+        allow_skip_safe_fetch: false,
     };
     let o = run_in(conn, &[save], Some(confirm), &HashMap::new())
         .await?
@@ -419,28 +449,20 @@ pub async fn create(pool: &PgPool, schema: &CollectionSchema) -> Result<Collecti
         renames: &Renames::new(),
         new: true,
         version: None,
+        allow_skip_safe_fetch: false,
     };
     Ok(run(pool, &[save], Some(true)).await?.remove(0).collection)
 }
 
-/// `create`, in the caller's transaction, which it leaves open as `apply_in` does, with the
-/// indexes `built` made for it (`prebuild` with `new` set).
-pub async fn create_in(
+/// `apply_all`, in the caller's transaction, which it leaves open as `apply_in` does, with
+/// the indexes `built` made for it (`prebuild`).
+pub async fn apply_all_in(
     conn: &mut PgConnection,
-    schema: &CollectionSchema,
+    saves: &[Save<'_>],
+    confirm: bool,
     built: &Prebuilt,
-) -> Result<Collection, ChangeError> {
-    let save = Save {
-        slug: &schema.slug,
-        schema,
-        renames: &Renames::new(),
-        new: true,
-        version: None,
-    };
-    Ok(run_in(conn, &[save], Some(true), &built.ids)
-        .await?
-        .remove(0)
-        .collection)
+) -> Result<Vec<Outcome>, ChangeError> {
+    run_in(conn, saves, Some(confirm), &built.ids).await
 }
 
 /// `preview_all`, applied in one transaction: all of it goes in, or none of it.
@@ -542,6 +564,7 @@ impl Preview {
             holding_files: 0,
             name_clashes: Vec::new(),
             collections: BTreeMap::new(),
+            slug_copies: BTreeMap::new(),
         }
     }
 }
@@ -585,7 +608,8 @@ async fn run(
         })
         .await;
     }
-    let owned: Vec<(String, CollectionSchema, Renames, bool, Option<i32>)> = saves
+    type Owned = (String, CollectionSchema, Renames, bool, Option<i32>, bool);
+    let owned: Vec<Owned> = saves
         .iter()
         .map(|s| {
             (
@@ -594,6 +618,7 @@ async fn run(
                 s.renames.clone(),
                 s.new,
                 s.version,
+                s.allow_skip_safe_fetch,
             )
         })
         .collect();
@@ -601,12 +626,13 @@ async fn run(
     let change = tokio::spawn(async move {
         let saves: Vec<Save> = owned
             .iter()
-            .map(|(slug, schema, renames, new, version)| Save {
+            .map(|(slug, schema, renames, new, version, allow)| Save {
                 slug,
                 schema,
                 renames,
                 new: *new,
                 version: *version,
+                allow_skip_safe_fetch: *allow,
             })
             .collect();
         let built = prebuild(&pool, &saves).await?;
@@ -946,6 +972,24 @@ async fn run_in(
             });
         }
     }
+    // A new or changed skipSafeFetch needs the host's consent. Compared with the row read
+    // under R42's lock, not a server's cache, so a value cleared meanwhile can't come back
+    // as "unchanged". The stored one, sent back as it is, passes: the fetch ignores it.
+    for (s, c) in saves.iter().zip(&current) {
+        let wanted = s.schema.upload.as_ref().map(|u| &u.skip_safe_fetch);
+        let stored = (!s.new)
+            .then(|| c.schema.upload.as_ref().map(|u| &u.skip_safe_fetch))
+            .flatten();
+        if !s.allow_skip_safe_fetch && wanted.is_some_and(|w| w.is_set()) && wanted != stored {
+            return Err(own(
+                s.slug,
+                SchemaError::At {
+                    path: "upload.skipSafeFetch".into(),
+                    message: tachyon_core::uploads::SKIP_REFUSED.into(),
+                },
+            ));
+        }
+    }
     // A `folders` its owner made is theirs to change.
     for (s, c) in saves.iter().zip(&current) {
         if c.builtin {
@@ -1036,6 +1080,11 @@ async fn run_in(
         if saved(slug).is_some() || reaches(placed).is_some() {
             let builtin = stored.iter().any(|c| c.schema.slug == slug && c.builtin);
             schema.check_as(builtin).map_err(fail)?;
+            if let Some(i) = saved(slug) {
+                schema
+                    .check_slug_sources(before(slug), saves[i].renames)
+                    .map_err(fail)?;
+            }
             let own_target = |t: &str| t == slug && schema.kind != CollectionKind::Block;
             if let Some(t) = schema
                 .relation_targets()
@@ -1398,6 +1447,11 @@ async fn scan(
     // A change to any `filterOptions` rechecks every filtered link: one that no longer fits
     // would refuse the document's next publish, so it counts as not validating.
     let refilter = old.link_filters() != new.link_filters();
+    // Slugs copied from a field before this change gives it a read rule stay as stored.
+    let ruled = match part.saved {
+        true => new.ruled_slug_sources(old, &part.renames),
+        false => Vec::new(),
+    };
     let mut after = None;
     loop {
         let rows = batch(&mut *conn, part.id, after).await?;
@@ -1407,6 +1461,17 @@ async fn scan(
         let mut filtered = Vec::new();
         for row in rows.iter().filter(|r| r.live) {
             p.documents += 1;
+            for (field, slug) in &ruled {
+                let held = |copy: &Option<Map<String, Value>>| {
+                    copy.as_ref()
+                        .and_then(|c| c.get(slug))
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| !v.is_empty())
+                };
+                if held(&row.data) || held(&row.draft) {
+                    *p.slug_copies.entry(field.clone()).or_default() += 1;
+                }
+            }
             lost.fill(false);
             // A draft loses what its next publish would; one the same as the published copy
             // loses nothing more.
@@ -1480,8 +1545,11 @@ async fn scan(
         &part.renames,
     )
     .await?;
-    p.needs_confirmation =
-        p.diff.is_destructive() || p.invalid > 0 || p.pruned > 0 || p.holding_files > 0;
+    p.needs_confirmation = p.diff.is_destructive()
+        || p.invalid > 0
+        || p.pruned > 0
+        || p.holding_files > 0
+        || !p.slug_copies.is_empty();
     Ok(p)
 }
 
@@ -1985,6 +2053,7 @@ mod tests {
             fields: false,
             versions: 340,
             files: 0,
+            slug_copies: BTreeMap::new(),
         };
         assert_eq!(scope.what(), "This change deletes 340 old versions.");
         assert_eq!(
@@ -1992,6 +2061,7 @@ mod tests {
                 fields: false,
                 versions: 1,
                 files: 0,
+                slug_copies: BTreeMap::new(),
             }
             .what(),
             "This change deletes 1 old version."
@@ -2005,6 +2075,7 @@ mod tests {
                 fields: true,
                 versions: 0,
                 files: 0,
+                slug_copies: BTreeMap::new(),
             }
             .what(),
             "This change removes or retypes fields, or leaves documents that won't validate."
@@ -2018,6 +2089,7 @@ mod tests {
                 fields: true,
                 versions: 340,
                 files: 0,
+                slug_copies: BTreeMap::new(),
             }
             .what(),
             "This change removes or retypes fields, or leaves documents that won't validate, and deletes 340 old versions."
@@ -2030,18 +2102,21 @@ mod tests {
             fields: true,
             versions: 0,
             files: 0,
+            slug_copies: BTreeMap::new(),
         };
         let versions = ConfirmationScope {
             fields: false,
             versions: 2,
             files: 0,
+            slug_copies: BTreeMap::new(),
         };
         assert_eq!(
-            fields.combine(versions),
+            fields.clone().combine(versions.clone()),
             ConfirmationScope {
                 fields: true,
                 versions: 2,
                 files: 0,
+                slug_copies: BTreeMap::new(),
             }
         );
         assert_eq!(
@@ -2050,6 +2125,7 @@ mod tests {
                 fields: true,
                 versions: 2,
                 files: 0,
+                slug_copies: BTreeMap::new(),
             }
         );
     }
@@ -2060,6 +2136,7 @@ mod tests {
             fields: true,
             versions: 0,
             files,
+            slug_copies: BTreeMap::new(),
         };
         let fields =
             "This change removes or retypes fields, or leaves documents that won't validate.";
@@ -2092,6 +2169,7 @@ mod tests {
             renames: &Renames::new(),
             new: false,
             version: None,
+            allow_skip_safe_fetch: false,
         };
         let built = prebuild(&pool, &[save]).await.unwrap();
         // The commit's answer was lost, and it isn't visible yet: the first reconcile goes

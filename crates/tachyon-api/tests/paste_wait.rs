@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use common::{ADMIN, PASSWORD, Res, png, send, signed_in, upload};
+use common::{ADMIN, PASSWORD, Res, png, send, setup_json, signed_in, upload};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tachyon_api::{Options, UploadsConfig};
@@ -49,6 +49,8 @@ async fn a_pasted_waits_end_before_the_request_does(pool: PgPool) {
             temp_dir: temp.clone(),
             timeout: Duration::from_secs(4),
             storages: Arc::new(storages),
+            // Pastes reach fixture servers on 127.0.0.1 through skipSafeFetch.
+            allow_skip_safe_fetch: true,
             ..UploadsConfig::default()
         },
         ..Options::default()
@@ -56,7 +58,7 @@ async fn a_pasted_waits_end_before_the_request_does(pool: PgPool) {
     let app = tachyon_api::router_with(pool.clone(), options)
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     let app = signed_in(app, ADMIN).await;
