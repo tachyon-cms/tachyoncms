@@ -1,0 +1,8 @@
+{
+  "history.you": "You",
+  "history.deletedName": "{name} (deleted)",
+  "history.deletedUser": "A deleted user",
+  "history.someone": "Someone",
+  "history.path": "{parent} › {child}",
+  "history.none": "—"
+}

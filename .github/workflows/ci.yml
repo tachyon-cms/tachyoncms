@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+  # The merge queue runs every required check again on main plus the queued PRs.
+  merge_group:
   push:
     branches: [main]
 

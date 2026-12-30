@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { accountHref, builderHref, docHref, globalHref, navItems, newTypeHref, rolesHref, typesHref, usersHref } from "./nav.ts";
+import { accountHref, builderHref, docHref, globalHref, navItems, newTypeHref, rolesHref, trashHref, typesHref, usersHref } from "./nav.ts";
 import type { Access, Schema, SchemaEntry } from "./session.svelte.ts";
 
 const entry = (schema: Partial<Schema> & { slug: string }, builtin = false): SchemaEntry => ({
@@ -146,3 +146,5 @@ test("Roles follows the globals in Settings for user managers", () => {
   expect(navItems([], access)).toContainEqual({ href: "/admin/settings/roles/", label: "Roles", icon: "key", group: "Settings" });
   expect(navItems(schemas, { ...access, users: false }).map((i) => i.label)).toEqual(["Posts", "Site", "Menu"]);
 });
+
+test("the trash href", () => expect(trashHref("posts")).toBe("/admin/collections/posts/?status=trash"));
