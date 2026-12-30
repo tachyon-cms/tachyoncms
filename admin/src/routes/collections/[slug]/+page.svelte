@@ -18,7 +18,7 @@
   import { conditional, may, pickable, rowAccess } from "#lib/list/access.ts";
   import type { DocAccess } from "#lib/edit/save.ts";
   import { FOLDERS, folderWhere, limited, newOnes, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
-  import { countKey, foldersOn, forSchema, searches, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
+  import { countKey, foldersOn, forSchema, searches, listPath, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
   import Library from "#lib/media/Library.svelte";
   import { processing, uploadOf } from "#lib/media/upload.ts";
   import Uploads from "#lib/media/Uploads.svelte";
@@ -35,6 +35,14 @@
   import Pager from "#lib/ui/Pager.svelte";
   import Skeleton from "#lib/ui/Skeleton.svelte";
   import Table, { type Column } from "#lib/ui/Table.svelte";
+  import { ago } from "#lib/i18n/ago.ts";
+  import { zonedTime } from "#lib/edit/state.ts";
+  import { browserZone } from "#lib/fields/dates.ts";
+  import { mayTrash as seesTrash, trashCount } from "#lib/trash/link.ts";
+  import type TrashActions from "#lib/trash/TrashActions.svelte";
+  import type RestoreProblem from "#lib/trash/RestoreProblem.svelte";
+  import type { Refusal } from "#lib/trash/RestoreProblem.svelte";
+  import Confirm from "#lib/users/Confirm.svelte";
 
   type Doc = { id: string } & Record<string, unknown>;
   type Answer = { docs: Doc[]; totalDocs: number; hasNextPage: boolean; own?: Map<string, DocAccess> };
@@ -56,6 +64,7 @@
     published: t("list.tab.published"),
     draft: t("list.tab.draft"),
     scheduled: t("list.tab.scheduled"),
+    trash: t("list.tab.trash"),
   };
   const tabs = ["all", ...STATUSES] as const;
   const numbers = new Intl.NumberFormat("en");
@@ -77,8 +86,10 @@
   const schema = $derived(users && listed ? { ...listed, admin: { ...listed.admin, useAsTitle: usersTitle(listed) } } : listed);
   // Built-ins are on every document; a field shows only when the caller may read it, and
   // `folder` only to someone who can read folders too, as they browse by it.
+  // `deletedAt` is on every trashed document, and sorts only in the Trash (P23).
   const readable = (name: string) =>
-    BUILT_INS.includes(name) || (fieldAccess(slug, name.split(".")[0]).read && (name !== "folder" || can(FOLDERS, "read")));
+    BUILT_INS.includes(name) ||
+    name === "deletedAt" || (fieldAccess(slug, name.split(".")[0]).read && (name !== "folder" || can(FOLDERS, "read")));
   const label = $derived(schema ? labelOf(schema) : { singular: "", plural: "" });
   // In a sentence: "No articles yet", but "No FAQs yet".
   const sentence = (s: string) => (/^.[a-z]/.test(s) ? s.charAt(0).toLowerCase() + s.slice(1) : s);
@@ -86,16 +97,48 @@
   const readDrafts = $derived(!!schema?.versions?.drafts && can(slug, "readDrafts"));
   // What the address asks for, less what this collection can't take (a page size it doesn't
   // offer, a sort it can't do, a tab where there are no drafts).
-  const list = $derived(schema ? forSchema(schema, listState(page.url), readDrafts, readable) : listState(page.url));
+  // D2: who sees the Trash, as the server decides who may use it.
+  const trashTab = $derived(!!schema && seesTrash(slug, schema));
+  const list = $derived(schema ? forSchema(schema, listState(page.url), readDrafts, readable, trashTab) : listState(page.url));
+  const inTrash = $derived(list.status === "trash");
+  // The Trash's calls, row actions and text, loaded the first time its tab opens.
+  let trashKit = $state<{ calls: typeof import("#lib/trash/trash.ts"); Actions: typeof TrashActions }>();
+  // Bumped by Try again, so a failed load of them is tried again too.
+  let kitTries = $state(0);
+  $effect(() => {
+    void kitTries;
+    if (!inTrash || untrack(() => trashKit)) return;
+    Promise.all([import("#lib/trash/trash.ts"), import("#lib/trash/TrashActions.svelte")])
+      .then(([calls, a]) => (trashKit = { calls, Actions: a.default }))
+      .catch((e: unknown) => {
+        fail(e);
+        loadFailed = true;
+      });
+  });
+  // The list (or the Trash's code) failed to load, so Try again can help; a refused action can't.
+  let loadFailed = $state(false);
+  const retry = () => {
+    loadFailed = false;
+    kitTries++;
+    recount();
+  };
   const title = $derived(schema && titleField(schema));
   // U2: email and role come with every row the server lists; they aren't fields, so neither sorts nor filters.
   const account = (c: string) => users && (c === "email" || c === "role");
-  const columns = $derived(schema ? (users ? usersColumns(columnsFor(schema), title!) : columnsFor(schema)).filter((c) => account(c) || readable(c)) : []);
+  // The Trash shows when each went in place of a status (D8).
+  const columns = $derived(
+    schema
+      ? [
+          ...(users ? usersColumns(columnsFor(schema), title!) : columnsFor(schema)).filter((c) => (account(c) || readable(c)) && !(inTrash && c === "status")),
+          ...(inTrash ? ["deletedAt"] : []),
+        ]
+      : [],
+  );
   // The title links to the edit screen; without a title column, the first column does.
   const linkColumn = $derived(title && columns.includes(title) ? title : columns[0]);
   const searchable = $derived(schema ? searchFields(schema).filter(readable) : []);
   const sizes = $derived(schema ? pageSizes(schema) : { limits: [], defaultLimit: 10 });
-  const filtered = $derived(!!(list.search || list.where || list.status));
+  const filtered = $derived(!!(list.search || list.where || (list.status && !inTrash)));
   const filterFields = $derived(schema ? filterableFields(schema, readable) : []);
   const applied = $derived(fromWhere(list.where, filterFields).rows);
   // The titles of linked documents, shared by the chips and the filter pickers.
@@ -118,16 +161,20 @@
   const mayCreate = $derived(can(slug, "create"));
   const addNew = $derived(users ? t("edit.addUser") : t("dashboard.addNew"));
   const mayTrash = $derived(can(slug, "delete"));
-  const browsing = $derived(!!schema && foldersOn(schema, readable));
+  // The Trash lists every trashed document, wherever it was filed.
+  const browsing = $derived(!!schema && !inTrash && foldersOn(schema, readable));
   // A folder is a document of `folders`, and filing into it changes this collection's.
   const mayFolder = $derived(can(FOLDERS, "create") && can(slug, "update"));
   // The bulk actions the caller may take here (D16); with none, no checkboxes.
   const mayPublish = $derived(!!schema?.versions?.drafts && can(slug, "publish"));
+  // In the Trash only Restore and Delete permanently, which every trash route allows with `delete`.
   const bulk = $derived({
-    trash: mayTrash,
-    publish: mayPublish,
-    unpublish: mayPublish,
-    move: browsing && can(slug, "update") && fieldAccess(slug, "folder").update,
+    trash: !inTrash && mayTrash,
+    publish: !inTrash && mayPublish,
+    unpublish: !inTrash && mayPublish,
+    move: !inTrash && browsing && can(slug, "update") && fieldAccess(slug, "folder").update,
+    restore: inTrash && mayTrash,
+    purge: inTrash && mayTrash,
   });
   const selectable = $derived(Object.values(bulk).some(Boolean));
   // What's picked, by ID with its title for the summary; or, with `matching`, every
@@ -207,7 +254,8 @@
   // `key` is the query it answers, so a re-read of the same list can be told from another list.
   let answer = $state<Answer & { slug: string; key: string }>();
   // Users rows wait for their text and roles (C11), so a row never shows a role it can't name.
-  const rows = $derived(answer?.slug === slug && ready && (!users || staff) ? answer : undefined);
+  // Trash rows wait for the Trash's text, as users rows wait for theirs.
+  const rows = $derived(answer?.slug === slug && ready && (!users || staff) && (!inTrash || trashKit) ? answer : undefined);
   let counts = $state<Record<string, number>>({});
   // Bumped when a folder is made here, so the folders are read again.
   let madeFolder = $state(0);
@@ -283,13 +331,16 @@
     // Without `count`: a re-read that reuses the total is still the same list.
     const key = `${slug}?${encodeQuery({ ...query, count: undefined })}`;
     error = undefined;
+    loadFailed = false;
     loading = key;
-    request<Answer>("GET", `/api/${slug}`, { query, signal: ctl.signal })
+    // The server's own filter is all a trashed row's actions need (every trash route takes `delete`).
+    const answers = list.status === "trash" ? () => Promise.resolve(new Map<string, DocAccess>()) : rowAccess;
+    request<Answer>("GET", listPath(slug, list), { query, signal: ctl.signal })
       .finally(() => {
         if (!ctl.signal.aborted) loading = undefined;
       })
       .then((a) => {
-        if (query.count) total = { slug: from, key: countKey(query), n: a.totalDocs };
+        if (query.count) total = { slug: from, key: countKey({ ...query, status: list.status }), n: a.totalDocs };
         else if (known) {
           // A total the page doesn't fit (rows added or gone meanwhile, an empty page past
           // the end) is out of date: count again.
@@ -301,7 +352,7 @@
         // The rows show at once. Until their own answers come, a re-read keeps the last ones
         // for the rows they cover (so their picks stay), and any other row is read-only.
         answer = { ...a, own: again ? answer?.own : undefined, slug: from, key };
-        rowAccess(from, a.docs, ctl.signal)
+        answers(from, a.docs, ctl.signal)
           .then((own) => {
             if (!ctl.signal.aborted && answer) answer = { ...answer, own };
           })
@@ -322,7 +373,10 @@
         // list goes on without it, and says so. Any other refusal shows as it is.
         const left = filters.length && e instanceof ApiError && e.status === 400 ? afterRefusal(e.detail, filters) : null;
         if (left) dropFilters({ where: toWhere(left), page: 1 });
-        else fail(e);
+        else {
+          fail(e);
+          loadFailed = true;
+        }
       });
     return () => ctl.abort();
   });
@@ -361,7 +415,8 @@
   let loading = $state<string>();
   const switching = $derived(loading !== undefined && loading !== answer?.key);
   // The rows that can be picked: one no bulk action on offer may touch has no checkbox.
-  const picksRow = (doc: Doc) => pickable(slug, bulk, rows?.own, doc.id) && !locked(doc);
+  // The Trash lists only what the caller may restore and delete, so each of its rows can be.
+  const picksRow = (doc: Doc) => (inTrash ? selectable : pickable(slug, bulk, rows?.own, doc.id)) && !locked(doc);
   const onPage = $derived((rows?.docs ?? []).filter(picksRow));
   // Picks are of the rows shown; a reload that drops one drops its pick (all matching aside).
   $effect(() => {
@@ -398,7 +453,7 @@
     if (!matching || !schema) return [...picks].map(([id, title]) => ({ id, title }));
     const root = title?.split(".")[0];
     const select = { id: true, ...(root && readable(root) ? { [root]: true } : {}), ...(upload ? { filename: true } : {}) };
-    const docs = await allMatching(slug, { ...listQuery(schema, list, readDrafts, readable), select }, undefined, signal);
+    const docs = await allMatching(listPath(slug, list), { ...listQuery(schema, list, readDrafts, readable), select }, undefined, signal);
     // Users rows come with their role, so a locked one is left out here too (U4).
     return docs === "too-many" ? docs : docs.filter((d) => !locked(d)).map((d) => ({ id: d.id, title: titleOf(schema, d) }));
   }
@@ -457,26 +512,36 @@
   // The tabs count the whole collection, as WordPress's do, not what the search finds.
   $effect(() => {
     void changed;
-    if (!schema || !readDrafts) return;
+    if (!schema || !(readDrafts || trashTab)) return;
     const ctl = new AbortController();
     counts = {};
-    for (const s of tabs) {
+    // Without drafts there's only All beside the Trash (D2).
+    for (const s of readDrafts ? tabs : (["all"] as const)) {
       const where = s === "all" ? undefined : { _status: { equals: s } };
       request<{ totalDocs: number }>("GET", `/api/${slug}`, {
-        query: { limit: 1, count: true, draft: true, where, select: { id: true } },
+        query: { limit: 1, count: true, draft: readDrafts || undefined, where, select: { id: true } },
         signal: ctl.signal,
       })
         .then((a) => (counts[s] = a.totalDocs))
         .catch(fail);
     }
+    if (trashTab)
+      trashCount(slug, ctl.signal)
+        .then((n) => (counts.trash = n))
+        .catch(fail);
     return () => ctl.abort();
   });
+  // The status links: with drafts, every tab and the Trash last; without, All and the Trash
+  // only while it holds something (or is open, so there's a way back).
+  const statusLinks = $derived<string[]>(
+    readDrafts ? [...tabs, ...(trashTab ? ["trash"] : [])] : trashTab && (counts.trash || inTrash) ? ["all", "trash"] : [],
+  );
 
   function header(c: string): Column {
     const field = schema && fieldOf(schema, c);
-    const text = c === "email" && users ? t("users.column.email") : c === "role" && users ? t("users.column.role") : field ? fieldLabel(field) : (builtIn[c] ?? c);
-    if (!schema || account(c) || !sortable(schema, c)) return { key: c, label: text };
-    const now = list.sort ?? "-updatedAt";
+    const text = c === "deletedAt" ? t("trash.column.deleted") : c === "email" && users ? t("users.column.email") : c === "role" && users ? t("users.column.role") : field ? fieldLabel(field) : (builtIn[c] ?? c);
+    if (!schema || account(c) || !sortable(schema, c, list.status)) return { key: c, label: text };
+    const now = list.sort ?? (inTrash ? "-deletedAt" : "-updatedAt");
     const sort = now === c ? "ascending" : now === `-${c}` ? "descending" : undefined;
     return { key: c, label: text, sort, href: go({ sort: sort === "ascending" ? `-${c}` : c, page: 1 }) };
   }
@@ -491,6 +556,9 @@
     if (busy) return;
     busy = true;
     error = undefined;
+    loadFailed = false;
+    // One banner at a time: a Trash's report beside a new trash would contradict it.
+    back = report = undefined;
     try {
       await request("DELETE", `/api/${slug}/${encodeURIComponent(doc.id)}`);
       trashed = { slug, id: doc.id, title: schema ? titleOf(schema, doc) : doc.id };
@@ -516,6 +584,7 @@
 
   async function remove(doc: Doc, opener: HTMLElement) {
     error = undefined;
+    loadFailed = false;
     const gone = (await ask([{ id: doc.id, title: titleOf(schema!, doc) }], opener))?.done[0];
     if (!gone) return;
     trashed = { slug, ...gone, deleted: true };
@@ -526,12 +595,76 @@
     if (!trashed || busy) return;
     busy = true;
     error = undefined;
+    loadFailed = false;
+    back = report = undefined;
     try {
       await request("POST", `/api/${trashed.slug}/trash/${encodeURIComponent(trashed.id)}/restore`);
       trashed.restored = true;
       recount();
     } catch (e) {
       fail(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  // A refused bulk restore's "See why" (D8): the dialog, loaded the first time it's asked for
+  // with the refusal parser, so neither rides in the list's chunk. No "Open read only" until
+  // the trashed view has its route (P24).
+  let why = $state<{ Dialog: typeof RestoreProblem; title: string; refusals: Refusal[]; missingLink: boolean; opener: HTMLElement }>();
+  async function seeWhy(f: Outcome["failed"][number], opener: HTMLElement) {
+    try {
+      const m = await import("#lib/trash/RestoreProblem.svelte");
+      why = { Dialog: m.default, title: f.item.title, refusals: m.refusals(schema!.fields, f.errors ?? [], session.schemas), missingLink: f.code === "missing-link", opener };
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  // The last one taken out of the Trash here, for its banner and Edit it (D8).
+  let back = $state<{ slug: string; id: string; title: string }>();
+  async function restore(doc: Doc, opener: HTMLElement) {
+    if (busy) return;
+    busy = true;
+    error = undefined;
+    loadFailed = false;
+    // A list's Undo for something in the Trash now could only 404 (or undo this).
+    report = trashed = undefined;
+    try {
+      await trashKit!.calls.restoreOne(slug, doc.id);
+      back = { slug, id: doc.id, title: titleOf(schema!, doc) };
+      recount();
+    } catch (e) {
+      // A 422's reasons are only in `errors[]` ("Validation failed" says nothing): the dialog explains them (D8).
+      if (e instanceof ApiError && e.errors.length) void seeWhy({ item: { id: doc.id, title: titleOf(schema!, doc) }, reason: "", errors: e.errors, code: e.code }, opener);
+      else fail(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  // The confirm that's open: one document's Delete permanently, or Empty Trash with the count
+  // it showed, which its report measures against [B14].
+  let purging = $state<{ doc?: Doc; count: number; problem?: Problem }>();
+  // Empty Trash's report, read out by its banner.
+  let report = $state<{ slug: string; text: string }>();
+  async function purge() {
+    if (!purging || busy) return;
+    const { doc, count } = purging;
+    busy = true;
+    back = report = trashed = undefined;
+    try {
+      const { emptied, emptyTrash, purgeOne } = trashKit!.calls;
+      // Read out (D12): the row and the dialog are gone, and focus with them.
+      if (doc) {
+        await purgeOne(slug, doc.id);
+        report = { slug, text: t("trash.bulk.purge.done", { count: 1, label: sentence(label.singular) }) };
+      }
+      else report = { slug, text: emptied(count, (await emptyTrash(slug)).deleted).join(" ") };
+      purging = undefined;
+      recount();
+    } catch (e) {
+      if (purging) purging = { ...purging, problem: errorText(e) };
     } finally {
       busy = false;
     }
@@ -550,7 +683,8 @@
   {:else}
     <div class="head">
       <h1 tabindex="-1" bind:this={heading}>{label.plural}</h1>
-      {#if mayCreate && upload}
+      <!-- Nothing uploads into the Trash, and it shows as a table only. -->
+      {#if mayCreate && upload && !inTrash}
         <button type="button" onclick={() => uploader?.open()}>{t("media.upload")}</button>
       {:else if mayCreate}
         <a class="button" href={docHref(slug, "new")}>{addNew}</a>
@@ -561,7 +695,7 @@
       {#if session.access?.schemas && slug !== FOLDERS}
         <a class="button" href={builderHref(slug, { tab: "fields" })}>{t("types.editFields")}</a>
       {/if}
-      {#if upload}
+      {#if upload && !inTrash}
         <div class="views" role="group" aria-label={t("media.view")}>
           <button type="button" aria-pressed={view === "grid"} onclick={() => show("grid")}>{t("media.grid")}</button>
           <button type="button" aria-pressed={view === "list"} onclick={() => show("list")}>{t("media.list")}</button>
@@ -570,7 +704,7 @@
     </div>
     {#if schema.admin?.description}<p class="description">{schema.admin.description}</p>{/if}
 
-    {#if upload && mayCreate}
+    {#if upload && mayCreate && !inTrash}
       <Uploads
         bind:this={uploader}
         {schema}
@@ -584,14 +718,14 @@
     {/if}
 
     <div class="bar">
-      {#if readDrafts}
+      {#if statusLinks.length}
         <nav aria-label={t("list.tabs")}>
           <ul>
-            {#each tabs as s (s)}
+            {#each statusLinks as s (s)}
               <li>
                 <a
                   data-sveltekit-reset="false"
-                  href={go({ status: s === "all" ? undefined : s, page: 1 })}
+                  href={go({ status: s === "all" ? undefined : (s as ListState["status"]), page: 1 })}
                   aria-current={(list.status ?? "all") === s ? "page" : undefined}
                 >
                   {tabNames[s]}
@@ -639,7 +773,11 @@
     {#if browsing && searching}<p class="note" aria-hidden="true">{t("list.folders.searchingAll")}</p>{/if}
     {#if droppedAt === page.url.pathname + page.url.search}<Banner tone="info" text={t("list.filtersDropped")} />{/if}
     {#if missing === page.url.pathname + page.url.search}<Banner tone="info" text={t("list.folders.missing")} />{/if}
-    {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
+    {#if error}
+      <Banner text={error.text} requestId={error.requestId}>
+        {#if inTrash && loadFailed}<button type="button" onclick={retry}>{t("errors.retry")}</button>{/if}
+      </Banner>
+    {/if}
     {#if trashed?.slug === slug}
       <Banner
         tone="info"
@@ -647,6 +785,23 @@
       >
         {#if !trashed.restored && !trashed.deleted}<button type="button" disabled={busy} onclick={undo}>{t("list.undo")}</button>{/if}
       </Banner>
+    {/if}
+    {#if back?.slug === slug}
+      <Banner tone="info" text={t("trash.restored", { title: back.title })}><a href={docHref(slug, back.id)}>{t("trash.editIt")}</a></Banner>
+    {/if}
+    {#if report?.slug === slug}<Banner tone="info" text={report.text} />{/if}
+    <!-- WordPress's place for it: above the table, while there's something to empty. -->
+    {#if inTrash && counts.trash && trashKit}
+      <div class="empty-trash">
+        <button
+          type="button"
+          disabled={busy}
+          onclick={(e) => {
+            e.currentTarget.focus();
+            purging = { count: counts.trash };
+          }}>{t("trash.empty")}</button
+        >
+      </div>
     {/if}
 
     {#if selectable && rows && subsReady && (rows.docs.length || acted)}
@@ -674,8 +829,9 @@
             acted = true;
             recount();
           }}
-          lead={upload && view === "grid" ? gridBox : undefined}
+          lead={upload && view === "grid" && !inTrash ? gridBox : undefined}
           remove={users ? ask : undefined}
+          onwhy={inTrash ? seeWhy : undefined}
         />
       {/key}
     {/if}
@@ -710,17 +866,20 @@
               <a class="button" data-sveltekit-reset="false" href={go({ where: undefined, page: 1 })}>{t("list.clearFilters")}</a>
             {/if}
             {#if list.search || list.status || !applied.length}
-              <a class="button" data-sveltekit-reset="false" href={go({ search: "", where: undefined, status: undefined, page: 1 })}>{t("list.clear")}</a>
+              <!-- Clear in the Trash stays in the Trash. -->
+              <a class="button" data-sveltekit-reset="false" href={go({ search: "", where: undefined, status: inTrash ? "trash" : undefined, page: 1 })}
+                >{t("list.clear")}</a
+              >
             {/if}
           </div>
         {:else}
-          <p>{list.folder ? t("list.folders.empty") : t("list.empty", { label: inline })}</p>
-          {#if mayCreate && !upload}
+          <p>{inTrash ? t("trash.isEmpty") : list.folder ? t("list.folders.empty") : t("list.empty", { label: inline })}</p>
+          {#if mayCreate && !upload && !inTrash}
             <a class="button" href={docHref(slug, "new")}>{addNew}</a>
           {/if}
         {/if}
       </div>
-    {:else if rows && subsReady && upload && view === "grid"}
+    {:else if rows && subsReady && upload && view === "grid" && !inTrash}
       <Library
         {schema}
         label={label.plural}
@@ -795,21 +954,31 @@
               {#if c === linkColumn}
                 {@const name = titleOf(schema, doc)}
                 <td class="title">
-                  <a class="name" href={hrefOf(doc)}>
-                    {#if c === title}{own(doc) ? t("users.you", { name }) : name}{:else}<Cell {schema} column={c} {doc} />{/if}
-                  </a>
-                  <!-- Beside the link, so it isn't part of the file's name. -->
-                  {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
-                  <div class="actions">
-                    <a href={hrefOf(doc)}>{edits(doc) ? t("list.edit") : t("list.view")} <span class="vh">{name}</span></a>
-                    {#if may(slug, "delete", rows.own, doc.id) && !locked(doc)}
-                      <span aria-hidden="true">|</span>
-                      <button type="button" class="link" disabled={busy} onclick={(e) => (users ? remove(doc, e.currentTarget) : trash(doc))}>
-                        {users ? t("users.delete") : t("list.trash")} <span class="vh">{name}</span>
-                      </button>
-                    {/if}
-                  </div>
+                  {#if inTrash && trashKit}
+                    <!-- Plain text until the trashed view has its route (P22). -->
+                    <span class="name">{#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}</span>
+                    <div class="actions">
+                      <trashKit.Actions title={name} {busy} onrestore={(opener) => restore(doc, opener)} onpurge={() => (purging = { doc, count: 1 })} />
+                    </div>
+                  {:else}
+                    <a class="name" href={hrefOf(doc)}>
+                      {#if c === title}{own(doc) ? t("users.you", { name }) : name}{:else}<Cell {schema} column={c} {doc} />{/if}
+                    </a>
+                    <!-- Beside the link, so it isn't part of the file's name. -->
+                    {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
+                    <div class="actions">
+                      <a href={hrefOf(doc)}>{edits(doc) ? t("list.edit") : t("list.view")} <span class="vh">{name}</span></a>
+                      {#if may(slug, "delete", rows.own, doc.id) && !locked(doc)}
+                        <span aria-hidden="true">|</span>
+                        <button type="button" class="link" disabled={busy} onclick={(e) => (users ? remove(doc, e.currentTarget) : trash(doc))}>
+                          {users ? t("users.delete") : t("list.trash")} <span class="vh">{name}</span>
+                        </button>
+                      {/if}
+                    </div>
+                  {/if}
                 </td>
+              {:else if c === "deletedAt" && typeof doc.deletedAt === "string"}
+                <td class="cell"><time datetime={doc.deletedAt} title={zonedTime(doc.deletedAt, browserZone())}>{ago(doc.deletedAt)}</time></td>
               {:else}
                 <td class="cell">{#if c === "role" && users}{staff?.name(doc.role)}{:else}<Cell {schema} column={c} {doc} />{/if}</td>
               {/if}
@@ -830,6 +999,20 @@
     {/if}
   {/if}
   {#if deleting && users}<DeleteUser users={deleting.users} opener={deleting.opener} ondone={answered} oncancel={() => answered()} />{/if}
+  {#if why}<why.Dialog title={why.title} refusals={why.refusals} missingLink={why.missingLink} opener={why.opener} onclose={() => (why = undefined)} />{/if}
+  {#if purging && schema}
+    <Confirm
+      title={purging.doc ? t("trash.purge.title", { count: 1 }) : t("trash.empty.title", { count: purging.count })}
+      action={purging.doc ? t("trash.purge") : t("trash.empty")}
+      danger
+      {busy}
+      problem={purging.problem}
+      onconfirm={purge}
+      oncancel={() => (purging = undefined)}
+    >
+      {#if purging.doc}<p>{titleOf(schema, purging.doc)}</p>{/if}
+    </Confirm>
+  {/if}
 </main>
 
 <style>
@@ -871,6 +1054,9 @@
     align-items: center;
     box-sizing: border-box;
     text-decoration: none;
+  }
+  .empty-trash {
+    margin: 0 0 1rem;
   }
   .description {
     margin: 0.25rem 0 0;
@@ -984,6 +1170,7 @@
   }
   .actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 0.5rem;
     align-items: center;
     margin-top: 0.25rem;

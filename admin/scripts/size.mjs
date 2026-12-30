@@ -29,8 +29,10 @@ export const CEILINGS = {
  * re-measure. Sign-in is unaffected: only an Admin loads the builder. On 2026-12-23 the total
  * had grown to 399.9, and dropping TipTap's unused extensions (vite.config.ts) took it to 397.8.
  * On 2026-12-24 admin step 3's screens (spec D23, M1) raised the total from 400 to 420 when
- * Your account's Password and sessions tab took it to 403.1; the other budgets stay. */
-export const BUDGETS = { signIn: 67, largest: 148, total: 420, css: 22, builder: 50, roles: 10, accountProfile: 10, accountSecurity: 10, accountKeys: 10 };
+ * Your account's Password and sessions tab took it to 403.1; the other budgets stay. On
+ * 2026-12-24 admin step 4's Trash tab took the total to 421.4, and its one allowed raise [R1]
+ * set it to 440; over that, step 4 cuts in R1's order rather than raising again. */
+export const BUDGETS = { signIn: 67, largest: 148, total: 440, css: 22, builder: 50, roles: 10, accountProfile: 10, accountSecurity: 10, accountKeys: 10 };
 const EDIT = "/content-types/edit/[slug]";
 /** The route each per-route budget measures, and any route that mounts the same code. A new
  * route a step adds goes here too, with its budget in CEILINGS and BUDGETS: one left out has
