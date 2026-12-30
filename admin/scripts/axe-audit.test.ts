@@ -139,3 +139,16 @@ test("finding too few screens or dialogs is an error, not a pass: the patterns m
   writeFileSync(join(dir, "a.spec.ts"), 'test("a", async ({ page }) => {\n  await page.goto("/admin/");\n  await expectAccessible(page);\n});\n');
   expect(() => audit(dir)).toThrow(/found only 1 kind of screen and 0 dialogs/);
 });
+
+test("axe-audit knows the trash list", () => {
+  expect(screenOf("`/admin/collections/x/?status=trash`", "")).toBe("trash list");
+  expect(screenOf("`/admin/collections/${slug}/?search=a&status=trash`", "")).toBe("trash list");
+  expect(screenOf("`/admin/collections/${slug}/?status=draft`", "")).toBe("list");
+});
+
+test("axe-audit knows the trashed document", () => {
+  expect(screenOf('"/admin/collections/x/trash/y/"', "")).toBe("trashed document");
+  expect(screenOf("`/admin/collections/${slug}/trash/${id}/`", "")).toBe("trashed document");
+  // A document whose id happens to start with "trash" is still an edit screen.
+  expect(screenOf('"/admin/collections/x/trashy/"', "")).toBe("edit screen");
+});

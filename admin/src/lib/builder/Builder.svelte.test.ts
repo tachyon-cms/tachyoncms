@@ -12,6 +12,9 @@ vi.mock("$app/navigation", () => ({ beforeNavigate: vi.fn(), goto: vi.fn() }));
 const at = vi.hoisted(() => ({ url: new URL("https://x.test/admin/content-types/edit/posts/") }));
 vi.mock("$app/state", () => ({ page: at }));
 const { request } = await import("#lib/api/client.ts");
+// The component imports this on first use. Loaded here, a slow runner compiling it can't
+// outlast a findBy wait.
+await import("./ReviewDialog.svelte");
 const { beforeNavigate, goto } = await import("$app/navigation");
 type BeforeNavigate = Parameters<Parameters<typeof beforeNavigate>[0]>[0];
 

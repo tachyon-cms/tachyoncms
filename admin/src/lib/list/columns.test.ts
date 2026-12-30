@@ -31,6 +31,9 @@ test("sortable: top-level scalars and the dates", () => {
     "updatedAt",
     "createdAt",
   ]);
+  expect(sortable(s, "deletedAt")).toBe(false);
+  expect(sortable(s, "deletedAt", "draft")).toBe(false);
+  expect(sortable(s, "deletedAt", "trash")).toBe(true);
 });
 
 test("plainText flattens rich text to its first characters", () => {

@@ -471,6 +471,31 @@ pub async fn pending<'e>(
     Ok(jobs)
 }
 
+/// The pending (queued or running) publish and unpublish times of each of `ids` that has
+/// one, soonest of each kind, in one query.
+pub async fn pending_times(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, (Option<OffsetDateTime>, Option<OffsetDateTime>)>, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT document_id AS "id!",
+                  min(run_at) FILTER (WHERE kind = 'publish') AS publish_at,
+                  min(run_at) FILTER (WHERE kind = 'unpublish') AS unpublish_at
+           FROM jobs
+           WHERE tenant_id = $1 AND document_id = ANY($2)
+             AND kind IN ('publish', 'unpublish') AND state IN ('queued', 'running')
+           GROUP BY document_id"#,
+        DEFAULT_TENANT,
+        ids,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.id, (r.publish_at, r.unpublish_at)))
+        .collect())
+}
+
 /// How a job stands, for whoever queued it. `result` is null until it finishes.
 #[derive(Debug, Clone)]
 pub struct Status {
