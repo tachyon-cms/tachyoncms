@@ -280,6 +280,9 @@ impl Schemas {
             next.by_id.insert(c.id, c.clone());
             next.by_slug.insert(c.schema.slug.clone(), c);
         }
+        for warning in crate::slug_source_warnings(next.by_slug.values().map(|c| &c.schema.0)) {
+            tracing::warn!("{warning}");
+        }
         before_store.await;
         self.current.store(Arc::new(next));
         Ok(())

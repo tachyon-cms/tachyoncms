@@ -129,6 +129,26 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Sent as `?token=` on the setup page; it must never reach the log.
+const QUERY_CANARY: &str = "QUERYLEAKCANARY7311";
+
+/// The setup token from the `setup needed` line `tachyon serve` logs to `log`, waiting for it
+/// a while, since the server listens before it logs it.
+fn logged_setup_token(log: &std::path::Path) -> String {
+    for _ in 0..100 {
+        let stderr = std::fs::read_to_string(log).unwrap_or_default();
+        if let Some(token) = stderr
+            .split("/admin/setup#token=")
+            .nth(1)
+            .and_then(|t| t.split(' ').next())
+        {
+            return token.to_owned();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("no setup link in the log");
+}
+
 /// `{"key":"value"}`'s value in a JSON answer, or empty.
 fn field(res: &str, key: &str) -> String {
     let after = res.split(&format!("\"{key}\":\"")).nth(1);
@@ -148,14 +168,29 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
     let log = dir.path().join("stderr.log");
     let (server, up) = serve(&pool, port, &log, &[]);
     let mut session_token = String::new();
+    let mut setup_token = String::new();
     let mut shared = None;
     let sessions = up.then(|| {
+        setup_token = logged_setup_token(&log);
         let password = "a long enough passphrase";
-        post(
+        let setup = post(
             port,
             "/api/setup",
-            &format!(r#"{{"email":"a@example.com","name":"Ada","password":"{password}"}}"#),
+            &format!(
+                r#"{{"email":"a@example.com","name":"Ada","password":"{password}","token":"{setup_token}"}}"#
+            ),
         );
+        assert!(setup.starts_with("HTTP/1.1 201"), "{setup}");
+        // The old link's form, with the real token and with a canary: the query string is
+        // never logged, so neither is.
+        for token in [setup_token.as_str(), QUERY_CANARY] {
+            http(
+                port,
+                &format!(
+                    "GET /admin/setup?token={token} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                ),
+            );
+        }
         let login = post(
             port,
             "/api/auth/login",
@@ -226,6 +261,22 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
         secret_part.len(),
         43,
         "the share secret isn't 43 characters"
+    );
+    // The setup token is logged once, in the setup line, and nowhere else: not with the
+    // request that sent it, even at `trace`.
+    assert_eq!(setup_token.len(), 43, "no setup token logged");
+    assert_eq!(
+        stderr.matches(&setup_token).count(),
+        1,
+        "the setup token was logged outside its setup line"
+    );
+    assert!(
+        stderr.contains(r#""path":"/admin/setup""#),
+        "the setup page request wasn't logged:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains(QUERY_CANARY),
+        "a setup URL's query reached the log"
     );
     for (what, secret) in [
         ("the share secret", secret_part),
@@ -419,6 +470,62 @@ async fn a_second_sigterm_skips_the_rest_of_the_delay(pool: sqlx::PgPool) {
     assert!(stderr().contains("a second stop signal"), "{}", stderr());
 }
 
+/// Two servers started at once on an empty database both come up, with every migration
+/// applied and startup heal's time indexes built. Each start runs the migrations under
+/// sqlx's blocking lock, so a migration that waits on other sessions, such as a
+/// `CREATE INDEX CONCURRENTLY`, would deadlock here (#584, #652).
+#[sqlx::test(migrations = false)]
+async fn two_servers_started_together_both_come_up(pool: sqlx::PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = [dir.path().join("a.log"), dir.path().join("b.log")];
+    // Both bound at once, so the OS can't hand the same port out twice.
+    let held = [(); 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let ports = held.each_ref().map(|l| l.local_addr().unwrap().port());
+    drop(held);
+    let pool_ref = &pool;
+    let started: Vec<(Server, bool)> = std::thread::scope(|s| {
+        let both: Vec<_> = (0..2)
+            .map(|i| {
+                let (port, log) = (ports[i], &logs[i]);
+                s.spawn(move || serve(pool_ref, port, log, &[]))
+            })
+            .collect();
+        both.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let stderr = || {
+        logs.each_ref()
+            .map(|l| std::fs::read_to_string(l).unwrap_or_default())
+    };
+    for (i, (_, up)) in started.iter().enumerate() {
+        assert!(up, "server {i} never started listening:\n{}", stderr()[i]);
+    }
+    let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE success")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(applied as usize, tachyon_db::MIGRATOR.iter().count());
+    // Heal runs in the background after listening; it's done once all three are valid.
+    let built = "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+                 WHERE i.indisvalid AND c.relname IN \
+                 ('documents_updated', 'documents_published_updated', 'documents_created')";
+    let mut seen = 0_i64;
+    for _ in 0..300 {
+        seen = sqlx::query_scalar(built).fetch_one(&pool).await.unwrap();
+        if seen == 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    drop(started);
+    let logs = stderr();
+    assert_eq!(seen, 3, "heal never built the time indexes:\n{logs:?}");
+    for log in &logs {
+        assert!(!log.contains("couldn't drop indexes"), "{log}");
+        assert!(!log.contains("couldn't build the indexes"), "{log}");
+        assert!(!log.contains("deadlock"), "{log}");
+    }
+}
+
 /// `tachyon <args>` against the test database `pool` names, run in `dir`, with no
 /// `RUST_LOG`: its exit, stdout and stderr.
 fn tachyon(pool: &sqlx::PgPool, dir: &std::path::Path, args: &[&str]) -> (bool, String, String) {
@@ -529,5 +636,58 @@ async fn a_failed_migration_after_listening_exits_non_zero(pool: sqlx::PgPool) {
         stderr().contains(r#""message":"listening""#),
         "{}",
         stderr()
+    );
+}
+
+/// `tachyon setup-token` prints a new link each time, each replacing the last, and refuses
+/// once setup is done.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn setup_token_cli_replaces_it_and_refuses_after_setup(pool: sqlx::PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let token = |out: &str| {
+        let link = out.trim();
+        let token = link
+            .strip_prefix("http://localhost:3000/admin/setup#token=")
+            .unwrap_or_else(|| panic!("not a setup link: {link}"));
+        assert_eq!(token.len(), 43, "{link}");
+        token.to_owned()
+    };
+    let hash = |token: &str| -> Vec<u8> {
+        use sha2::Digest;
+        sha2::Sha256::digest(token.as_bytes()).to_vec()
+    };
+    let (ok, first, stderr) = tachyon(&pool, dir.path(), &["setup-token"]);
+    assert!(ok, "{stderr}");
+    let first = token(&first);
+    let (ok, second, stderr) = tachyon(&pool, dir.path(), &["setup-token"]);
+    assert!(ok, "{stderr}");
+    let second = token(&second);
+    assert_ne!(first, second);
+    // Only the hash is kept, and only the newest.
+    let stored = tachyon_db::auth::setup_token_hash(&pool).await.unwrap();
+    assert_eq!(stored, Some(hash(&second)));
+
+    let users = tachyon_db::auth::ensure_users_collection(&pool)
+        .await
+        .unwrap();
+    let new = tachyon_db::auth::NewAccount {
+        email: "a@example.com",
+        name: "Ada",
+        password_hash: "h",
+        role: "admin",
+    };
+    let stale = tachyon_db::auth::create_account(&pool, &users, &new, Some(&hash(&first))).await;
+    assert!(matches!(stale, Err(tachyon_db::DbError::SetupToken)));
+    tachyon_db::auth::create_account(&pool, &users, &new, Some(&hash(&second)))
+        .await
+        .unwrap();
+
+    let (ok, out, stderr) = tachyon(&pool, dir.path(), &["setup-token"]);
+    assert!(!ok, "{out}");
+    assert!(out.is_empty(), "{out}");
+    assert!(stderr.contains("setup is done already"), "{stderr}");
+    assert_eq!(
+        tachyon_db::auth::setup_token_hash(&pool).await.unwrap(),
+        None
     );
 }

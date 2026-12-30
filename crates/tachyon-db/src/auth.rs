@@ -228,26 +228,83 @@ pub async fn ensure_users_collection(pool: &PgPool) -> Result<Collection, DbErro
     }
 }
 
-/// Whether anyone has an account yet (so setup has run).
-pub async fn has_accounts(pool: &PgPool) -> Result<bool, DbError> {
+/// Takes the one lock every setup attempt and token change shares, held to the end of `tx`,
+/// then answers whether setup has run (`has_accounts`), as of after the lock.
+async fn lock_setup(tx: &mut PgConnection) -> Result<bool, DbError> {
+    // An arbitrary constant.
+    sqlx::query!("SELECT pg_advisory_xact_lock(7311001)")
+        .fetch_one(&mut *tx)
+        .await?;
+    has_accounts(&mut *tx).await
+}
+
+/// Stores `hash` as the setup token, unless one is stored already or setup has run: true when
+/// this call stored it. Servers starting together store one between them, and one starting
+/// while a setup commits waits for it on the setup lock, then stores nothing.
+pub async fn insert_setup_token(pool: &PgPool, hash: &[u8]) -> Result<bool, DbError> {
+    in_tx(pool, async |tx| {
+        if lock_setup(tx).await? {
+            return Ok(End::Commit(false));
+        }
+        let done = sqlx::query!(
+            "INSERT INTO setup_tokens (hash) VALUES ($1) ON CONFLICT (id) DO NOTHING",
+            hash,
+        )
+        .execute(&mut *tx)
+        .await?;
+        Ok(End::Commit(done.rows_affected() == 1))
+    })
+    .await
+}
+
+/// Stores `hash` as the setup token in place of any other; refused with `Conflict` once an
+/// account exists.
+pub async fn replace_setup_token(pool: &PgPool, hash: &[u8]) -> Result<(), DbError> {
+    in_tx(pool, async |tx| {
+        if lock_setup(tx).await? {
+            return Err(DbError::Conflict("an account".into()));
+        }
+        sqlx::query!(
+            r#"INSERT INTO setup_tokens (hash) VALUES ($1)
+               ON CONFLICT (id) DO UPDATE SET hash = EXCLUDED.hash, created_at = now()"#,
+            hash,
+        )
+        .execute(&mut *tx)
+        .await?;
+        Ok(End::Commit(()))
+    })
+    .await
+}
+
+/// The stored setup token's hash, if there is one.
+pub async fn setup_token_hash(pool: &PgPool) -> Result<Option<Vec<u8>>, DbError> {
+    Ok(
+        sqlx::query_scalar!("SELECT hash FROM setup_tokens WHERE id = 1")
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
+/// Whether setup has run: any account row, a deleted user's too. The one test of it, for
+/// the setup route and its GET, the token's insert and replacement, and the setup lock.
+/// A deleted user keeps their (wiped) row, so deleting every user doesn't reopen setup.
+pub async fn has_accounts(db: impl sqlx::PgExecutor<'_>) -> Result<bool, DbError> {
     Ok(sqlx::query_scalar!(
-        r#"SELECT EXISTS (
-             SELECT 1 FROM accounts a JOIN documents d ON d.id = a.user_id
-             WHERE a.tenant_id = $1 AND d.deleted_at IS NULL
-           ) AS "any!""#,
+        r#"SELECT EXISTS (SELECT 1 FROM accounts WHERE tenant_id = $1) AS "any!""#,
         DEFAULT_TENANT,
     )
-    .fetch_one(pool)
+    .fetch_one(db)
     .await?)
 }
 
-/// Creates a user document and its account together. With `setup`, only while no account
-/// exists: concurrent setups are serialised by a lock, so exactly one wins.
+/// Creates a user document and its account together. With `setup`, the setup token's hash,
+/// only while no account exists and that token is stored: concurrent setups are serialised by
+/// a lock, so exactly one wins, and it deletes the token.
 pub async fn create_account(
     pool: &PgPool,
     users: &Collection,
     new: &NewAccount<'_>,
-    setup: bool,
+    setup: Option<&[u8]>,
 ) -> Result<Uuid, DbError> {
     // The profile holds a name when the users collection has that field.
     let profile = if users.schema.data().iter().any(|f| f.name == "name") {
@@ -267,7 +324,7 @@ pub async fn create_account_with(
     users: &Collection,
     new: &NewAccount<'_>,
     profile: &crate::documents::Prepared,
-    setup: bool,
+    setup: Option<&[u8]>,
     actor: Option<Uuid>,
 ) -> Result<Uuid, DbError> {
     in_tx(pool, async |tx| {
@@ -285,23 +342,21 @@ pub async fn create_account_in(
     users: &Collection,
     new: &NewAccount<'_>,
     profile: &crate::documents::Prepared,
-    setup: bool,
+    setup: Option<&[u8]>,
     actor: Option<Uuid>,
     sent: Option<Uuid>,
 ) -> Result<Uuid, DbError> {
-    if setup {
-        // An arbitrary constant: the one lock every setup attempt shares.
-        sqlx::query!("SELECT pg_advisory_xact_lock(7311001)")
-            .fetch_one(&mut *tx)
-            .await?;
-        let any = sqlx::query_scalar!(
-            r#"SELECT EXISTS (SELECT 1 FROM accounts WHERE tenant_id = $1) AS "any!""#,
-            DEFAULT_TENANT,
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if any {
+    if let Some(token_hash) = setup {
+        if lock_setup(&mut *tx).await? {
             return Err(DbError::Conflict("an account".into()));
+        }
+        // The caller checked the token already; this catches one replaced since.
+        let taken = sqlx::query!("DELETE FROM setup_tokens WHERE hash = $1", token_hash)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if taken == 0 {
+            return Err(DbError::SetupToken);
         }
     }
     if let Some(id) = sent {
@@ -398,6 +453,29 @@ pub async fn emails_and_roles(
     .await?
     .into_iter()
     .map(|r| (r.user_id, r.email, r.role))
+    .collect())
+}
+
+/// The name of each of `ids` that is a user, and whether the account is a deleted
+/// tombstone, for saying who made something. An empty name is `None`.
+pub async fn user_names(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, (Option<String>, bool)>, DbError> {
+    Ok(sqlx::query!(
+        r#"SELECT id, NULLIF(published ->> 'name', '') AS name,
+                  deleted_at IS NOT NULL AS "gone!"
+           FROM documents
+           WHERE tenant_id = $1 AND id = ANY($2)
+             AND collection_id = (SELECT id FROM collections WHERE tenant_id = $1 AND slug = $3)"#,
+        DEFAULT_TENANT,
+        ids,
+        USERS,
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|r| (r.id, (r.name, r.gone)))
     .collect())
 }
 
@@ -621,6 +699,90 @@ pub async fn reset_failures(
     Ok(())
 }
 
+/// Deletes every failure count of account `user_id`: from each client and from everywhere,
+/// so no lock of either kind is left on it. The counts of each client on every account (the
+/// nil user's rows) stay: they're about whoever tried from there, not this account. Taken in
+/// key order, as `count_attempt` takes them, so the two can't deadlock. Whether any of
+/// them was a lock still in force, rather than only counting failures.
+pub async fn clear_account_failures(
+    db: impl sqlx::PgExecutor<'_>,
+    user_id: Uuid,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"WITH gone AS (
+             DELETE FROM login_failures WHERE (user_id, client) IN (
+               SELECT user_id, client FROM login_failures
+               WHERE user_id = $1 AND user_id <> '00000000-0000-0000-0000-000000000000'
+               ORDER BY client FOR UPDATE)
+             RETURNING locked_until)
+           SELECT COALESCE(bool_or(locked_until > now()), false) AS "locked!" FROM gone"#,
+        user_id,
+    )
+    .fetch_one(db)
+    .await?)
+}
+
+/// How an account is locked out right now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LockState {
+    /// Locked for every client (but those it's signed in from) until then.
+    pub everyone_until: Option<OffsetDateTime>,
+    /// Clients (an IPv4 address or IPv6 /64 each) it's locked for.
+    pub addresses: i64,
+}
+
+/// A live user's account, as `list_accounts` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRow {
+    pub user_id: Uuid,
+    pub email: String,
+    pub role: String,
+    pub lock: LockState,
+}
+
+/// Every live user's account, or only those with `role`, by email, each with how it's
+/// locked out right now.
+pub async fn list_accounts(pool: &PgPool, role: Option<&str>) -> Result<Vec<AccountRow>, DbError> {
+    Ok(sqlx::query!(
+        r#"SELECT a.user_id, a.email, a.role, l.everyone_until, l.addresses AS "addresses!"
+           FROM accounts a JOIN documents d ON d.id = a.user_id AND d.deleted_at IS NULL
+           CROSS JOIN LATERAL (
+             SELECT max(f.locked_until) FILTER (WHERE f.client = '') AS everyone_until,
+                    count(*) FILTER (WHERE f.client <> '') AS addresses
+             FROM login_failures f
+             WHERE f.user_id = a.user_id AND f.locked_until > now()) l
+           WHERE a.tenant_id = $1 AND ($2::text IS NULL OR a.role = $2)
+           ORDER BY a.email"#,
+        DEFAULT_TENANT,
+        role,
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|r| AccountRow {
+        user_id: r.user_id,
+        email: r.email,
+        role: r.role,
+        lock: LockState {
+            everyone_until: r.everyone_until,
+            addresses: r.addresses,
+        },
+    })
+    .collect())
+}
+
+/// API keys of `user_id`'s that still work: not revoked, not expired.
+pub async fn live_key_count(db: impl sqlx::PgExecutor<'_>, user_id: Uuid) -> Result<i64, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM api_keys
+           WHERE user_id = $1 AND revoked_at IS NULL
+             AND (expires_at IS NULL OR expires_at > now())"#,
+        user_id,
+    )
+    .fetch_one(db)
+    .await?)
+}
+
 pub async fn set_password(
     db: impl sqlx::PgExecutor<'_>,
     user_id: Uuid,
@@ -813,6 +975,19 @@ pub async fn revoke_other_sessions(
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Ends every session of a user. Returns how many.
+pub async fn revoke_all_sessions(
+    db: impl sqlx::PgExecutor<'_>,
+    user_id: Uuid,
+) -> Result<u64, DbError> {
+    Ok(
+        sqlx::query!("DELETE FROM sessions WHERE user_id = $1", user_id)
+            .execute(db)
+            .await?
+            .rows_affected(),
+    )
 }
 
 /// Revokes every API key of a user, and deletes their preview tokens.

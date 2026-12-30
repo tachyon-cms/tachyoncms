@@ -81,7 +81,12 @@ impl Incoming {
     /// The file spooled in `[uploads] temp_dir`, fetched first if it's a URL: a 400 when `u`
     /// takes no URLs, a 422 at `file.url` when this one can't be fetched, a 413 past the
     /// collection's limit.
-    pub(crate) async fn spool(self, state: &AppState, u: &Upload) -> Result<Spool, ApiError> {
+    pub(crate) async fn spool(
+        self,
+        state: &AppState,
+        slug: &str,
+        u: &Upload,
+    ) -> Result<Spool, ApiError> {
         let (raw, limit) = match self {
             Self::Spooled(spool) => return Ok(spool),
             Self::Url(raw, limit) => (raw, limit),
@@ -92,6 +97,11 @@ impl Incoming {
             }
         };
         let url = pasted_url(&raw, u)?;
+        if state.fetch.skip_ignored(&url, u) && first_warning(slug) {
+            tracing::warn!(
+                "skipSafeFetch on {slug} is ignored: set [uploads] allow_skip_safe_fetch to allow it"
+            );
+        }
         let cap = u.filesize_limit.unwrap_or(state.media.max_file_size);
         let fetch = state.fetch.to_spool(&url, u, cap, &state.media.temp_dir);
         let fetched = match &limit {
@@ -156,11 +166,22 @@ impl Incoming {
                 claimed(state, access, c, u, &f, limit.as_ref(), document).await
             }
             other => {
-                let spool = other.spool(state, u).await?;
+                let spool = other.spool(state, &c.schema.slug, u).await?;
                 check_and_process(state, u, spool).await
             }
         }
     }
+}
+
+/// Whether this is the first time `slug` is asked about in this process: an ignored
+/// `skipSafeFetch` is logged once per collection, as a paste is judged against the guard.
+fn first_warning(slug: &str) -> bool {
+    static WARNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(slug.to_owned())
 }
 
 /// The 422 for a file in storage that isn't waiting for this caller: the same whether it
@@ -1806,6 +1827,14 @@ mod tests {
     use super::*;
     use axum::body::Body;
 
+    /// An ignored skipSafeFetch is logged once per collection, never on every paste.
+    #[test]
+    fn the_ignored_skip_warning_is_said_once_per_collection() {
+        assert!(first_warning("warn-once-a"));
+        assert!(!first_warning("warn-once-a"));
+        assert!(first_warning("warn-once-b"));
+    }
+
     /// What reading `body`, sent with boundary `x`, refuses it with: its detail.
     async fn refusal(body: Vec<u8>) -> Option<String> {
         let temp = std::env::temp_dir().join(format!("tachyon-guard-{}", Uuid::now_v7()));
@@ -1916,6 +1945,7 @@ mod tests {
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn whole_file_reads_wait_for_a_permit(pool: sqlx::PgPool) {
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -1964,6 +1994,7 @@ mod tests {
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn an_unhashed_spool_is_refused(pool: sqlx::PgPool) {
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),

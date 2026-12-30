@@ -4,6 +4,7 @@ mod client;
 mod config;
 mod content;
 mod schema_cmd;
+mod users_cmd;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -20,7 +21,7 @@ use config::Config;
 #[derive(Parser)]
 #[command(name = "tachyon", version, about = "TachyonCMS server")]
 struct Cli {
-    /// Config file for serve, migrate and schema. Without it, they read tachyon.toml if it
+    /// Config file for serve, migrate, schema and users. Without it, they read tachyon.toml if it
     /// exists. Every setting can also come from a TACHYON_* environment variable.
     #[arg(long, global = true)]
     config: Option<String>,
@@ -39,11 +40,42 @@ enum Command {
         #[command(subcommand)]
         command: SchemaCommand,
     },
+    /// Print a new link to the admin's setup. Only before setup.
+    ///
+    /// Running it again retires any link already printed or logged: use it when setup waits,
+    /// so the link in the server's log stops working. During a rolling upgrade of an install
+    /// that was never set up, replicas older than the setup token still accept setup without
+    /// one until they're replaced.
+    SetupToken,
     /// Keep a server's content as a folder of Markdown and JSON files. Uses TACHYON_API_KEY.
     Content {
         #[command(subcommand)]
         command: ContentCommand,
     },
+    /// See, recover and promote accounts from the host, such as an Admin locked out. Never
+    /// migrates: the database must be at this binary's version.
+    Users {
+        #[command(subcommand)]
+        command: UsersCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum UsersCommand {
+    /// Every account, with its role and whether it's locked out.
+    List {
+        /// Only accounts with this role, such as admin.
+        #[arg(long)]
+        role: Option<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set an account's password, end its sessions and clear its lockout. Asks for the
+    /// password on a terminal, or reads one line from stdin.
+    SetPassword { email: String },
+    /// Make an account an Admin.
+    MakeAdmin { email: String },
 }
 
 #[derive(Subcommand)]
@@ -154,11 +186,59 @@ async fn main() -> anyhow::Result<()> {
         let (jobs, inline_rows) = jobs.expect("checked before connecting");
         return serve(&config, connect, jobs, inline_rows).await;
     }
-    let pool = connect_and_migrate(&config, PgPoolOptions::new(), connect).await?;
+    let pool = connect_pool(&config, PgPoolOptions::new(), connect).await?;
+    if matches!(cli.command, Command::Users { .. }) {
+        // A recovery tool mustn't change the schema under a server of another version.
+        if !tachyon_db::migrations_match(&pool).await? {
+            anyhow::bail!(
+                "the database's migrations don't match this binary; run the same version as the server"
+            );
+        }
+    } else {
+        migrate(&pool).await?;
+    }
 
     match cli.command {
         Command::Serve => unreachable!("served above"),
         Command::Migrate => {}
+        Command::Users { command } => match command {
+            UsersCommand::List { role, json } => {
+                // A typo mustn't read as "nobody has this role". Custom roles live in the
+                // database, so the check waits for it.
+                if let Some(role) = &role {
+                    let known: Vec<String> = tachyon_db::auth::roles_list(&pool)
+                        .await?
+                        .into_iter()
+                        .map(|r| r.slug)
+                        .collect();
+                    if !known.contains(role) {
+                        Cli::command()
+                            .error(
+                                clap::error::ErrorKind::InvalidValue,
+                                format!(
+                                    "invalid value '{role}' for '--role <ROLE>'; the roles are {}",
+                                    known.join(", ")
+                                ),
+                            )
+                            .exit();
+                    }
+                }
+                users_cmd::list(&pool, role.as_deref(), json).await?;
+            }
+            UsersCommand::SetPassword { email } => {
+                let auth = config.auth_config().map_err(anyhow::Error::msg)?;
+                let auth = tachyon_api::AuthState::new(auth).map_err(anyhow::Error::msg)?;
+                users_cmd::set_password(&pool, &auth, &email).await?;
+            }
+            UsersCommand::MakeAdmin { email } => users_cmd::make_admin(&pool, &email).await?,
+        },
+        Command::SetupToken => match tachyon_api::auth::setup_token::replace(&pool).await {
+            Ok(token) => println!("{}", config::setup_link(&config.cms_url(), &token)),
+            Err(tachyon_db::DbError::Conflict(_)) => {
+                anyhow::bail!("setup is done already: sign in, or ask an Admin for an account")
+            }
+            Err(e) => return Err(e.into()),
+        },
         Command::Content { .. } => unreachable!("client commands return before Config::load"),
         Command::Schema { command } => match command {
             SchemaCommand::Export { out } => {
@@ -196,7 +276,18 @@ async fn connect_and_migrate(
     base: PgPoolOptions,
     connect: PgConnectOptions,
 ) -> anyhow::Result<PgPool> {
-    let pool = config
+    let pool = connect_pool(config, base, connect).await?;
+    migrate(&pool).await?;
+    Ok(pool)
+}
+
+/// Connects to the database without touching its schema.
+async fn connect_pool(
+    config: &Config,
+    base: PgPoolOptions,
+    connect: PgConnectOptions,
+) -> anyhow::Result<PgPool> {
+    config
         .pool_options(base)
         .connect_with(connect)
         .await
@@ -205,17 +296,19 @@ async fn connect_and_migrate(
                 "couldn't connect to Postgres at {}; for local development, start it with `docker compose up -d`",
                 database_location(&config.database_url)
             )
-        })?;
-    {
-        // A migration may rewrite a big table; the connection, unlimited, ends after it.
-        let mut conn = pool.acquire().await?;
-        conn.close_on_drop();
-        sqlx::query("SET statement_timeout = 0")
-            .execute(&mut *conn)
-            .await?;
-        tachyon_db::MIGRATOR.run(&mut *conn).await?;
-    }
-    Ok(pool)
+        })
+}
+
+/// Runs pending migrations.
+async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
+    // A migration may rewrite a big table; the connection, unlimited, ends after it.
+    let mut conn = pool.acquire().await?;
+    conn.close_on_drop();
+    sqlx::query("SET statement_timeout = 0")
+        .execute(&mut *conn)
+        .await?;
+    tachyon_db::MIGRATOR.run(&mut *conn).await?;
+    Ok(())
 }
 
 /// Listens first, answering the probes and a 503 elsewhere, then connects, migrates and
@@ -233,9 +326,13 @@ async fn serve(
     let delay = config.shutdown_delay().map_err(anyhow::Error::msg)?;
     let uploads = config.uploads_config().map_err(anyhow::Error::msg)?;
     let live_preview = config.live_preview_config().map_err(anyhow::Error::msg)?;
+    let limits = config.limits_config().map_err(anyhow::Error::msg)?;
     let health = tachyon_api::health::Health::new(connect.clone());
     let switch =
         tachyon_api::startup::Switch::new(health.clone(), public_url.starts_with("https://"));
+    // Before the port opens: a stop sent once it takes connections waits for the drain
+    // rather than killing the process mid-start.
+    let signals = StopSignals::new();
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(addr = %config.listen, "listening");
     // The peer's address, which wrong passwords are counted against.
@@ -243,7 +340,7 @@ async fn serve(
         .router()
         .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let server = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown(health.clone(), delay))
+        .with_graceful_shutdown(shutdown(health.clone(), delay, signals))
         .into_future();
     tokio::pin!(server);
     // Set once the job workers run, so a stop before `ready` still gives them their grace.
@@ -262,6 +359,7 @@ async fn serve(
             allow_id_on_create: config.allow_id_on_create,
             admin: tachyon_api::AdminFiles::default(),
             health: Some(health.clone()),
+            limits,
         };
         let app = tachyon_api::router_with(pool.clone(), options).await?;
         workers_pool = Some(pool.clone());
@@ -269,8 +367,15 @@ async fn serve(
         if count > 0 {
             tracing::info!(count, "wiped the logins of users an older server deleted");
         }
-        if let Some(warning) =
-            config::setup_warning(tachyon_db::auth::has_accounts(&pool).await?, &public_url)
+        let has_accounts = tachyon_db::auth::has_accounts(&pool).await?;
+        // Minted before the app is swapped in, so a setup sent once it serves finds it.
+        let token = if has_accounts {
+            None
+        } else {
+            tachyon_api::auth::setup_token::on_start(&pool).await?
+        };
+        // The only place the token is logged, and only by the server that stored it.
+        if let Some(warning) = config::setup_warning(has_accounts, &public_url, token.as_deref())
         {
             tracing::warn!("{warning}");
         }
@@ -336,8 +441,11 @@ fn database_location(database_url: &str) -> String {
 /// Waits for SIGTERM or Ctrl+C, then fails readiness and keeps serving for `delay`, so a
 /// load balancer stops sending requests before graceful shutdown stops taking them. A
 /// second signal ends the delay at once.
-async fn shutdown(health: std::sync::Arc<tachyon_api::health::Health>, delay: Duration) {
-    let mut signals = StopSignals::new();
+async fn shutdown(
+    health: std::sync::Arc<tachyon_api::health::Health>,
+    delay: Duration,
+    mut signals: StopSignals,
+) {
     signals.next().await;
     health.drain();
     if delay.is_zero() {

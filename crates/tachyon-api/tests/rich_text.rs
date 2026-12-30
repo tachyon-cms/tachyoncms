@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use axum::Router;
 use common::{
-    ADMIN, PASSWORD, Res, add_user, admin_app, app_as, assert_problem, png, send, signed_in, upload,
+    ADMIN, PASSWORD, Res, add_user, admin_app, app_as, assert_problem, png, send, setup_json,
+    signed_in, upload,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -675,6 +676,54 @@ async fn internal_links_use_the_collection_url(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_link_targets_title_from_a_field_they_cant_read_shows_nothing(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    // The target's title is its first text field, which only editors read.
+    let ed = json!({"read": {"role": ["editor", "admin"]}});
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "memos", "fields": [
+            {"name": "codename", "type": "text", "access": ed}, {"name": "note", "type": "text"}
+        ]}),
+    )
+    .await;
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "pages", "fields": [
+            {"name": "body", "type": "richText", "relationTo": ["memos"]}
+        ]}),
+    )
+    .await;
+    let memo = id(&create(
+        &admin,
+        "/api/memos",
+        json!({"codename": "BLUEFIN", "note": "SPARE"}),
+    )
+    .await);
+    let body = text(json!([
+        {"type": "relationship", "attrs": {"relationTo": "memos", "value": memo}}
+    ]));
+    let page = id(&create(&admin, "/api/pages", json!({"body": body})).await);
+    let viewer = app_as(&pool, "viewer@example.com", "viewer").await;
+    for format in ["html", "markdown", "text"] {
+        for depth in 0..=1 {
+            let url = format!("/api/pages/{page}?format={format}&depth={depth}");
+            let shown = get(&viewer, &url).await.json.to_string();
+            assert!(!shown.contains("BLUEFIN"), "{url}: {shown}");
+            // Not the next text field in its place either.
+            assert!(!shown.contains("SPARE"), "{url}: {shown}");
+        }
+    }
+    let html = get(&admin, &format!("/api/pages/{page}?format=html"))
+        .await
+        .json["body"]
+        .clone();
+    assert_eq!(html, "<div data-relationship>BLUEFIN</div>");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_single_user_read_takes_format(pool: PgPool) {
     let admin = admin_app(pool.clone()).await;
     create(
@@ -1106,7 +1155,7 @@ async fn with_files(pool: &PgPool, d: &tempfile::TempDir, user: Option<(&str, &s
         .unwrap();
     match user {
         None => {
-            let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+            let body = setup_json(pool, ADMIN, PASSWORD).await;
             let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
             assert_eq!(res.status, 201, "setup: {}", res.json);
             signed_in(app, ADMIN).await
