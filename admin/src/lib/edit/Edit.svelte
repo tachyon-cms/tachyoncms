@@ -42,7 +42,8 @@
   import { createForm, type Form } from "#lib/form/form.svelte.ts";
   import { defaultsToCaller } from "#lib/form/values.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { accountHref, builderHref, docHref, listHref } from "#lib/nav.ts";
+  import { accountHref, builderHref, docHref, historyHref, listHref } from "#lib/nav.ts";
+  import { countVersions } from "#lib/history/versions.ts";
   import FilePanel from "#lib/media/FilePanel.svelte";
   import { uploadOf } from "#lib/media/upload.ts";
   import { labelOf } from "#lib/schema/labels.ts";
@@ -119,6 +120,9 @@
   let status = $state("");
   // What a save did that stays on screen as well as being read out: a user invited or a new password set.
   let notice = $state("");
+  // A restore's "“Spring sale” is back." (D8), put into its live region once that's mounted, so
+  // it's read out rather than already there (D12).
+  let said = $state("");
   // A create of a user whose answer never came: they may have been added.
   let lost = false;
   // Said once the Account box's live region is there to say it.
@@ -229,7 +233,7 @@
     waiting = schedUnknown = diffUnknown = false;
     file = sending = null;
     scheduleErrors = {};
-    status = notice = pending = "";
+    status = notice = pending = said = "";
     failures = [];
     fieldErrors.clear();
     changes = {};
@@ -243,8 +247,10 @@
     const published = !!page.state.published;
     const left = created ? page.state.unsaved : undefined;
     const invited = created ? page.state.invited : undefined;
+    // The trashed view's Restore landed here (D8): said once, as Create's handover is.
+    const restored = m === "edit" ? page.state.restored : undefined;
     // eslint-disable-next-line svelte/no-navigation-without-resolve
-    if (created) void goto(page.url.href, { shallow: true, replace: true, state: {} });
+    if (created || restored) void goto(page.url.href, { shallow: true, replace: true, state: {} });
     const start = (doc: Obj | null, a: DocAccess) => {
       access = a;
       stored = doc;
@@ -260,6 +266,12 @@
       }
       Object.assign(context, { mode: m, links: form.links, fields: e.schema.fields, source: e.schema.slug });
       if (created) void arrived(left, published, invited);
+      // Focus starts on the title, as after Create's handover.
+      if (restored)
+        void tick().then(() => {
+          said = restored;
+          title?.focus();
+        });
     };
     if (m === "create") {
       // Nothing is stored yet for a document's own answer to judge.
@@ -462,7 +474,7 @@
 
   /** Clears what the last action said: its message, the summary and each field's errors. */
   function reset() {
-    status = notice = "";
+    status = notice = said = "";
     problem = undefined;
     scheduleErrors = {};
     fieldErrors.clear();
@@ -555,6 +567,27 @@
   }
 
   const target = $derived<Target>({ slug, id, global });
+
+  // The Revisions line (D2): on a stored document whose versions the caller may read. null
+  // while counted; 0 hides it. Counted again after each write that records a version (`recount`):
+  // a save by hand, Replace file, Edit image, Publish, Unpublish and Schedule (B13); not an
+  // autosave, which would ask every interval. A failed count keeps the last.
+  const countable = $derived(mode === "edit" && !!schema?.versions && access?.readVersions === true && !account && !users);
+  const revKey = $derived(`${global ? "g" : "c"}/${slug}/${id}`);
+  let recount = $state(0);
+  let counted = $state<{ key: string; n: number } | null>(null);
+  $effect(() => {
+    if (!countable) return;
+    void recount;
+    const key = untrack(() => revKey);
+    const ctl = new AbortController();
+    countVersions(untrack(() => target), ctl.signal).then(
+      (n) => (counted = { key, n }),
+      () => {},
+    );
+    return () => ctl.abort();
+  });
+  const revisions = $derived(counted?.key === revKey ? counted.n : null);
   context.read = (query) => readDoc(target, drafts && can(slug, "readDrafts"), query);
 
   // Autosave (D15), where the collection asks for it.
@@ -614,7 +647,7 @@
           // editing", or taken this screen away: then there's nothing for it to do.
           if (!form?.dirty || held || gone || leaving) return false;
           if (mode === "create") return await created();
-          await saved(await saveForm(form, { slug, id, draft: drafts, global, autosave: true }));
+          await saved(await saveForm(form, { slug, id, draft: drafts, global, autosave: true }), true);
           return true;
         }),
       );
@@ -715,7 +748,8 @@
   }
   /** Takes a draft save's answer: a published document's draft may now differ, and a scheduled
    * publish won't ship it. */
-  async function saved(answer: Obj) {
+  async function saved(answer: Obj, autosave = false) {
+    if (!autosave) recount++;
     // A save by hand landed (Save, or the save before Publish, Unpublish or Schedule):
     // autosave held after "Keep editing" can go on.
     held = false;
@@ -793,6 +827,7 @@
       diff = { changes: [] };
       [waiting, diffUnknown, done] = [false, false, true];
       status = t("publish.published");
+      recount++;
       // The server cancels a pending publish on a manual one (#460); an unpublish time stays.
       if (sched) sched = { ...sched, publishAt: null };
       if (!unpublishAt) return;
@@ -818,6 +853,7 @@
       diff = null;
       done = true;
       status = t("publish.unpublished");
+      recount++;
       // An unpublish may cancel what's scheduled (#460), so what the box shows is read again.
       try {
         sched = await getSchedule(target);
@@ -839,6 +875,7 @@
         await knowSchedule();
         await saveFirst();
         sched = await putSchedule(target, { publishAt, unpublishAt });
+        recount++;
         [waiting, done] = [false, true];
         status = t("publish.scheduled");
       } catch (err) {
@@ -967,11 +1004,11 @@
 </svelte:head>
 
 <!-- Your account's layout holds the page's one main, with its h1 and tabs. -->
-<svelte:element this={accountMode ? "div" : "main"}>
+<svelte:element this={accountMode ? "div" : "main"} class="doc">
   {#if denied}
     <NoUsers />
   {:else if !schema}
-    <svelte:element this={accountMode ? "h2" : "h1"} class="title">{t("errors.notFound")}</svelte:element>
+    <svelte:element this={accountMode ? "h2" : "h1"} class="doc-title">{t("errors.notFound")}</svelte:element>
   {:else}
     {#if !global && !accountMode}
       <p class="crumb">
@@ -987,7 +1024,7 @@
     {/if}
     <div class="head">
       <!-- Under Your account's own h1, the profile's name is the next level down. -->
-      <svelte:element this={accountMode ? "h2" : "h1"} class="title" tabindex="-1" bind:this={title}>{heading}</svelte:element>
+      <svelte:element this={accountMode ? "h2" : "h1"} class="doc-title" tabindex="-1" bind:this={title}>{heading}</svelte:element>
       {#if global && session.access?.schemas}
         <a class="button" href={builderHref(slug, { tab: "fields" })}>{t("types.editFields")}</a>
       {/if}
@@ -999,10 +1036,11 @@
     {#if loadError}<Banner text={loadError.text} requestId={loadError.requestId} />{/if}
     {#if liveCopy}<Banner tone="info" text={t("edit.liveCopy")} />{/if}
     {#if notice}<Banner tone="info" live={false} text={notice} />{/if}
+    <div role="status">{#if said}<Banner tone="info" live={false} text={said} />{/if}</div>
     {#if form}
       {#if failures.length}<ErrorSummary items={failures} onreveal={reveal} bind:element={summary} />{/if}
       <form onsubmit={save} novalidate bind:this={formEl}>
-        <div class="columns">
+        <div class="doc-columns">
           <div>
             <!-- A reload makes a new form: its editors start afresh, rather than keep what the
                  old rows had at the same places. A save keeps the form, and the editors. -->
@@ -1025,7 +1063,7 @@
           <!-- After the fields, and the publish box after the sidebar fields, so Tab reaches Save
                last; shown on top. Sticky, so Save stays in reach on a long form, and a message
                a field draws can't move it. -->
-          <div class="side">
+          <div class="doc-side">
             {#if filePanel}
               <FilePanel
                 {schema}
@@ -1095,6 +1133,7 @@
                 problem={failures.length ? undefined : problem}
                 mayTrash={!global && access?.delete === true}
                 ontrash={trash}
+                revisions={countable && revisions !== 0 ? { count: revisions, href: global ? historyHref(slug) : historyHref(slug, id) } : undefined}
                 drafts={drafts
                   ? {
                       state: where,
@@ -1134,46 +1173,6 @@
 </svelte:element>
 
 <style>
-  main {
-    padding: 1.5rem 1rem;
-    max-width: 72rem;
-  }
-  .columns {
-    display: grid;
-    grid-template-columns: minmax(0, 48rem) 20rem;
-    gap: 1.5rem;
-    align-items: start;
-  }
-  /* Under the top bar; a tall sidebar scrolls inside, so nothing passes under the box. */
-  .side {
-    position: sticky;
-    top: 4rem;
-    max-height: calc(100vh - 5rem);
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 1rem;
-  }
-  .side > :global(.sidebox) {
-    margin: 0;
-  }
-  .side > :global(.publish) {
-    order: -1;
-  }
-  @media (width < 960px) {
-    .columns {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    /* Only the publish box goes on top, where a sticky one would cover the form; the sidebar
-       fields follow the main ones. */
-    .side {
-      display: contents;
-    }
-  }
-  .crumb {
-    margin: 0 0 0.25rem;
-    color: var(--c-muted);
-  }
   .head {
     display: flex;
     flex-wrap: wrap;
@@ -1186,11 +1185,5 @@
     align-items: center;
     box-sizing: border-box;
     text-decoration: none;
-  }
-  h1,
-  .title {
-    margin: 0;
-    font-size: 1.5rem;
-    overflow-wrap: anywhere;
   }
 </style>

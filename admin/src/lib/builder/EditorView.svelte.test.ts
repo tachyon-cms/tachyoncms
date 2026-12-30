@@ -291,6 +291,32 @@ test("selecting a field the view can't scroll to brings it into sight", async ()
   await vi.waitFor(() => expect(into).toHaveBeenCalledWith({ block: "nearest" }));
 });
 
+test("a selected field is brought into sight once it's drawn, not again at each redraw", async () => {
+  // A redraw that moved the page while a click was half done lost the click (review.spec, webkit).
+  vi.useFakeTimers();
+  const into = vi.fn();
+  Element.prototype.scrollIntoView = into;
+  const draft = createDraft(stored);
+  const props = draw(draft);
+  await vi.advanceTimersByTimeAsync(0);
+  // A field just added: its frame is drawn after the pause, and comes into sight then.
+  draft.schema.fields.push({ name: "extra", type: "text", label: "Extra" });
+  props.selected = draft.schema.fields[1];
+  await vi.advanceTimersByTimeAsync(200);
+  expect(into).toHaveBeenCalledTimes(1);
+  // Typing in its settings redraws the view; the page stays where the settings are.
+  draft.schema.fields[1].label = "Extra two";
+  await vi.advanceTimersByTimeAsync(200);
+  expect(screen.getByLabelText("Extra two")).toBeTruthy();
+  expect(into).toHaveBeenCalledTimes(1);
+  // Picked again after closing, it comes into sight again.
+  props.selected = null;
+  await vi.advanceTimersByTimeAsync(0);
+  props.selected = draft.schema.fields[1];
+  await vi.advanceTimersByTimeAsync(0);
+  expect(into).toHaveBeenCalledTimes(2);
+});
+
 test("a field in a row takes its width as its column, framed as it is here", async () => {
   const draft = createDraft(stored);
   draft.schema.fields.push({ type: "row", fields: [{ name: "first", type: "text", label: "First", admin: { width: "30%" } }, { name: "last", type: "text", label: "Last" }] });

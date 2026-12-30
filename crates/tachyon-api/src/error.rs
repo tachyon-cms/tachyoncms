@@ -3,7 +3,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use tachyon_core::FieldError;
 use tachyon_db::DbError;
-use tachyon_db::documents::MISSING_LINK;
+use tachyon_db::documents::is_missing_link;
 use uuid::Uuid;
 
 /// What a write whose `updatedAt` no longer matches the copy it writes is told: a publish's
@@ -25,6 +25,11 @@ pub(crate) const SCHEMA_CHANGED: &str =
 /// tell it from other conflicts (`folders::retry_stale`).
 #[derive(Clone, Copy)]
 pub(crate) struct SchemaChangedIn(pub Uuid);
+
+/// On a coded error's response: its `code`, so a layer can tell refusals apart without
+/// reading the body.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProblemCode(pub(crate) &'static str);
 
 /// Every API error, rendered as RFC 9457 `application/problem+json`.
 #[derive(Debug)]
@@ -309,7 +314,7 @@ impl ApiError {
             ),
             Self::Validation(e) => {
                 // Judged before capping: a hidden error is no missing link.
-                if !e.is_empty() && e.iter().all(|e| e.message == MISSING_LINK) {
+                if !e.is_empty() && e.iter().all(|e| is_missing_link(&e.message)) {
                     code = Some("missing-link");
                 }
                 (
@@ -364,6 +369,19 @@ impl ApiError {
     }
 }
 
+impl ApiError {
+    /// The `Retry-After` this error answers with, a coded one's too.
+    fn retry_after(&self) -> Option<u64> {
+        match self {
+            Self::TooManyRequests { retry_after, .. } | Self::Busy { retry_after, .. } => {
+                Some(*retry_after)
+            }
+            Self::Coded { inner, .. } => inner.retry_after(),
+            _ => None,
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let range = match self {
@@ -374,10 +392,9 @@ impl IntoResponse for ApiError {
             Self::SchemaChanged(id) => Some(SchemaChangedIn(id)),
             _ => None,
         };
-        let retry = match self {
-            Self::TooManyRequests { retry_after, .. } | Self::Busy { retry_after, .. } => {
-                Some(retry_after)
-            }
+        let retry = self.retry_after();
+        let code = match &self {
+            Self::Coded { code, .. } => Some(ProblemCode(code)),
             _ => None,
         };
         let (status, body) = self.problem();
@@ -397,6 +414,9 @@ impl IntoResponse for ApiError {
         if let Some(c) = changed {
             res.extensions_mut().insert(c);
         }
+        if let Some(c) = code {
+            res.extensions_mut().insert(c);
+        }
         res
     }
 }
@@ -409,6 +429,7 @@ impl IntoResponse for ApiError {
 mod tests {
     use super::*;
     use sqlx::PgPool;
+    use tachyon_db::documents::MISSING_LINK;
 
     #[tokio::test]
     async fn a_long_list_of_errors_is_sent_capped() {
@@ -458,6 +479,15 @@ mod tests {
         let max = tachyon_core::validate::MAX_ERRORS;
         assert_eq!(code(vec![e(MISSING_LINK); max + 5]), "missing-link");
         assert_eq!(code(vec![e(MISSING_LINK), e("is required")]), json!(null));
+        // A restore's errors each say their copy, with drafts.
+        let draft = e(&format!("the draft: {MISSING_LINK}"));
+        let published = e(&format!("the published copy: {MISSING_LINK}"));
+        assert_eq!(code(vec![draft.clone(), published]), "missing-link");
+        assert_eq!(code(vec![draft, e("the draft: is required")]), json!(null));
+        assert_eq!(
+            code(vec![e(&format!("a copy: {MISSING_LINK}"))]),
+            json!(null)
+        );
         let hidden = e(tachyon_core::validate::HIDDEN_ERRORS);
         assert_eq!(code(vec![e(MISSING_LINK), hidden]), json!(null));
         assert_eq!(code(vec![]), json!(null));
