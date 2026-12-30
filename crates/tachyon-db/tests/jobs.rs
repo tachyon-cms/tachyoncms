@@ -251,7 +251,7 @@ async fn job_runs_once_across_workers(pool: PgPool) {
     assert!(run(b, "B").await);
     assert!(!run(a.clone(), "A").await, "A can't commit after B");
     // A's failure report doesn't touch B's finished job either.
-    jobs::fail(&pool, &a, "late", true).await.unwrap();
+    jobs::fail(&pool, &a, "late", "fault", true).await.unwrap();
 
     let effects: Vec<(String,)> = sqlx::query_as("SELECT by FROM effects")
         .fetch_all(&pool)
@@ -277,7 +277,7 @@ async fn failures_retry_then_fail(pool: PgPool) {
     for attempt in 1..=5 {
         let j = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
         assert_eq!(j.attempts, attempt);
-        jobs::fail(&pool, &j, &format!("try {attempt}"), true)
+        jobs::fail(&pool, &j, &format!("try {attempt}"), "fault", true)
             .await
             .unwrap();
         let (state, error) = state(&pool, id).await;
@@ -307,7 +307,9 @@ async fn failures_retry_then_fail(pool: PgPool) {
     // A permanent failure doesn't retry.
     let id = add(&pool, &job(now(&pool).await, None)).await;
     let j = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
-    jobs::fail(&pool, &j, "user deleted", false).await.unwrap();
+    jobs::fail(&pool, &j, "user deleted", "scheduler_removed", false)
+        .await
+        .unwrap();
     assert_eq!(
         state(&pool, id).await,
         ("failed".to_owned(), Some("user deleted".to_owned()))
@@ -590,7 +592,7 @@ async fn backoff_stops_growing_at_an_hour(pool: PgPool) {
             .unwrap();
         let j = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
         assert_eq!(j.attempts, attempts);
-        jobs::fail(&pool, &j, "down", true).await.unwrap();
+        jobs::fail(&pool, &j, "down", "fault", true).await.unwrap();
         let (state, delay): (String, f64) = sqlx::query_as(
             "SELECT state, extract(epoch FROM run_at - now())::float8 FROM jobs WHERE id = $1",
         )
@@ -706,4 +708,33 @@ async fn a_failed_replace_ends_its_transaction(pool: PgPool) {
     assert!(out.is_err(), "the cancel didn't wait on the held job");
     assert_eq!(session_state(&pool, pid).await, "idle");
     hold.rollback().await.unwrap();
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_deferred_job_that_completes_carries_no_code(pool: PgPool) {
+    let id = add(&pool, &job(now(&pool).await, None)).await;
+    let claimed = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+    assert!(
+        jobs::defer(&pool, &claimed, Duration::ZERO, "a write held it", "busy")
+            .await
+            .unwrap()
+    );
+    due_now(&pool, id).await;
+    let claimed = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert!(jobs::complete_in(&mut tx, &claimed).await.unwrap());
+    tx.commit().await.unwrap();
+    let (state, code, error): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT state, error_code, last_error FROM jobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "done");
+    assert_eq!(code, None, "no stale code on a job that succeeded");
+    assert_eq!(
+        error.as_deref(),
+        Some("a write held it"),
+        "last_error is kept"
+    );
 }

@@ -10,6 +10,7 @@ mod files;
 mod folders;
 mod globals;
 mod jobs;
+mod jobs_api;
 mod joins;
 mod limits;
 mod media_jobs;
