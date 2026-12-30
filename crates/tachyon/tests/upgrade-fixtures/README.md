@@ -47,6 +47,6 @@ It needs Docker, cosign, curl, jq and `sha256sum` or `shasum`, and takes about a
 | Folder | State |
 | --- | --- |
 | `v0.6.0` | Made 2026-12-28. |
-| `v0.7.0` | Not yet: the release is due 2026-12-29. Run the script once it's published. |
+| `v0.7.0` | Made 2026-12-29. Its setup took a token from `tachyon setup-token` in the container. |
 
 To rebuild one, delete its folder and run the script again. The ids and hashes change every run, so do that only when an old fixture is wrong.

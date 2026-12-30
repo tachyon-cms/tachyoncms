@@ -77,8 +77,18 @@ docker run -d --name "$NAME-cms" --network "$NAME" -p 127.0.0.1::3000 \
 PORT=$(docker port "$NAME-cms" 3000/tcp | head -n1 | sed 's/.*://')
 URL="http://127.0.0.1:$PORT"
 
+# From v0.7.0, setup needs the token the server only prints once; a fresh one comes
+# from the binary in the container, once the server has migrated and answers.
+until_ok 120 curl -sf "$URL/api/setup" -o /dev/null ||
+  { echo "upgrade-fixture: no answer from $URL/api/setup" >&2; docker logs --tail 50 "$NAME-cms" >&2; exit 1; }
+SETUP_TOKEN=
+if [ "$(curl -sf "$URL/api/setup" | jq -r '.tokenRequired // false')" = true ]; then
+  SETUP_TOKEN=$(docker exec "$NAME-cms" tachyon setup-token | sed -n 's/.*#token=//p' | head -n1)
+  [ -n "$SETUP_TOKEN" ] || { echo "upgrade-fixture: tachyon setup-token printed no token" >&2; exit 1; }
+fi
+
 say "seeding $URL"
-TACHYON_URL=$URL SEED_VERSION=${TAG#v} SEED_SITE_URL=$SITE_URL \
+TACHYON_URL=$URL SEED_VERSION=${TAG#v} SEED_SITE_URL=$SITE_URL SEED_SETUP_TOKEN=$SETUP_TOKEN \
   "$ROOT/security/test-instance/seed.sh" >"$WORK/creds.json" ||
   { echo "upgrade-fixture: seed.sh failed; the server said:" >&2; docker logs --tail 50 "$NAME-cms" >&2; exit 1; }
 TOKEN=$(jq -r .admin.token "$WORK/creds.json")

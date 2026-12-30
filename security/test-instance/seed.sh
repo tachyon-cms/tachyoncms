@@ -8,6 +8,8 @@
 # SEED_VERSION  the server's version, such as 0.6.0; features a version lacks are
 #               skipped. Default: main, which seeds everything.
 # SEED_SITE_URL the server's [live_preview] site_url, default http://localhost:4321
+# SEED_SETUP_TOKEN the setup token, for a server that asks for one (v0.7.0 on):
+#               what follows token= in `tachyon setup-token`'s link
 #
 # The server must run with [live_preview] site_url set (share links and preview
 # tokens need it), which is probed before anything is written. Run it with
@@ -87,6 +89,10 @@ for _ in $(seq 1 120); do
 done
 [ -n "${needed:-}" ] || die "no answer from $URL/api/setup"
 [ "$needed" = true ] || die "already seeded: $URL has accounts"
+SETUP_TOKEN=${SEED_SETUP_TOKEN:-}
+if [ "$(curl -sf "$URL/api/setup" | jq -r '.tokenRequired // false')" = true ] && [ -z "$SETUP_TOKEN" ]; then
+  die "setup needs its token: set SEED_SETUP_TOKEN from tachyon setup-token on the host"
+fi
 
 # The live preview routes answer a preflight from site_url's origin before any
 # sign-in, and only when site_url is set: proof that shares and previews will work.
@@ -101,7 +107,7 @@ allowed=$(curl -sS -o /dev/null -D - -X OPTIONS \
 ADMIN_EMAIL=admin@example.com
 ADMIN_PASSWORD=fixture-admin-password-1
 if ! call POST /api/setup "$(jq -nc --arg e $ADMIN_EMAIL --arg p $ADMIN_PASSWORD \
-  '{email:$e,name:"Ada Admin",password:$p}')" "" >/dev/null; then
+  --arg t "$SETUP_TOKEN" '{email:$e,name:"Ada Admin",password:$p} + (if $t == "" then {} else {token:$t} end)')" "" >/dev/null; then
   [ "$STATUS" = 409 ] && die "already seeded: setup answered 409"
   exit 1
 fi
