@@ -46,7 +46,7 @@ use tachyon_media::storage::Storages;
 use tower_http::catch_panic::CatchPanicLayer;
 
 pub use admin::{AdminFile, AdminFiles};
-pub use collections::check_upload;
+pub use collections::{SKIP_REFUSED, check_upload};
 #[doc(hidden)]
 pub use documents::{Pause, pause_next_create, pause_next_update};
 pub use error::ApiError;
@@ -94,6 +94,9 @@ pub struct UploadsConfig {
     pub decodes: usize,
     /// Of those, the most a size job may hold; under `decodes` unless that's 1.
     pub job_decodes: usize,
+    /// Whether a collection's `skipSafeFetch` is honoured (`[uploads]
+    /// allow_skip_safe_fetch`). Off, it's ignored at fetch time and refused at write time.
+    pub allow_skip_safe_fetch: bool,
     pub storages: Arc<Storages>,
 }
 
@@ -103,6 +106,8 @@ pub struct UploadsConfig {
 pub struct UploadLimits {
     pub storages: BTreeMap<String, bool>,
     pub max_pixels: u64,
+    /// See `UploadsConfig::allow_skip_safe_fetch`.
+    pub allow_skip_safe_fetch: bool,
 }
 
 impl UploadsConfig {
@@ -118,6 +123,7 @@ impl UploadsConfig {
                 .map(|(name, s)| (name.clone(), s.is_local()))
                 .collect(),
             max_pixels: self.max_pixels,
+            allow_skip_safe_fetch: self.allow_skip_safe_fetch,
         }
     }
 }
@@ -132,6 +138,7 @@ impl Default for UploadsConfig {
             timeout: Duration::from_secs(600),
             decodes: Self::DECODES,
             job_decodes: Self::JOB_DECODES,
+            allow_skip_safe_fetch: false,
             storages: Arc::default(),
         }
     }
@@ -159,6 +166,25 @@ pub struct Options {
 }
 
 /// Why the API couldn't start.
+/// One warning per slug made from a field with a read rule, saved before that was refused:
+/// it loads, but makes no slug from that field, and slugs it made already still show it.
+/// Logged each time the schemas are read: at startup and on every reload.
+pub fn slug_source_warnings<'a>(
+    schemas: impl IntoIterator<Item = &'a tachyon_core::CollectionSchema>,
+) -> Vec<String> {
+    schemas
+        .into_iter()
+        .flat_map(|s| {
+            s.slugs_from_ruled_fields().into_iter().map(|(slug, from)| {
+                format!(
+                    "slug {}.{slug} is made from {from}, which has a read rule: its value shows in the slug, so no slug is made from it until `from` changes",
+                    s.slug
+                )
+            })
+        })
+        .collect()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
     #[error(transparent)]
@@ -404,7 +430,8 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             .schema_inline_rows
             .unwrap_or(collections::INLINE_ROWS),
         fetch: tachyon_media::fetch::SafeFetch::new(options.uploads.timeout)
-            .map_err(StartError::Config)?,
+            .map_err(StartError::Config)?
+            .allowing_skip(options.uploads.allow_skip_safe_fetch),
         media: Arc::new(options.uploads),
         live_preview: Arc::new(options.live_preview),
         allow_id_on_create: options.allow_id_on_create,
@@ -900,7 +927,9 @@ mod tests {
                 timeout: limits.uploads,
                 ..UploadsConfig::default()
             }),
-            fetch: tachyon_media::fetch::SafeFetch::new(limits.uploads).unwrap(),
+            fetch: tachyon_media::fetch::SafeFetch::new(limits.uploads)
+                .unwrap()
+                .allowing_skip(true),
             live_preview: Default::default(),
             allow_id_on_create: false,
             admin: crate::admin::AdminState::unbuilt(),
@@ -935,7 +964,7 @@ mod tests {
                     work(1_000).await;
                     return ApiError::Forbidden("no".into()).into_response();
                 }
-                match file.spool(&state, &u).await {
+                match file.spool(&state, &route, &u).await {
                     Ok(_) => {
                         let ms = match route.as_str() {
                             "work" => 1_000,

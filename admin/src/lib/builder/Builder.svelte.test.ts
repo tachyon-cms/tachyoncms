@@ -12,6 +12,9 @@ vi.mock("$app/navigation", () => ({ beforeNavigate: vi.fn(), goto: vi.fn() }));
 const at = vi.hoisted(() => ({ url: new URL("https://x.test/admin/content-types/edit/posts/") }));
 vi.mock("$app/state", () => ({ page: at }));
 const { request } = await import("#lib/api/client.ts");
+// The component imports this on first use. Loaded here, a slow runner compiling it can't
+// outlast a findBy wait.
+await import("./ReviewDialog.svelte");
 const { beforeNavigate, goto } = await import("$app/navigation");
 type BeforeNavigate = Parameters<Parameters<typeof beforeNavigate>[0]>[0];
 
@@ -247,6 +250,35 @@ test("a 422 lands on the row and opens it", async () => {
   // The error stays with its field when the field moves.
   await fireEvent.click(screen.getByRole("button", { name: "Move Excerpt up" }));
   expect(screen.getByRole("link", { name: "Excerpt: must be at least 1" })).toBeTruthy();
+});
+
+test("a slug made from a field with a read rule is refused on the slug, or on the rule", async () => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+  // Stored before the server refused it: the slug's source has a read rule.
+  const entry = twoFields();
+  entry.schema.fields = [
+    { name: "secret", type: "text", label: "Secret", access: { read: { role: ["admin"] } } },
+    { name: "title", type: "text", label: "Title" },
+    { name: "slug", type: "slug", label: "Slug", from: "secret" },
+  ];
+  const refused = "This slug can't be made from secret, which some people can't read: its value would show in the slug.";
+  vi.mocked(request).mockImplementation(async (m, path) => {
+    if (m === "POST") throw new ApiError({ status: 422, title: "Unprocessable", errors: [{ path: "fields.2.from", message: refused }, { path: "fields.0.access.read", message: refused }] });
+    return (path === "/api/admin/collections" ? { docs: [entry] } : entry) as never;
+  });
+  render(Builder, { slug: "posts" });
+  await fireEvent.click(await screen.findByRole("button", { name: /^Title, / }));
+  await fireEvent.input(screen.getByRole("textbox", { name: "Label" }), { target: { value: "Heading" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Review and save" }));
+  expect(await screen.findByRole("link", { name: `Slug: ${refused}` })).toBeTruthy();
+  expect(screen.getByRole("link", { name: `Secret: ${refused}` })).toBeTruthy();
+  // The slug's settings, where its source can be changed, open with it.
+  expect(screen.getByRole("button", { name: /^Slug, / }).getAttribute("aria-expanded")).toBe("true");
 });
 
 test("a type with a change running opens read-only and reloads when it ends", async () => {

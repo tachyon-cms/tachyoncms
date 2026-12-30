@@ -6,6 +6,7 @@ pub(crate) mod password;
 pub(crate) mod principal;
 mod roles;
 mod routes;
+pub mod setup_token;
 pub(crate) mod users;
 
 use std::time::Duration;
@@ -169,6 +170,7 @@ pub(crate) async fn admin_router(pool: sqlx::PgPool) -> axum::Router {
     use axum::body::Body;
     use axum::http::{HeaderValue, Request};
     use tower::ServiceExt;
+    let token = setup_token::replace(&pool).await.unwrap();
     let app = crate::router(pool).await.unwrap();
     let call = |uri: &'static str, body: serde_json::Value| {
         let app = app.clone();
@@ -181,8 +183,8 @@ pub(crate) async fn admin_router(pool: sqlx::PgPool) -> axum::Router {
         }
     };
     let password = "a long enough passphrase";
-    let setup =
-        serde_json::json!({"email": "admin@example.com", "name": "Ada", "password": password});
+    let setup = serde_json::json!({"email": "admin@example.com", "name": "Ada", "password": password,
+                           "token": token});
     assert!(call("/api/setup", setup).await.status().is_success());
     let login = serde_json::json!({"email": "admin@example.com", "password": password});
     let res = call("/api/auth/login", login).await;
