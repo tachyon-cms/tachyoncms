@@ -440,8 +440,20 @@ async fn list_shows_roles_and_lockout_state(pool: PgPool) {
     admin.close().await;
 }
 
+/// How many of the account's API keys still work.
+async fn live_keys(pool: &PgPool, email: &str) -> i64 {
+    let id = user_id(pool, email).await;
+    sqlx::query_scalar("SELECT count(*) FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// As a password change in the admin does: a key made by whoever had the account
+/// mustn't outlive the password.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn set_password_reports_live_keys(pool: PgPool) {
+async fn set_password_revokes_the_keys(pool: PgPool) {
     let (_, admin) = support::serve(pool.clone()).await;
     for _ in 0..2 {
         support::key(&admin, &["*:read:drafts"]).await;
@@ -454,12 +466,42 @@ async fn set_password_reports_live_keys(pool: PgPool) {
     )
     .await;
     assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("Revoked 2 API keys."), "{}", run.stdout);
+    assert_eq!(live_keys(&pool, "admin@example.com").await, 0);
+    let detail: Value = sqlx::query_scalar("SELECT detail FROM audit_log")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(detail["keys_revoked"], 2, "{detail}");
+    admin.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn set_password_keep_keys_leaves_them_working(pool: PgPool) {
+    let (_, admin) = support::serve(pool.clone()).await;
+    for _ in 0..2 {
+        support::key(&admin, &["*:read:drafts"]).await;
+    }
+    let run = tachyon(
+        &pool,
+        &["set-password", "--keep-keys", "admin@example.com"],
+        &password_in(),
+        &[],
+    )
+    .await;
+    assert_eq!(run.code, 0, "{}", run.stderr);
     assert!(
         run.stdout
             .contains("This account has 2 live API keys; they still work."),
         "{}",
         run.stdout
     );
+    assert_eq!(live_keys(&pool, "admin@example.com").await, 2);
+    let detail: Value = sqlx::query_scalar("SELECT detail FROM audit_log")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(detail["keys_revoked"], 0, "{detail}");
     admin.close().await;
 }
 

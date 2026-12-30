@@ -754,14 +754,19 @@ mod tests {
     }
 
     fn limiter(limit: u32) -> Limiter {
+        bounded(limit, Duration::from_secs(1))
+    }
+
+    /// `limiter`, with the checks bounded at `check_bound` rather than the binary's second,
+    /// for a test about something else that a slow machine mustn't fail.
+    fn bounded(limit: u32, check_bound: Duration) -> Limiter {
         Limiter::new(LimitsConfig {
             // An hour, so no test straddles a window's end.
             anonymous_writes: Some(Rate {
                 limit,
                 window: Duration::from_secs(3_600),
             }),
-            // The binary's bound, which the timing tests here are about.
-            check_bound: Duration::from_secs(1),
+            check_bound,
             ..LimitsConfig::default()
         })
     }
@@ -877,8 +882,9 @@ mod tests {
     async fn one_key_asks_postgres_once_at_a_time(pool: PgPool) {
         use std::sync::atomic::Ordering::SeqCst;
         let small = small_pool(&pool, 10, Duration::from_secs(30)).await;
-        // Enough room that every check reaches Postgres.
-        let limits = Arc::new(limiter(1_000));
+        // Enough room that every check reaches Postgres. A hundred checks at once take more
+        // than the binary's second on a busy machine, and this is about how many reach it.
+        let limits = Arc::new(bounded(1_000, Duration::from_secs(30)));
         let checks: Vec<_> = (0..100)
             .map(|_| {
                 let (limits, small) = (limits.clone(), small.clone());
@@ -902,8 +908,21 @@ mod tests {
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_starved_pool_is_unavailable(pool: PgPool) {
-        let held = small_pool(&pool, 1, Duration::from_millis(200)).await;
-        let _conn = held.acquire().await.unwrap();
+        // A 200 ms wait for a connection, so the pool gives up before the check's bound.
+        // Connecting can take longer than that on a busy machine, so the one held is
+        // tried for until it's made.
+        let held = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy_with(pool.connect_options().as_ref().clone());
+        let mut tries = 0;
+        let _conn = loop {
+            match held.acquire().await {
+                Ok(conn) => break conn,
+                Err(_) if tries < 50 => tries += 1,
+                Err(e) => panic!("{e}"),
+            }
+        };
         let limits = limiter(5);
         assert_eq!(
             limits.check(&held, Rule::AnonymousWrites, "2.2.2.2").await,
