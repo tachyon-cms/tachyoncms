@@ -61,6 +61,8 @@ pub use preview::LivePreviewConfig;
 pub use schedule::pause_next_scheduled;
 use schemas::Schemas;
 #[doc(hidden)]
+pub use schemas::deafen_next_listener;
+#[doc(hidden)]
 pub use trash::pause_next_purge;
 pub use uploads::decodes_peak;
 #[doc(hidden)]
@@ -454,10 +456,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         uploads: state.media.timeout,
     };
     let routes = routes
-        // Innermost, so a write run again keeps the caller resolved once.
+        // Innermost, so a write run again keeps the caller resolved and counted once.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            folders::retry_stale,
+            schemas::retry_stale,
         ))
         .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait))
         // Directly inside `resolve`, which it reads the caller from (P1).
@@ -513,16 +515,7 @@ fn upload_time(req: &Request) -> Option<UploadTime> {
     if !document {
         return None;
     }
-    let multipart = req
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("multipart/form-data")
-        });
-    if multipart {
+    if uploads::is_multipart(req.headers()) {
         Some(UploadTime::File)
     } else if params::wants_wait(req.uri().query()) {
         Some(UploadTime::Wait)

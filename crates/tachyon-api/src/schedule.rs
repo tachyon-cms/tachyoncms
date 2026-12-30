@@ -678,7 +678,10 @@ mod tests {
     #[test]
     fn database_faults_and_schema_changes_run_again() {
         for e in [
-            DbError::SchemaChanged(Uuid::nil()),
+            DbError::SchemaChanged(tachyon_db::SchemaAt {
+                collection: Uuid::nil(),
+                version: 1,
+            }),
             DbError::Sqlx(sqlx::Error::PoolTimedOut),
         ] {
             assert!(matches!(db(e), JobError::Retry { .. }));
@@ -787,7 +790,13 @@ mod tests {
             JobError::Retry { .. }
         ));
         assert!(matches!(
-            published(&c, DbError::SchemaChanged(Uuid::nil())),
+            published(
+                &c,
+                DbError::SchemaChanged(tachyon_db::SchemaAt {
+                    collection: Uuid::nil(),
+                    version: 1,
+                })
+            ),
             JobError::Retry { .. }
         ));
     }
