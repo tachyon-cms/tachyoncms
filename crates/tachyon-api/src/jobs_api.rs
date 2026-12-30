@@ -92,6 +92,7 @@ mod tests {
 
     fn app_state(pool: &PgPool, schemas: Schemas) -> AppState {
         AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(schemas),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -133,7 +134,7 @@ mod tests {
             password_hash: "x",
             role: "editor",
         };
-        let ed = create_account(pool, &users, &new, false).await.unwrap();
+        let ed = create_account(pool, &users, &new, None).await.unwrap();
         let posts = json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
             {"name": "title", "type": "text"},
             {"name": "secret", "type": "text", "access": {"read": {"role": "editor"}}}

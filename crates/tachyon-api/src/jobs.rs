@@ -444,6 +444,7 @@ mod tests {
 
     fn app_state(pool: &PgPool, schemas: crate::schemas::Schemas) -> AppState {
         AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: std::sync::Arc::new(schemas),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
