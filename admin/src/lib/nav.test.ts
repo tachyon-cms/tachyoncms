@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { accountHref, builderHref, docHref, globalHref, navItems, newTypeHref, rolesHref, trashedHref, trashHref, typesHref, usersHref } from "./nav.ts";
+import { accountHref, builderHref, docHref, globalHref, historyHref, navItems, newTypeHref, rolesHref, trashedHref, trashHref, typesHref, usersHref } from "./nav.ts";
 import type { Access, Schema, SchemaEntry } from "./session.svelte.ts";
 
 const entry = (schema: Partial<Schema> & { slug: string }, builtin = false): SchemaEntry => ({
@@ -153,4 +153,12 @@ test("trashedHref keeps the id inside one segment", () => {
   expect(trashedHref("posts", "a1")).toBe("/admin/collections/posts/trash/a1/");
   expect(trashedHref("a/b", "x?y")).toBe("/admin/collections/a%2Fb/trash/x%3Fy/");
   for (const bad of ["..", "."]) expect(() => trashedHref("posts", bad)).toThrow("not a document id");
+});
+
+test("historyHref names a document's history, or a global's without an id", () => {
+  expect(historyHref("posts", "a1")).toBe("/admin/collections/posts/a1/history/");
+  expect(historyHref("a/b", "x?y")).toBe("/admin/collections/a%2Fb/x%3Fy/history/");
+  expect(historyHref("site")).toBe("/admin/globals/site/history/");
+  for (const bad of ["..", "."]) expect(() => historyHref("posts", bad)).toThrow("not a document id");
+  expect(() => historyHref("..")).toThrow("not a global");
 });

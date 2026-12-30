@@ -108,3 +108,11 @@ test("rich text, links, files and blocks are read only too, and send nothing", a
   expect(container.textContent).not.toContain("(no access)");
   expect(fetch).not.toHaveBeenCalled();
 });
+
+test("a profile it didn't title reads as \"A user\", as on the edit screen", async () => {
+  const withAuthor: SchemaEntry = { ...entry, schema: { ...entry.schema, fields: [{ name: "title", type: "text" }, { name: "author", type: "relationship", relationTo: "users" }] } };
+  session.schemas = [withAuthor];
+  session.access!.collections.posts = { read: true, fields: { title: read, author: read } } as never;
+  render(ReadOnlyDoc, { entry: withAuthor, data: { id: "a1", title: "Spring sale", author: "3f0c9a1e-0000-4000-8000-000000000001" } });
+  expect(((await screen.findByRole("textbox", { name: "Author" })) as HTMLInputElement).value).toBe("A user");
+});
