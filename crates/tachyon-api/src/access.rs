@@ -2508,6 +2508,7 @@ mod tests {
             collections::create(&pool, &schema(s)).await.unwrap();
         }
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -2578,6 +2579,7 @@ mod tests {
             .await
             .unwrap();
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -2622,6 +2624,7 @@ mod tests {
                 .unwrap();
         }
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),

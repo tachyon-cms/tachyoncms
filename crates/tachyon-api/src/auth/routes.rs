@@ -193,7 +193,7 @@ async fn setup(
 }
 
 fn setup_done() -> ApiError {
-    ApiError::Conflict("Setup has already been done. Sign in instead.".into())
+    ApiError::Conflict("Setup has already been done. Sign in instead.".into()).coded("setup_done")
 }
 
 #[derive(Deserialize)]
@@ -466,6 +466,7 @@ mod tests {
 
     async fn state(pool: &sqlx::PgPool) -> AppState {
         AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(crate::schemas::Schemas::load(pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -492,6 +493,7 @@ mod tests {
         let client = Client {
             key: ip.to_string(),
             ip,
+            peer_trusted: false,
         };
         let body = json!({"email": email, "password": password});
         let before = checks();
@@ -602,6 +604,7 @@ mod tests {
         let client = Client {
             key: ip.to_string(),
             ip,
+            peer_trusted: false,
         };
         let body =
             json!({"email": "a@example.com", "password": "the right passphrase", "bearer": true});
@@ -743,6 +746,7 @@ mod tests {
             let client = Client {
                 key: ip.to_string(),
                 ip,
+                peer_trusted: false,
             };
             let busy = check_attempt(&state, &account, &client, "a guess").await;
             assert!(matches!(busy, Err(ApiError::TooManyRequests { .. })));
