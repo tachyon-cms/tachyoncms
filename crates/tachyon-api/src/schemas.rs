@@ -4,25 +4,27 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use axum::body::{Body, HttpBody};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{MatchedPath, Request, State};
-use axum::http::{Method, header};
+use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
+use futures_util::StreamExt;
 use sqlx::PgPool;
 use sqlx::postgres::{PgListener, PgPoolOptions};
 use tachyon_core::{CollectionKind, CollectionSchema, SchemaError};
 use tachyon_db::collections::{self, Collection};
-use tachyon_db::{DEFAULT_TENANT, DbError};
+use tachyon_db::{DEFAULT_TENANT, DbError, SchemaAt};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::AppState;
 use crate::documents::JSON_LIMIT;
 use crate::error::SchemaChangedIn;
-use crate::{ApiError, AppState};
 
 pub const CHANNEL: &str = "tachyon_schema";
 
@@ -36,6 +38,8 @@ pub struct Schemas {
     pub(crate) indexing: Arc<Indexing>,
     /// Full reads of every schema so far, for tests of `catch_up`.
     reloads: AtomicUsize,
+    /// Per collection, the newest version a catch-up found stale (`caught_up_past`).
+    superseded: std::sync::Mutex<HashMap<Uuid, i32>>,
 }
 
 /// What changes whenever any schema is created, changed or removed: how many there are, the
@@ -201,6 +205,7 @@ impl Schemas {
                 queue: std::sync::Mutex::default(),
             }),
             reloads: AtomicUsize::new(0),
+            superseded: std::sync::Mutex::default(),
         };
         schemas.reload(pool).await?;
         Ok(schemas)
@@ -244,7 +249,26 @@ impl Schemas {
         if self.current.load().seen == stored_seen(pool).await? {
             return Ok(());
         }
-        self.reload_locked(pool, async {}, turn).await
+        let before = self.current.load_full();
+        self.reload_locked(pool, async {}, turn).await?;
+        let after = self.current.load();
+        let mut superseded = self.superseded.lock().unwrap();
+        for (id, c) in &before.by_id {
+            if after.by_id.get(id).map(|c| c.schema_version) != Some(c.schema_version) {
+                let v = superseded.entry(*id).or_insert(c.schema_version);
+                *v = (*v).max(c.schema_version);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a catch-up found `at`'s version of its collection stale: a write judged
+    /// against it was judged on a server that was behind, not one that had heard.
+    pub(crate) fn caught_up_past(&self, at: SchemaAt) -> bool {
+        let superseded = self.superseded.lock().unwrap();
+        superseded
+            .get(&at.collection)
+            .is_some_and(|v| at.version <= *v)
     }
 
     /// How many full reads of every schema this has made.
@@ -420,123 +444,214 @@ const FOLDER_RETRIES: usize = 3;
 
 /// Runs a write again, once, when it was refused as `SchemaChanged` only because this server
 /// was behind: its listener hadn't heard of a change yet, so the caller sent nothing stale.
-/// Behind means catching up changed the version held for that collection; when it didn't,
-/// this server had already heard, the write raced the change, and the 409 stands.
+/// Behind means a catch-up (this one or one at the same time) found the version the write
+/// was judged against stale (`Schemas::caught_up_past`). When none did, the listener or a
+/// save on this server had moved the cache on, so the write raced a change this server
+/// knew of, and the 409 stands. So does one whose listener heard in the moment between the
+/// refusal and the catch-up: that's told from a race only by when, which nothing records.
 ///
-/// Only the routes `replayable` lists, each of which reads, then writes in one transaction
-/// that the refusal rolled back, so a second run can't repeat anything. A write to an
-/// upload collection never runs again: it may store, fetch, claim or copy a file before its
-/// transaction. Nor does a body of unknown size, over the JSON limit, or multipart.
+/// Only the routes `replayable` lists, each of which reads, then writes only in
+/// transactions a refusal leaves uncommitted, so a second run can't repeat anything. Of
+/// those, a create, an update or a restore may store, fetch, claim or copy a file before its
+/// transaction, so in an upload collection (as judged, or as caught up) it never runs
+/// again; a publish, a batch, a schedule or a purge does no file work outside its
+/// transaction, so it does. A multipart body never runs again either.
+///
+/// The body isn't read here: it's kept as the handler reads it, so a write refused before
+/// it reads its body (by its rights, say) never has it held. Only a body read to its end,
+/// within the JSON limit, runs again.
 ///
 /// The folders' options are rewritten by any collection added or deleted anywhere, which a
 /// caller can't act on, so a write to them runs again even after a race, up to
-/// `FOLDER_RETRIES` times. Inside the rate limits, so a run again isn't counted again.
+/// `FOLDER_RETRIES` times; and so does one refused as invalid while this server was behind
+/// on them, which may have named a collection added elsewhere (`folders_behind`). Inside
+/// the rate limits, so a run again isn't counted again.
 pub(crate) async fn retry_stale(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Response {
-    let small = req
-        .body()
-        .size_hint()
-        .exact()
-        .is_some_and(|n| n <= JSON_LIMIT as u64);
-    if !small || !replayable(&req) {
+    let Some(files_first) = replayable(&req) else {
         let res = next.run(req).await;
         // Caught up all the same, so the caller's own retry lands.
-        caught_up(&state, changed_in(&res)).await;
-        return res;
-    }
-    let (parts, body) = req.into_parts();
-    let body = match axum::body::to_bytes(body, JSON_LIMIT).await {
-        Ok(body) => body,
-        Err(_) => {
-            return ApiError::BadRequest("couldn't read the request body".into()).into_response();
+        if changed_in(&res).is_some()
+            && let Err(error) = state.schemas.catch_up(&state.pool).await
+        {
+            tracing::warn!(%error, "couldn't catch up on a schema change");
         }
+        return res;
     };
-    let again = || Request::from_parts(parts.clone(), Body::from(body.clone()));
+    let (parts, body) = req.into_parts();
+    // A body with nothing in it may never be read, and needn't be.
+    let read = Arc::new(std::sync::Mutex::new(Read {
+        whole: body.size_hint().exact() == Some(0),
+        ..Read::default()
+    }));
+    let first = Request::from_parts(parts.clone(), recording(body, read.clone()));
+    let mut res = next.clone().run(first).await;
+    let refused = match changed_in(&res) {
+        Some(at) => Some(at),
+        None if res.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+            folders_behind(&state, &parts).await
+        }
+        None => None,
+    };
+    let Some(mut at) = refused else {
+        return res;
+    };
+    let body = read.lock().unwrap().whole();
     let mut runs = 0;
     loop {
-        let res = next.clone().run(again()).await;
-        let Some((c, behind)) = caught_up(&state, changed_in(&res)).await else {
+        let Some(c) = caught_up(&state, at, files_first).await else {
             return res;
         };
         let tries = if c.is_folders() { FOLDER_RETRIES } else { 1 };
-        let again = c.schema.upload.is_none() && (behind || c.is_folders());
-        if !again || runs == tries {
+        let Some(body) = body.clone().filter(|_| runs < tries) else {
             return res;
-        }
+        };
         runs += 1;
+        res = next
+            .clone()
+            .run(Request::from_parts(parts.clone(), Body::from(body)))
+            .await;
+        match changed_in(&res) {
+            Some(again) => at = again,
+            None => return res,
+        }
     }
 }
 
-/// Whether `req` is a write whose refusal left nothing behind: a JSON create, update or
-/// delete of a document, a publish, an unpublish, a version's restore, a publish batch, a
-/// trash restore or purge, or a schedule, of a collection's document or a global.
-fn replayable(req: &Request) -> bool {
-    let multipart = req
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("multipart/")
-        });
+/// What a handler has read of its request's body, kept as it read it.
+#[derive(Default)]
+struct Read {
+    chunks: Vec<Bytes>,
+    len: usize,
+    /// Read to its end.
+    whole: bool,
+}
+
+impl Read {
+    /// The body, when it was read to its end within `JSON_LIMIT`.
+    fn whole(&self) -> Option<Bytes> {
+        (self.whole && self.len <= JSON_LIMIT).then(|| Bytes::from(self.chunks.concat()))
+    }
+}
+
+/// `body`, keeping in `read` what's pulled from it, up to `JSON_LIMIT`; past that, nothing.
+fn recording(body: Body, read: Arc<std::sync::Mutex<Read>>) -> Body {
+    let mut inner = body.into_data_stream();
+    Body::from_stream(futures_util::stream::poll_fn(move |cx| {
+        let next = inner.poll_next_unpin(cx);
+        let mut read = read.lock().unwrap();
+        match &next {
+            Poll::Ready(Some(Ok(chunk))) => {
+                read.len = read.len.saturating_add(chunk.len());
+                if read.len <= JSON_LIMIT {
+                    read.chunks.push(chunk.clone());
+                } else {
+                    read.chunks = Vec::new();
+                }
+            }
+            Poll::Ready(None) => read.whole = true,
+            _ => {}
+        }
+        next
+    }))
+}
+
+/// Whether `req` is a write whose refusal left nothing behind, and if so whether it may do
+/// file work before its transaction: a create, an update, or a restore of a version or from
+/// the trash. The rest: a document's delete, a publish, an unpublish, a publish batch, a
+/// purge or an emptied trash, and setting or cancelling a schedule, of a collection's
+/// document or a global. A multipart body is never one.
+fn replayable(req: &Request) -> Option<bool> {
+    if crate::uploads::is_multipart(req.headers()) {
+        return None;
+    }
     let route = req
         .extensions()
         .get::<MatchedPath>()
-        .map(MatchedPath::as_str);
-    !multipart
-        && matches!(
-            (req.method(), route),
-            (
-                &Method::POST,
-                Some(
-                    "/api/{collection}"
-                        | "/api/publish-batch"
-                        | "/api/{collection}/{id}/publish"
-                        | "/api/{collection}/{id}/unpublish"
-                        | "/api/{collection}/{id}/versions/{vid}/restore"
-                        | "/api/{collection}/trash/{id}/restore"
-                        | "/api/globals/{slug}/publish"
-                        | "/api/globals/{slug}/unpublish"
-                        | "/api/globals/{slug}/versions/{vid}/restore"
-                )
-            ) | (
-                &Method::PATCH,
-                Some("/api/{collection}/{id}" | "/api/globals/{slug}")
-            ) | (
-                &Method::DELETE,
-                Some(
-                    "/api/{collection}/{id}"
-                        | "/api/{collection}/trash/{id}"
-                        | "/api/{collection}/trash"
-                )
-            ) | (
-                &Method::PUT,
-                Some("/api/{collection}/{id}/schedule" | "/api/globals/{slug}/schedule")
-            )
+        .map(MatchedPath::as_str)?;
+    match (req.method(), route) {
+        (
+            &Method::POST,
+            "/api/{collection}"
+            | "/api/{collection}/{id}/versions/{vid}/restore"
+            | "/api/{collection}/trash/{id}/restore"
+            | "/api/globals/{slug}/versions/{vid}/restore",
         )
+        | (&Method::PATCH, "/api/{collection}/{id}" | "/api/globals/{slug}") => Some(true),
+        (
+            &Method::POST,
+            "/api/publish-batch"
+            | "/api/{collection}/{id}/publish"
+            | "/api/{collection}/{id}/unpublish"
+            | "/api/globals/{slug}/publish"
+            | "/api/globals/{slug}/unpublish",
+        )
+        | (
+            &Method::DELETE,
+            "/api/{collection}/{id}"
+            | "/api/{collection}/trash/{id}"
+            | "/api/{collection}/trash"
+            | "/api/{collection}/{id}/schedule"
+            | "/api/globals/{slug}/schedule",
+        )
+        | (&Method::PUT, "/api/{collection}/{id}/schedule" | "/api/globals/{slug}/schedule") => {
+            Some(false)
+        }
+        _ => None,
+    }
 }
 
-/// The collection `res` refused a write in as `SchemaChanged`, if it did.
-fn changed_in(res: &Response) -> Option<Uuid> {
+/// The folders as held, when `parts` writes to them and this server is behind on what's
+/// stored: a write refused as invalid may have named a collection added elsewhere, which
+/// the folders' `collections` options gained there and this server hasn't heard of. Asked
+/// only after such a refusal, so a write that passes costs nothing, and a body is read
+/// only by the handler.
+async fn folders_behind(state: &AppState, parts: &axum::http::request::Parts) -> Option<SchemaAt> {
+    let ours = parts
+        .uri
+        .path()
+        .strip_prefix("/api/folders")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    let c = state
+        .schemas
+        .get(tachyon_db::folders::FOLDERS)
+        .filter(|c| ours && c.is_folders())?;
+    match collections::version(&state.pool, c.id).await {
+        Ok(v) if v.is_some_and(|v| v > c.schema_version) => Some(SchemaAt {
+            collection: c.id,
+            version: c.schema_version,
+        }),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(%error, "couldn't read the folders' version");
+            None
+        }
+    }
+}
+
+/// The collection and version `res` refused a write as `SchemaChanged` at, if it did.
+fn changed_in(res: &Response) -> Option<SchemaAt> {
     res.extensions().get::<SchemaChangedIn>().map(|c| c.0)
 }
 
-/// When a write was refused as `SchemaChanged` in collection `id`: this server caught up,
-/// the collection as it now holds it, and whether that changed its version.
-async fn caught_up(state: &AppState, id: Option<Uuid>) -> Option<(Arc<Collection>, bool)> {
-    let id = id?;
-    let held = state.schemas.get_by_id(id).map(|c| c.schema_version);
+/// Catches this server up after a write was refused as `SchemaChanged` at `at`, and gives
+/// the collection as it now holds it when the write may run again: this server was behind
+/// on it, or it's the folders, and, for a write that may do file work first (`files_first`),
+/// it isn't an upload collection as judged or as caught up.
+async fn caught_up(state: &AppState, at: SchemaAt, files_first: bool) -> Option<Arc<Collection>> {
+    let judged = state.schemas.get_by_id(at.collection);
     if let Err(error) = state.schemas.catch_up(&state.pool).await {
         tracing::warn!(%error, "couldn't catch up on a schema change");
         return None;
     }
-    let c = state.schemas.get_by_id(id)?;
-    let behind = held != Some(c.schema_version);
-    Some((c, behind))
+    let c = state.schemas.get_by_id(at.collection)?;
+    let behind = state.schemas.caught_up_past(at) || c.is_folders();
+    let upload = |c: &Collection| c.schema.upload.is_some();
+    let files = files_first && (upload(&c) || judged.is_some_and(|j| upload(&j)));
+    (behind && !files).then_some(c)
 }
 
 #[cfg(test)]
@@ -588,6 +703,35 @@ mod tests {
 
     /// A miss on a cache that's current costs one small query, not a reload; one that's
     /// behind reloads once, however many ask at once.
+    /// Only a catch-up marks a version as one this server was behind on, so every write
+    /// judged against it runs again, whichever caught up first; a reload, as the listener or
+    /// this server's own save makes, marks none.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_catch_up_marks_what_it_found_stale(pool: PgPool) {
+        let created = posts(&pool).await;
+        let schemas = Schemas::load(&pool).await.unwrap();
+        let at = |version| SchemaAt {
+            collection: created.id,
+            version,
+        };
+        let bump = || {
+            sqlx::query(
+                "UPDATE collections SET schema_version = schema_version + 1, updated_at = now()
+                 WHERE id = $1",
+            )
+            .bind(created.id)
+            .execute(&pool)
+        };
+        bump().await.unwrap();
+        schemas.reload(&pool).await.unwrap();
+        assert!(!schemas.caught_up_past(at(1)), "a reload marks nothing");
+        bump().await.unwrap();
+        schemas.catch_up(&pool).await.unwrap();
+        assert!(schemas.caught_up_past(at(1)));
+        assert!(schemas.caught_up_past(at(2)));
+        assert!(!schemas.caught_up_past(at(3)), "what it holds now");
+    }
+
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn catching_up_reloads_only_when_behind_and_once(pool: PgPool) {
         let created = posts(&pool).await;

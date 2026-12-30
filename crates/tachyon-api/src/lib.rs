@@ -457,10 +457,6 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             state.clone(),
             schemas::retry_stale,
         ))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            folders::catch_up_named,
-        ))
         .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait))
         // Directly inside `resolve`, which it reads the caller from (P1).
         .layer(axum::middleware::from_fn_with_state(
@@ -515,16 +511,7 @@ fn upload_time(req: &Request) -> Option<UploadTime> {
     if !document {
         return None;
     }
-    let multipart = req
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("multipart/form-data")
-        });
-    if multipart {
+    if uploads::is_multipart(req.headers()) {
         Some(UploadTime::File)
     } else if params::wants_wait(req.uri().query()) {
         Some(UploadTime::Wait)

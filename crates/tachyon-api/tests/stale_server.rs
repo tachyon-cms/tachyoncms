@@ -57,6 +57,17 @@ async fn deaf(pool: &PgPool, options: Options) -> Router {
     signed_in(app, ADMIN).await
 }
 
+async fn documents(pool: &PgPool, slug: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM documents d JOIN collections c ON c.id = d.collection_id
+         WHERE c.schema->>'slug' = $1",
+    )
+    .bind(slug)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 async fn versions(pool: &PgPool, doc: &str) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM versions WHERE document_id = $1::uuid")
         .bind(doc)
@@ -80,6 +91,7 @@ async fn a_server_behind_catches_up_and_writes(pool: PgPool) {
     let made = call(&b, "POST", "/api/posts", json!({"title": "Hello"})).await;
     assert_eq!(made.status, 201, "{}", made.json);
     assert_eq!(made.json["one"], "hello", "judged by the new fields");
+    assert_eq!(documents(&pool, "posts").await, 4, "made once");
 
     change(&a, posts(&["one", "two"])).await;
     let uri = format!("/api/posts/{edited}");
@@ -129,6 +141,130 @@ async fn a_write_racing_a_change_on_a_current_server_is_409(pool: PgPool) {
     )
     .await;
     assert_eq!(stored["title"], "Old", "nothing written: {stored}");
+}
+
+/// `posts` with drafts, a `title` and `n` more text fields.
+fn posts_with(n: usize) -> Value {
+    let mut schema = posts(&[]);
+    let fields = schema["fields"].as_array_mut().unwrap();
+    fields.extend((0..n).map(|i| json!({"name": format!("f{i}"), "type": "text"})));
+    schema
+}
+
+/// The rest of the routes that run again, each on a server behind a change it hasn't heard
+/// of: a version's restore and a trash restore, with their rounds, a purge, setting and
+/// cancelling a schedule, and a global's update. Sent without a body where the route takes
+/// none, as the admin sends them: a body the route never reads isn't held to run again.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn every_kind_of_write_catches_up(pool: PgPool) {
+    let a = admin_app(pool.clone()).await;
+    ok(&a, "POST", "/api/admin/collections", posts_with(0)).await;
+    let settings = |n: usize| {
+        let mut s = posts_with(n);
+        s["slug"] = json!("settings");
+        s["kind"] = json!("global");
+        s.as_object_mut().unwrap().remove("versions");
+        s
+    };
+    ok(&a, "POST", "/api/admin/collections", settings(0)).await;
+    let doc = id(&ok(&a, "POST", "/api/posts", json!({"title": "One"})).await);
+    ok(
+        &a,
+        "PATCH",
+        &format!("/api/posts/{doc}"),
+        json!({"title": "Two"}),
+    )
+    .await;
+    let vid = ok(
+        &a,
+        "GET",
+        &format!("/api/posts/{doc}/versions"),
+        Value::Null,
+    )
+    .await["docs"][1]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let trashed = id(&ok(&a, "POST", "/api/posts", json!({"title": "Gone"})).await);
+    let purged = id(&ok(&a, "POST", "/api/posts", json!({"title": "Purged"})).await);
+    for t in [&trashed, &purged] {
+        let res = call(&a, "DELETE", &format!("/api/posts/{t}"), Value::Null).await;
+        assert_eq!(res.status, 204, "{}", res.json);
+    }
+    let b = deaf(&pool, Options::default()).await;
+    let mut n = 0;
+    let mut behind = async |a: &Router| {
+        n += 1;
+        change(a, posts_with(n)).await;
+    };
+
+    behind(&a).await;
+    let uri = format!("/api/posts/{doc}/versions/{vid}/restore");
+    let res = send(&b, "POST", &uri, None).await;
+    assert_eq!(res.status, 200, "version restore: {}", res.json);
+    assert_eq!(res.json["title"], "One", "{}", res.json);
+
+    behind(&a).await;
+    let uri = format!("/api/posts/trash/{trashed}/restore");
+    let res = send(&b, "POST", &uri, None).await;
+    assert_eq!(res.status, 200, "trash restore: {}", res.json);
+
+    behind(&a).await;
+    let res = send(&b, "DELETE", &format!("/api/posts/trash/{purged}"), None).await;
+    assert_eq!(res.status, 204, "purge: {}", res.json);
+
+    behind(&a).await;
+    let schedule = format!("/api/posts/{doc}/schedule");
+    let when = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
+        .replace_nanosecond(0)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let res = call(&b, "PUT", &schedule, json!({"publishAt": when})).await;
+    assert_eq!(res.status, 200, "schedule: {}", res.json);
+
+    behind(&a).await;
+    let res = send(&b, "DELETE", &schedule, None).await;
+    assert!(res.status.is_success(), "unschedule: {}", res.json);
+
+    change(&a, settings(1)).await;
+    let res = call(
+        &b,
+        "PATCH",
+        "/api/globals/settings",
+        json!({"title": "Site"}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "global: {}", res.json);
+}
+
+/// A write refused by its rights is refused before its body is read, and the layer that
+/// keeps a body to run again reads none of it either.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_refused_write_has_its_body_left_unread(pool: PgPool) {
+    use axum::body::HttpBody;
+    use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let a = admin_app(pool.clone()).await;
+    ok(&a, "POST", "/api/admin/collections", posts(&[])).await;
+    let viewer = common::app_as(&pool, "v@example.com", "viewer").await;
+    let pulled = Arc::new(AtomicBool::new(false));
+    let body = {
+        let pulled = pulled.clone();
+        let big = json!({"title": "x".repeat(1024 * 1024)}).to_string();
+        // Of exact size, as a JSON body with its length is: one a layer could buffer whole.
+        http_body_util::Full::new(axum::body::Bytes::from(big))
+            .inspect_frame(move |_| pulled.store(true, Ordering::SeqCst))
+    };
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/posts")
+        .header("content-type", "application/json");
+    let body = axum::body::Body::new(body);
+    assert!(body.size_hint().exact().is_some());
+    let res = common::send_body(&viewer, req, body).await;
+    assert_problem(&res, 403);
+    assert!(!pulled.load(Ordering::SeqCst), "the body was read");
 }
 
 /// A spool directory and a local `default` storage, under one temporary directory.
@@ -188,9 +324,12 @@ async fn files(pool: &PgPool) -> i64 {
         .unwrap()
 }
 
-/// A write to an upload collection stores or fetches its file before its transaction, so
-/// a stale server refuses it as before rather than run it twice; it has caught up after,
-/// so the caller's own retry lands.
+/// A create or update in an upload collection may store, fetch or claim its file before
+/// its transaction, so a stale server refuses it as before rather than run it twice; it has
+/// caught up after, so the caller's own retry lands. The multipart create pins the multipart
+/// rule, which holds whatever the collection; the JSON update pins the upload rule, and
+/// would land if it were gone. A publish does no file work outside its transaction, so in
+/// the same collection it runs again.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn an_upload_on_a_server_behind_is_409_and_runs_once(pool: PgPool) {
     let d = dirs();
@@ -203,7 +342,7 @@ async fn an_upload_on_a_server_behind_is_409_and_runs_once(pool: PgPool) {
         assert_eq!(res.status, 201, "setup: {}", res.json);
         signed_in(app, ADMIN).await
     };
-    let media = |fields: Value| json!({"slug": "media", "upload": true, "fields": fields});
+    let media = |fields: Value| json!({"slug": "media", "upload": true, "versions": {"drafts": true}, "fields": fields});
     let alt = json!({"name": "alt", "type": "text"});
     ok(&a, "POST", "/api/admin/collections", media(json!([alt]))).await;
     let image = png(2, 2);
@@ -237,6 +376,18 @@ async fn an_upload_on_a_server_behind_is_409_and_runs_once(pool: PgPool) {
     let uri = format!("/api/media/{}", id(&first.json));
     let res = call(&b, "PATCH", &uri, json!({"alt": "x"})).await;
     assert_problem(&res, 409);
-    let doc = ok(&a, "GET", &uri, Value::Null).await;
+    let doc = ok(&a, "GET", &format!("{uri}?draft=true"), Value::Null).await;
     assert!(doc["alt"].is_null(), "nothing written: {doc}");
+
+    change(
+        &a,
+        media(
+            json!([alt, {"name": "credit", "type": "text"}, {"name": "by", "type": "text"},
+            {"name": "on", "type": "text"}]),
+        ),
+    )
+    .await;
+    let entries = json!({"documents": [{"collection": "media", "id": id(&first.json)}]});
+    let res = call(&b, "POST", "/api/publish-batch", entries).await;
+    assert_eq!(res.status, 200, "{}", res.json);
 }

@@ -230,11 +230,13 @@ async fn unique_values_are_field_errors(pool: PgPool) {
     );
 }
 
-/// Changed behind the server's back: no NOTIFY, so its cache keeps the old version. The
-/// save fails its version check, the server catches up and runs it again, so it lands; a
-/// save racing a change on a server that had heard stays a 409 (tests/stale_server.rs).
+/// Changed behind the server's back, on a server that never listens: its cache keeps the
+/// old version, so every save fails its version check, the server catches up and runs it
+/// again, and it lands, once. A save racing a change on a server that had heard stays a
+/// 409 (tests/stale_server.rs).
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn saves_on_a_server_behind_a_changed_schema_land(pool: PgPool) {
+    tachyon_api::deafen_next_listener(&pool);
     let app = app_with_posts(pool.clone()).await;
     for _ in 0..10 {
         sqlx::query("UPDATE collections SET schema_version = schema_version + 1")
@@ -244,6 +246,14 @@ async fn saves_on_a_server_behind_a_changed_schema_land(pool: PgPool) {
         let sent = send(&app, "POST", "/api/posts", Some(r#"{"title": "x"}"#)).await;
         assert_eq!(sent.status, 201, "{}", sent.json);
     }
+    let made: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM documents d JOIN collections c ON c.id = d.collection_id
+         WHERE c.schema->>'slug' = 'posts'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(made, 10);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

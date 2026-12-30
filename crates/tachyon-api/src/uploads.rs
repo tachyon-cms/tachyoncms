@@ -406,6 +406,18 @@ pub(crate) struct Stored {
     pub fields: Map<String, Value>,
 }
 
+/// Whether `headers` send a `multipart/form-data` body: an upload, which may carry a file.
+pub(crate) fn is_multipart(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("multipart/form-data")
+        })
+}
+
 impl UploadBody {
     /// Reads `req`'s body. JSON keeps its 10 MiB cap. A multipart body holds at most one
     /// `file` part, streamed to a spool file in `temp_dir` and refused one byte past
@@ -436,19 +448,15 @@ impl UploadBody {
         file_limit: Option<u64>,
         temp_dir: &Path,
     ) -> Result<Self, ApiError> {
+        if !is_multipart(req.headers()) {
+            let body = Json::<Value>::from_request(req, &()).await;
+            return Self::pasted(json_body(body)?, file_limit);
+        }
         let kind = req
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
-        if !kind
-            .trim_start()
-            .to_ascii_lowercase()
-            .starts_with("multipart/form-data")
-        {
-            let body = Json::<Value>::from_request(req, &()).await;
-            return Self::pasted(json_body(body)?, file_limit);
-        }
         let boundary = multer::parse_boundary(kind)
             .map_err(|e| ApiError::BadRequest(format!("bad multipart content type: {e}")))?;
         let mut allowed = vec![DATA, OLD_DATA];
