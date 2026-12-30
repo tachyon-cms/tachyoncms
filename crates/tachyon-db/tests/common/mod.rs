@@ -37,7 +37,7 @@ pub async fn account(pool: &PgPool, email: &str, role: &str) -> Uuid {
             password_hash: "hash",
             role,
         },
-        false,
+        None,
     )
     .await
     .unwrap()
