@@ -246,6 +246,9 @@ async fn main() -> anyhow::Result<()> {
                 tracing::info!(count, "wiped the logins of users an older server deleted");
             }
             tracing::info!(addr = %config.listen, "listening");
+            if let Some(warning) = config::database_tls_warning(&config.database_url) {
+                tracing::warn!("{warning}");
+            }
             let has_accounts = tachyon_db::auth::has_accounts(&pool).await?;
             let token = if has_accounts {
                 None
