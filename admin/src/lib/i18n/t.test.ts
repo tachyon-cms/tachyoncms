@@ -3,6 +3,9 @@ import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
 import builder from "./builder.json";
 import deleting from "./builder-delete.json";
+import history from "./history.json";
+import locks from "./locks.json";
+import trash from "./trash.json";
 import en from "./en.json";
 import roles from "./roles.json";
 import account from "./account.json";
@@ -39,7 +42,7 @@ test("every literal key exists and every key is used", () => {
       used.add(key);
     }
   }
-  const keys = new Set([...Object.keys(en), ...Object.keys(builder), ...Object.keys(deleting), ...Object.keys(users), ...Object.keys(roles), ...Object.keys(account)].map((key) => key.replace(/_(one|other)$/, "")));
+  const keys = new Set([...Object.keys(en), ...Object.keys(builder), ...Object.keys(deleting), ...Object.keys(users), ...Object.keys(roles), ...Object.keys(account), ...Object.keys(history), ...Object.keys(trash), ...Object.keys(locks)].map((key) => key.replace(/_(one|other)$/, "")));
   expect([...used].filter((key) => !keys.has(key))).toEqual([]);
   expect([...keys].filter((key) => !used.has(key))).toEqual([]);
 });
@@ -81,4 +84,11 @@ test("every file using the builder's text loads it first", () => {
 
 test("no builder text points writers at a plan step", () => {
   for (const text of [...Object.values(builder), ...Object.values(deleting)]) expect(text).not.toMatch(/\bsteps?\b/i);
+});
+
+test("history, trash and locks text each live in their own file", () => {
+  for (const [prefix, own] of [["history.", history], ["trash.", trash], ["locks.", locks]] as [string, Record<string, string>][]) {
+    expect(Object.keys(en).filter((key) => key.startsWith(prefix))).toEqual([]);
+    expect(Object.keys(own).filter((key) => !key.startsWith(prefix))).toEqual([]);
+  }
 });

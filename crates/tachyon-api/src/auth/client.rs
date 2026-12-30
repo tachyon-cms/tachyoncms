@@ -65,7 +65,7 @@ pub fn client_ip(
     trusted: &[IpNet],
     header: ClientIpHeader,
 ) -> IpAddr {
-    let is_trusted = |ip: &IpAddr| trusted.iter().any(|n| n.contains(ip));
+    let is_trusted = |ip: &IpAddr| is_trusted(ip, trusted);
     let peer = peer.to_canonical();
     if !is_trusted(&peer) {
         return peer;
@@ -102,6 +102,11 @@ pub fn client_ip(
         }
     }
     last
+}
+
+/// Whether `ip`, canonical, is one of the `trusted` proxies.
+fn is_trusted(ip: &IpAddr, trusted: &[IpNet]) -> bool {
+    trusted.iter().any(|n| n.contains(ip))
 }
 
 /// `1.2.3.4`, `1.2.3.4:80`, `::1`, `[::1]` or `[::1]:80`.
@@ -152,6 +157,43 @@ pub fn client_key(ip: IpAddr) -> String {
 pub(crate) struct Client {
     pub key: String,
     pub ip: IpAddr,
+    /// Whether the socket's peer is a trusted proxy, whose `client_ip_header` is read.
+    pub peer_trusted: bool,
+}
+
+impl Client {
+    /// The client `parts` comes from, as `state`'s proxy settings read it.
+    pub(crate) fn of(parts: &Parts, state: &AppState) -> Self {
+        let config = &state.auth.config;
+        let peer = peer(parts);
+        let ip = client_ip(
+            peer,
+            &parts.headers,
+            &config.trusted_proxies,
+            config.client_ip_header,
+        );
+        Self {
+            key: client_key(ip),
+            ip,
+            peer_trusted: is_trusted(&peer.to_canonical(), &config.trusted_proxies),
+        }
+    }
+}
+
+/// The socket's peer, or `0.0.0.0` when served without connect info.
+pub(crate) fn peer(parts: &Parts) -> IpAddr {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    match parts.extensions.get::<ConnectInfo<SocketAddr>>() {
+        Some(c) => c.0.ip(),
+        None => {
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "served without connect info, so every client shares one limit; serve with into_make_service_with_connect_info::<SocketAddr>()"
+                );
+            });
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        }
+    }
 }
 
 impl FromRequestParts<AppState> for Client {
@@ -161,29 +203,7 @@ impl FromRequestParts<AppState> for Client {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        let peer = match parts.extensions.get::<ConnectInfo<SocketAddr>>() {
-            Some(c) => c.0.ip(),
-            None => {
-                WARNED.call_once(|| {
-                    tracing::warn!(
-                        "served without connect info, so every client shares one wrong-password limit; serve with into_make_service_with_connect_info::<SocketAddr>()"
-                    );
-                });
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-            }
-        };
-        let config = &state.auth.config;
-        let ip = client_ip(
-            peer,
-            &parts.headers,
-            &config.trusted_proxies,
-            config.client_ip_header,
-        );
-        Ok(Self {
-            key: client_key(ip),
-            ip,
-        })
+        Ok(Self::of(parts, state))
     }
 }
 

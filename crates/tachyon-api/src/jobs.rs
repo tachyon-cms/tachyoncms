@@ -629,6 +629,7 @@ mod tests {
         let lease = Duration::from_millis(600);
         add(&pool, "test", db_now(&pool).await).await;
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: std::sync::Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -672,6 +673,7 @@ mod tests {
         let other = PgPool::connect_with(connect).await.unwrap();
         add(&pool, "test", db_now(&pool).await).await;
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: std::sync::Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -713,6 +715,7 @@ mod tests {
         let other = PgPool::connect_with(connect).await.unwrap();
         add(&pool, "test", db_now(&pool).await).await;
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: std::sync::Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -725,17 +728,40 @@ mod tests {
         };
         let job = jobs::claim(&pool, lease).await.unwrap().unwrap();
         let _held = keep_leased(&state, &job, lease).await.unwrap();
-        // Ends every connection but this one, the heartbeats' included.
+        // Ends every connection but this one, the heartbeats' included, and waits until
+        // they're gone: a beat still going out on the old one lands before `until` is read.
         let mut killer = other.acquire().await.unwrap();
         sqlx::query(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+            "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
              WHERE datname = current_database() AND pid <> pg_backend_pid()",
         )
         .execute(&mut *killer)
         .await
         .unwrap();
         drop(killer);
-        tokio::time::sleep(lease * 3).await;
+        let leased_until = async || -> OffsetDateTime {
+            sqlx::query_scalar("SELECT locked_until FROM jobs WHERE id = $1")
+                .bind(job.id)
+                .fetch_one(&other)
+                .await
+                .unwrap()
+        };
+        let until = leased_until().await;
+        // Only a beat on a fresh connection moves it now. Waiting on that, not a set time,
+        // keeps how long a connection takes to open under load out of it.
+        let mut renewed = false;
+        for _ in 0..500 {
+            if leased_until().await > until {
+                renewed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            renewed,
+            "no heartbeat after the heartbeats' connection died"
+        );
+        // The `renewed` check above is the proof; this only confirms the lease still holds.
         assert!(
             jobs::claim(&other, lease).await.unwrap().is_none(),
             "still leased after the heartbeats' connection died"
@@ -746,6 +772,7 @@ mod tests {
     async fn a_dropped_run_leaves_its_handler_listed(pool: PgPool) {
         let id = add(&pool, "test-hang", db_now(&pool).await).await;
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: std::sync::Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),

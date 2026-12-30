@@ -547,6 +547,38 @@ async fn restore_reports_both_copies(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn restore_refused_for_missing_links_alone_says_so(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let schema = json!({"slug": "pins", "fields": [
+        {"name": "category", "type": "relationship", "relationTo": "categories"}]});
+    ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    let cat = create(&admin, "categories", json!({"name": "News"})).await;
+    let post = create(&admin, "posts", json!({"title": "Hello", "category": cat})).await;
+    ok(&admin, "POST", &format!("/api/posts/{post}/publish"), None).await;
+    let pin = create(&admin, "pins", json!({"category": cat})).await;
+    trash(&admin, "posts", &post).await;
+    trash(&admin, "pins", &pin).await;
+    trash(&admin, "categories", &cat).await;
+    let purge = call(
+        &admin,
+        "DELETE",
+        &format!("/api/categories/trash/{cat}"),
+        None,
+    )
+    .await;
+    assert_eq!(purge.status, 204, "{}", purge.json);
+
+    // With drafts, each copy says which it is, and the refusal is still a missing link.
+    let res = restore(&admin, "posts", &post).await;
+    both_copies(&res, "category", MISSING);
+    assert_eq!(res.json["code"], "missing-link", "{}", res.json);
+    // Without drafts, the bare message.
+    let res = restore(&admin, "pins", &pin).await;
+    errors(&res, "category", MISSING);
+    assert_eq!(res.json["code"], "missing-link", "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn trash_lists_like_a_list(pool: PgPool) {
     let admin = blog(&pool).await;
     ok(
@@ -644,4 +676,127 @@ async fn purge_takes_jobs_and_spares_the_living(pool: PgPool) {
     let res = ok(&admin, "GET", &format!("/api/posts/{live}"), None).await;
     assert_eq!(res["category"]["name"], "News");
     trash(&admin, "posts", &live).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_trashed_document_reads_like_its_list_row(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let post = create(&admin, "posts", json!({"title": "Gone"})).await;
+    trash(&admin, "posts", &post).await;
+    let list = ok(&admin, "GET", "/api/posts/trash", None).await;
+    let one = ok(&admin, "GET", &format!("/api/posts/trash/{post}"), None).await;
+    assert_eq!(one, list["docs"][0]);
+    assert!(one["deletedAt"].is_string());
+    let sel = ok(
+        &admin,
+        "GET",
+        &format!("/api/posts/trash/{post}?select[title]=true"),
+        None,
+    )
+    .await;
+    assert_eq!(sel["title"], "Gone");
+    assert!(sel.get("related").is_none());
+    assert_problem(
+        &call(
+            &admin,
+            "GET",
+            &format!("/api/posts/trash/{post}?depth=1"),
+            None,
+        )
+        .await,
+        400,
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_live_or_unknown_id_is_a_404(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let live = create(&admin, "posts", json!({"title": "Here"})).await;
+    for id in [
+        live.as_str(),
+        "00000000-0000-0000-0000-000000000000",
+        "nope",
+    ] {
+        assert_problem(
+            &call(&admin, "GET", &format!("/api/posts/trash/{id}"), None).await,
+            404,
+        );
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn out_of_reach_is_a_404(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let author = app_as(&pool, "author@example.com", "author").await;
+    let other = app_as(&pool, "other@example.com", "author").await;
+    let post = create(&author, "posts", json!({"title": "Mine"})).await;
+    trash(&author, "posts", &post).await;
+    let uri = format!("/api/posts/trash/{post}");
+    assert_problem(&call(&other, "GET", &uri, None).await, 404);
+    assert_eq!(ok(&author, "GET", &uri, None).await["id"], post);
+    assert_eq!(ok(&admin, "GET", &uri, None).await["id"], post);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn it_takes_delete_and_read_drafts(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let editor = app_as(&pool, "editor@example.com", "editor").await;
+    let viewer = app_as(&pool, "viewer@example.com", "viewer").await;
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let post = create(&admin, "posts", json!({"title": "Draft"})).await;
+    trash(&admin, "posts", &post).await;
+    let uri = format!("/api/posts/trash/{post}");
+    assert_problem(&call(&viewer, "GET", &uri, None).await, 403);
+    assert_problem(&call(&anon, "GET", &uri, None).await, 401);
+    assert_eq!(call(&editor, "GET", &uri, None).await.status, 200);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_single_read_follows_the_list_in_every_kind_of_collection(pool: PgPool) {
+    let admin = blog(&pool).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]})),
+    )
+    .await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "settings", "kind": "global",
+                    "fields": [{"name": "title", "type": "text"}]})),
+    )
+    .await;
+    let up = common::upload(
+        &admin,
+        "POST",
+        "/api/media",
+        Some(&common::png(2, 2)),
+        "a.png",
+        None,
+    )
+    .await;
+    assert_eq!(up.status, 201, "{}", up.json);
+    let file = up.json["doc"]["id"]
+        .as_str()
+        .or_else(|| up.json["id"].as_str())
+        .unwrap()
+        .to_owned();
+    trash(&admin, "media", &file).await;
+    let list = ok(&admin, "GET", "/api/media/trash", None).await;
+    let one = ok(&admin, "GET", &format!("/api/media/trash/{file}"), None).await;
+    assert_eq!(one, list["docs"][0]);
+    assert!(one["filename"].is_string(), "{one}");
+    // No trash for users or globals, whatever the id.
+    for slug in ["users", "settings"] {
+        let uri = format!("/api/{slug}/trash/{}", Uuid::nil());
+        assert_problem(&call(&admin, "GET", &uri, None).await, 404);
+    }
+    // A malformed id is a 404 before a bad parameter is a 400.
+    assert_problem(
+        &call(&admin, "GET", "/api/posts/trash/nope?depth=1", None).await,
+        404,
+    );
 }

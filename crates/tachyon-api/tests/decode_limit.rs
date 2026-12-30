@@ -6,7 +6,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use common::{ADMIN, PASSWORD, send, signed_in, upload};
+use common::{ADMIN, PASSWORD, send, setup_json, signed_in, upload};
 use serde_json::json;
 use sqlx::PgPool;
 use tachyon_api::{Options, UploadsConfig};
@@ -31,8 +31,10 @@ async fn one_decode_runs_at_a_time_when_set_to_one(pool: PgPool) {
         },
         ..Options::default()
     };
-    let app = tachyon_api::router_with(pool, options).await.unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    let body = setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     let app = signed_in(app, ADMIN).await;

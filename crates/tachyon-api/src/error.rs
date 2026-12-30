@@ -3,7 +3,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use tachyon_core::FieldError;
 use tachyon_db::DbError;
-use tachyon_db::documents::MISSING_LINK;
+use tachyon_db::documents::is_missing_link;
 use uuid::Uuid;
 
 /// What a write whose `updatedAt` no longer matches the copy it writes is told: a publish's
@@ -25,6 +25,11 @@ pub(crate) const SCHEMA_CHANGED: &str =
 /// tell it from other conflicts (`folders::retry_stale`).
 #[derive(Clone, Copy)]
 pub(crate) struct SchemaChangedIn(pub Uuid);
+
+/// On a coded error's response: its `code`, so a layer can tell refusals apart without
+/// reading the body.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProblemCode(pub(crate) &'static str);
 
 /// Every API error, rendered as RFC 9457 `application/problem+json`.
 #[derive(Debug)]
@@ -73,10 +78,10 @@ pub enum ApiError {
     /// The cause is logged, never sent to the client.
     Internal(String),
     /// A publish whose draft differs from the published copy outside its `onlyFields`:
-    /// those the caller can read, and how many others.
+    /// those the caller can read, and `hidden` when only fields they can't read differ.
     OutsideFields {
         fields: Vec<String>,
-        hidden: usize,
+        hidden: bool,
     },
     /// A publish whose `updatedAt`, or a PATCH whose `Tachyon-If-Updated-At`, no longer
     /// matches the copy it writes.
@@ -132,6 +137,7 @@ impl From<DbError> for ApiError {
                 Self::Forbidden("An access rule doesn't let you change this document.".into())
             }
             DbError::IdTaken => Self::Conflict(ID_TAKEN.into()),
+            DbError::SetupToken => Self::setup_token(),
             DbError::SchemaInUse(why) => Self::Conflict(why).coded("referenced"),
             DbError::Stale { label } => Self::Conflict(format!(
                 "{label} changed since you opened it. Reload it and try again."
@@ -160,6 +166,15 @@ impl From<DbError> for ApiError {
 }
 
 impl ApiError {
+    /// A setup whose token is missing or wrong.
+    pub(crate) fn setup_token() -> Self {
+        Self::Forbidden(
+            "The setup token is missing or wrong. It's in the server log, or run tachyon setup-token on the host."
+                .into(),
+        )
+        .coded("setup_token")
+    }
+
     /// This error answered with `code`.
     pub(crate) fn coded(self, code: &'static str) -> Self {
         Self::Coded {
@@ -190,7 +205,7 @@ impl ApiError {
         let mut extra = None;
         // A machine word for refusals a client acts on, so it never matches message text.
         let mut code = None;
-        let mut hidden_n = None;
+        let mut hidden_only = None;
         let (status, title, detail, errors) = match self {
             Self::NeedsConfirmation { detail, preview } => {
                 code = Some("confirm");
@@ -207,11 +222,11 @@ impl ApiError {
             Self::OutsideFields { fields, hidden } => {
                 code = Some("outside");
                 extra = Some(("fields", json!(fields)));
-                hidden_n = Some(hidden);
-                let unread = match hidden {
-                    0 => String::new(),
-                    1 => " (and 1 field you can't read)".to_owned(),
-                    n => format!(" (and {n} fields you can't read)"),
+                hidden_only = Some(hidden);
+                let unread = if hidden {
+                    ", in fields you can't read"
+                } else {
+                    ""
                 };
                 (
                     StatusCode::CONFLICT,
@@ -299,7 +314,7 @@ impl ApiError {
             ),
             Self::Validation(e) => {
                 // Judged before capping: a hidden error is no missing link.
-                if !e.is_empty() && e.iter().all(|e| e.message == MISSING_LINK) {
+                if !e.is_empty() && e.iter().all(|e| is_missing_link(&e.message)) {
                     code = Some("missing-link");
                 }
                 (
@@ -344,13 +359,26 @@ impl ApiError {
         if let Some(code) = code {
             body["code"] = code.into();
         }
-        if let Some(hidden) = hidden_n {
+        if let Some(hidden) = hidden_only {
             body["hidden"] = hidden.into();
         }
         if let Some((key, value)) = extra {
             body[key] = value;
         }
         (status, body)
+    }
+}
+
+impl ApiError {
+    /// The `Retry-After` this error answers with, a coded one's too.
+    fn retry_after(&self) -> Option<u64> {
+        match self {
+            Self::TooManyRequests { retry_after, .. } | Self::Busy { retry_after, .. } => {
+                Some(*retry_after)
+            }
+            Self::Coded { inner, .. } => inner.retry_after(),
+            _ => None,
+        }
     }
 }
 
@@ -364,10 +392,9 @@ impl IntoResponse for ApiError {
             Self::SchemaChanged(id) => Some(SchemaChangedIn(id)),
             _ => None,
         };
-        let retry = match self {
-            Self::TooManyRequests { retry_after, .. } | Self::Busy { retry_after, .. } => {
-                Some(retry_after)
-            }
+        let retry = self.retry_after();
+        let code = match &self {
+            Self::Coded { code, .. } => Some(ProblemCode(code)),
             _ => None,
         };
         let (status, body) = self.problem();
@@ -387,6 +414,9 @@ impl IntoResponse for ApiError {
         if let Some(c) = changed {
             res.extensions_mut().insert(c);
         }
+        if let Some(c) = code {
+            res.extensions_mut().insert(c);
+        }
         res
     }
 }
@@ -399,6 +429,7 @@ impl IntoResponse for ApiError {
 mod tests {
     use super::*;
     use sqlx::PgPool;
+    use tachyon_db::documents::MISSING_LINK;
 
     #[tokio::test]
     async fn a_long_list_of_errors_is_sent_capped() {
@@ -448,6 +479,15 @@ mod tests {
         let max = tachyon_core::validate::MAX_ERRORS;
         assert_eq!(code(vec![e(MISSING_LINK); max + 5]), "missing-link");
         assert_eq!(code(vec![e(MISSING_LINK), e("is required")]), json!(null));
+        // A restore's errors each say their copy, with drafts.
+        let draft = e(&format!("the draft: {MISSING_LINK}"));
+        let published = e(&format!("the published copy: {MISSING_LINK}"));
+        assert_eq!(code(vec![draft.clone(), published]), "missing-link");
+        assert_eq!(code(vec![draft, e("the draft: is required")]), json!(null));
+        assert_eq!(
+            code(vec![e(&format!("a copy: {MISSING_LINK}"))]),
+            json!(null)
+        );
         let hidden = e(tachyon_core::validate::HIDDEN_ERRORS);
         assert_eq!(code(vec![e(MISSING_LINK), hidden]), json!(null));
         assert_eq!(code(vec![]), json!(null));
