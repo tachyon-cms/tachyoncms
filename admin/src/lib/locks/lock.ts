@@ -1,0 +1,202 @@
+import { ApiError } from "#lib/api/errors.ts";
+import { heldRequest, type Schema } from "#lib/session.svelte.ts";
+
+export type Holder = { id: string; name: string | null };
+export type LockEvent =
+  | { kind: "held"; until: string }
+  | { kind: "locked"; by: Holder; lastActive: string; self: boolean; retake: boolean }
+  | { kind: "taken"; by: Holder }
+  | { kind: "lapsed" }
+  | { kind: "off" }
+  | { kind: "refused" };
+
+export type Lock = {
+  take(takeOver?: boolean): Promise<LockEvent>;
+  activity(): void;
+  visible(shown: boolean): void;
+  taken(by: Holder): void;
+  release(keepalive?: boolean): void;
+  headers(): Record<string, string>;
+  stop(): void;
+};
+
+/** How long a lock on `schema`'s documents lasts, in seconds, or null when they don't lock (P7). */
+export function lockSeconds(schema: Schema): number | null {
+  const l = schema.lockDocuments;
+  if (l === false || schema.kind === "block" || schema.slug === "users" || schema.slug === "folders") return null;
+  return typeof l === "object" && l ? l.duration : 300;
+}
+
+/** Whoever took the lock when a renew comes back with a new token: the server can't say. */
+const SOMEONE: Holder = { id: "", name: null };
+const RETRIES = 5;
+
+let current: Lock | null = null;
+
+/** The current lock's write headers, or none without one. */
+export const lockHeaders = (): Record<string, string> => current?.headers() ?? {};
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** The take-renew-release loop for the document at `path` (D9). The token lives only in
+ * this closure: never in storage, a URL or page state. */
+export function createLock(o: { path: string; seconds: number; me: string; on: (e: LockEvent) => void; now?: () => number }): Lock {
+  const url = `${o.path}/lock`;
+  const now = o.now ?? Date.now;
+  let token: string | null = null;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let lastActivity = now();
+  let active = false;
+  let shown = true;
+  let lapsed = false;
+  let stopped = false;
+  /** When the last take or renew answered; a lock older than a duration has lapsed at the server. */
+  let renewedAt = 0;
+  /** Bumped by release and stop, so a take still on its way can tell it is no longer wanted. */
+  let gen = 0;
+  let inflight: Promise<LockEvent> | null = null;
+
+  const halt = () => {
+    clearInterval(timer);
+    timer = undefined;
+  };
+  const emit = (e: LockEvent) => {
+    if (!stopped) o.on(e);
+    return e;
+  };
+  const give = (t: string, keepalive = false) => {
+    // A same-origin fetch, so a pagehide's release still carries the cookie; failures don't matter.
+    fetch(url, { method: "DELETE", keepalive, credentials: "same-origin", redirect: "error", headers: { "tachyon-lock-token": t } }).catch(() => {});
+  };
+  const lost = (by: Holder) => {
+    token = null;
+    halt();
+    return emit({ kind: "taken", by });
+  };
+  /** What a take released or stopped on its way comes to: no lock, and nobody told. */
+  const GONE: LockEvent = { kind: "refused" };
+
+  const tick = () => {
+    if (now() - lastActivity >= o.seconds * 1000) {
+      halt();
+      lapsed = true;
+      emit({ kind: "lapsed" });
+    } else if (shown && active && !inflight) {
+      active = false;
+      // A renew that fails outright tries again at the next tick.
+      take().catch(() => {});
+    }
+  };
+
+  async function post(g: number, takeOver?: boolean): Promise<{ lockToken: string; until: string }> {
+    const json = { ...(token ? { lockToken: token } : {}), ...(takeOver ? { takeOver: true } : {}) };
+    for (let tries = 0; ; tries++) {
+      try {
+        // Held over a re-sign-in as every other call is: a session that ended mid-edit renews
+        // once the same person signs back in (D7).
+        return await heldRequest("POST", url, { json });
+      } catch (e) {
+        const busy = e instanceof ApiError && e.status === 503 && e.code === "busy";
+        if (!busy || tries >= RETRIES || g !== gen) throw e;
+        const wait = e.extra.retryAfter;
+        await sleep((typeof wait === "number" ? wait : 1) * 1000);
+        if (g !== gen) throw e;
+      }
+    }
+  }
+
+  async function run(takeOver?: boolean): Promise<LockEvent> {
+    const sent = token;
+    const g = gen;
+    // This tab lapsed (idle, or hidden), so a new token is just a new take. After a quiet
+    // two thirds the row may expire on the renew's boundary; a real takeover in that window
+    // is caught by the save's stale check [B8]. A clock that went back counts as lapsed.
+    const since = now() - renewedAt;
+    const expired = lapsed || since < 0 || since >= (o.seconds * 2000) / 3;
+    try {
+      const r = await post(g, takeOver);
+      if (g !== gen) {
+        // Released or stopped meanwhile: whatever came back is nobody's.
+        give(r.lockToken);
+        return GONE;
+      }
+      if (sent && !takeOver && !expired && r.lockToken !== sent) {
+        // A lock this tab kept renewing was taken over and released: the form may be behind.
+        give(r.lockToken);
+        return lost(SOMEONE);
+      }
+      token = r.lockToken;
+      lapsed = false;
+      renewedAt = now();
+      halt();
+      timer = setInterval(tick, (o.seconds * 1000) / 3);
+      return emit({ kind: "held", until: r.until });
+    } catch (e) {
+      if (!(e instanceof ApiError)) throw e;
+      if (g !== gen) return GONE;
+      if (e.status === 409 && e.code === "locked") {
+        token = null;
+        halt();
+        return emit({
+          kind: "locked",
+          by: e.extra.lockedBy as Holder,
+          lastActive: String(e.extra.lastActive),
+          self: (e.extra.lockedBy as Holder | undefined)?.id === o.me,
+          retake: sent !== null,
+        });
+      }
+      if (e.status === 409 && e.code === "lock_taken") return lost(e.extra.takenBy as Holder);
+      if (e.status === 404 || e.status === 403) {
+        token = null;
+        halt();
+        return emit({ kind: e.status === 404 && e.code === "locking_off" ? "off" : "refused" });
+      }
+      throw e;
+    }
+  }
+
+  /** One take at a time: a second plain take shares the first; a takeover waits for it. */
+  function take(takeOver?: boolean): Promise<LockEvent> {
+    if (inflight) return takeOver ? inflight.catch(() => {}).then(() => take(takeOver)) : inflight;
+    const p = run(takeOver).finally(() => {
+      if (inflight === p) inflight = null;
+    });
+    inflight = p;
+    return p;
+  }
+
+  const lock: Lock = {
+    take,
+    activity() {
+      lastActivity = now();
+      active = true;
+      if (lapsed && token) take().catch(() => {});
+    },
+    visible(v) {
+      shown = v;
+      if (!v) halt();
+      // Only a lock this tab holds is taken again; a lost one waits for the person.
+      else if (token) take().catch(() => {});
+    },
+    taken: (by) => void lost(by),
+    release(keepalive = false) {
+      gen++;
+      // A take after this one starts afresh, not on the one now given up.
+      inflight = null;
+      halt();
+      if (token) give(token, keepalive);
+      token = null;
+    },
+    headers: () => ({ "tachyon-if-not-locked": "true", ...(token ? { "tachyon-lock-token": token } : {}) }),
+    stop() {
+      stopped = true;
+      gen++;
+      // A take after this one starts afresh, not on the one now given up.
+      inflight = null;
+      halt();
+      if (current === lock) current = null;
+    },
+  };
+  current = lock;
+  return lock;
+}

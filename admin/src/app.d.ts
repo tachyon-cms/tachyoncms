@@ -10,6 +10,8 @@ declare global {
     interface PageState {
       trashed?: { slug: string; id: string; title: string };
       created?: boolean;
+      // Restoring from the trashed view hands the edit screen its "“Spring sale” is back." notice.
+      restored?: string;
       // Deleting a content type hands the Content types screen its "Deleted Products." notice.
       deleted?: string;
       // Add new user names who can sign in now (D6). Never the password: page state is kept in

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE jobs SET state = 'done', locked_until = NULL, finished_at = clock_timestamp(),\n               result = $3, error_code = NULL\n           WHERE id = $1 AND attempts = $2 AND state = 'running'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0a1711e3a12f8552e82dff6ad7d6369091491ea6189d00f8d6da89f8313ceaad"
+}

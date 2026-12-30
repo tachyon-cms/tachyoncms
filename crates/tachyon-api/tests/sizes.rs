@@ -26,7 +26,7 @@ use tachyon_media::storage::Storage;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{ADMIN, PASSWORD, Res, send, signed_in, upload};
+use common::{ADMIN, PASSWORD, Res, send, setup_json, signed_in, upload};
 use http_body_util::BodyExt;
 use image::{DynamicImage, Rgb, RgbImage};
 use serde_json::{Value, json};
@@ -91,7 +91,7 @@ async fn admin_with(pool: &PgPool, d: &Dirs, workers: usize, timeout: Duration) 
     let app = tachyon_api::router_with(pool.clone(), options(d, workers, timeout))
         .await
         .unwrap();
-    let setup = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let setup = setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&setup.to_string())).await;
     if res.status != 201 {
         // Already set up by an earlier router over the same database.
@@ -743,7 +743,7 @@ async fn gated_as(
         Arc::new(storage),
     )])));
     let app = tachyon_api::router_with(pool.clone(), o).await.unwrap();
-    let setup = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let setup = setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&setup.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     (gate, signed_in(app, ADMIN).await)
@@ -1510,6 +1510,17 @@ async fn a_deferred_size_write_lets_its_locks_go_at_once(pool: PgPool) {
         why.is_some_and(|w| w.contains("took the file"))
     })
     .await;
+    let code: Option<String> = sqlx::query_scalar(
+        "SELECT error_code FROM jobs WHERE kind = 'image_sizes' AND state <> 'cancelled'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        code.as_deref(),
+        Some("busy"),
+        "a deferral is busy, not a fault"
+    );
     let lock = sqlx::query("SELECT 1 FROM documents WHERE id = $1::uuid FOR UPDATE NOWAIT")
         .bind(&id)
         .execute(&pool)
