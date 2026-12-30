@@ -241,10 +241,11 @@ jobs:
 
   # The admin app in admin/: lint, types, unit tests, the build, then the binary that embeds it,
   # then Playwright against that binary: every test on Chromium, those tagged @cross on Firefox.
-  # WebKit runs every test too, in admin-webkit, so neither job nears its timeout.
+  # WebKit runs every test too, in admin-webkit. Each job takes about 20 minutes, and
+  # apt alone has taken 11 when Ubuntu's mirror was slow, so the timeout leaves room for that.
   admin:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:17
@@ -323,7 +324,7 @@ jobs:
   # Every admin e2e test on WebKit, beside the admin job rather than in it.
   admin-webkit:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:17
