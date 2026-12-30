@@ -101,10 +101,27 @@ pub async fn signed_in(app: Router, email: &str) -> Router {
     ))
 }
 
+/// A new setup token for `pool`, as its owner reads it from `tachyon setup-token`; empty
+/// once setup is done, when the route refuses before it looks at the token.
+pub async fn setup_token(pool: &PgPool) -> String {
+    match tachyon_api::auth::setup_token::replace(pool).await {
+        Ok(token) => token,
+        Err(tachyon_db::DbError::Conflict(_)) => String::new(),
+        Err(e) => panic!("setup token: {e}"),
+    }
+}
+
+/// `POST /api/setup`'s body for Ada at `email` with `password`, and a new setup token.
+pub async fn setup_json(pool: &PgPool, email: &str, password: &str) -> Value {
+    serde_json::json!({
+        "email": email, "name": "Ada", "password": password, "token": setup_token(pool).await,
+    })
+}
+
 /// The API, set up, signed in as its first Admin.
 pub async fn admin_app(pool: PgPool) -> Router {
+    let body = setup_json(&pool, ADMIN, PASSWORD).await;
     let app = tachyon_api::router(pool).await.unwrap();
-    let body = serde_json::json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     signed_in(app, ADMIN).await
@@ -135,7 +152,7 @@ pub async fn add_user(pool: &PgPool, email: &str, role: &str) -> Uuid {
         password_hash: &hash,
         role,
     };
-    tachyon_db::auth::create_account(pool, &users, &new, false)
+    tachyon_db::auth::create_account(pool, &users, &new, None)
         .await
         .unwrap()
 }

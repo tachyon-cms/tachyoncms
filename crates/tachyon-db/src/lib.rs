@@ -102,6 +102,9 @@ pub enum DbError {
     /// or max. Which of those is never said.
     #[error("id taken")]
     IdTaken,
+    /// A first account whose setup token is missing, wrong or replaced.
+    #[error("the setup token is missing or wrong")]
+    SetupToken,
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
 }

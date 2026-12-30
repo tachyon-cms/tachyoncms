@@ -37,7 +37,7 @@ async function leaks(page: Page, secret: string) {
 /** An install of its own with its Admin, signed in on `page`; `api` is that Admin. Stop it after. */
 async function fresh(page: Page, env?: Record<string, string>) {
   const own = await ownInstall({ env });
-  const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD }, headers: { origin: own.base } });
+  const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD, token: own.setupToken }, headers: { origin: own.base } });
   expect(made.status()).toBe(201);
   const api = await apiAs(ADMIN.email, PASSWORD, own.base);
   await signIn(page, { email: ADMIN.email }, own.base);

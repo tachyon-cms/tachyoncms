@@ -461,7 +461,7 @@ test.describe("review and save", () => {
     const own = await ownInstall();
     let api: APIRequestContext | undefined;
     try {
-      const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD }, headers: { origin: own.base } });
+      const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD, token: own.setupToken }, headers: { origin: own.base } });
       expect(made.status()).toBe(201);
       api = await apiAs(ADMIN.email, PASSWORD, own.base);
       await signIn(page, { email: ADMIN.email }, own.base);
@@ -496,7 +496,7 @@ test.describe("review and save", () => {
     const own = await ownInstall();
     let api: APIRequestContext | undefined;
     try {
-      const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD }, headers: { origin: own.base } });
+      const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD, token: own.setupToken }, headers: { origin: own.base } });
       expect(made.status()).toBe(201);
       api = await apiAs(ADMIN.email, PASSWORD, own.base);
       const MARK = "<img src=x onerror=alert(1)>";

@@ -19,10 +19,10 @@ pub enum Published {
         entry: Value,
     },
     /// Not published: the draft differs from the published copy outside `onlyFields`, in
-    /// the fields (or subfield paths) `named` and `hidden` more the key can't read.
+    /// the fields (or subfield paths) `named`, or, when `hidden`, in fields the key can't read.
     Outside {
         named: Vec<String>,
-        hidden: usize,
+        hidden: bool,
     },
     /// Not published: the draft's `updatedAt` isn't the one sent (see [`STALE_SKIP`]).
     Stale,
@@ -38,14 +38,13 @@ pub(super) fn joined(client: &Client, why: &[String]) -> String {
     client.their_words(&why.join("; "))
 }
 
-/// `named`, then `hidden` more the key can't read, as a `!` line lists them.
-pub fn outside_list(named: &[String], hidden: usize) -> String {
+/// `named`, then fields the key can't read when `hidden`, as a `!` line lists them.
+pub fn outside_list(named: &[String], hidden: bool) -> String {
     let mut out = named.join(", ");
-    if hidden > 0 {
-        let s = if hidden == 1 { "" } else { "s" };
-        let more = format!("{hidden} field{s} you can't read");
+    if hidden {
+        let more = "fields you can't read";
         out = match out.is_empty() {
-            true => more,
+            true => more.to_owned(),
             false => format!("{out}, and {more}"),
         };
     }
@@ -91,8 +90,9 @@ pub async fn publish_one(
                 true => vec![],
                 false => vec![client.their_words(&named.join(", "))],
             };
-            // Names it can't give.
-            let hidden = body["hidden"].as_u64().unwrap_or(0) as usize;
+            // Names it can't give: `true`, or a count from an older server.
+            let hidden = (body["hidden"].as_bool())
+                .unwrap_or_else(|| body["hidden"].as_u64().is_some_and(|n| n > 0));
             return Ok(Published::Outside { named, hidden });
         }
         Failure::Status { status: 409, body } if body["code"] == "stale" => {
@@ -255,7 +255,7 @@ mod tests {
         let names: Vec<String> = (0..5000).map(|i| format!("f{i}")).collect();
         let client = answering(
             409,
-            json!({"code": "outside", "fields": names, "hidden": 0}),
+            json!({"code": "outside", "fields": names, "hidden": false}),
         )
         .await;
         let done = publish_one(&client, "posts", id, &json!({}), &Value::Null).await;
@@ -299,11 +299,21 @@ mod tests {
         };
         let done = publish(
             409,
+            json!({"code": "outside", "fields": [], "hidden": true}),
+        )
+        .await;
+        assert!(
+            matches!(&done, Ok(Published::Outside { named, hidden: true }) if named.is_empty()),
+            "{done:?}"
+        );
+        // An older server's count reads as the same.
+        let done = publish(
+            409,
             json!({"code": "outside", "fields": ["a"], "hidden": 2}),
         )
         .await;
         assert!(
-            matches!(&done, Ok(Published::Outside { named, hidden: 2 }) if named == &["a"]),
+            matches!(&done, Ok(Published::Outside { named, hidden: true }) if named == &["a"]),
             "{done:?}"
         );
         let done = publish(409, json!({"code": "stale", "detail": "reworded"})).await;
