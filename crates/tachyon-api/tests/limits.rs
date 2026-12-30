@@ -54,7 +54,7 @@ async fn site(pool: &PgPool, options: Options) -> (Router, Router) {
     let app = tachyon_api::router_with(pool.clone(), options)
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     let admin = common::signed_in(app.clone(), ADMIN).await;
@@ -481,8 +481,13 @@ async fn a_signed_in_callers_failed_setups_are_never_refused(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn failed_setups_are_counted(pool: PgPool) {
-    let (app, _) = site(&pool, limits("off", "2/hour")).await;
-    let setup = |email: &str| json!({"email": email, "name": "B", "password": PASSWORD});
+    // Not set up yet: a setup that has run refuses before it reads the email.
+    let app = tachyon_api::router_with(pool.clone(), limits("off", "2/hour"))
+        .await
+        .unwrap();
+    let token = common::setup_token(&pool).await;
+    let setup =
+        |email: &str| json!({"email": email, "name": "B", "password": PASSWORD, "token": token});
     let post = |body: serde_json::Value| {
         let app = app.clone();
         async move {
@@ -494,6 +499,7 @@ async fn failed_setups_are_counted(pool: PgPool) {
     for _ in 0..3 {
         assert_problem(&post(setup("not an email")).await, 422);
     }
+    assert_eq!(post(setup(ADMIN)).await.status, 201);
     for _ in 0..2 {
         let res = post(setup("b@example.com")).await;
         assert_problem(&res, 409);
