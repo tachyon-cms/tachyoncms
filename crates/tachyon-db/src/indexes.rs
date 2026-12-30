@@ -309,6 +309,14 @@ pub const TIME_INDEXES: [(&str, &str); 3] = [
 /// invalid and any leftover of a `REINDEX CONCURRENTLY` (`<name>_ccnew`, `_ccold`). Under
 /// the build lock, which is taken by polling, so a server waiting its turn holds no
 /// snapshot for the build to wait out; what's there is read once the lock is held.
+///
+/// This is where an index on a table that already has rows goes, never a migration (see
+/// `scripts/check_migrations.py`). Another `(tenant_id, collection_id, <column> DESC, id
+/// DESC)` index on live documents is one more `TIME_INDEXES` entry. Any other shape or
+/// table: `ensure_time_index` hardcodes `documents` and that shape, so change it to take
+/// the table and the full definition, and call it from this loop the same way, one index
+/// per turn of the lock. Keep its name off the `documents_uq_`,
+/// `documents_ix_` and `documents_eq_` prefixes: reconcile and `drop_orphans` own those.
 pub async fn ensure_time_indexes(pool: &PgPool) -> Result<(), DbError> {
     let mut conn = session(pool).await?;
     // One at a time, so a schema change waiting on the lock waits out one build, not three.
