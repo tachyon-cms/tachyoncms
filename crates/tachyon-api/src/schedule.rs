@@ -707,7 +707,10 @@ mod tests {
     #[test]
     fn a_schema_change_runs_again() {
         assert!(matches!(
-            why(ApiError::SchemaChanged(Uuid::nil())),
+            why(ApiError::SchemaChanged(tachyon_db::SchemaAt {
+                collection: Uuid::nil(),
+                version: 1,
+            })),
             JobError::Retry {
                 code: Code::SchemaChanged,
                 ..
