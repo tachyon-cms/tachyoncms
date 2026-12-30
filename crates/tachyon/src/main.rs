@@ -70,9 +70,16 @@ enum UsersCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Set an account's password, end its sessions and clear its lockout. Asks for the
-    /// password on a terminal, or reads one line from stdin.
-    SetPassword { email: String },
+    /// Set an account's password, end its sessions, revoke its API keys and clear its
+    /// lockout. Asks for the password on a terminal, or reads one line from stdin.
+    SetPassword {
+        email: String,
+        /// Leave the account's API keys working. Without it they're revoked, as a password
+        /// change in the admin revokes them: a key made by whoever had the account outlives
+        /// the password otherwise.
+        #[arg(long)]
+        keep_keys: bool,
+    },
     /// Make an account an Admin.
     MakeAdmin { email: String },
 }
@@ -294,10 +301,10 @@ async fn main() -> anyhow::Result<()> {
                 }
                 users_cmd::list(&pool, role.as_deref(), json).await?;
             }
-            UsersCommand::SetPassword { email } => {
+            UsersCommand::SetPassword { email, keep_keys } => {
                 let auth = config.auth_config().map_err(anyhow::Error::msg)?;
                 let auth = tachyon_api::AuthState::new(auth).map_err(anyhow::Error::msg)?;
-                users_cmd::set_password(&pool, &auth, &email).await?;
+                users_cmd::set_password(&pool, &auth, &email, keep_keys).await?;
             }
             UsersCommand::MakeAdmin { email } => users_cmd::make_admin(&pool, &email).await?,
         },

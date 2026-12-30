@@ -1510,6 +1510,17 @@ async fn a_deferred_size_write_lets_its_locks_go_at_once(pool: PgPool) {
         why.is_some_and(|w| w.contains("took the file"))
     })
     .await;
+    let code: Option<String> = sqlx::query_scalar(
+        "SELECT error_code FROM jobs WHERE kind = 'image_sizes' AND state <> 'cancelled'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        code.as_deref(),
+        Some("busy"),
+        "a deferral is busy, not a fault"
+    );
     let lock = sqlx::query("SELECT 1 FROM documents WHERE id = $1::uuid FOR UPDATE NOWAIT")
         .bind(&id)
         .execute(&pool)
