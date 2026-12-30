@@ -14,6 +14,7 @@ mod joins;
 mod media_jobs;
 #[cfg(test)]
 mod multipart_fuzz;
+mod names;
 mod params;
 mod populate;
 mod preview;
