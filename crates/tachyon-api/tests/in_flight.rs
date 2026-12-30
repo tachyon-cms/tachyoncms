@@ -76,7 +76,7 @@ async fn setup(pool: &PgPool, dirs: &tempfile::TempDir) -> Router {
     let app = tachyon_api::router_with(pool.clone(), options(dirs, 0, 0))
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     let admin = signed_in(app, ADMIN).await;
@@ -195,13 +195,12 @@ async fn health_answers_at_the_cap(pool: PgPool) {
     let d = dirs();
     let _ = setup(&pool, &d).await;
     let (app, admin) = capped(&pool, options(&d, 2, 1)).await;
-    // The health routes aren't in this tree yet, so these get the fallback's 404; what
-    // matters is that a full cap, anonymous or outer, never turns them away.
+    // A full cap, anonymous or outer, never turns them away.
     let probes = |app: Router| async move {
         for path in ["/healthz", "/readyz"] {
             let res = send(&app, "GET", path, None).await;
             assert_ne!(res.json["detail"], BUSY, "{path}");
-            assert_eq!(res.status, 404, "{path}: {}", res.json);
+            assert_eq!(res.status, 200, "{path}: {}", res.json);
         }
     };
     let mut held = vec![hold(&app).await];

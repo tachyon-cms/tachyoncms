@@ -362,7 +362,10 @@ pub(crate) async fn check_schema(
     if current == schema_version {
         Ok(())
     } else {
-        Err(DbError::SchemaChanged(collection_id))
+        Err(DbError::SchemaChanged(crate::SchemaAt {
+            collection: collection_id,
+            version: schema_version,
+        }))
     }
 }
 
@@ -377,7 +380,8 @@ pub async fn get<'e>(
         Document,
         // `status_expr` in query.rs: a draft with a publish pending is `scheduled`.
         r#"SELECT id, CASE WHEN status = 'draft' AND id IN (SELECT document_id FROM jobs
-                      WHERE kind = 'publish' AND state IN ('queued', 'running'))
+                      WHERE tenant_id = $1 AND kind = 'publish'
+                        AND state IN ('queued', 'running'))
                   THEN 'scheduled' ELSE status END AS "status!", created_at,
                   CASE WHEN $4 THEN updated_at ELSE published_updated_at END AS "updated_at!",
                   CASE WHEN draft IS NOT NULL THEN published_at END AS published_at, deleted_at,
@@ -583,7 +587,8 @@ pub async fn update_any_in<E: From<DbError>>(
                updated_at = now(), updated_by = COALESCE($5, updated_by)
            WHERE tenant_id = $1 AND collection_id = $2 AND id = $3
            RETURNING id, CASE WHEN status = 'draft' AND id IN (SELECT document_id FROM jobs
-                      WHERE kind = 'publish' AND state IN ('queued', 'running'))
+                      WHERE tenant_id = $1 AND kind = 'publish'
+                        AND state IN ('queued', 'running'))
                   THEN 'scheduled' ELSE status END AS "status!",
                      created_at, updated_at,
                      CASE WHEN draft IS NOT NULL THEN published_at END AS published_at, deleted_at,
@@ -927,10 +932,7 @@ pub fn copy_errors(c: &Collection, copy: DocCopy, errors: Vec<FieldError>) -> Ve
     if !c.schema.drafts() {
         return errors;
     }
-    let which = match copy {
-        DocCopy::Draft => "the draft",
-        DocCopy::Published => "the published copy",
-    };
+    let which = copy_name(copy);
     errors
         .into_iter()
         .map(|e| FieldError {
@@ -938,6 +940,28 @@ pub fn copy_errors(c: &Collection, copy: DocCopy, errors: Vec<FieldError>) -> Ve
             ..e
         })
         .collect()
+}
+
+fn copy_name(copy: DocCopy) -> &'static str {
+    match copy {
+        DocCopy::Draft => "the draft",
+        DocCopy::Published => "the published copy",
+    }
+}
+
+/// Whether `message` is [`MISSING_LINK`], bare or said of one copy by [`copy_errors`].
+pub fn is_missing_link(message: &str) -> bool {
+    let of_copy = |copy| {
+        message
+            .strip_prefix(copy_name(copy))
+            .and_then(|m| m.strip_prefix(": "))
+    };
+    [
+        Some(message),
+        of_copy(DocCopy::Draft),
+        of_copy(DocCopy::Published),
+    ]
+    .contains(&Some(MISSING_LINK))
 }
 
 /// Takes trashed document `id` of `c` out of the trash inside `tx`: each of `prepared`,

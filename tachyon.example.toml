@@ -51,6 +51,8 @@ temp_dir = "/var/tmp/tachyon"   # where uploads wait while they're checked
 timeout = "10m"                 # how long one upload request may take; under 1h
 decodes = 2                     # images decoding at once, each up to max_pixels in memory; 1 to 64
 job_decodes = 1                 # of those, the most size jobs take; under decodes (1 when decodes = 1)
+allow_skip_safe_fetch = false   # let a collection's skipSafeFetch reach private addresses from a URL paste;
+                                # off, it's ignored and a schema setting it is refused. Development only
 
 [limits]
 send_timeout = "60s"            # a client that takes none of an answer for this long is cut off,

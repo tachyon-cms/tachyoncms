@@ -576,7 +576,7 @@ pub(crate) async fn create(
             &users,
             &new,
             &prepared,
-            false,
+            None,
             actor(&principal, decision).map(|a| a.id),
             sent,
         )
@@ -593,6 +593,7 @@ pub(crate) async fn create(
             &users,
             &prepared.data,
             Sent::All,
+            &Held::new(),
             access.linked(),
         )
         .await?;
@@ -761,6 +762,8 @@ pub(crate) async fn update(
                 own_only: false,
             });
             let mut filed_before = None;
+            // The links the locked profile holds, for `filtered_links` to keep.
+            let mut kept = Held::new();
             let doc = documents::update_in(
                 tx,
                 users.id,
@@ -773,7 +776,8 @@ pub(crate) async fn update(
                     filed_before = current.get("folder").cloned();
                     let (next, own) = apply(current)?;
                     let own = own.as_ref().unwrap_or(&next);
-                    vouched_links(access, &users, own, &link_ids(&users, current), vouched)?;
+                    kept = link_ids(&users, current);
+                    vouched_links(access, &users, own, &kept, vouched)?;
                     Ok(next)
                 },
             )
@@ -797,6 +801,7 @@ pub(crate) async fn update(
                 &users,
                 &doc.data.0,
                 sent,
+                &kept,
                 access.linked(),
             )
             .await?;

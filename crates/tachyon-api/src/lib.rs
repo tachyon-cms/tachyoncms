@@ -9,12 +9,15 @@ mod error;
 mod files;
 mod folders;
 mod globals;
+pub mod health;
 mod jobs;
+mod jobs_api;
 mod joins;
 mod limits;
 mod media_jobs;
 #[cfg(test)]
 mod multipart_fuzz;
+mod names;
 mod params;
 mod populate;
 mod preview;
@@ -46,7 +49,8 @@ use tachyon_media::storage::Storages;
 use tower_http::catch_panic::CatchPanicLayer;
 
 pub use admin::{AdminFile, AdminFiles};
-pub use collections::check_upload;
+pub use auth::{AuthConfig, AuthState};
+pub use collections::{SKIP_REFUSED, check_upload};
 #[doc(hidden)]
 pub use documents::{Pause, pause_next_create, pause_next_update};
 pub use error::ApiError;
@@ -58,6 +62,8 @@ pub use preview::LivePreviewConfig;
 #[doc(hidden)]
 pub use schedule::pause_next_scheduled;
 use schemas::Schemas;
+#[doc(hidden)]
+pub use schemas::deafen_next_listener;
 pub use serve::serve;
 #[doc(hidden)]
 pub use trash::pause_next_purge;
@@ -97,6 +103,9 @@ pub struct UploadsConfig {
     pub decodes: usize,
     /// Of those, the most a size job may hold; under `decodes` unless that's 1.
     pub job_decodes: usize,
+    /// Whether a collection's `skipSafeFetch` is honoured (`[uploads]
+    /// allow_skip_safe_fetch`). Off, it's ignored at fetch time and refused at write time.
+    pub allow_skip_safe_fetch: bool,
     pub storages: Arc<Storages>,
 }
 
@@ -106,6 +115,8 @@ pub struct UploadsConfig {
 pub struct UploadLimits {
     pub storages: BTreeMap<String, bool>,
     pub max_pixels: u64,
+    /// See `UploadsConfig::allow_skip_safe_fetch`.
+    pub allow_skip_safe_fetch: bool,
 }
 
 impl UploadsConfig {
@@ -121,6 +132,7 @@ impl UploadsConfig {
                 .map(|(name, s)| (name.clone(), s.is_local()))
                 .collect(),
             max_pixels: self.max_pixels,
+            allow_skip_safe_fetch: self.allow_skip_safe_fetch,
         }
     }
 }
@@ -135,6 +147,7 @@ impl Default for UploadsConfig {
             timeout: Duration::from_secs(600),
             decodes: Self::DECODES,
             job_decodes: Self::JOB_DECODES,
+            allow_skip_safe_fetch: false,
             storages: Arc::default(),
         }
     }
@@ -159,11 +172,33 @@ pub struct Options {
     pub allow_id_on_create: bool,
     /// The admin app's files; `Default` is those built into this binary.
     pub admin: AdminFiles,
+    /// What `/readyz` reports. `None` makes one on the pool's database; the binary passes
+    /// its own so it can drain it on shutdown.
+    pub health: Option<Arc<health::Health>>,
     /// Rate and in-flight limits; `Default` is the production limits.
     pub limits: LimitsConfig,
 }
 
 /// Why the API couldn't start.
+/// One warning per slug made from a field with a read rule, saved before that was refused:
+/// it loads, but makes no slug from that field, and slugs it made already still show it.
+/// Logged each time the schemas are read: at startup and on every reload.
+pub fn slug_source_warnings<'a>(
+    schemas: impl IntoIterator<Item = &'a tachyon_core::CollectionSchema>,
+) -> Vec<String> {
+    schemas
+        .into_iter()
+        .flat_map(|s| {
+            s.slugs_from_ruled_fields().into_iter().map(|(slug, from)| {
+                format!(
+                    "slug {}.{slug} is made from {from}, which has a read rule: its value shows in the slug, so no slug is made from it until `from` changes",
+                    s.slug
+                )
+            })
+        })
+        .collect()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
     #[error(transparent)]
@@ -246,6 +281,11 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         pool.clone(),
         media_jobs::REQUEUE_HASHES_EVERY,
     ));
+    let health = options
+        .health
+        .unwrap_or_else(|| health::Health::new((*pool.connect_options()).clone()));
+    health.watch_listener(schemas::spawn_listener(pool.clone(), schemas.clone()));
+    let probes = health::router(health.clone());
     let limiter = Arc::new(limits::Limiter::new(options.limits.clone()));
     let all = limiter.permits.all.clone();
     tokio::spawn(limits::keep_sweeping(
@@ -253,7 +293,6 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         Duration::from_secs(300),
         limiter.sweep_after(),
     ));
-    schemas::spawn_listener(pool.clone(), schemas.clone());
     let routes = Router::new()
         .route(
             "/api/admin/collections",
@@ -342,7 +381,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             "/api/{collection}/trash",
             get(trash::list).delete(trash::empty),
         )
-        .route("/api/{collection}/trash/{id}", delete(trash::purge))
+        .route(
+            "/api/{collection}/trash/{id}",
+            get(trash::get_one).delete(trash::purge),
+        )
         .route("/api/{collection}/access", get(access::documents_report))
         // `GET` answers `HEAD` too.
         .route("/api/{collection}/file/{filename}", get(files::serve))
@@ -406,7 +448,8 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             .schema_inline_rows
             .unwrap_or(collections::INLINE_ROWS),
         fetch: tachyon_media::fetch::SafeFetch::new(options.uploads.timeout)
-            .map_err(StartError::Config)?,
+            .map_err(StartError::Config)?
+            .allowing_skip(options.uploads.allow_skip_safe_fetch),
         media: Arc::new(options.uploads),
         live_preview: Arc::new(options.live_preview),
         allow_id_on_create: options.allow_id_on_create,
@@ -422,10 +465,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         uploads: state.media.timeout,
     };
     let routes = routes
-        // Innermost, so a write run again keeps the caller resolved once.
+        // Innermost, so a write run again keeps the caller resolved and counted once.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            folders::retry_stale,
+            schemas::retry_stale,
         ))
         .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait))
         // Directly inside `resolve`, which it reads the caller from (P1).
@@ -437,14 +480,17 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             state.clone(),
             auth::principal::resolve,
         ))
-        // After `resolve`, so admin files skip the session; before `layers`, so they still
-        // get the request ID and security headers.
-        .merge(admin::routes(state.admin.clone()));
+        // After `resolve`, so admin files and probes skip the session and its limits; before
+        // `layers`, so they still get the request ID and security headers.
+        .merge(admin::routes(state.admin.clone()))
+        .route_service("/healthz", probes.clone())
+        .route_service("/readyz", probes);
     jobs::spawn_workers(state.clone(), &options.jobs);
     // Over https, browsers keep to https from then on.
     let hsts = state.auth.config.public_url.starts_with("https://");
     let site = preview::site_origin(&state.live_preview);
     let app = layers(routes, limits, hsts, site, all);
+    health.finish_starting();
     Ok(app.with_state(state))
 }
 
@@ -481,16 +527,7 @@ fn upload_time(req: &Request) -> Option<UploadTime> {
     if !document {
         return None;
     }
-    let multipart = req
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("multipart/form-data")
-        });
-    if multipart {
+    if uploads::is_multipart(req.headers()) {
         Some(UploadTime::File)
     } else if params::wants_wait(req.uri().query()) {
         Some(UploadTime::Wait)
@@ -913,7 +950,9 @@ mod tests {
                 timeout: limits.uploads,
                 ..UploadsConfig::default()
             }),
-            fetch: tachyon_media::fetch::SafeFetch::new(limits.uploads).unwrap(),
+            fetch: tachyon_media::fetch::SafeFetch::new(limits.uploads)
+                .unwrap()
+                .allowing_skip(true),
             live_preview: Default::default(),
             allow_id_on_create: false,
             admin: crate::admin::AdminState::unbuilt(),
@@ -948,7 +987,7 @@ mod tests {
                     work(1_000).await;
                     return ApiError::Forbidden("no".into()).into_response();
                 }
-                match file.spool(&state, &u).await {
+                match file.spool(&state, &route, &u).await {
                     Ok(_) => {
                         let ms = match route.as_str() {
                             "work" => 1_000,

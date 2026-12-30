@@ -28,7 +28,7 @@ test("a change over 6 documents runs as a job; leaving and coming back shows Cha
   let release: (() => Promise<void>) | undefined;
   let api: APIRequestContext | undefined;
   try {
-    const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD }, headers: { origin: own.base } });
+    const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD, token: own.setupToken }, headers: { origin: own.base } });
     expect(made.status()).toBe(201);
     api = await apiAs(ADMIN.email, PASSWORD, own.base);
     const res = await api.post("/api/admin/collections", {

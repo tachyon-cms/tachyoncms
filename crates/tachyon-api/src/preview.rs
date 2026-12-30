@@ -535,6 +535,7 @@ async fn overlay(
             c,
             data,
             Sent::All,
+            &before,
             access.linked(),
             false,
         )

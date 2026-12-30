@@ -11,7 +11,6 @@ use axum::routing::{delete, get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tachyon_core::access::{Caller, strip_unreadable};
-use tachyon_core::auth::check_password;
 use tachyon_core::{FieldError, is_email};
 use tachyon_db::DocCopy;
 use tachyon_db::auth::{self, Attempt, NewAccount};
@@ -22,7 +21,6 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use super::client::Client;
-use super::password::Breach;
 use super::principal::{Principal, SESSION_COOKIE};
 use super::{new_session_token, token_hash};
 use crate::access::{caller_of, signed_in_as};
@@ -81,23 +79,17 @@ fn field(path: &str, message: &str) -> FieldError {
 }
 
 /// A new password must pass `check_password` for the account's `email`, and not be known
-/// from a breach.
+/// from a breach (`AuthState::refusal`).
 pub(crate) async fn check_new_password(
     state: &AppState,
     path: &str,
     password: &str,
     email: &str,
 ) -> Result<(), ApiError> {
-    check_password(password, email).map_err(|m| ApiError::Validation(vec![field(path, m)]))?;
-    if let Some(breach) = &state.auth.breach
-        && breach.check(password).await == Breach::Found
-    {
-        return Err(ApiError::Validation(vec![field(
-            path,
-            "This password has appeared in a data breach. Choose another.",
-        )]));
+    match state.auth.refusal(password, email).await {
+        Some(message) => Err(ApiError::Validation(vec![field(path, message)])),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// A user as the API shows `caller` them: their profile document, without the fields the
@@ -126,6 +118,7 @@ async fn setup_needed(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     Ok(Json(json!({
         "needed": !auth::has_accounts(&state.pool).await?,
         "publicUrl": super::principal::origin_of(&state.auth.config.public_url),
+        "tokenRequired": true,
     })))
 }
 
@@ -135,6 +128,10 @@ struct SetupRequest {
     email: String,
     name: String,
     password: String,
+    /// The setup token from the server's log or `tachyon setup-token`. Missing is refused as
+    /// wrong is. No `Debug` on this struct, so it can't reach a log.
+    #[serde(default)]
+    token: String,
     /// Ignored, as a create's `id` is with `allow_id_on_create` off: setup never takes one.
     #[serde(default, rename = "id")]
     _id: Option<serde::de::IgnoredAny>,
@@ -145,6 +142,18 @@ async fn setup(
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let req: SetupRequest = parse(body)?;
+    // Refuse early when setup has run, then a wrong token, before anything costs time or
+    // calls out: the breach check, and hashing.
+    if auth::has_accounts(&state.pool).await? {
+        return Err(setup_done());
+    }
+    let stored = auth::setup_token_hash(&state.pool).await?;
+    let token_hash = match &stored {
+        Some(hash) if super::setup_token::matches(&req.token, hash) => hash.as_slice(),
+        // A setup that won since the check above took its token with it.
+        _ if auth::has_accounts(&state.pool).await? => return Err(setup_done()),
+        _ => return Err(ApiError::setup_token()),
+    };
     let email = req.email.trim();
     let mut errors = Vec::new();
     if !is_email(email) {
@@ -156,10 +165,6 @@ async fn setup(
     if !errors.is_empty() {
         return Err(ApiError::Validation(errors));
     }
-    // Refuse early when setup has run, before spending time hashing.
-    if auth::has_accounts(&state.pool).await? {
-        return Err(setup_done());
-    }
     check_new_password(&state, "password", &req.password, email).await?;
     let hash = state.auth.hasher.hash(&req.password).await?;
     let users = auth::ensure_users_collection(&state.pool).await?;
@@ -170,7 +175,7 @@ async fn setup(
         password_hash: &hash,
         role: "admin",
     };
-    let id = match auth::create_account(&state.pool, &users, &new, true).await {
+    let id = match auth::create_account(&state.pool, &users, &new, Some(token_hash)).await {
         Ok(id) => id,
         Err(DbError::Conflict(_)) => return Err(setup_done()),
         Err(e) => return Err(e.into()),
@@ -510,7 +515,7 @@ mod tests {
             password_hash,
             role: "editor",
         };
-        auth::create_account(pool, &users, &new, false)
+        auth::create_account(pool, &users, &new, None)
             .await
             .unwrap();
     }
@@ -716,7 +721,7 @@ mod tests {
             password_hash: "not a hash",
             role: "editor",
         };
-        auth::create_account(&pool, &users, &new, false)
+        auth::create_account(&pool, &users, &new, None)
             .await
             .unwrap();
         let state = state(&pool).await;
