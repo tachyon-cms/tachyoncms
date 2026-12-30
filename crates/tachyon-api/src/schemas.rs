@@ -249,17 +249,7 @@ impl Schemas {
         if self.current.load().seen == stored_seen(pool).await? {
             return Ok(());
         }
-        let before = self.current.load_full();
-        self.reload_locked(pool, async {}, turn).await?;
-        let after = self.current.load();
-        let mut superseded = self.superseded.lock().unwrap();
-        for (id, c) in &before.by_id {
-            if after.by_id.get(id).map(|c| c.schema_version) != Some(c.schema_version) {
-                let v = superseded.entry(*id).or_insert(c.schema_version);
-                *v = (*v).max(c.schema_version);
-            }
-        }
-        Ok(())
+        self.reload_locked(pool, async {}, turn, true).await
     }
 
     /// Whether a catch-up found `at`'s version of its collection stale: a write judged
@@ -284,15 +274,18 @@ impl Schemas {
         before_store: impl Future<Output = ()>,
     ) -> Result<(), DbError> {
         let turn = self.reloading.lock().await;
-        self.reload_locked(pool, before_store, turn).await
+        self.reload_locked(pool, before_store, turn, false).await
     }
 
-    /// `reload_then`, holding the reload lock as `_turn`.
+    /// `reload_then`, holding the reload lock as `_turn`. A catch-up (`caught_up`) records,
+    /// before it stores what it read and while it holds the lock, each version it replaces
+    /// (`caught_up_past`), so no other caller sees the new schemas before the record.
     async fn reload_locked(
         &self,
         pool: &PgPool,
         before_store: impl Future<Output = ()>,
         _turn: tokio::sync::MutexGuard<'_, ()>,
+        caught_up: bool,
     ) -> Result<(), DbError> {
         self.reloads.fetch_add(1, Ordering::Relaxed);
         let mut next = Snapshot::default();
@@ -317,6 +310,16 @@ impl Schemas {
             tracing::warn!("{warning}");
         }
         before_store.await;
+        if caught_up {
+            let held = self.current.load();
+            let mut superseded = self.superseded.lock().unwrap();
+            for (id, c) in &held.by_id {
+                if next.by_id.get(id).map(|c| c.schema_version) != Some(c.schema_version) {
+                    let v = superseded.entry(*id).or_insert(c.schema_version);
+                    *v = (*v).max(c.schema_version);
+                }
+            }
+        }
         self.current.store(Arc::new(next));
         Ok(())
     }
@@ -471,12 +474,14 @@ pub(crate) async fn retry_stale(
     req: Request,
     next: Next,
 ) -> Response {
-    let Some(files_first) = replayable(&req) else {
+    let Some(route) = replayable(&req) else {
+        let path = req.uri().path().to_owned();
         let res = next.run(req).await;
+        let invalid = res.status() == StatusCode::UNPROCESSABLE_ENTITY;
+        let behind = changed_in(&res).is_some()
+            || (invalid && folders_behind(&state, &path).await.is_some());
         // Caught up all the same, so the caller's own retry lands.
-        if changed_in(&res).is_some()
-            && let Err(error) = state.schemas.catch_up(&state.pool).await
-        {
+        if behind && let Err(error) = state.schemas.catch_up(&state.pool).await {
             tracing::warn!(%error, "couldn't catch up on a schema change");
         }
         return res;
@@ -492,17 +497,17 @@ pub(crate) async fn retry_stale(
     let refused = match changed_in(&res) {
         Some(at) => Some(at),
         None if res.status() == StatusCode::UNPROCESSABLE_ENTITY => {
-            folders_behind(&state, &parts).await
+            folders_behind(&state, parts.uri.path()).await
         }
         None => None,
     };
     let Some(mut at) = refused else {
         return res;
     };
-    let body = read.lock().unwrap().whole();
+    let body = read.lock().unwrap().take(route.bodiless);
     let mut runs = 0;
     loop {
-        let Some(c) = caught_up(&state, at, files_first).await else {
+        let Some(c) = caught_up(&state, at, route.files_first).await else {
             return res;
         };
         let tries = if c.is_folders() { FOLDER_RETRIES } else { 1 };
@@ -526,14 +531,26 @@ pub(crate) async fn retry_stale(
 struct Read {
     chunks: Vec<Bytes>,
     len: usize,
+    /// Asked for any of it.
+    polled: bool,
     /// Read to its end.
     whole: bool,
 }
 
 impl Read {
-    /// The body, when it was read to its end within `JSON_LIMIT`.
-    fn whole(&self) -> Option<Bytes> {
-        (self.whole && self.len <= JSON_LIMIT).then(|| Bytes::from(self.chunks.concat()))
+    /// The body to run again with: what was read, when that was all of it within
+    /// `JSON_LIMIT`, taken rather than copied. Else, for a route whose handler takes no body
+    /// (`bodiless`) and asked for none of it, an empty one: what a client sent there anyway,
+    /// as `{}` to an unpublish, can't have swayed the run.
+    fn take(&mut self, bodiless: bool) -> Option<Bytes> {
+        if self.whole && self.len <= JSON_LIMIT {
+            let chunks = std::mem::take(&mut self.chunks);
+            return Some(match <[Bytes; 1]>::try_from(chunks) {
+                Ok([one]) => one,
+                Err(chunks) => Bytes::from(chunks.concat()),
+            });
+        }
+        (bodiless && !self.polled).then(Bytes::new)
     }
 }
 
@@ -543,6 +560,7 @@ fn recording(body: Body, read: Arc<std::sync::Mutex<Read>>) -> Body {
     Body::from_stream(futures_util::stream::poll_fn(move |cx| {
         let next = inner.poll_next_unpin(cx);
         let mut read = read.lock().unwrap();
+        read.polled = true;
         match &next {
             Poll::Ready(Some(Ok(chunk))) => {
                 read.len = read.len.saturating_add(chunk.len());
@@ -559,12 +577,20 @@ fn recording(body: Body, read: Arc<std::sync::Mutex<Read>>) -> Body {
     }))
 }
 
-/// Whether `req` is a write whose refusal left nothing behind, and if so whether it may do
-/// file work before its transaction: a create, an update, or a restore of a version or from
-/// the trash. The rest: a document's delete, a publish, an unpublish, a publish batch, a
-/// purge or an emptied trash, and setting or cancelling a schedule, of a collection's
-/// document or a global. A multipart body is never one.
-fn replayable(req: &Request) -> Option<bool> {
+/// A write `replayable` lets run again.
+struct Route {
+    /// It may do file work before its transaction: a create, an update, or a restore of a
+    /// version or from the trash.
+    files_first: bool,
+    /// Its handler takes no body, so one sent anyway is never read.
+    bodiless: bool,
+}
+
+/// The write `req` is, when its refusal leaves nothing behind: a create, an update, a
+/// document's delete, a publish, an unpublish, a version's restore, a publish batch, a
+/// trash restore, a purge or an emptied trash, and setting or cancelling a schedule, of a
+/// collection's document or a global. A multipart body is never one.
+fn replayable(req: &Request) -> Option<Route> {
     if crate::uploads::is_multipart(req.headers()) {
         return None;
     }
@@ -572,23 +598,23 @@ fn replayable(req: &Request) -> Option<bool> {
         .extensions()
         .get::<MatchedPath>()
         .map(MatchedPath::as_str)?;
-    match (req.method(), route) {
+    let (files_first, bodiless) = match (req.method(), route) {
+        (&Method::POST, "/api/{collection}")
+        | (&Method::PATCH, "/api/{collection}/{id}" | "/api/globals/{slug}") => (true, false),
         (
             &Method::POST,
-            "/api/{collection}"
-            | "/api/{collection}/{id}/versions/{vid}/restore"
+            "/api/{collection}/{id}/versions/{vid}/restore"
             | "/api/{collection}/trash/{id}/restore"
             | "/api/globals/{slug}/versions/{vid}/restore",
-        )
-        | (&Method::PATCH, "/api/{collection}/{id}" | "/api/globals/{slug}") => Some(true),
+        ) => (true, true),
         (
             &Method::POST,
-            "/api/publish-batch"
-            | "/api/{collection}/{id}/publish"
-            | "/api/{collection}/{id}/unpublish"
-            | "/api/globals/{slug}/publish"
-            | "/api/globals/{slug}/unpublish",
+            "/api/publish-batch" | "/api/{collection}/{id}/publish" | "/api/globals/{slug}/publish",
         )
+        | (&Method::PUT, "/api/{collection}/{id}/schedule" | "/api/globals/{slug}/schedule") => {
+            (false, false)
+        }
+        (&Method::POST, "/api/{collection}/{id}/unpublish" | "/api/globals/{slug}/unpublish")
         | (
             &Method::DELETE,
             "/api/{collection}/{id}"
@@ -596,23 +622,22 @@ fn replayable(req: &Request) -> Option<bool> {
             | "/api/{collection}/trash"
             | "/api/{collection}/{id}/schedule"
             | "/api/globals/{slug}/schedule",
-        )
-        | (&Method::PUT, "/api/{collection}/{id}/schedule" | "/api/globals/{slug}/schedule") => {
-            Some(false)
-        }
-        _ => None,
-    }
+        ) => (false, true),
+        _ => return None,
+    };
+    Some(Route {
+        files_first,
+        bodiless,
+    })
 }
 
-/// The folders as held, when `parts` writes to them and this server is behind on what's
+/// The folders as held, when a write to `path` is to them and this server is behind on what's
 /// stored: a write refused as invalid may have named a collection added elsewhere, which
 /// the folders' `collections` options gained there and this server hasn't heard of. Asked
 /// only after such a refusal, so a write that passes costs nothing, and a body is read
 /// only by the handler.
-async fn folders_behind(state: &AppState, parts: &axum::http::request::Parts) -> Option<SchemaAt> {
-    let ours = parts
-        .uri
-        .path()
+async fn folders_behind(state: &AppState, path: &str) -> Option<SchemaAt> {
+    let ours = path
         .strip_prefix("/api/folders")
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
     let c = state
@@ -701,8 +726,6 @@ mod tests {
         assert_eq!(schemas.get("posts").unwrap().schema_version, 2);
     }
 
-    /// A miss on a cache that's current costs one small query, not a reload; one that's
-    /// behind reloads once, however many ask at once.
     /// Only a catch-up marks a version as one this server was behind on, so every write
     /// judged against it runs again, whichever caught up first; a reload, as the listener or
     /// this server's own save makes, marks none.
@@ -732,6 +755,8 @@ mod tests {
         assert!(!schemas.caught_up_past(at(3)), "what it holds now");
     }
 
+    /// A miss on a cache that's current costs one small query, not a reload; one that's
+    /// behind reloads once, however many ask at once.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn catching_up_reloads_only_when_behind_and_once(pool: PgPool) {
         let created = posts(&pool).await;
@@ -788,6 +813,7 @@ mod tests {
                     bump().await.unwrap();
                 },
                 turn,
+                false,
             )
             .await
             .unwrap();

@@ -185,6 +185,8 @@ async fn every_kind_of_write_catches_up(pool: PgPool) {
         .as_str()
         .unwrap()
         .to_owned();
+    let live = id(&ok(&a, "POST", "/api/posts", json!({"title": "Live"})).await);
+    ok(&a, "POST", &format!("/api/posts/{live}/publish"), json!({})).await;
     let trashed = id(&ok(&a, "POST", "/api/posts", json!({"title": "Gone"})).await);
     let purged = id(&ok(&a, "POST", "/api/posts", json!({"title": "Purged"})).await);
     for t in [&trashed, &purged] {
@@ -226,6 +228,18 @@ async fn every_kind_of_write_catches_up(pool: PgPool) {
     behind(&a).await;
     let res = send(&b, "DELETE", &schedule, None).await;
     assert!(res.status.is_success(), "unschedule: {}", res.json);
+
+    // A body sent to a route that takes none, as some clients send `{}`, isn't read, and
+    // doesn't keep it from running again.
+    behind(&a).await;
+    let res = call(
+        &b,
+        "POST",
+        &format!("/api/posts/{live}/unpublish"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "unpublish: {}", res.json);
 
     change(&a, settings(1)).await;
     let res = call(
@@ -348,6 +362,8 @@ async fn an_upload_on_a_server_behind_is_409_and_runs_once(pool: PgPool) {
     let image = png(2, 2);
     let first = upload(&a, "POST", "/api/media", Some(&image), "a.png", None).await;
     assert_eq!(first.status, 201, "{}", first.json);
+    ok(&a, "POST", "/api/admin/collections", posts(&[])).await;
+    let post = id(&ok(&a, "POST", "/api/posts", json!({"title": "P"})).await);
     let b = deaf(&pool, options(&d)).await;
     let (stored, rows) = (objects(&d.root), files(&pool).await);
 
@@ -388,6 +404,14 @@ async fn an_upload_on_a_server_behind_is_409_and_runs_once(pool: PgPool) {
     )
     .await;
     let entries = json!({"documents": [{"collection": "media", "id": id(&first.json)}]});
+    let res = call(&b, "POST", "/api/publish-batch", entries).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+
+    // A batch refused on a post, with an upload document beside it, runs again too.
+    change(&a, posts(&["one"])).await;
+    let entries = json!({"documents": [
+        {"collection": "media", "id": id(&first.json)}, {"collection": "posts", "id": post}
+    ]});
     let res = call(&b, "POST", "/api/publish-batch", entries).await;
     assert_eq!(res.status, 200, "{}", res.json);
 }

@@ -1873,3 +1873,53 @@ async fn folders_name_a_collection_added_elsewhere(pool: PgPool) {
     assert_eq!(refused.status, 422, "{}", refused.json);
     assert_eq!(error_path(&refused), "collections");
 }
+
+/// A folder sent as multipart, which never runs again, naming a collection added elsewhere
+/// on a server that hasn't heard: refused, but the refusal catches the server up, so the
+/// caller's own retry lands.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_folder_refused_while_behind_lands_on_retry(pool: PgPool) {
+    let d = dir();
+    tachyon_api::deafen_next_listener(&pool);
+    let app = admin(&pool, &d).await;
+    // What another server's new collection does to the folders' options, minus its NOTIFY.
+    sqlx::query(
+        "UPDATE collections SET schema = jsonb_set(schema, '{fields}', (
+             SELECT jsonb_agg(CASE WHEN f->>'name' = 'collections'
+                 THEN jsonb_set(f, '{options}', (f->'options') || to_jsonb('pages'::text))
+                 ELSE f END ORDER BY i)
+             FROM jsonb_array_elements(schema->'fields') WITH ORDINALITY AS t(f, i))),
+           schema_version = schema_version + 1
+         WHERE slug = 'folders'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let payload = json!({"name": "F", "collections": ["pages"]});
+    let first = upload(&app, "POST", "/api/folders", None, "", Some(&payload)).await;
+    assert_problem(&first, 422);
+    let again = upload(&app, "POST", "/api/folders", None, "", Some(&payload)).await;
+    assert_eq!(again.status, 201, "{}", again.json);
+}
+
+/// A folder's deletion that moves what's in it writes those documents, in their own
+/// collection: on a server behind a change to that collection, it runs again and lands.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_folder_deleted_with_its_contents_moved_catches_up(pool: PgPool) {
+    let d = dir();
+    let a = admin(&pool, &d).await;
+    let posts = |fields: Value| json!({"slug": "posts", "folders": true, "fields": fields});
+    let title = json!({"name": "title", "type": "text"});
+    schema(&a, posts(json!([title]))).await;
+    let f = folder(&a, "F", None, &["posts"]).await;
+    let post = id(&ok(&a, "POST", "/api/posts", json!({"title": "P", "folder": f})).await);
+    tachyon_api::deafen_next_listener(&pool);
+    let b = signed_in(router(&pool, &d).await, ADMIN).await;
+    let body = json!({"schema": posts(json!([title, {"name": "more", "type": "text"}]))});
+    ok(&a, "PUT", "/api/admin/collections/posts", body).await;
+    let uri = format!("/api/folders/{f}?moveContentsTo=root");
+    let res = call(&b, "DELETE", &uri, Value::Null).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let moved = ok(&a, "GET", &format!("/api/posts/{post}"), Value::Null).await;
+    assert!(moved["folder"].is_null(), "{moved}");
+}
