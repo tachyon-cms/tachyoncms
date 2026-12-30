@@ -22,7 +22,7 @@ pub(crate) const SCHEMA_CHANGED: &str =
     "This collection's fields just changed. Reload and try again.";
 
 /// Put on the answer to a `SchemaChanged` write, with the collection's ID, so a layer can
-/// tell it from other conflicts (`folders::retry_stale`).
+/// tell it from other conflicts (`schemas::retry_stale`).
 #[derive(Clone, Copy)]
 pub(crate) struct SchemaChangedIn(pub Uuid);
 

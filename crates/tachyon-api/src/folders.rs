@@ -23,7 +23,6 @@ use uuid::Uuid;
 
 use crate::access::{Access, both};
 use crate::documents::{JSON_LIMIT, delete_error, mode_for};
-use crate::error::SchemaChangedIn;
 use crate::populate::{link_targets, prepare};
 use crate::{ApiError, AppState};
 
@@ -235,17 +234,13 @@ async fn move_one(
     check_filed(tx, dc, item.id, item.copy, None, doc.data.0.get("folder")).await
 }
 
-/// How many times a write to the folders runs again when their schema moved under it.
-const RETRIES: usize = 3;
-
-/// Runs a write under `/api/folders` again, with this server's schemas reloaded first, when
-/// it failed only because the folders' schema changed: another server adding or deleting a
-/// collection rewrites their `collections` options, which the writer never sees and can't
-/// act on. The write is judged again in full against the reloaded schema, so fields the
-/// owner added to the folders still apply. Any other collection's change stays a 409, as
-/// does a body of unknown size or over the JSON limit, which isn't held to send twice.
-/// A write naming a collection the cached options lack reloads first, once, likewise.
-pub(crate) async fn retry_stale(
+/// Catches this server's schemas up before a write under `/api/folders` that names a
+/// collection the cached folders' `collections` options lack, as one added elsewhere and not
+/// yet heard of would be, so only a slug that's truly unknown is refused. Only when the
+/// stored folders are newer, so an unknown slug on a current server costs one read, not a
+/// reload. A body of unknown size or over the JSON limit is passed on as it is. A write
+/// refused because the folders changed under it runs again in `schemas::retry_stale`.
+pub(crate) async fn catch_up_named(
     State(state): State<AppState>,
     req: Request,
     next: Next,
@@ -270,9 +265,6 @@ pub(crate) async fn retry_stale(
             return ApiError::BadRequest("couldn't read the request body".into()).into_response();
         }
     };
-    // A collection added elsewhere, named before this server's reload: caught up first, so
-    // only a slug that's truly unknown is refused. Only when the stored folders are newer,
-    // so an unknown slug on a current server costs one read, not a reload.
     if let Some(c) = names_unknown(&state, &body) {
         let behind = match tachyon_db::collections::version(&state.pool, c.id).await {
             Ok(v) => v.is_some_and(|v| v > c.schema_version),
@@ -282,21 +274,7 @@ pub(crate) async fn retry_stale(
             return ApiError::from(e).into_response();
         }
     }
-    let again = || Request::from_parts(parts.clone(), Body::from(body.clone()));
-    for _ in 0..RETRIES {
-        let res = next.clone().run(again()).await;
-        let stale = res
-            .extensions()
-            .get::<SchemaChangedIn>()
-            .is_some_and(|c| state.schemas.get_by_id(c.0).is_some_and(|c| c.is_folders()));
-        if !stale {
-            return res;
-        }
-        if let Err(e) = state.schemas.reload(&state.pool).await {
-            return ApiError::from(e).into_response();
-        }
-    }
-    next.run(again()).await
+    next.run(Request::from_parts(parts, Body::from(body))).await
 }
 
 /// The cached folders collection, when `body`, a write to the folders, names a collection
