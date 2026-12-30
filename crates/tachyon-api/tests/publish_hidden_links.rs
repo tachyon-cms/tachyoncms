@@ -762,7 +762,8 @@ async fn a_link_set_at_create_in_a_create_only_field_is_judged_on_publish(pool: 
         for (how, res) in [("publish", &single), ("batch", &batch)] {
             assert_problem(res, 422);
             assert!(
-                !res.json.to_string().contains("cf\""),
+                // Only the errors: a request id can end in `cf` too.
+                !res.json["errors"].to_string().contains("cf\""),
                 "{how}: {}",
                 res.json
             );
