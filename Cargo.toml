@@ -35,7 +35,7 @@ fast_image_resize = { version = "6.1.0", features = ["image"] }
 img-parts = "0.4.2"
 gif = "0.14.2"
 jpeg-encoder = "0.7.1"
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 webp = { version = "0.3.1", default-features = false }
 multer = "3.1.0"
 object_store = { version = "0.14.2", features = ["aws", "azure", "gcp"] }
@@ -57,6 +57,7 @@ arc-swap = "1.9.2"
 axum = "0.8.9"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
+http-body = "1.1.0"
 http-body-util = "0.1.5"
 httpdate = "1.0.3"
 # Pinned: a new release could rename every unlabelled schema. Bump it on purpose, and

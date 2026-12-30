@@ -590,13 +590,14 @@ async fn a_deadlock_is_409_naming_no_entry(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_hidden_error_beside_a_missing_link_gives_no_code(pool: PgPool) {
     let admin = blog(&pool).await;
-    let key = publish_key(&pool).await;
     let mut schema = ok(&admin, "GET", "/api/admin/collections/posts", None).await["schema"].take();
     let wo = json!({"name": "wo", "type": "relationship", "relationTo": "posts",
                     "access": {"read": {"role": "admin"}, "update": true}});
     schema["fields"].as_array_mut().unwrap().push(wo);
     let body = json!({"schema": schema, "confirm": true});
     ok(&admin, "PUT", "/api/admin/collections/posts", Some(body)).await;
+    // A second server: made after the change, so it never holds the old fields.
+    let key = publish_key(&pool).await;
     let outsider = draft(&admin, json!({})).await;
     let a = draft(&admin, json!({"next": outsider})).await;
     let b = draft(&admin, json!({"wo": outsider})).await;
@@ -622,7 +623,6 @@ async fn a_hidden_error_beside_a_missing_link_gives_no_code(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_hidden_required_field_left_empty_holds_its_entry_back(pool: PgPool) {
     let admin = blog(&pool).await;
-    let key = publish_key(&pool).await;
     let a = draft(&admin, json!({})).await;
     let b = draft(&admin, json!({})).await;
     let mut schema = ok(&admin, "GET", "/api/admin/collections/posts", None).await["schema"].take();
@@ -631,6 +631,8 @@ async fn a_hidden_required_field_left_empty_holds_its_entry_back(pool: PgPool) {
     schema["fields"].as_array_mut().unwrap().push(must);
     let body = json!({"schema": schema, "confirm": true});
     ok(&admin, "PUT", "/api/admin/collections/posts", Some(body)).await;
+    // A second server: made after the change, so it never holds the old fields.
+    let key = publish_key(&pool).await;
     edit(&admin, &a, json!({"must": "m"})).await;
     let res = batch(&key, vec![entry(&a), entry(&b)]).await;
     assert_problem(&res, 422);
