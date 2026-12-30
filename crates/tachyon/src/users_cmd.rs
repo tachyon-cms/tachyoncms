@@ -14,10 +14,21 @@ use tachyon_db::{End, in_tx};
 use time::format_description::well_known::Rfc3339;
 
 /// The account with `email`, or the refusal that names it.
-async fn account(pool: &PgPool, email: &str) -> anyhow::Result<auth::Account> {
-    auth::account_by_email(pool, email)
+/// The account `email` names: its ID and stored email, and never its password hash, which
+/// no command here needs.
+struct Named {
+    user_id: uuid::Uuid,
+    email: String,
+}
+
+async fn account(pool: &PgPool, email: &str) -> anyhow::Result<Named> {
+    let a = auth::account_by_email(pool, email)
         .await?
-        .with_context(|| format!("no account has the email {email}"))
+        .with_context(|| format!("no account has the email {email}"))?;
+    Ok(Named {
+        user_id: a.user_id,
+        email: a.email,
+    })
 }
 
 /// Who ran the command, for the audit log: the OS user and the machine.
