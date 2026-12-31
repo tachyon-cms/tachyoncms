@@ -44,6 +44,10 @@
   {/if}
 {/snippet}
 
+<!-- Always mounted, on every screen: what an info banner says is read out here. First, not
+     last: after a tall screen its box gave the window a scroll it shouldn't have. -->
+<p role="status" class="vh">{said.text}</p>
+
 {#if data.bootError}
   <ErrorScreen text={data.bootError.text} requestId={data.bootError.requestId} />
 {:else if shell}
@@ -59,9 +63,6 @@
   {@render reload()}
   {@render children()}
 {/if}
-
-<!-- Always mounted, on every screen: what an info banner says is read out here. -->
-<p role="status" class="vh">{said.text}</p>
 
 {#if session.expired && session.me}
   <ReSignIn />
