@@ -1332,6 +1332,110 @@ async fn awkward_names_round_trip(pool: PgPool) {
     );
 }
 
+/// A name with a path in it is cut to its last part: stored under the collection's own key,
+/// inside the storage root, and served by that name. The file route looks names up, so a
+/// path sent to it finds nothing.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_name_with_a_path_stays_a_name(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({})).await;
+    let anon = router(&pool, &d).await;
+    let base = d.root.parent().unwrap().to_owned();
+    let listed = || {
+        let mut names: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listed();
+    let root = std::fs::canonicalize(&d.root).unwrap();
+    for raw in [
+        "../../escape.png",
+        "..\\..\\escape.png",
+        "/etc/escape.png",
+        "images/../../../escape.png",
+        "....//escape.png",
+    ] {
+        let doc = put(&app, "images", &png(1, 1), raw, None).await;
+        let name = doc["filename"].as_str().unwrap();
+        assert!(name.starts_with("escape"), "{raw}: {name}");
+        assert!(
+            !name.contains(['/', '\\']) && !name.contains(".."),
+            "{raw}: {name}"
+        );
+        let file = held(&pool, &doc["id"], "published_file").await.unwrap();
+        let key = files::get(&pool, file).await.unwrap().key;
+        assert!(key.starts_with("images/"), "{raw}: {key}");
+        let at = std::fs::canonicalize(d.root.join(&key)).unwrap();
+        assert!(at.starts_with(&root), "{raw}: {}", at.display());
+        assert_eq!(
+            fetch(&anon, &path_of(&doc["url"])).await.status,
+            200,
+            "{raw}"
+        );
+    }
+    assert_eq!(listed(), before, "nothing written beside the stores");
+    for path in [
+        "..%2F..%2Fescape.png",
+        "..%2Fescape.png",
+        "%2e%2e%2fescape.png",
+        "..%5Cescape.png",
+    ] {
+        let res = fetch(&anon, &format!("/api/images/file/{path}")).await;
+        assert_problem_raw(&res, 404);
+    }
+}
+
+/// A name's earlier extensions mean nothing to the server: the type comes from the bytes and
+/// the restricted list reads the last extension. `shell.php.png` is a PNG and served as one;
+/// an SVG named `logo.png` is served as SVG, in a sandbox; `photo.png.php` is refused.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn double_extensions_go_by_the_bytes_and_the_last_one(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({})).await;
+    let anon = router(&pool, &d).await;
+    let doc = put(&app, "images", &png(2, 2), "shell.php.png", None).await;
+    assert_eq!(doc["mimeType"], "image/png");
+    let res = fetch(&anon, &path_of(&doc["url"])).await;
+    assert_eq!(res.header("content-type"), "image/png");
+    assert_eq!(res.header("x-content-type-options"), "nosniff");
+
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><script>alert(1)</script><rect width="1"/></svg>"#;
+    let doc = put(&app, "images", svg, "logo.png", None).await;
+    assert_eq!(doc["mimeType"], "image/svg+xml");
+    let res = fetch(&anon, &path_of(&doc["url"])).await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.header("content-type"), "image/svg+xml");
+    assert_eq!(res.header("x-content-type-options"), "nosniff");
+    assert_eq!(res.header("content-security-policy"), "sandbox");
+    assert!(!String::from_utf8_lossy(&res.body).contains("script"));
+
+    let html = b"<!DOCTYPE html><html><script>alert(1)</script></html>";
+    let res = upload(
+        &app,
+        "POST",
+        "/api/images",
+        Some(html),
+        "page.html.png",
+        None,
+    )
+    .await;
+    assert_problem(&res, 415);
+    for name in [
+        "photo.png.php",
+        "photo.png.html",
+        "photo.png.js",
+        "photo.PNG.Sh",
+    ] {
+        let res = upload(&app, "POST", "/api/images", Some(&png(2, 2)), name, None).await;
+        assert_problem(&res, 415);
+    }
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn an_empty_file_is_served(pool: PgPool) {
     let d = dirs();
