@@ -51,6 +51,9 @@ export function screenOf(expr, file) {
   if (/\.href$/.test(text)) return "edit screen";
   if (/sign-in/.test(text)) return "sign-in";
   if (/\/setup\//.test(text)) return "setup";
+  // Before the global and edit screen patterns: a document's History and a global's are one
+  // screen (D1).
+  if (/\/history\//.test(text)) return "history";
   if (/\/globals\//.test(text)) return "global";
   if (/\/account\/security\//.test(text)) return "account security";
   if (/\/account\/keys\//.test(text)) return "account keys";
@@ -70,8 +73,12 @@ export function screenOf(expr, file) {
   // D22 lists edit user and add user apart from other documents: the Account box is theirs.
   if (/\/collections\/users\/new\//.test(text)) return "user create";
   if (/\/collections\/users\/[^/?`"']+\//.test(text)) return "user edit";
+  // Before the edit screen's pattern, which `trash/` would match as a document id (D1).
+  if (/\/collections\/[^/`"']+\/trash\//.test(text)) return "trashed document";
   if (/\/collections\/[^/`"']+\/new\//.test(text)) return upload ? "file create screen" : "create screen";
   if (/\/collections\/[^/`"']+\/(?!new\/)[^/?`"']+\//.test(text)) return upload ? "file edit screen" : "edit screen";
+  // The Trash is the list with `status=trash`, a screen of its own (D8).
+  if (/\/collections\/[^/`"']+\/\?(?:[^`"']*&)?status=trash\b/.test(text)) return "trash list";
   if (/\/collections\/[^/`"']+\/(?:\?|`|"|'|$)/.test(text)) return upload ? "media library" : "list";
   if (/\/admin\/(?:\$|`|"|'|$)/.test(text)) return "dashboard";
   return undefined;

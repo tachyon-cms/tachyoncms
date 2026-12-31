@@ -1,8 +1,9 @@
-//! Content model and validation for TachyonCMS. This crate does no I/O.
+//! Content model and validation for TachyonCMS. This crate does no I/O except `env`, which reads environment variables and secret files.
 
 pub mod access;
 pub mod auth;
 pub mod diff;
+pub mod env;
 pub mod history;
 pub mod joins;
 pub mod net;

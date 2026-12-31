@@ -2043,7 +2043,7 @@ async fn an_uploads_built_ins_come_from_storage(pool: PgPool) {
     let setup = tachyon_api::router_with(pool.clone(), options.clone())
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&setup, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "{}", res.json);
     let admin = signed_in(setup, ADMIN).await;
@@ -2154,4 +2154,42 @@ async fn an_uploads_built_ins_come_from_storage(pool: PgPool) {
     .expect("the preview doesn't wait on the writer");
     assert_eq!(res.json["pic"]["id"], id.as_str(), "{}", res.json);
     hold.rollback().await.unwrap();
+}
+
+/// A token for a collection made on another server is good on one whose listener hasn't
+/// heard of it yet: checking the token catches that server up. A made-up token naming a
+/// collection nothing holds is refused as before.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_server_behind_takes_a_token_for_a_collection_made_elsewhere(pool: PgPool) {
+    let admin = site(&pool).await;
+    tachyon_api::deafen_next_listener(&pool);
+    let options = Options {
+        live_preview: config(),
+        ..Options::default()
+    };
+    let deaf = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+
+    let schema = json!({"slug": "jots", "versions": {"drafts": true},
+                        "admin": {"preview": {"url": "/{path}"}},
+                        "fields": [{"name": "path", "type": "text"}]});
+    ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    let jot = ok(&admin, "POST", "/api/jots", Some(json!({"path": "j"}))).await;
+    let id = jot["id"].as_str().unwrap().to_owned();
+    let token = read_token(&admin, &format!("/api/jots/{id}/preview")).await;
+
+    let t = with_key(deaf.clone(), &token);
+    let read = ok(&t, "GET", &format!("/api/jots/{id}?draft=true"), None).await;
+    assert_eq!(read["path"], "j", "{read}");
+
+    let made_up = with_key(deaf, "tcp_nothing_nothing");
+    let res = call(
+        &made_up,
+        "GET",
+        &format!("/api/ghosts/{id}?draft=true"),
+        None,
+    )
+    .await;
+    assert_problem(&res, 401);
 }

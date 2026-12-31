@@ -34,9 +34,10 @@ use crate::documents::{
 };
 use crate::files::{direct_urls, fill_upload_urls};
 use crate::globals::global;
-use crate::params::{diff_params, no_params, page_params};
+use crate::names::names;
+use crate::params::{diff_params, no_params, version_page_params};
 use crate::populate::{
-    LinkTargets, Sent, check_links, filtered_links, link_ids, link_targets, prepare,
+    Held, LinkTargets, Sent, check_links, filtered_links, link_ids, link_targets, prepare,
     published_links, vouched_links,
 };
 use crate::schedule::{PUBLISH, UNPUBLISH, dedupe_key};
@@ -253,7 +254,8 @@ async fn judged(
     }
     if let Some(only) = &body.only_fields {
         let only: HashSet<&str> = only.iter().map(String::as_str).collect();
-        let changed = outside_paths(fields, "", differ, draft, copy, &only);
+        let whole = |path: &str| access.reads_whole(c, path);
+        let changed = outside_paths(fields, "", differ, draft, copy, &only, &whole, false);
         // A field the caller can't read, or that holds one, blocks even when named, so
         // naming hidden fields can't find out which of them changed.
         let (fields, hidden): (Vec<_>, Vec<_>) = changed
@@ -262,8 +264,11 @@ async fn judged(
             .filter(|(read, named, _)| !read || !named)
             .partition(|(read, _, _)| *read);
         if !fields.is_empty() || !hidden.is_empty() {
-            let fields = fields.into_iter().map(|(_, _, f)| f).collect();
-            let hidden = hidden.len();
+            let fields: Vec<String> = fields.into_iter().map(|(_, _, f)| f).collect();
+            // No count, and no word of them beside a readable field: the refusal mustn't
+            // say how many hidden fields changed, or whether any did when others hold it
+            // back anyway. With nothing readable left, refusing is the one bit it gives.
+            let hidden = fields.is_empty();
             return Err(ApiError::OutsideFields { fields, hidden });
         }
     }
@@ -301,9 +306,12 @@ async fn published(
 }
 
 /// The paths under `prefix` whose change publishing would ship, each with whether `only`
-/// names it. `differ` are the changed fields of `fields`, judged against `published`. A
-/// group `only` names part of (`seo.title`) is judged by its subfields; any other changed
-/// field is one path, the whole of it.
+/// names it (or names a group holding it, when `covered`). `differ` are the changed fields
+/// of `fields`, judged against `published`. A group `only` names part of (`seo.title`), or
+/// that holds a field the caller can't read (`whole` is false for it), is judged by its
+/// subfields, so a change to one they read is named as theirs; any other changed field is
+/// one path, the whole of it.
+#[allow(clippy::too_many_arguments)]
 fn outside_paths(
     fields: &[tachyon_core::Field],
     prefix: &str,
@@ -311,6 +319,8 @@ fn outside_paths(
     draft: &Map<String, Value>,
     published: Option<&Map<String, Value>>,
     only: &HashSet<&str>,
+    whole: &dyn Fn(&str) -> bool,
+    covered: bool,
 ) -> Vec<(String, bool)> {
     let fields = tachyon_core::schema::data_fields(fields);
     let mut out = vec![];
@@ -324,8 +334,9 @@ fn outside_paths(
                 tachyon_core::FieldKind::Group { fields } => Some(fields),
                 _ => None,
             });
-        let partly = !only.contains(path.as_str()) && only.iter().any(|o| o.starts_with(&below));
-        if let (Some(subfields), true) = (group, partly) {
+        let named = covered || only.contains(path.as_str());
+        let partly = !named && only.iter().any(|o| o.starts_with(&below));
+        if let (Some(subfields), true) = (group, partly || !whole(&path)) {
             let empty = Map::new();
             let draft = draft
                 .get(&name)
@@ -333,14 +344,15 @@ fn outside_paths(
                 .unwrap_or(&empty);
             let published = published.and_then(|p| p.get(&name)?.as_object());
             let differ = changes(subfields, draft, published, None);
-            let inner = outside_paths(subfields, &below, differ, draft, published, only);
+            let inner = outside_paths(
+                subfields, &below, differ, draft, published, only, whole, named,
+            );
             // Judged differently from the whole and found nothing: the whole still counts.
             if !inner.is_empty() {
                 out.extend(inner);
                 continue;
             }
         }
-        let named = only.contains(path.as_str());
         out.push((path, named));
     }
     out
@@ -685,19 +697,24 @@ async fn list_versions(
     raw: Option<String>,
 ) -> Result<Json<Value>, ApiError> {
     let drafts = access.versions_of(&state.pool, &d.c, d.id).await?;
-    let (limit, page) = page_params(raw.as_deref())?;
+    let (limit, page, count) = version_page_params(raw.as_deref())?;
     let offset = (page - 1)
         .checked_mul(limit)
         .ok_or_else(|| ApiError::BadRequest("page is too large".into()))?;
     let mut docs = versions::list(&state.pool, d.id, drafts, limit + 1, offset).await?;
     let more = docs.len() as i64 > limit;
     docs.truncate(limit as usize);
-    Ok(Json(json!({
+    authors(state, access, &mut docs).await?;
+    let mut body = json!({
         "docs": docs,
         "limit": limit,
         "page": page,
         "hasNextPage": more,
-    })))
+    });
+    if count {
+        body["totalDocs"] = versions::count(&state.pool, d.id, drafts).await?.into();
+    }
+    Ok(Json(body))
 }
 
 /// Version `vid` of the document, as stored: a 404 when it was a draft and `drafts` (from
@@ -761,7 +778,26 @@ async fn get_version(
 ) -> Result<Json<Value>, ApiError> {
     let drafts = access.versions_of(&state.pool, &d.c, d.id).await?;
     no_params(raw.as_deref())?;
-    Ok(Json(json!(version(state, access, &d, &vid, drafts).await?)))
+    let mut v = version(state, access, &d, &vid, drafts).await?;
+    authors(state, access, std::slice::from_mut(&mut v)).await?;
+    Ok(Json(json!(v)))
+}
+
+/// Fills in who made each of `docs`, by name, with one lookup for them all.
+async fn authors(
+    state: &AppState,
+    access: &Access,
+    docs: &mut [versions::Version],
+) -> Result<(), ApiError> {
+    let ids: Vec<Uuid> = docs.iter().filter_map(|v| v.created_by).collect();
+    let named = names(state, access, &ids).await?;
+    for v in docs {
+        if let Some(n) = v.created_by.and_then(|id| named.get(&id)) {
+            v.created_by_name = n.name.clone();
+            v.created_by_gone = n.gone;
+        }
+    }
+    Ok(())
 }
 
 /// What a restore of `version` writes over `current`: the version's value of each field
@@ -894,6 +930,8 @@ async fn restore_version(
                 }
                 None => data.clone(),
             };
+            // The links the locked copy holds, for `filtered_links` to keep.
+            let mut held = Held::new();
             let mut doc = documents::update_in(
                 tx,
                 c.id,
@@ -904,7 +942,8 @@ async fn restore_version(
                 guard.as_ref(),
                 |current| {
                     let next = apply(current, &data)?;
-                    vouched_links(access, c, &next, &link_ids(c, current), &vouched)?;
+                    held = link_ids(c, current);
+                    vouched_links(access, c, &next, &held, &vouched)?;
                     Ok(next)
                 },
             )
@@ -917,16 +956,10 @@ async fn restore_version(
             if !renamed.is_empty() {
                 doc = documents::get(&mut *tx, c.id, d.id, copy).await?;
             }
-            filtered_links(
-                tx,
-                state,
-                access,
-                c,
-                &doc.data.0,
-                Sent::All,
-                access.linked(),
-            )
-            .await?;
+            // What the caller can neither read nor write came back from the copy as it was:
+            // kept, not judged. `restored` takes the version's value only where they write.
+            let read = access.linked();
+            filtered_links(tx, state, access, c, &doc.data.0, Sent::All, &held, read).await?;
             record(tx, c, &doc, copy, actor.map(|a| a.id), false).await?;
             crate::media_jobs::forget_old_in(tx, &renamed).await?;
             Ok(End::Commit(ControlFlow::Break(doc)))

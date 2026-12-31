@@ -131,6 +131,67 @@ fieldset.bare {
   background: var(--c-surface);
 }
 
+/* The edit screen's frame, shared with the read-only document views (P1): its trail, title and
+   columns, the box in the publish box's place on top of the sidebar. */
+main.doc {
+  padding: 1.5rem 1rem;
+  max-width: 72rem;
+}
+.crumb,
+.doc-meta {
+  margin: 0 0 0.25rem;
+  color: var(--c-muted);
+}
+/* A read-only view's line under its title ("Deleted 3h ago."). */
+.doc-meta {
+  margin-bottom: 1.5rem;
+}
+.doc-title {
+  margin: 0;
+  font-size: 1.5rem;
+  overflow-wrap: anywhere;
+}
+.doc-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 48rem) 20rem;
+  gap: 1.5rem;
+  align-items: start;
+}
+/* Under the top bar; a tall sidebar scrolls inside, so nothing passes under the box. */
+.doc-side {
+  position: sticky;
+  top: 4rem;
+  max-height: calc(100vh - 5rem);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+.doc-side > .sidebox {
+  margin: 0;
+}
+.doc-side > .publish {
+  order: -1;
+}
+/* A read-only view's box in the publish box's place: Restore and Delete permanently. */
+.sidebox.publish {
+  padding-bottom: 0.75rem;
+}
+.sidebox.publish > h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1rem;
+}
+@media (width < 960px) {
+  .doc-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  /* Only the publish box goes on top, where a sticky one would cover the form; the sidebar
+     fields follow the main ones. */
+  .doc-side {
+    display: contents;
+  }
+}
+
 /* A control a sample form leaves off, with its reason beside it (the builder's editor view). */
 .off {
   display: flex;

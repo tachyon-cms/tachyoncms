@@ -176,6 +176,11 @@ pub(crate) async fn resolve(
     let state = &state;
     let p = match principal(state, req.headers()).await {
         Ok(p) => p,
+        // A credential presented that didn't work counts against the client [M2].
+        Err(e @ ApiError::Unauthorized(_)) if req.headers().contains_key(AUTHORIZATION) => {
+            let (parts, _) = req.into_parts();
+            return crate::limits::credential_failed(state, &parts, e).await;
+        }
         Err(e) => return e.into_response(),
     };
     // A browser sends cookies with requests other sites start, so a cookie-signed write must
@@ -251,7 +256,18 @@ async fn preview_allows(state: &AppState, token: &PreviewToken, parts: &mut Part
         return false;
     };
     let param = |name: &str| params.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
-    let Some(c) = param(slug_param).and_then(|slug| state.schemas.get(slug)) else {
+    let held = || param(slug_param).and_then(|slug| state.schemas.get(slug));
+    let mut found = held();
+    // Its collection may have been made on another server this one's listener hasn't
+    // heard from yet. Asked only for a verified token's own collection, so a made-up
+    // token or slug can't buy a query.
+    if found.is_none() && state.schemas.get_by_id(token.collection_id).is_none() {
+        if let Err(error) = state.schemas.catch_up(&state.pool).await {
+            tracing::warn!(%error, "couldn't catch up on a schema change");
+        }
+        found = held();
+    }
+    let Some(c) = found else {
         return false;
     };
     // Only the ID as it was minted: no other spelling of it is a way in.

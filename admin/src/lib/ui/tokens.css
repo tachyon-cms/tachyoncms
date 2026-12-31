@@ -16,6 +16,9 @@
   --c-danger: #b42318; /* 6.6:1 */
   --c-warn: #8a5a00; /* 5.9:1 */
   --c-ok: #1a7f37; /* 5.1:1 */
+  /* History's removed and added words: --c-text 14.4:1 and 14.7:1 on them. */
+  --c-danger-soft: #fde8e6;
+  --c-ok-soft: #e3f3e7;
   --c-focus: var(--c-accent);
 
   --font-sans: "Inter", system-ui, sans-serif;

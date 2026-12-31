@@ -93,6 +93,7 @@ reached only from the listed sites, and were reviewed by hand.
 | `crates/tachyon-db/src/query.rs` | `array_at` | `({base} #> '{path}')` | Identifier (asserted). |
 | `crates/tachyon-db/src/query.rs` | `guarded_uuid` | The expression it wraps | Built by `push_exists` from identifiers. |
 | `crates/tachyon-db/src/query.rs` | `status_expr` | `{columns}` prefix | `""`, `src.` or `t<n>.`, from the code. |
+| `crates/tachyon-db/src/query.rs` | `push_pending_publishes` | `SELECT {select} FROM jobs` | `{select}` is a literal at each call (`push_pending_join`, `push_scheduled_status`). The tenant is bound; `kind` and `state` are constants. |
 | `crates/tachyon-db/src/query.rs` | `expr_in` | Column names, `status_expr`, `field_expr_on` | Fixed list and identifier. |
 | `crates/tachyon-db/src/query.rs` | `copy_base` | `{columns}{copy}` | Code-chosen prefix and fixed list. |
 | `crates/tachyon-db/src/query.rs` | `push_copy` | `{columns}{copy} IS NOT NULL`, `{columns}created_by = ` | Code-chosen prefix and fixed list. The owner is bound. |
