@@ -6,19 +6,23 @@ use axum::Json;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, State};
 use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
 use tachyon_core::access::path_readable;
 use tachyon_core::auth::Action;
+use tachyon_db::audit::{self, Actor, Entry};
 use tachyon_db::auth::emails_and_roles;
-use tachyon_db::collections::Collection;
-use tachyon_db::documents::Document;
-use tachyon_db::jobs::{self, JobRow};
+use tachyon_db::collections::{self, Collection};
+use tachyon_db::documents::{self, Document};
+use tachyon_db::jobs::{self, JobRow, Requeue};
 use tachyon_db::query::{get_many_readable, readable_ids};
+use tachyon_db::{DbError, DocCopy, End, in_tx};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::access::{Access, Reach};
 use crate::auth::authorize;
+use crate::auth::client::Client;
 use crate::auth::principal::Principal;
 use crate::collections::{SCHEMA_CHANGE, SCHEMA_CREATE, SCHEMA_DELETE, SCHEMA_PREVIEW, job_json};
 use crate::jobs::Code;
@@ -143,6 +147,206 @@ pub async fn get_one(
     Ok(Json(docs.pop().unwrap_or_default()))
 }
 
+/// `POST /api/admin/jobs/{id}/retry`: queues a failed job again, for whoever manages users,
+/// once the checks its kind needs find the world hasn't moved on since it failed. The
+/// checks, the requeue and its audit row are one transaction under the job's row lock, so
+/// two retries at once requeue it once. It still runs as whoever queued it.
+pub async fn retry(
+    State(state): State<AppState>,
+    principal: Principal,
+    client: Client,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&principal, Action::Users, "users")?;
+    let Path(id) = path.map_err(|_| ApiError::NotFound)?;
+    let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
+    let actor = actor(&principal)?;
+    let refused = |code: &'static str, why: &str| -> Result<End<JobRow>, ApiError> {
+        Err(ApiError::Conflict(why.into()).coded(code))
+    };
+    // A document job's document is locked before the job, the order a running publish
+    // takes them, so no edit commits between the check and the requeue.
+    let peek = jobs::row(&state.pool, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let document = match (policy(&peek.kind, peek.max_attempts).0, peek.collection_id) {
+        (RetryPolicy::CheckedDocument, Some(c)) => peek.document_id.map(|d| (c, d)),
+        _ => None,
+    };
+    let row = in_tx(&state.pool, async |tx: &mut PgConnection| {
+        // False when the document, or its collection's schema, moved on: trashed, deleted,
+        // or changed under the version cached here.
+        let mut locked = true;
+        if let Some((cid, doc)) = document {
+            locked = match state.schemas.get_by_id(cid) {
+                None => false,
+                Some(c) => {
+                    match documents::lock_in(
+                        tx,
+                        c.id,
+                        c.schema_version,
+                        doc,
+                        DocCopy::Draft,
+                        None,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(_) => true,
+                        Err(DbError::NotFound | DbError::SchemaChanged(_)) => false,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            };
+        }
+        let row = jobs::row_locked(tx, id).await?.ok_or(ApiError::NotFound)?;
+        if row.state != "failed" {
+            return refused("not_failed", "only a failed job can be retried");
+        }
+        let changed = "it's out of date: what it works on changed since it failed";
+        match policy(&row.kind, row.max_attempts).0 {
+            RetryPolicy::Never => return refused("not_retryable", "this job can't be retried"),
+            RetryPolicy::Plain => {}
+            RetryPolicy::CheckedDocument => {
+                if !locked || jobs::changed_since(tx, id).await? {
+                    return refused("changed_since", changed);
+                }
+            }
+            RetryPolicy::CheckedSchema => {
+                let payload = jobs::payload(tx, id).await?.unwrap_or_default();
+                let (Some(slug), Some(version)) = (
+                    payload["slug"].as_str(),
+                    payload["request"]["schemaVersion"].as_i64(),
+                ) else {
+                    return refused(
+                        "not_retryable",
+                        "it names no schema version to check, so it can't be retried",
+                    );
+                };
+                match collections::get_by_slug(&mut *tx, slug).await {
+                    Ok(c) if i64::from(c.schema_version) == version => {}
+                    Ok(_) | Err(DbError::NotFound) => return refused("changed_since", changed),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        match jobs::requeue_failed(tx, id).await? {
+            Requeue::Done => {}
+            Requeue::NotFailed => {
+                return refused("not_failed", "only a failed job can be retried");
+            }
+            Requeue::NewerPending => {
+                return refused("newer_pending", "a newer job for the same thing is pending");
+            }
+        }
+        audited(tx, actor, &client, "job.retried", &row).await?;
+        Ok(End::Commit(row))
+    })
+    .await?;
+    answer(&state, principal, row.id).await
+}
+
+/// `POST /api/admin/jobs/{id}/cancel`: cancels a queued job, for whoever manages users, when
+/// its kind may be cancelled. A scheduled publish or unpublish is cancelled under its
+/// document's write lock, taken before the job's as a running publish takes them, and
+/// leaves the document's other scheduled job be. The cancel and its audit row are one
+/// transaction.
+pub async fn cancel(
+    State(state): State<AppState>,
+    principal: Principal,
+    client: Client,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&principal, Action::Users, "users")?;
+    let Path(id) = path.map_err(|_| ApiError::NotFound)?;
+    let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
+    let actor = actor(&principal)?;
+    let refused = |code: &'static str, why: &str| -> Result<End<JobRow>, ApiError> {
+        Err(ApiError::Conflict(why.into()).coded(code))
+    };
+    let running = "Can't stop a running job.";
+    let peek = jobs::row(&state.pool, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let document = match (policy(&peek.kind, peek.max_attempts).1, peek.collection_id) {
+        (CancelPolicy::DocumentSchedule, Some(c)) => peek.document_id.map(|d| (c, d)),
+        _ => None,
+    };
+    let row = in_tx(&state.pool, async |tx: &mut PgConnection| {
+        if let Some((cid, doc)) = document
+            && let Some(c) = state.schemas.get_by_id(cid)
+        {
+            // A document trashed, deleted or under another schema since has no write to
+            // wait for, and its job is still worth cancelling.
+            match documents::lock_in(tx, c.id, c.schema_version, doc, DocCopy::Draft, None, None)
+                .await
+            {
+                Ok(_) | Err(DbError::NotFound | DbError::SchemaChanged(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let row = jobs::row_locked(tx, id).await?.ok_or(ApiError::NotFound)?;
+        match row.state.as_str() {
+            "running" => return refused("running", running),
+            "queued" => {}
+            _ => return refused("not_queued", "only a queued job can be cancelled"),
+        }
+        if policy(&row.kind, row.max_attempts).1 == CancelPolicy::Never {
+            return refused("not_cancellable", "this job can't be cancelled");
+        }
+        // Under the job's row lock a claim, which skips locked rows, can't take it now;
+        // should one have, it's running.
+        if !jobs::cancel_queued_by_id(tx, id).await? {
+            return refused("running", running);
+        }
+        audited(tx, actor, &client, "job.cancelled", &row).await?;
+        Ok(End::Commit(row))
+    })
+    .await?;
+    answer(&state, principal, row.id).await
+}
+
+/// Who `principal`, authorized, is in the audit log.
+fn actor(principal: &Principal) -> Result<Actor, ApiError> {
+    Ok(match principal {
+        Principal::Key { key, .. } => Actor::Key(*key),
+        p => Actor::User(
+            p.identity()
+                .ok_or_else(|| ApiError::Internal("an authorized caller with no identity".into()))?
+                .user_id,
+        ),
+    })
+}
+
+/// Records `action` on job `row` by `actor` from `client`, in `tx`.
+async fn audited(
+    tx: &mut PgConnection,
+    actor: Actor,
+    client: &Client,
+    action: &str,
+    row: &JobRow,
+) -> Result<(), ApiError> {
+    let entry = Entry {
+        actor,
+        action,
+        subject: Some(("job", row.id)),
+        // The placeholder of a server without connect info is no one's address.
+        client: Some(client.ip).filter(|ip| !ip.is_unspecified()),
+        detail: json!({ "kind": row.kind }),
+    };
+    audit::write(tx, &entry).await?;
+    Ok(())
+}
+
+/// Job `id` as `principal` is shown it, read again after the change committed.
+async fn answer(state: &AppState, principal: Principal, id: Uuid) -> Result<Json<Value>, ApiError> {
+    let row = jobs::row(&state.pool, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let mut docs = rows_json(state, principal, std::slice::from_ref(&row)).await?;
+    Ok(Json(docs.pop().unwrap_or_default()))
+}
+
 /// `rows` as `principal` is shown them: each document's title as they read it, and the
 /// job's kept problem only when they may read the draft it works on, a read or two per
 /// collection.
@@ -198,6 +402,7 @@ async fn rows_json(
     };
     rows.iter()
         .map(|r| {
+            let (retry, cancel) = policy(&r.kind, r.max_attempts);
             let c = r.collection_id.and_then(|id| collections.get(&id));
             // Only a document they can read lends its collection to the problem's check.
             let shown = c
@@ -228,12 +433,46 @@ async fn rows_json(
                 "document": document,
                 "createdBy": created_by,
                 "error": error_json(r.error_code.as_deref(), r.result.as_ref(), &viewer, shown),
-                // Step 12's policy table decides these.
-                "canRetry": false,
-                "canCancel": false,
+                "canRetry": r.state == "failed" && retry != RetryPolicy::Never,
+                "canCancel": r.state == "queued" && cancel != CancelPolicy::Never,
             }))
         })
         .collect()
+}
+
+/// What a retry must check before it re-queues a failed job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryPolicy {
+    Plain,
+    CheckedDocument,
+    CheckedSchema,
+    Never,
+}
+
+/// What a cancel must do for a queued job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelPolicy {
+    DocumentSchedule,
+    Plain,
+    Never,
+}
+
+/// Which jobs are safe to run again or cancel. `i32::MAX` attempts marks the cleanup
+/// sweep's endless job, which is never retried whatever its kind says.
+pub(crate) fn policy(kind: &str, max_attempts: i32) -> (RetryPolicy, CancelPolicy) {
+    use CancelPolicy as C;
+    use RetryPolicy as R;
+    if max_attempts == i32::MAX {
+        return (R::Never, C::Never);
+    }
+    match kind {
+        "file_cleanup" | "file_cleanup_sweep" | "image_sizes" | "regenerate_sizes"
+        | "file_attributes" | "hash_files" => (R::Plain, C::Never),
+        "publish" | "unpublish" => (R::CheckedDocument, C::DocumentSchedule),
+        SCHEMA_CHANGE | SCHEMA_CREATE | SCHEMA_DELETE => (R::CheckedSchema, C::Never),
+        SCHEMA_PREVIEW => (R::Never, C::Plain),
+        _ => (R::Never, C::Never),
+    }
 }
 
 /// `doc`'s title as `viewer` may read it: its `admin.useAsTitle` field, else a `title` or
@@ -271,6 +510,39 @@ mod tests {
     use crate::auth::principal::Principal;
     use crate::jobs::{LEASE, RunningJobs};
     use crate::schemas::Schemas;
+
+    #[test]
+    fn the_policy_matches_the_spec_table() {
+        use CancelPolicy as C;
+        use RetryPolicy as R;
+        let n = jobs::DEFAULT_ATTEMPTS;
+        for k in [
+            "file_cleanup",
+            "image_sizes",
+            "regenerate_sizes",
+            "file_attributes",
+            "hash_files",
+        ] {
+            assert_eq!(policy(k, n), (R::Plain, C::Never), "{k}");
+        }
+        assert_eq!(
+            policy("publish", n),
+            (R::CheckedDocument, C::DocumentSchedule)
+        );
+        assert_eq!(
+            policy("unpublish", n),
+            (R::CheckedDocument, C::DocumentSchedule)
+        );
+        for k in ["schema_change", "schema_create", "schema_delete"] {
+            assert_eq!(policy(k, n), (R::CheckedSchema, C::Never), "{k}");
+        }
+        assert_eq!(policy("schema_preview", n), (R::Never, C::Plain));
+        assert_eq!(policy("made_up_kind", n), (R::Never, C::Never));
+        // The sweep is created with i32::MAX attempts, so it never retries.
+        assert_eq!(policy("file_cleanup_sweep", i32::MAX).0, R::Never);
+        assert_eq!(policy("file_cleanup_sweep", n).0, R::Plain);
+        assert_eq!(policy("image_sizes", i32::MAX).0, R::Never);
+    }
 
     fn app_state(pool: &PgPool, schemas: Schemas) -> AppState {
         AppState {
