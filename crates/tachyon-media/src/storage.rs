@@ -19,7 +19,7 @@ use object_store::signer::{HeaderValue, Method, SignedUrlOptions, Signer};
 use object_store::{
     Attribute, Attributes, GetOptions, GetRange, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt,
 };
-use tachyon_core::uploads::{content_disposition, essence, sandboxed};
+use tachyon_core::uploads::{content_disposition, sandboxed};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 use uuid::Uuid;
@@ -1164,13 +1164,12 @@ fn checked(key: &str) -> Result<Key, StorageError> {
 }
 
 /// What a bucket serves object `key` of type `mime` with. A bucket's own URL carries none
-/// of the file route's sandbox, so whatever the route sandboxes is a download there, but a
-/// stored SVG, which was sanitised.
+/// of the file route's sandbox, so whatever the route sandboxes is a download there, a
+/// sanitised SVG too, as the file route serves it.
 fn attributes(key: &Key, mime: &str) -> Attributes {
     let mut a = Attributes::new();
     a.insert(Attribute::ContentType, mime.to_owned().into());
-    let svg = essence(mime) == "image/svg+xml";
-    if sandboxed(mime) && !svg {
+    if sandboxed(mime) {
         let name = key.filename().unwrap_or_default();
         a.insert(
             Attribute::ContentDisposition,
@@ -1491,20 +1490,21 @@ mod tests {
                 .get(&Attribute::ContentDisposition)
                 .map(|v| v.as_ref().to_owned())
         };
-        for mime in ["text/xml", "text/html", "application/xml", "text/plain"] {
+        for mime in [
+            "text/xml",
+            "text/html",
+            "application/xml",
+            "text/plain",
+            "image/svg+xml",
+            "image/svg+xml; charset=utf-8",
+        ] {
             assert_eq!(
                 disposition(mime).as_deref(),
                 Some("attachment; filename=\"a b.xml\"; filename*=UTF-8''a%20b.xml"),
                 "{mime}"
             );
         }
-        for mime in [
-            "image/svg+xml",
-            "image/svg+xml; charset=utf-8",
-            "image/png",
-            "video/mp4",
-            "application/pdf",
-        ] {
+        for mime in ["image/png", "video/mp4", "application/pdf"] {
             assert_eq!(disposition(mime), None, "{mime}");
         }
         let types = attributes(&key, "text/xml");
