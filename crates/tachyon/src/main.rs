@@ -364,8 +364,11 @@ async fn serve(
     let live_preview = config.live_preview_config().map_err(anyhow::Error::msg)?;
     let limits = config.limits_config().map_err(anyhow::Error::msg)?;
     let health = tachyon_api::health::Health::new(connect.clone());
-    let switch =
-        tachyon_api::startup::Switch::new(health.clone(), public_url.starts_with("https://"));
+    let switch = tachyon_api::startup::Switch::new(
+        health.clone(),
+        public_url.starts_with("https://"),
+        &live_preview,
+    );
     // Before the port opens: a stop sent once it takes connections waits for the drain
     // rather than killing the process mid-start.
     let signals = StopSignals::new();
