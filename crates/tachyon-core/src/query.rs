@@ -220,6 +220,12 @@ pub enum Target {
         /// field. `None` for an array, whose rows all have it.
         blocks: Option<Vec<String>>,
     },
+    /// When the document's pending publish runs, `_publishAt` in a sort: only ever built by
+    /// the API, never parsed. `draft` is how the caller reads drafts when only some are
+    /// theirs to read; any other row sorts as having none (`None`: they read every draft).
+    PublishAt {
+        draft: Option<Box<Readable>>,
+    },
 }
 
 impl Target {
@@ -256,7 +262,7 @@ impl Target {
     pub fn kind(&self) -> ValueKind {
         match self.innermost() {
             Self::Id | Self::Status => ValueKind::Text,
-            Self::CreatedAt | Self::UpdatedAt => ValueKind::Date,
+            Self::CreatedAt | Self::UpdatedAt | Self::PublishAt { .. } => ValueKind::Date,
             Self::Field { kind, .. } => *kind,
             Self::Via { .. } | Self::Row { .. } => unreachable!("innermost is never Via or Row"),
         }
@@ -1207,6 +1213,7 @@ impl Sort {
             Target::CreatedAt => "createdAt".to_owned(),
             Target::UpdatedAt => "updatedAt".to_owned(),
             Target::Status => "_status".to_owned(),
+            Target::PublishAt { .. } => "_publishAt".to_owned(),
             Target::Field { path, .. } => path.join("."),
             Target::Via { .. } | Target::Row { .. } => {
                 unreachable!("parse_sort refuses nested targets")
