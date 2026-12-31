@@ -12,7 +12,7 @@ test.describe("Tools › Jobs", { tag: "@cross" }, () => {
     own = await ownInstall();
     base = own.base;
     const api = await request.newContext({ ignoreHTTPSErrors: true });
-    const made = await api.post(`${base}/api/setup`, { data: { ...ADMIN, password: PASSWORD }, headers: { origin: base } });
+    const made = await api.post(`${base}/api/setup`, { data: { ...ADMIN, password: PASSWORD, token: own.setupToken }, headers: { origin: base } });
     expect(made.status(), await made.text()).toBe(201);
     await api.dispose();
     // A job whose server stopped mid-run on its second of five attempts, two hours ago.
