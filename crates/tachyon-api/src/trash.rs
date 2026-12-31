@@ -1,12 +1,15 @@
-//! The trash: `GET /api/{collection}/trash`, `POST /api/{collection}/trash/{id}/restore`,
-//! `DELETE /api/{collection}/trash/{id}` and `DELETE /api/{collection}/trash`.
+//! The trash: `GET /api/{collection}/trash`, `GET /api/{collection}/trash/{id}`,
+//! `POST /api/{collection}/trash/{id}/restore`, `DELETE /api/{collection}/trash/{id}`
+//! and `DELETE /api/{collection}/trash`.
 //!
 //! Everything here takes the `delete` right, judged as a delete judges it, and an own-only
 //! right reaches only what the caller created (`Access::trash_readable`). A trashed
 //! document they can't reach is a 404. Globals have no trash, and neither has `users` yet:
 //! restoring an account must bring back what deleting it ended (M3b-2).
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::rejection::PathRejection;
@@ -15,17 +18,19 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use tachyon_core::auth::Action;
-use tachyon_core::query::Readable;
+use tachyon_core::query::{Cond, Filter, Op, Operand, Readable, Scalar, Target};
+use tachyon_core::select::Select;
+use tachyon_db::audit::{self, Actor, Entry};
 use tachyon_db::collections::Collection;
-use tachyon_db::documents::{self, Prepared, copy_errors};
+use tachyon_db::documents::{self, Document, Prepared, copy_errors};
 use tachyon_db::query::{self, ListQuery};
 use tachyon_db::versions::record_version;
-use tachyon_db::{DbError, DocCopy, End, in_tx};
+use tachyon_db::{DbError, DocCopy, End, in_tx, roll_back};
 use uuid::Uuid;
 
 use crate::access::Access;
 use crate::documents::{collection, mode_for, parse_id, respond, shaped, unique_error};
-use crate::params::{no_params, trash_params};
+use crate::params::{no_params, trash_one_params, trash_params};
 use crate::populate::{
     Sent, Vouched, check_links, filtered_links, link_targets, prepare, to_value, unseen_fields,
     vouched_links,
@@ -62,21 +67,7 @@ pub async fn list(
         read: &read,
     };
     let found = query::list_trash(&state.pool, c.id, &q, p.oldest_first).await?;
-    let mut docs = found
-        .docs
-        .iter()
-        .map(|d| {
-            let mut v = to_value(d)?;
-            access.strip(&c, &mut v);
-            Ok((v, c.clone()))
-        })
-        .collect::<Result<Vec<_>, ApiError>>()?;
-    // So the trash can show what each file was; the route serves a trashed one to nobody.
-    crate::files::fill_urls(&state, &access, &mut docs).await?;
-    let docs: Vec<Value> = docs
-        .into_iter()
-        .map(|(v, _)| shaped(v, p.select.as_ref()))
-        .collect();
+    let docs = rows(&state, &access, &c, &found.docs, p.select.as_ref()).await?;
     let mut body = json!({
         "docs": docs,
         "limit": p.limit,
@@ -87,6 +78,65 @@ pub async fn list(
         body["totalDocs"] = total.into();
     }
     Ok(Json(body))
+}
+
+/// One trashed document, as `list` shows its row, by the same checks and the same read: a
+/// document they can't reach, or one that isn't in the trash, is a 404.
+pub async fn get_one(
+    State(state): State<AppState>,
+    access: Access,
+    path: Result<Path<(String, String)>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
+    access.scope(Action::Delete, &slug)?;
+    let c = collection(&state, &slug)?;
+    access.permit(Action::Read, &c)?;
+    let read = access.trash_readable(&c)?;
+    let id = parse_id(&id)?;
+    let p = trash_one_params(raw.as_deref(), &c, &access)?;
+    let only = Filter::Cond(Cond {
+        target: Target::Id,
+        op: Op::Equals,
+        value: Operand::One(Scalar::Text(id.to_string())),
+    });
+    let q = ListQuery {
+        filter: Some(&only),
+        sort: None,
+        limit: 1,
+        offset: 0,
+        after: None,
+        count: false,
+        read: &read,
+    };
+    let found = query::list_trash(&state.pool, c.id, &q, false).await?;
+    if found.docs.is_empty() {
+        return Err(ApiError::NotFound);
+    }
+    let mut docs = rows(&state, &access, &c, &found.docs, p.select.as_ref()).await?;
+    Ok(Json(docs.remove(0)))
+}
+
+/// Trashed documents as the trash shows them: stripped to what the caller may read, with
+/// file URLs filled (so the trash can show what each file was; the route serves a trashed
+/// one to nobody), then cut to `select`.
+async fn rows(
+    state: &AppState,
+    access: &Access,
+    c: &Arc<Collection>,
+    docs: &[Document],
+    select: Option<&Select>,
+) -> Result<Vec<Value>, ApiError> {
+    let mut docs = docs
+        .iter()
+        .map(|d| {
+            let mut v = to_value(d)?;
+            access.strip(c, &mut v);
+            Ok((v, c.clone()))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    crate::files::fill_urls(state, access, &mut docs).await?;
+    Ok(docs.into_iter().map(|(v, _)| shaped(v, select)).collect())
 }
 
 /// Takes a document out of the trash once each copy still validates against the current
@@ -346,6 +396,125 @@ async fn purge_where(
         Ok(End::Commit(deleted))
     })
     .await
+}
+
+/// How many trashed documents one transaction of the system sweep purges.
+const AUTO_PURGE_BATCH: i64 = 100;
+
+/// Purges, for good, every trashed document that went to the trash more than `days` days
+/// ago, whoever deleted it, as the Trash's own purge does, in batches of
+/// `AUTO_PURGE_BATCH`, each with one audit row. A document another links to is kept and
+/// logged, and the rest go on. A collection that fails is logged and passed over until the
+/// next sweep. Returns how many went. `users` has no trash.
+pub(crate) async fn auto_purge(state: &AppState, days: i32) -> u64 {
+    let mut total = 0;
+    for c in state.schemas.all() {
+        if c.schema.slug == tachyon_db::auth::USERS {
+            continue;
+        }
+        match auto_purge_collection(state, &c, days).await {
+            Ok(n) => total += n,
+            Err(DbError::Sqlx(sqlx::Error::Database(db))) if db.is_foreign_key_violation() => {
+                let constraint = db.constraint().unwrap_or_default();
+                tracing::warn!(error = %db, constraint, collection = %c.schema.slug, "couldn't empty the trash of a collection: a row still refers to a document in it; the next sweep tries in an hour");
+            }
+            Err(error) => {
+                tracing::error!(%error, collection = %c.schema.slug, "couldn't empty the trash of a collection; the next sweep tries in an hour");
+            }
+        }
+    }
+    total
+}
+
+async fn auto_purge_collection(
+    state: &AppState,
+    c: &Collection,
+    days: i32,
+) -> Result<u64, DbError> {
+    // Passed over by every later batch, so they never hold up the rest.
+    let mut kept = HashSet::new();
+    let mut total = 0;
+    loop {
+        let batch = in_tx::<_, DbError>(&state.pool, async |tx: &mut PgConnection| {
+            let skip: Vec<Uuid> = kept.iter().copied().collect();
+            let ids =
+                query::lock_old_trash_in(tx, c.id, c.schema_version, days, AUTO_PURGE_BATCH, &skip)
+                    .await?;
+            if ids.is_empty() {
+                return Ok(End::Commit(None));
+            }
+            let count = purge_each_kept(tx, c, &ids, &mut kept).await?;
+            if count > 0 {
+                let entry = Entry {
+                    actor: Actor::System,
+                    action: "trash.auto_purged",
+                    subject: Some(("collection", c.id)),
+                    client: None,
+                    detail: json!({ "count": count }),
+                };
+                audit::write(tx, &entry).await?;
+            }
+            Ok(End::Commit(Some(count)))
+        })
+        .await?;
+        match batch {
+            Some(n) => total += n,
+            None => return Ok(total),
+        }
+    }
+}
+
+/// Purges trashed documents `ids` of `c`, locked by the caller: all at once, or, when
+/// another document links to one, one at a time, adding each refused one to `kept`.
+async fn purge_each_kept(
+    tx: &mut PgConnection,
+    c: &Collection,
+    ids: &[Uuid],
+    kept: &mut HashSet<Uuid>,
+) -> Result<u64, DbError> {
+    match purge_saved(tx, c.id, ids).await {
+        Err(e) if referred_to(&e) => {}
+        done => return done,
+    }
+    let mut count = 0;
+    for &id in ids {
+        match purge_saved(tx, c.id, &[id]).await {
+            Ok(n) => count += n,
+            Err(e) if referred_to(&e) => {
+                tracing::warn!(error = %e, collection = %c.schema.slug, document = %id, "kept a document past the trash's limit: another document still links to it");
+                kept.insert(id);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(count)
+}
+
+/// `documents::purge_in` in a savepoint, so a refusal leaves the caller's transaction open.
+async fn purge_saved(
+    conn: &mut PgConnection,
+    collection_id: Uuid,
+    ids: &[Uuid],
+) -> Result<u64, DbError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a savepoint in the caller's transaction, ended on every way out"
+    )]
+    let mut sp = sqlx::Connection::begin(&mut *conn).await?;
+    match documents::purge_in(&mut sp, collection_id, ids).await {
+        Ok(n) => {
+            sp.commit().await?;
+            Ok(n)
+        }
+        Err(e) => Err(roll_back(sp, e).await),
+    }
+}
+
+/// Whether a purge was refused because another document still links to it. Any other
+/// foreign key is a fault, which fails the batch.
+fn referred_to(e: &DbError) -> bool {
+    matches!(e, DbError::Sqlx(sqlx::Error::Database(db))
+        if db.constraint() == Some("relations_to_doc_fkey"))
 }
 
 /// Holds the next purge of document `id` open after its delete, before it commits, as

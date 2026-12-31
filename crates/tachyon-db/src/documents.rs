@@ -362,7 +362,10 @@ pub(crate) async fn check_schema(
     if current == schema_version {
         Ok(())
     } else {
-        Err(DbError::SchemaChanged(collection_id))
+        Err(DbError::SchemaChanged(crate::SchemaAt {
+            collection: collection_id,
+            version: schema_version,
+        }))
     }
 }
 

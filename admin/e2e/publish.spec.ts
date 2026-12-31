@@ -40,10 +40,10 @@ test.describe("publish box", { tag: "@cross" }, () => {
 
     await page.getByRole("button", { name: "Move to Trash" }).click();
     await expect(page).toHaveURL(/\/admin\/collections\/pages\/$/);
-    await expect(page.getByText(`Moved “${name} again” to the Trash.`)).toBeVisible();
+    await expect(page.getByRole("main").getByText(`Moved “${name} again” to the Trash.`)).toBeVisible();
     expect((await admin.get(`/api/pages/${id}`)).status()).toBe(404);
     await page.getByRole("button", { name: "Undo" }).click();
-    await expect(page.getByText(`“${name} again” is back from the Trash.`)).toBeVisible();
+    await expect(page.getByRole("main").getByText(`“${name} again” is back from the Trash.`)).toBeVisible();
     await expect(page.getByRole("link", { name: `${name} again`, exact: true })).toBeVisible();
   });
 
@@ -153,7 +153,7 @@ test.describe("publish box", { tag: "@cross" }, () => {
     await theirs.getByRole("link", { name: `View ${live}`, exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/articles/${id}/$`));
     await expect(page.getByRole("heading", { level: 1, name: live })).toBeVisible();
-    await expect(page.getByText("You're reading the published copy, as it stands on the site. The draft behind it is hidden from you.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("You're reading the published copy, as it stands on the site. The draft behind it is hidden from you.")).toBeVisible();
     await expect(page.getByText("You can view this article but not change it.")).toBeVisible();
     await expect(page.getByRole("link", { name: "API URL" })).toHaveAttribute("href", `/api/articles/${id}`);
     await expect(page.locator("main .crumb")).toContainText("View article");
@@ -272,15 +272,15 @@ test.describe("publish box", { tag: "@cross" }, () => {
     await signIn(page, "editor");
     await page.goto(doc.href);
     await page.getByRole("button", { name: "Move to Trash" }).click();
-    await expect(page.getByText(`Moved “${doc.name}” to the Trash.`)).toBeVisible();
+    await expect(page.getByRole("main").getByText(`Moved “${doc.name}” to the Trash.`)).toBeVisible();
     await page.getByRole("button", { name: "Undo" }).click();
-    await expect(page.getByText(`“${doc.name}” is back from the Trash.`)).toBeVisible();
+    await expect(page.getByRole("main").getByText(`“${doc.name}” is back from the Trash.`)).toBeVisible();
     await page.getByRole("link", { name: doc.name, exact: true }).click();
     await expect(title(page)).toHaveValue(doc.name);
     await page.goBack();
     await expect(page).toHaveURL(/\/admin\/collections\/pages\/$/);
     await expect(page.getByRole("link", { name: doc.name, exact: true })).toBeVisible();
-    await expect(page.getByText("to the Trash.")).toHaveCount(0);
+    await expect(page.getByRole("main").getByText("to the Trash.")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Undo" })).toHaveCount(0);
   });
 
@@ -292,7 +292,7 @@ test.describe("publish box", { tag: "@cross" }, () => {
     const [box, first, side] = [
       await publish.boundingBox(),
       await page.getByLabel(/^Title/).boundingBox(),
-      await page.locator(".side").getByLabel("Side").boundingBox(),
+      await page.locator(".doc-side").getByLabel("Side").boundingBox(),
     ];
     expect(box!.y + box!.height).toBeLessThanOrEqual(first!.y);
     expect(side!.y).toBeGreaterThan(first!.y);
@@ -458,11 +458,11 @@ test.describe("publish box", { tag: "@cross" }, () => {
     for (const width of [1280, 600]) {
       await page.setViewportSize({ width, height: 900 });
       await page.goto("/admin/collections/layouts/new/");
-      await page.locator(".side").getByLabel("Side").focus();
+      await page.locator(".doc-side").getByLabel("Side").focus();
       await tab(page);
       await expect(page.getByRole("button", { name: "Create" })).toBeFocused();
       // Above the sidebar on screen.
-      const [box, side] = [await page.getByRole("group", { name: "Publish" }).boundingBox(), await page.locator(".side").getByLabel("Side").boundingBox()];
+      const [box, side] = [await page.getByRole("group", { name: "Publish" }).boundingBox(), await page.locator(".doc-side").getByLabel("Side").boundingBox()];
       expect(box!.y).toBeLessThan(side!.y);
     }
   });

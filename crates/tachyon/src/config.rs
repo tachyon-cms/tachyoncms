@@ -10,8 +10,9 @@ use serde::Deserialize;
 use sqlx::postgres::PgPoolOptions;
 use tachyon_api::auth::AuthConfig;
 use tachyon_api::auth::client::{ClientIpHeader, IpNet};
-use tachyon_api::{JobsConfig, LivePreviewConfig, UploadLimits, UploadsConfig};
+use tachyon_api::{JobsConfig, LimitsConfig, LivePreviewConfig, UploadLimits, UploadsConfig};
 use tachyon_db::files::PENDING_GRACE;
+use tachyon_db::jobs::Retention;
 use tachyon_media::storage::{Adapter, SignedDownloads, StorageConfig, Storages, credential_var};
 
 #[derive(Debug, Deserialize)]
@@ -44,12 +45,35 @@ pub struct Config {
     pub jobs: JobsSettings,
     #[serde(default)]
     pub uploads: UploadsSettings,
+    #[serde(default)]
+    pub trash: TrashSettings,
     /// `[storage.<name>]`; `default` is local `./uploads` unless set here.
     #[serde(default)]
     pub storage: BTreeMap<String, StorageSettings>,
     /// `[live_preview]` (or `TACHYON_LIVE_PREVIEW__*` in the environment).
     #[serde(default)]
     pub live_preview: LivePreviewConfig,
+    #[serde(default)]
+    pub limits: LimitsSettings,
+    #[serde(default)]
+    pub server: ServerSettings,
+}
+
+/// `[server]` in the config file (or `TACHYON_SERVER__*` in the environment).
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerSettings {
+    /// How long a stopping server keeps serving after `/readyz` turns 503, so a load
+    /// balancer stops sending it requests first. `0s` stops at once.
+    pub shutdown_delay: String,
+}
+
+impl Default for ServerSettings {
+    fn default() -> Self {
+        Self {
+            shutdown_delay: "0s".into(),
+        }
+    }
 }
 
 /// `[auth]` in the config file (or `TACHYON_AUTH__*` in the environment).
@@ -92,6 +116,10 @@ pub struct JobsSettings {
     /// Rows a schema change scans inside its request; a bigger one runs as a job. A very large
     /// value keeps every change inline, so big changes hold the request open.
     pub schema_inline_rows: i64,
+    /// Days a done or cancelled job is kept before it's swept away, 1 to 3650.
+    pub keep_finished_days: i32,
+    /// Days a failed job is kept, 1 to 3650; longer, as it's the trace of what went wrong.
+    pub keep_failed_days: i32,
 }
 
 impl Default for JobsSettings {
@@ -99,6 +127,45 @@ impl Default for JobsSettings {
         Self {
             workers: 2,
             schema_inline_rows: 2000,
+            keep_finished_days: 30,
+            keep_failed_days: 90,
+        }
+    }
+}
+
+/// `[trash]` in the config file (or `TACHYON_TRASH__*` in the environment).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrashSettings {
+    /// Days a document stays in the trash before the hourly sweep purges it for good, up
+    /// to 36500; 0 keeps it until someone empties the trash.
+    pub empty_after_days: u32,
+}
+
+/// `[limits]` in the config file (or `TACHYON_LIMITS__*` in the environment).
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitsSettings {
+    /// Writes per client from callers who aren't signed in: `N/min`, `N/hour` or `off`.
+    pub anonymous_writes: String,
+    /// Failed sign-ins and bad keys per client: `N/min`, `N/hour` or `off`.
+    pub credential_failures: String,
+    /// Requests this server handles at once; 0 for no cap.
+    pub max_in_flight: usize,
+    /// Of those, the most from callers who aren't signed in; 0 for no cap.
+    pub anonymous_in_flight: usize,
+    /// How long a client may take none of an answer before it's cut off: `30s`, `2m`.
+    pub send_timeout: String,
+}
+
+impl Default for LimitsSettings {
+    fn default() -> Self {
+        Self {
+            anonymous_writes: "20/min".into(),
+            credential_failures: "30/min".into(),
+            max_in_flight: 512,
+            anonymous_in_flight: 384,
+            send_timeout: "60s".into(),
         }
     }
 }
@@ -229,6 +296,12 @@ fn settable_only(e: figment::Error) -> figment::Error {
             {
                 *expected = &STORAGE_KEYS;
             }
+            // Someone following the README has only seen the variable, not the key.
+            if matches!(&e.kind, figment::error::Kind::MissingField(f) if f == "database_url")
+                && e.path.is_empty()
+            {
+                return figment::Error::from(NO_DATABASE_URL.to_owned());
+            }
             e
         })
         .collect();
@@ -247,6 +320,11 @@ fn is_credential_var(key: &str) -> bool {
     let key = key.strip_suffix("_file").unwrap_or(&key);
     key.starts_with("storage__") && CREDENTIALS.iter().any(|c| key.ends_with(&format!("__{c}")))
 }
+
+/// What a server with no database address says.
+const NO_DATABASE_URL: &str = "no database address: set TACHYON_DATABASE_URL (or \
+     TACHYON_DATABASE_URL_FILE), or database_url in the config file, to a URL such as \
+     postgres://tachyon:secret@localhost:5432/tachyon";
 
 /// What `FileEnv` calls itself in errors.
 const FILE_ENV: &str = "`TACHYON_*_FILE` secret file(s)";
@@ -533,6 +611,9 @@ const MAX_POOL: u32 = 1000;
 /// can briefly take that one while it waits its turn, so requests wait for the change to end.
 const MIN_POOL: u32 = 3;
 
+/// The longest `server.shutdown_delay` may be.
+const MAX_SHUTDOWN_DELAY: Duration = Duration::from_secs(300);
+
 /// The longest any duration setting may be. Each is added to the time now, in Rust or in
 /// Postgres, where a value near the limit of its type would overflow; nothing needs more.
 const MAX_DURATION_DAYS: u64 = 3650;
@@ -724,6 +805,41 @@ pub fn setup_warning(has_accounts: bool, public_url: &str, token: Option<&str>) 
     })
 }
 
+/// A warning when Postgres is across a network and `database_url` doesn't ask for a
+/// verified certificate: sqlx's default `sslmode=prefer` falls back to plain text, and
+/// `require` takes any certificate, so whoever sits between can read or change the traffic.
+/// This machine, a private address and a one-word name (a container's) are left alone.
+pub fn database_tls_warning(database_url: &str) -> Option<String> {
+    use sqlx::postgres::{PgConnectOptions, PgSslMode};
+    let options: PgConnectOptions = database_url.parse().ok()?;
+    let host = options.get_host();
+    if options.get_socket().is_some() || !crosses_a_network(host) {
+        return None;
+    }
+    match options.get_ssl_mode() {
+        PgSslMode::VerifyCa | PgSslMode::VerifyFull => None,
+        _ => Some(format!(
+            "database_url reaches Postgres at {host} without checking its certificate, so \
+             anyone on the network between can read or change what's sent, password hashes \
+             and tokens included; add sslmode=verify-full to it"
+        )),
+    }
+}
+
+fn crosses_a_network(host: &str) -> bool {
+    match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(ip) => match ip.to_canonical() {
+            std::net::IpAddr::V4(ip) => {
+                !(ip.is_loopback() || ip.is_private() || ip.is_link_local())
+            }
+            std::net::IpAddr::V6(ip) => {
+                !(ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local())
+            }
+        },
+        Err(_) => !host.eq_ignore_ascii_case("localhost") && host.contains('.'),
+    }
+}
+
 impl Config {
     /// Serving beyond this machine needs a public URL: cookie-signed writes are only accepted
     /// from it, so without one nobody could sign in from a browser.
@@ -744,7 +860,28 @@ impl Config {
             );
         }
         self.schema_inline_rows()?;
+        self.job_retention()?;
+        self.limits_config()?;
         Ok(())
+    }
+
+    /// How long to keep serving after a stop signal, with `/readyz` failing.
+    pub fn shutdown_delay(&self) -> Result<Duration, String> {
+        let text = &self.server.shutdown_delay;
+        // `duration` refuses zero, which here is the default: stop at once.
+        if text
+            .trim()
+            .strip_suffix(['s', 'm', 'h', 'd'])
+            .is_some_and(|n| n.parse() == Ok(0u64))
+        {
+            return Ok(Duration::ZERO);
+        }
+        let delay = duration("server.shutdown_delay", text)?;
+        // Longer is likely a typo (`10m` for `10s`) that would hold every stop that long.
+        if delay > MAX_SHUTDOWN_DELAY {
+            return Err(format!("server.shutdown_delay is {text}; the most is 5m"));
+        }
+        Ok(delay)
     }
 
     /// The sign-in settings the API runs with.
@@ -807,6 +944,31 @@ impl Config {
         }
     }
 
+    /// Days a trashed document is kept before the sweep purges it, 0 (never) to 36500.
+    pub fn trash_empty_after_days(&self) -> Result<u32, String> {
+        match self.trash.empty_after_days {
+            n if n > tachyon_api::TRASH_MAX_DAYS => Err(format!(
+                "trash.empty_after_days is {n}; it can be at most {} days",
+                tachyon_api::TRASH_MAX_DAYS
+            )),
+            n => Ok(n),
+        }
+    }
+
+    /// How long finished jobs are kept, each 1 to 3650 days.
+    pub fn job_retention(&self) -> Result<Retention, String> {
+        let day = |key: &str, n: i32| match n {
+            1..=3650 => Ok(n),
+            _ => Err(format!(
+                "jobs.{key} is {n}; it has to be between 1 and 3650 days"
+            )),
+        };
+        Ok(Retention {
+            finished_days: day("keep_finished_days", self.jobs.keep_finished_days)?,
+            failed_days: day("keep_failed_days", self.jobs.keep_failed_days)?,
+        })
+    }
+
     /// The job workers the API runs with, given the database pool's size. A worker running a
     /// schema change holds three connections (its heartbeat, the session building its unique
     /// indexes, and the change), so the workers must leave at least one for requests.
@@ -826,6 +988,7 @@ impl Config {
         }
         Ok(JobsConfig {
             workers,
+            keep: self.job_retention()?,
             ..JobsConfig::default()
         })
     }
@@ -1037,6 +1200,38 @@ impl Config {
         Ok(lp)
     }
 
+    /// `[limits]`, checked: each rate parses, the anonymous in-flight limit is no more than
+    /// the total when both are on (0 is off), and `send_timeout` is 5 s to 1 h.
+    pub fn limits_config(&self) -> Result<LimitsConfig, String> {
+        let l = &self.limits;
+        let rate = |key: &str, s: &str| {
+            tachyon_api::parse_rate(s).map_err(|m| format!("limits.{key}: {m}"))
+        };
+        if l.max_in_flight > 0 && l.anonymous_in_flight > l.max_in_flight {
+            return Err(format!(
+                "limits.anonymous_in_flight is {}; it must be at most max_in_flight ({}), or 0 for off",
+                l.anonymous_in_flight, l.max_in_flight
+            ));
+        }
+        let send_timeout = duration("limits.send_timeout", &l.send_timeout)?;
+        // Shorter cuts off a phone on a bad line; longer lets a stalled reader keep its slot.
+        if !(5..=3600).contains(&send_timeout.as_secs()) {
+            return Err(format!(
+                "limits.send_timeout is {}; it must be between 5s and 1h",
+                l.send_timeout
+            ));
+        }
+        Ok(LimitsConfig {
+            anonymous_writes: rate("anonymous_writes", &l.anonymous_writes)?,
+            credential_failures: rate("credential_failures", &l.credential_failures)?,
+            max_in_flight: l.max_in_flight,
+            anonymous_in_flight: l.anonymous_in_flight,
+            send_timeout,
+            // A slow count is refused after this; tests and embedders default to longer.
+            check_bound: std::time::Duration::from_secs(1),
+        })
+    }
+
     /// Defaults, then the TOML file, then `TACHYON_*` environment variables, each of which
     /// can instead be `TACHYON_*_FILE` naming a file that holds it. With no
     /// `--config`, `tachyon.toml` is read if it exists; a file named with `--config` must exist.
@@ -1055,10 +1250,12 @@ impl Config {
             .merge(
                 Env::prefixed("TACHYON_")
                     // Read by the storage itself, never kept with the settings; a `_FILE`
-                    // is `FileEnv`'s.
+                    // is `FileEnv`'s. Bare TACHYON_SERVER is the client commands' address,
+                    // not `[server]`.
                     .filter(|k| {
                         !is_credential_var(k.as_str())
                             && !k.as_str().to_ascii_lowercase().ends_with("_file")
+                            && !k.as_str().eq_ignore_ascii_case("server")
                     })
                     .split("__"),
             )
@@ -1066,7 +1263,7 @@ impl Config {
             .extract()
             .map_err(|e| settable_only(redact_secret_files(e)))?;
         if config.database_url.trim().is_empty() {
-            return Err("database_url is empty".to_owned().into());
+            return Err(NO_DATABASE_URL.to_owned().into());
         }
         match config.database_pool {
             n if n < MIN_POOL => {
@@ -1080,6 +1277,7 @@ impl Config {
             }
             _ => {}
         }
+        config.shutdown_delay()?;
         Ok(config)
     }
 }
@@ -1087,7 +1285,42 @@ impl Config {
 #[cfg(test)]
 #[allow(clippy::result_large_err)] // figment::Jail closures return figment::Error
 mod tests {
-    use super::{Adapter, Config, PgPoolOptions};
+    use super::{Adapter, Config, PgPoolOptions, database_tls_warning};
+
+    #[test]
+    fn a_remote_database_without_a_checked_certificate_is_warned_of() {
+        for url in [
+            "postgres://u:p@db.example.com/cms",
+            "postgres://u:p@db.example.com/cms?sslmode=prefer",
+            "postgres://u:p@db.example.com/cms?sslmode=require",
+            "postgres://u:p@203.0.113.9:5432/cms?sslmode=disable",
+            "postgres://u:p@[2001:db8::1]/cms?sslmode=require",
+        ] {
+            let warning = database_tls_warning(url).unwrap_or_else(|| panic!("{url}"));
+            assert!(warning.contains("add sslmode=verify-full"), "{warning}");
+            assert!(!warning.contains(":p@"), "{warning}");
+        }
+        assert!(
+            database_tls_warning("postgres://u:p@db.example.com/cms")
+                .unwrap()
+                .starts_with("database_url reaches Postgres at db.example.com without")
+        );
+        for url in [
+            "postgres://u:p@db.example.com/cms?sslmode=verify-full",
+            "postgres://u:p@db.example.com/cms?sslmode=verify-ca",
+            "postgres://u:p@localhost/cms",
+            "postgres://u:p@127.0.0.1/cms",
+            "postgres://u:p@[::1]/cms",
+            "postgres://u:p@10.0.0.5/cms",
+            "postgres://u:p@192.168.1.20/cms",
+            "postgres://u:p@[fd00::5]/cms",
+            "postgres://u:p@postgres/cms",
+            "postgres://u:p@%2Fvar%2Frun%2Fpostgresql/cms",
+            "not a url",
+        ] {
+            assert_eq!(database_tls_warning(url), None, "{url}");
+        }
+    }
     use figment::Jail;
 
     fn load(toml: &str) -> Config {
@@ -1193,6 +1426,71 @@ mod tests {
     }
 
     #[test]
+    fn the_binary_checks_rates_within_a_second() {
+        let bound = |toml| load(toml).limits_config().unwrap().check_bound;
+        assert_eq!(bound(""), std::time::Duration::from_secs(1));
+        assert_eq!(
+            bound("[limits]\nanonymous_writes = \"5/hour\""),
+            std::time::Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn limits_settings_are_checked() {
+        assert_eq!(
+            load("").limits_config().unwrap(),
+            tachyon_api::LimitsConfig {
+                check_bound: std::time::Duration::from_secs(1),
+                ..tachyon_api::LimitsConfig::default()
+            }
+        );
+        let l = load(
+            "[limits]\nanonymous_writes = \"5/hour\"\ncredential_failures = \"off\"\n\
+             max_in_flight = 10\nanonymous_in_flight = 10\nsend_timeout = \"2m\"",
+        )
+        .limits_config()
+        .unwrap();
+        assert_eq!(l.send_timeout, std::time::Duration::from_secs(120));
+        assert_eq!(l.anonymous_writes.unwrap().limit, 5);
+        assert_eq!(l.credential_failures, None);
+        assert_eq!((l.max_in_flight, l.anonymous_in_flight), (10, 10));
+        for (toml, message) in [
+            (
+                "anonymous_writes = \"10/sec\"",
+                "limits.anonymous_writes: `10/sec` isn't a rate; use N/min or N/hour with N at least 1, or off",
+            ),
+            (
+                "anonymous_in_flight = 600",
+                "limits.anonymous_in_flight is 600; it must be at most max_in_flight (512), or 0 for off",
+            ),
+            (
+                "send_timeout = \"4s\"",
+                "limits.send_timeout is 4s; it must be between 5s and 1h",
+            ),
+            (
+                "send_timeout = \"61m\"",
+                "limits.send_timeout is 61m; it must be between 5s and 1h",
+            ),
+            (
+                "send_timeout = \"off\"",
+                "limits.send_timeout: `off` isn't a duration; use a number and s, m, h or d, like 15m or 7d",
+            ),
+        ] {
+            let config = load(&format!("[limits]\n{toml}"));
+            assert_eq!(config.limits_config().unwrap_err(), message, "{toml}");
+        }
+        // 0 turns a cap off; with the total off, the anonymous cap has no ceiling.
+        for (toml, caps) in [
+            ("max_in_flight = 0\nanonymous_in_flight = 0", (0, 0)),
+            ("max_in_flight = 0\nanonymous_in_flight = 600", (0, 600)),
+            ("anonymous_in_flight = 0", (512, 0)),
+        ] {
+            let l = load(&format!("[limits]\n{toml}")).limits_config().unwrap();
+            assert_eq!((l.max_in_flight, l.anonymous_in_flight), caps, "{toml}");
+        }
+    }
+
+    #[test]
     fn live_preview_settings_are_checked() {
         let lp = load(
             "[live_preview]\nsite_url = \"https://www.example.com/site\"\nurl = \"/{anything}\"\n\
@@ -1288,6 +1586,61 @@ mod tests {
                 .unwrap_err(),
             "auth.session_idle: `soon` isn't a duration; use a number and s, m, h or d, like 15m or 7d"
         );
+    }
+
+    #[test]
+    fn shutdown_delay_defaults_to_zero_and_reads_durations() {
+        use std::time::Duration;
+        assert_eq!(load("").shutdown_delay().unwrap(), Duration::ZERO);
+        assert_eq!(
+            load("[server]\nshutdown_delay = \"0s\"")
+                .shutdown_delay()
+                .unwrap(),
+            Duration::ZERO
+        );
+        assert_eq!(
+            load("[server]\nshutdown_delay = \"10s\"")
+                .shutdown_delay()
+                .unwrap(),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            load("[server]\nshutdown_delay = \"5m\"")
+                .shutdown_delay()
+                .unwrap(),
+            Duration::from_secs(300)
+        );
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            for (value, error) in [
+                (
+                    "soon",
+                    "server.shutdown_delay: `soon` isn't a duration; use a number and s, m, h or d, like 15m or 7d",
+                ),
+                ("301s", "server.shutdown_delay is 301s; the most is 5m"),
+                ("10m", "server.shutdown_delay is 10m; the most is 5m"),
+            ] {
+                jail.create_file(
+                    "tachyon.toml",
+                    &format!("[server]\nshutdown_delay = \"{value}\""),
+                )?;
+                assert_eq!(Config::load(None).unwrap_err().to_string(), error);
+            }
+            Ok(())
+        });
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            // The client's address and the server's delay share the `SERVER` name.
+            jail.set_env("TACHYON_SERVER", "https://cms.example.com");
+            jail.set_env("TACHYON_SERVER__SHUTDOWN_DELAY", "7s");
+            assert_eq!(
+                Config::load(None)?.shutdown_delay().unwrap(),
+                Duration::from_secs(7)
+            );
+            jail.create_file("tachyon.toml", "[server]\nshutdown_dela = \"5s\"")?;
+            assert!(Config::load(None).is_err());
+            Ok(())
+        });
     }
 
     #[test]
@@ -1494,7 +1847,7 @@ mod tests {
             let err = Config::load(None).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, storage, live_preview"
+                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, trash, storage, live_preview, limits, server"
             );
             // A variable that isn't a setting, such as one for another tool, is left alone.
             jail.create_file(
@@ -1533,6 +1886,56 @@ mod tests {
                 ))
             );
         }
+    }
+
+    #[test]
+    fn retention_of_zero_days_is_refused() {
+        for key in ["keep_finished_days", "keep_failed_days"] {
+            for n in [0, -1, 3651] {
+                assert_eq!(
+                    load(&format!("[jobs]\n{key} = {n}")).job_retention(),
+                    Err(format!(
+                        "jobs.{key} is {n}; it has to be between 1 and 3650 days"
+                    ))
+                );
+            }
+        }
+        let kept = load("[jobs]\nkeep_finished_days = 1\nkeep_failed_days = 3650")
+            .job_retention()
+            .unwrap();
+        assert_eq!((kept.finished_days, kept.failed_days), (1, 3650));
+        assert_eq!(
+            load("").job_retention(),
+            Ok(tachyon_db::jobs::Retention::default())
+        );
+    }
+
+    #[test]
+    fn trash_retention_is_off_unless_set_and_capped() {
+        assert_eq!(load("").trash_empty_after_days(), Ok(0));
+        assert_eq!(
+            load("[trash]\nempty_after_days = 30").trash_empty_after_days(),
+            Ok(30)
+        );
+        assert_eq!(
+            load("[trash]\nempty_after_days = 36501").trash_empty_after_days(),
+            Err("trash.empty_after_days is 36501; it can be at most 36500 days".into())
+        );
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            jail.create_file("tachyon.toml", "[trash]\nempty_after_days = -1\n")?;
+            assert!(Config::load(None).is_err(), "a negative limit is refused");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn retention_reaches_the_jobs_config() {
+        let keep = load("[jobs]\nkeep_finished_days = 7\nkeep_failed_days = 14")
+            .jobs_config(10)
+            .unwrap()
+            .keep;
+        assert_eq!((keep.finished_days, keep.failed_days), (7, 14));
     }
 
     #[test]
@@ -1676,9 +2079,29 @@ mod tests {
         Jail::expect_with(|jail| {
             // Clearing the whole environment would race with tests that need DATABASE_URL.
             jail.set_env("TACHYON_DATABASE_URL", "");
-            assert!(Config::load(None).is_err());
+            let empty = Config::load(None).unwrap_err().to_string();
+            assert!(empty.contains("set TACHYON_DATABASE_URL"), "{empty}");
             Ok(())
         });
+    }
+
+    #[test]
+    fn a_missing_database_url_names_the_variable() {
+        // What figment reports with no database address anywhere. Not made by unsetting
+        // the variable, which would race tests that need it.
+        let missing =
+            figment::Error::from(figment::error::Kind::MissingField("database_url".into()));
+        let said = super::settable_only(missing).to_string();
+        assert!(said.contains("set TACHYON_DATABASE_URL"), "{said}");
+        assert!(!said.contains("missing field"), "{said}");
+        // A missing field elsewhere is left as figment says it.
+        let other = figment::Error::from(figment::error::Kind::MissingField("bucket".into()))
+            .with_path("storage.media");
+        assert!(
+            super::settable_only(other)
+                .to_string()
+                .contains("missing field")
+        );
     }
 
     /// The client commands' variables share the `TACHYON_` prefix; the server never reads them.

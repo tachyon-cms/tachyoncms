@@ -1608,6 +1608,7 @@ mod tests {
     async fn links_to_collections_the_cache_hasnt_seen_are_kept(pool: PgPool) {
         // Loaded before the collections exist, as on a server that hasn't heard the news yet.
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -1616,6 +1617,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
         let b = collections::create(&pool, &schema(json!({"slug": "b", "fields": []})))

@@ -22,15 +22,32 @@ use std::time::Duration;
 
 use serde_json::Value;
 use sqlx::types::Json;
-use sqlx::{PgConnection, PgExecutor, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, QueryBuilder};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{DEFAULT_TENANT, DbError, map_unique, roll_back};
 
-/// How long a finished job (done, cancelled or failed) is kept, so its outcome can be looked
-/// into, before `claim` sweeps it away (Ruling F-3). A finished job holds no version.
-pub const KEEP_FINISHED_DAYS: i32 = 30;
+/// How long finished jobs are kept, so their outcome can be looked into, before `claim`
+/// sweeps them away (Ruling F-3). A finished job holds no version. A failed one is the only
+/// trace of what went wrong, so it stays longer than a done or cancelled one. The binary
+/// checks both are 1 to 3650 days; a library caller must pass at least 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    /// Days a done or cancelled job is kept.
+    pub finished_days: i32,
+    /// Days a failed job is kept.
+    pub failed_days: i32,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            finished_days: 30,
+            failed_days: 90,
+        }
+    }
+}
 
 /// How many runs a job gets unless it says otherwise; the `jobs.max_attempts` column's
 /// default too, which a test holds to this.
@@ -237,6 +254,19 @@ pub async fn cancel_queued(conn: &mut PgConnection, dedupe_key: &str) -> Result<
     Ok(done.rows_affected() > 0)
 }
 
+/// Cancels job `id` if it's queued, in the caller's transaction. Whether it was.
+pub async fn cancel_queued_by_id(tx: &mut PgConnection, id: Uuid) -> Result<bool, DbError> {
+    let done = sqlx::query!(
+        r#"UPDATE jobs SET state = 'cancelled', locked_until = NULL, finished_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2 AND state = 'queued'"#,
+        DEFAULT_TENANT,
+        id,
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// Adds `job` in place of a queued job with its `dedupe_key`, leaving a running one be:
 /// then nothing is added, and it's false.
 pub async fn replace_queued(conn: &mut PgConnection, job: &NewJob<'_>) -> Result<bool, DbError> {
@@ -270,16 +300,43 @@ pub async fn replace_queued(conn: &mut PgConnection, job: &NewJob<'_>) -> Result
     }
 }
 
+/// What `claim` sweeps: finished jobs past their age, `$1` the tenant, `$2` and `$3` the days
+/// to keep done/cancelled and failed ones. Shared so a test can EXPLAIN the very text.
+#[doc(hidden)]
+pub const SWEEP_SELECT: &str = r#"SELECT id FROM jobs
+WHERE tenant_id = $1 AND state IN ('done', 'cancelled', 'failed')
+      -- The first bound is what `jobs_finished` can serve; the second picks
+      -- each state's own age.
+      AND finished_at < now() - make_interval(days => LEAST($2::int, $3::int))
+      AND finished_at < now() - make_interval(
+              days => CASE state WHEN 'failed' THEN $3::int ELSE $2::int END)
+      -- A failed cleanup is the only record of objects left in storage, so it's
+      -- kept until the sweep gets it done: a file's while the file isn't live
+      -- again, stale sizes' while it ran out of attempts (a refused payload never
+      -- will be done).
+      AND NOT (kind = 'file_cleanup' AND state = 'failed'
+               AND CASE WHEN payload ? 'file' THEN EXISTS (
+                            SELECT 1 FROM files f
+                            WHERE f.id = CASE WHEN payload->>'file' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                                              THEN (payload->>'file')::uuid END
+                              AND f.state <> 'live')
+                        ELSE attempts >= max_attempts END)"#;
+
 /// Leases one job for `lease`: a queued one that's due, or a running one whose lease ran
-/// out. Rows another worker holds are skipped, not waited for. A job that lost its lease
+/// out, which is recorded as `lease_lost`. Rows another worker holds are skipped, not
+/// waited for. A job that lost its lease
 /// on its last attempt fails here instead, so one that kills its worker every time stops
 /// being retried; one whose run still holds its row is left to that run.
-/// Finished jobs older than `KEEP_FINISHED_DAYS` are deleted here too, a batch at a time,
-/// except failed file cleanups whose objects are still in storage.
-pub async fn claim(pool: &PgPool, lease: Duration) -> Result<Option<Job>, DbError> {
+/// Finished jobs older than `keep` are deleted here too, a batch at a time, except failed
+/// file cleanups whose objects are still in storage.
+pub async fn claim(
+    pool: &PgPool,
+    lease: Duration,
+    keep: &Retention,
+) -> Result<Option<Job>, DbError> {
     sqlx::query!(
         r#"UPDATE jobs SET state = 'failed', locked_until = NULL, finished_at = clock_timestamp(),
-               last_error = 'its lease ran out on the last attempt'
+               last_error = 'its lease ran out on the last attempt', error_code = 'lease_lost'
            WHERE id IN (
                SELECT id FROM jobs
                WHERE tenant_id = $1 AND state = 'running' AND locked_until < now()
@@ -289,34 +346,20 @@ pub async fn claim(pool: &PgPool, lease: Duration) -> Result<Option<Job>, DbErro
     )
     .execute(pool)
     .await?;
-    sqlx::query!(
-        r#"DELETE FROM jobs
-           WHERE id IN (
-               SELECT id FROM jobs
-               WHERE tenant_id = $1 AND state IN ('done', 'cancelled', 'failed')
-                 AND finished_at < now() - make_interval(days => $2)
-                 -- A failed cleanup is the only record of objects left in storage, so it's
-                 -- kept until the sweep gets it done: a file's while the file isn't live
-                 -- again, stale sizes' while it ran out of attempts (a refused payload never
-                 -- will be done).
-                 AND NOT (kind = 'file_cleanup' AND state = 'failed'
-                          AND CASE WHEN payload ? 'file' THEN EXISTS (
-                                       SELECT 1 FROM files f
-                                       WHERE f.id = CASE WHEN payload->>'file' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                                                         THEN (payload->>'file')::uuid END
-                                         AND f.state <> 'live')
-                                   ELSE attempts >= max_attempts END)
-               LIMIT 100
-               FOR UPDATE SKIP LOCKED)"#,
-        DEFAULT_TENANT,
-        KEEP_FINISHED_DAYS,
-    )
+    // Only constants and numbers bound below go into the text.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM jobs WHERE id IN ({SWEEP_SELECT} LIMIT 100 FOR UPDATE SKIP LOCKED)"
+    )))
+    .bind(DEFAULT_TENANT)
+    .bind(keep.finished_days)
+    .bind(keep.failed_days)
     .execute(pool)
     .await?;
     let job = sqlx::query_as!(
         Job,
         r#"UPDATE jobs SET state = 'running', attempts = attempts + 1,
-               locked_until = now() + make_interval(secs => $2)
+               locked_until = now() + make_interval(secs => $2),
+               error_code = CASE WHEN state = 'running' THEN 'lease_lost' ELSE error_code END
            WHERE id = (
                SELECT id FROM jobs
                WHERE tenant_id = $1
@@ -376,7 +419,7 @@ pub async fn complete_with(
 ) -> Result<bool, DbError> {
     let done = sqlx::query!(
         r#"UPDATE jobs SET state = 'done', locked_until = NULL, finished_at = clock_timestamp(),
-               result = $3
+               result = $3, error_code = NULL
            WHERE id = $1 AND attempts = $2 AND state = 'running'"#,
         job.id,
         job.attempts,
@@ -387,12 +430,19 @@ pub async fn complete_with(
     Ok(done.rows_affected() == 1)
 }
 
-/// Records that `job`'s run failed with `error`. With `retry`, and attempts left, it's
+/// Records that `job`'s run failed with `error`, and `code` (one of the API's closed list,
+/// the one part anyone may be shown). With `retry`, and attempts left, it's
 /// queued again after 10 s × attempts², an hour at most, so a job that never runs out of
 /// attempts still tries hourly after a long outage; otherwise it fails for good. Does nothing when this
 /// run no longer holds the job.
-pub async fn fail(pool: &PgPool, job: &Job, error: &str, retry: bool) -> Result<(), DbError> {
-    fail_with(pool, job, error, retry, None).await
+pub async fn fail(
+    pool: &PgPool,
+    job: &Job,
+    error: &str,
+    code: &str,
+    retry: bool,
+) -> Result<(), DbError> {
+    fail_with(pool, job, error, code, retry, None).await
 }
 
 /// `fail`, keeping `result` for whoever waits on the job once it fails for good.
@@ -400,6 +450,7 @@ pub async fn fail_with(
     pool: &PgPool,
     job: &Job,
     error: &str,
+    code: &str,
     retry: bool,
     result: Option<&Value>,
 ) -> Result<(), DbError> {
@@ -412,6 +463,7 @@ pub async fn fail_with(
                finished_at = CASE WHEN $4 AND attempts < max_attempts THEN NULL ELSE clock_timestamp() END,
                locked_until = NULL,
                last_error = $3,
+               error_code = $6,
                result = CASE WHEN $4 AND attempts < max_attempts THEN NULL ELSE $5::jsonb END
            WHERE id = $1 AND attempts = $2 AND state = 'running'"#,
         job.id,
@@ -419,6 +471,7 @@ pub async fn fail_with(
         error,
         retry,
         result.map(Json) as _,
+        code,
     )
     .execute(pool)
     .await?;
@@ -429,13 +482,20 @@ pub async fn fail_with(
 pub const MAX_DEFERRALS: i32 = 20;
 
 /// Queues `job` again, due after `after`, without spending the attempt this run took:
-/// it was held off by other work (a schema change, a user's write), not failing. Counted in
+/// it was held off by other work (a schema change, a user's write), not failing; `why` and
+/// `code` are recorded as `fail` records them. Counted in
 /// the payload's `deferred`; false, and nothing done, once that reaches `MAX_DEFERRALS`
 /// or when this run no longer holds the job.
-pub async fn defer(pool: &PgPool, job: &Job, after: Duration, why: &str) -> Result<bool, DbError> {
+pub async fn defer(
+    pool: &PgPool,
+    job: &Job,
+    after: Duration,
+    why: &str,
+    code: &str,
+) -> Result<bool, DbError> {
     let done = sqlx::query!(
         r#"UPDATE jobs SET state = 'queued', attempts = attempts - 1, locked_until = NULL,
-               run_at = now() + make_interval(secs => $3), last_error = $4,
+               run_at = now() + make_interval(secs => $3), last_error = $4, error_code = $6,
                payload = jsonb_set(payload, '{deferred}',
                    to_jsonb(coalesce((payload->>'deferred')::int, 0) + 1))
            WHERE id = $1 AND attempts = $2 AND state = 'running'
@@ -445,6 +505,7 @@ pub async fn defer(pool: &PgPool, job: &Job, after: Duration, why: &str) -> Resu
         after.as_secs_f64(),
         why,
         MAX_DEFERRALS,
+        code,
     )
     .execute(pool)
     .await?;
@@ -469,6 +530,31 @@ pub async fn pending<'e>(
     .fetch_all(conn)
     .await?;
     Ok(jobs)
+}
+
+/// The pending (queued or running) publish and unpublish times of each of `ids` that has
+/// one, soonest of each kind, in one query.
+pub async fn pending_times(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, (Option<OffsetDateTime>, Option<OffsetDateTime>)>, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT document_id AS "id!",
+                  min(run_at) FILTER (WHERE kind = 'publish') AS publish_at,
+                  min(run_at) FILTER (WHERE kind = 'unpublish') AS unpublish_at
+           FROM jobs
+           WHERE tenant_id = $1 AND document_id = ANY($2)
+             AND kind IN ('publish', 'unpublish') AND state IN ('queued', 'running')
+           GROUP BY document_id"#,
+        DEFAULT_TENANT,
+        ids,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.id, (r.publish_at, r.unpublish_at)))
+        .collect())
 }
 
 /// How a job stands, for whoever queued it. `result` is null until it finishes.
@@ -535,4 +621,240 @@ pub async fn pending_key(pool: &PgPool, dedupe_key: &str) -> Result<Option<Uuid>
     .fetch_optional(pool)
     .await?;
     Ok(id)
+}
+
+/// What `list` narrows to. `since` and `until` are on `finished_at` for a finished state
+/// (done, failed, cancelled), on `run_at` for a pending one, and on whichever a job has
+/// without a `state`. `after` is a job id: only jobs later than it in the list's order,
+/// for a failed list (`state` failed) by when they failed, a mark no longer failed
+/// counting for nothing; otherwise by id, newer ones.
+#[derive(Debug, Clone, Default)]
+pub struct ListFilter {
+    pub state: Option<String>,
+    pub kind: Option<String>,
+    pub since: Option<OffsetDateTime>,
+    pub until: Option<OffsetDateTime>,
+    pub after: Option<Uuid>,
+    /// From 1.
+    pub page: i64,
+    /// `0` counts without reading a page.
+    pub limit: i64,
+}
+
+/// A job as the jobs list reads it. `payload` stays out, and so does `last_error`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct JobRow {
+    pub id: Uuid,
+    pub kind: String,
+    pub state: String,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub run_at: OffsetDateTime,
+    pub created_at: OffsetDateTime,
+    pub finished_at: Option<OffsetDateTime>,
+    pub document_id: Option<Uuid>,
+    pub collection_id: Option<Uuid>,
+    pub created_by: Option<Uuid>,
+    pub error_code: Option<String>,
+    pub result: Option<Value>,
+    pub dedupe_key: Option<String>,
+    /// How often `defer` put it back, from its payload.
+    pub payload_deferred: Option<i32>,
+}
+
+/// Every state a job can be in.
+pub const STATES: [&str; 5] = ["queued", "running", "done", "failed", "cancelled"];
+
+const ROW_COLUMNS: &str = "SELECT id, kind, state, attempts, max_attempts, run_at, created_at, \
+     finished_at, document_id, collection_id, created_by, error_code, result, dedupe_key, \
+     CASE WHEN payload->>'deferred' ~ '^[0-9]{1,9}$' THEN (payload->>'deferred')::int END \
+     AS payload_deferred FROM jobs";
+
+/// ` WHERE …` for `f`.
+fn push_list_where(qb: &mut QueryBuilder<Postgres>, f: &ListFilter) {
+    qb.push(" WHERE tenant_id = ").push_bind(DEFAULT_TENANT);
+    let at = match f.state.as_deref() {
+        Some("done" | "failed" | "cancelled") => "finished_at",
+        Some(_) => "run_at",
+        None => "coalesce(finished_at, run_at)",
+    };
+    if let Some(state) = &f.state {
+        // A literal from the fixed list, never the input, and not a bind: a generic plan
+        // can't match a bound state to the `jobs_failed` index's `WHERE state = 'failed'`.
+        match STATES.iter().find(|s| **s == state.as_str()) {
+            Some(s) => qb.push(format!(" AND state = '{s}'")),
+            None => qb.push(" AND FALSE"),
+        };
+    }
+    if let Some(kind) = &f.kind {
+        qb.push(" AND kind = ").push_bind(kind.clone());
+    }
+    if let Some(since) = f.since {
+        qb.push(format!(" AND {at} >= ")).push_bind(since);
+    }
+    if let Some(until) = f.until {
+        qb.push(format!(" AND {at} <= ")).push_bind(until);
+    }
+    if let Some(after) = f.after {
+        if f.state.as_deref() == Some("failed") {
+            qb.push(
+                " AND NOT EXISTS (SELECT 1 FROM jobs m WHERE m.tenant_id = jobs.tenant_id \
+                 AND m.state = 'failed' AND (m.finished_at, m.id) >= (jobs.finished_at, jobs.id) \
+                 AND m.id = ",
+            )
+            .push_bind(after)
+            .push(")");
+        } else {
+            qb.push(" AND id > ").push_bind(after);
+        }
+    }
+}
+
+/// A page of jobs matching `f`, newest first (a failed list, latest failure first), and
+/// how many match in all.
+pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<(Vec<JobRow>, i64), DbError> {
+    let mut count = QueryBuilder::new("SELECT count(*) FROM jobs");
+    push_list_where(&mut count, f);
+    let total: i64 = count.build_query_scalar().fetch_one(pool).await?;
+    if f.limit == 0 {
+        return Ok((Vec::new(), total));
+    }
+    let rows = page_query(f).build_query_as().fetch_all(pool).await?;
+    Ok((rows, total))
+}
+
+/// The page query `list` runs for `f`.
+fn page_query(f: &ListFilter) -> QueryBuilder<Postgres> {
+    let mut qb = QueryBuilder::new(ROW_COLUMNS);
+    push_list_where(&mut qb, f);
+    qb.push(match f.state.as_deref() {
+        Some("failed") => " ORDER BY finished_at DESC, id DESC",
+        _ => " ORDER BY id DESC",
+    });
+    qb.push(" LIMIT ")
+        .push_bind(f.limit)
+        .push(" OFFSET ")
+        .push_bind((f.page - 1).saturating_mul(f.limit));
+    qb
+}
+
+/// The SQL of the page query `list` runs for `f`, its values as `$n` parameters, so a
+/// test can check the plan Postgres gives it.
+pub fn list_sql(f: &ListFilter) -> String {
+    page_query(f).into_string()
+}
+
+/// Job `id` as `list` reads it.
+pub async fn row(pool: &PgPool, id: Uuid) -> Result<Option<JobRow>, DbError> {
+    let mut qb = QueryBuilder::new(ROW_COLUMNS);
+    qb.push(" WHERE tenant_id = ")
+        .push_bind(DEFAULT_TENANT)
+        .push(" AND id = ")
+        .push_bind(id);
+    Ok(qb.build_query_as().fetch_optional(pool).await?)
+}
+
+/// Job `id` as `list` reads it, its row locked for the caller's transaction.
+pub async fn row_locked(conn: &mut PgConnection, id: Uuid) -> Result<Option<JobRow>, DbError> {
+    let mut qb = QueryBuilder::new(ROW_COLUMNS);
+    qb.push(" WHERE tenant_id = ")
+        .push_bind(DEFAULT_TENANT)
+        .push(" AND id = ")
+        .push_bind(id)
+        .push(" FOR UPDATE");
+    Ok(qb.build_query_as().fetch_optional(&mut *conn).await?)
+}
+
+/// Job `id`'s payload, which the jobs list never shows.
+pub async fn payload(conn: &mut PgConnection, id: Uuid) -> Result<Option<Value>, DbError> {
+    let payload = sqlx::query_scalar!(
+        "SELECT payload FROM jobs WHERE tenant_id = $1 AND id = $2",
+        DEFAULT_TENANT,
+        id,
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(payload)
+}
+
+/// What `requeue_failed` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Requeue {
+    Done,
+    /// It isn't failed (or there's no such job): nothing changed.
+    NotFailed,
+    /// Another job with its dedupe key is pending: nothing changed.
+    NewerPending,
+}
+
+/// Queues failed job `id` again, due now, in the caller's transaction: its row locked, its
+/// outcome and deferrals cleared, and five more runs than it has had. `attempts` stays, so a
+/// run still holding an earlier attempt can't complete it.
+pub async fn requeue_failed(tx: &mut PgConnection, id: Uuid) -> Result<Requeue, DbError> {
+    let failed = sqlx::query_scalar!(
+        "SELECT state = 'failed' AS \"failed!\" FROM jobs WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        DEFAULT_TENANT,
+        id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if failed != Some(true) {
+        return Ok(Requeue::NotFailed);
+    }
+    // A savepoint, so a clash with a pending job leaves the caller's transaction open.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a savepoint in the caller's transaction, ended on every way out"
+    )]
+    let mut sp = sqlx::Connection::begin(&mut *tx).await?;
+    let done = sqlx::query!(
+        r#"UPDATE jobs SET state = 'queued', run_at = now(), finished_at = NULL,
+               locked_until = NULL, result = NULL, error_code = NULL,
+               payload = payload - 'deferred',
+               max_attempts = least(attempts::bigint + 5, 2147483647)::int
+           WHERE tenant_id = $1 AND id = $2"#,
+        DEFAULT_TENANT,
+        id,
+    )
+    .execute(&mut *sp)
+    .await
+    .map_err(map_unique);
+    match done {
+        Ok(_) => {
+            sp.commit().await?;
+            Ok(Requeue::Done)
+        }
+        Err(DbError::UniqueViolation(c)) if c == "jobs_one_pending" => {
+            sp.rollback().await?;
+            Ok(Requeue::NewerPending)
+        }
+        Err(e) => Err(roll_back(sp, e).await),
+    }
+}
+
+/// Whether the world moved on since job `job_id` failed: its document was written or
+/// published since, trashed or deleted, or a later job of its dedupe key was added. The
+/// caller locks the document first, so no edit commits while it decides. A write that
+/// began before the failure and committed after it carries its earlier `now()` stamp and
+/// isn't seen: accepted, since the retried run checks everything again as its creator.
+pub async fn changed_since(tx: &mut PgConnection, job_id: Uuid) -> Result<bool, DbError> {
+    let changed = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM jobs j
+               LEFT JOIN documents d ON d.id = j.document_id
+               WHERE j.tenant_id = $1 AND j.id = $2
+                 AND ((j.document_id IS NOT NULL
+                       AND (d.id IS NULL OR d.deleted_at IS NOT NULL
+                            OR d.updated_at > j.finished_at
+                            OR d.published_updated_at > j.finished_at))
+                      OR EXISTS (SELECT 1 FROM jobs o
+                                 WHERE o.tenant_id = j.tenant_id AND o.dedupe_key = j.dedupe_key
+                                   AND o.id <> j.id AND o.created_at > j.created_at))
+           ) AS "changed!""#,
+        DEFAULT_TENANT,
+        job_id,
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok(changed)
 }

@@ -319,6 +319,7 @@ async fn serve_noted(
         jobs: JobsConfig {
             workers: 1,
             running: running.clone(),
+            ..Default::default()
         },
         uploads: UploadsConfig {
             storages: Arc::new(Storages(
@@ -837,6 +838,16 @@ async fn a_pending_file_within_its_grace_is_kept(pool: PgPool) {
     })
     .await;
     assert_eq!(files::get(&pool, p.id).await.unwrap().state, "pending");
+    let code: Option<String> = sqlx::query_scalar("SELECT error_code FROM jobs WHERE id = $1")
+        .bind(job)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        code.as_deref(),
+        Some("busy"),
+        "waiting out its grace isn't a fault"
+    );
     for path in objects(&root, &p) {
         assert!(path.exists(), "{} kept", path.display());
     }

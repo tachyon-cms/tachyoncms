@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool};
 use tachyon_core::uploads::{
-    ImageFormat, ImageSize, essence, numbered, rename_filenames, rename_sizes, sandboxed,
+    ImageFormat, ImageSize, numbered, rename_filenames, rename_sizes, sandboxed,
     suffixed_size_filename,
 };
 use tachyon_db::collections::Collection;
@@ -22,7 +22,7 @@ use time::OffsetDateTime;
 use tokio::sync::SemaphorePermit;
 use uuid::Uuid;
 
-use crate::jobs::{JobError, LEASE, Leased, keep_leased};
+use crate::jobs::{Code, JobError, LEASE, Leased, keep_leased};
 use crate::uploads::Decoding;
 use crate::{ApiError, AppState};
 
@@ -87,13 +87,15 @@ const REGENERATE_BATCH: i64 = 100;
 pub(crate) async fn run_regenerate(state: &AppState, job: &Job) -> Result<(), JobError> {
     let collection = job
         .collection_id
-        .ok_or_else(|| JobError::Permanent("the job names no collection".into()))?;
+        .ok_or_else(|| JobError::permanent(Code::Fault, "the job names no collection"))?;
     let after = match job.payload.get("after") {
         None | Some(Value::Null) => None,
         Some(v) => Some(
             v.as_str()
                 .and_then(|s| s.parse::<Uuid>().ok())
-                .ok_or_else(|| JobError::Permanent("the payload's `after` isn't a file".into()))?,
+                .ok_or_else(|| {
+                    JobError::permanent(Code::Fault, "the payload's `after` isn't a file")
+                })?,
         ),
     };
     in_tx(&state.pool, async |tx: &mut PgConnection| {
@@ -124,9 +126,10 @@ pub(crate) async fn run_regenerate(state: &AppState, job: &Job) -> Result<(), Jo
 
 /// Stores again, with the attributes `Storage::put_file` gives them now, the originals of
 /// active types on a bucket, which were stored before they were made downloads there. Queued
-/// once, by a migration, for a database that had files. A run takes a batch of live files
-/// after `after` and queues the next batch from the last, as a size walk goes; one cut off
-/// goes on from its batch, and storing a file again twice does no harm.
+/// by a migration, for a database that had files, each time those attributes change; an
+/// object stored so already is passed over. A run takes a batch of live files after `after`
+/// and queues the next batch from the last, as a size walk goes; one cut off goes on from its
+/// batch, and storing a file again twice does no harm.
 pub(crate) const FILE_ATTRIBUTES: &str = "file_attributes";
 const ATTRIBUTES_BATCH: i64 = 50;
 /// How many runs of a batch try a file its storage keeps refusing, before it's passed over
@@ -141,7 +144,7 @@ fn cursor(job: &Job) -> Result<Option<Uuid>, JobError> {
             .as_str()
             .and_then(|s| s.parse::<Uuid>().ok())
             .map(Some)
-            .ok_or_else(|| JobError::Permanent("the payload's `after` isn't a file".into())),
+            .ok_or_else(|| JobError::permanent(Code::Fault, "the payload's `after` isn't a file")),
     }
 }
 
@@ -156,14 +159,22 @@ pub(crate) async fn run_attributes(state: &AppState, job: &Job) -> Result<(), Jo
         if leased.lost() {
             return Ok(());
         }
-        // Raster images, audio, video, PDF and sanitised SVG are served inline as before.
-        if !sandboxed(&f.mime_type) || essence(&f.mime_type) == "image/svg+xml" {
+        // Raster images, audio, video and PDF are served inline as before.
+        if !sandboxed(&f.mime_type) {
             continue;
         }
         let Some(storage) = state.media.storages.get(&f.storage) else {
             continue;
         };
         if storage.is_local() {
+            continue;
+        }
+        // One read of a byte, not a download and an upload, for what an earlier walk stored.
+        if storage
+            .stored_as(&f.key, &f.mime_type)
+            .await
+            .unwrap_or(false)
+        {
             continue;
         }
         // Kept while the file serves it; removed with it should the file go meanwhile. One
@@ -190,7 +201,7 @@ pub(crate) async fn run_attributes(state: &AppState, job: &Job) -> Result<(), Jo
         };
         if let Err(error) = stored.await {
             if job.attempts < ATTRIBUTE_TRIES {
-                return Err(retry(error));
+                return Err(storage_fault(error));
             }
             tracing::error!(file = %f.id, storage = storage.name(), attempts = job.attempts, %error, "gave up storing a file again as a download; its bucket URL still serves it inline");
         }
@@ -265,7 +276,7 @@ pub(crate) async fn run_hashes(state: &AppState, job: &Job) -> Result<(), JobErr
                 missing.push((f, error));
                 continue;
             }
-            Err((_, error)) if job.attempts < HASH_TRIES => return Err(JobError::Retry(error)),
+            Err((_, error)) if job.attempts < HASH_TRIES => return Err(storage_fault(error)),
             Err((_, error)) => {
                 skip(state, job, f, &error).await?;
                 skipped += 1;
@@ -300,7 +311,7 @@ pub(crate) async fn run_hashes(state: &AppState, job: &Job) -> Result<(), JobErr
     }
     if !missing.is_empty() && missing.len() == batch.len() && job.attempts < HASH_TRIES {
         let (f, error) = &missing[0];
-        return Err(JobError::Retry(format!(
+        return Err(storage_fault(format!(
             "every file of the batch is missing from storage, `{}`'s too: {error}",
             f.storage
         )));
@@ -418,7 +429,7 @@ async fn hash_of(state: &AppState, f: &files::FileRow) -> Result<String, (bool, 
 }
 
 fn released() -> JobError {
-    JobError::Permanent("file released".into())
+    JobError::permanent(Code::DocumentDeleted, "file released")
 }
 
 /// The key of `name` in the directory of `key`, where a file's sizes sit.
@@ -518,12 +529,15 @@ pub(crate) async fn run_sizes(state: &AppState, job: &Job) -> Result<(), JobErro
             false,
         )
         .await
-        .map_err(retry)?
+        .map_err(storage_fault)?
         .ok_or_else(|| {
-            JobError::Permanent(format!(
-                "the stored original of `{}` is bigger than the {size} bytes it was",
-                file.id
-            ))
+            JobError::permanent(
+                Code::Storage,
+                format!(
+                    "the stored original of `{}` is bigger than the {size} bytes it was",
+                    file.id
+                ),
+            )
         })?
         .file;
         open(fetched.path(), cap, u.with_metadata).await?
@@ -593,7 +607,7 @@ async fn missing(storage: &Storage, key: &str, e: &Value) -> Result<bool, JobErr
         match storage.head(&beside(key, name)).await {
             Ok(_) => {}
             Err(e) if e.is_not_found() => return Ok(true),
-            Err(e) => return Err(retry(e)),
+            Err(e) => return Err(storage_fault(e)),
         }
     }
     Ok(false)
@@ -604,7 +618,7 @@ fn file_of(job: &Job) -> Result<Uuid, JobError> {
         .get("file")
         .and_then(Value::as_str)
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| JobError::Permanent("the payload names no file".into()))
+        .ok_or_else(|| JobError::permanent(Code::Fault, "the payload names no file"))
 }
 
 /// An original decoded for its sizes, holding a `decodes` permit for as long as any of
@@ -640,9 +654,9 @@ async fn open(
         })
     })
     .await
-    .map_err(|e| JobError::Retry(format!("decoding the original failed: {e}")))?;
+    .map_err(|e| retry(format!("decoding the original failed: {e}")))?;
     match opened {
-        Err(ImageError::Internal(e)) => Err(JobError::Retry(e)),
+        Err(ImageError::Internal(e)) => Err(retry(e)),
         other => Ok(other),
     }
 }
@@ -667,8 +681,8 @@ async fn make(
             .make(&filename, &size, focal, format, cap, &out_dir)
     })
     .await
-    .map_err(|e| JobError::Retry(format!("making a size failed: {e}")))?
-    .map_err(|e| JobError::Retry(e.to_string()))
+    .map_err(|e| retry(format!("making a size failed: {e}")))?
+    .map_err(retry)
 }
 
 /// Each stored object of `sizes` (a file's) by name: the size it belongs to and its entry.
@@ -776,7 +790,7 @@ impl Write<'_> {
                     self.storage
                         .put_file(key, path, mime)
                         .await
-                        .map_err(retry)?;
+                        .map_err(storage_fault)?;
                 }
                 self.verify_after = true;
             }
@@ -792,8 +806,9 @@ impl Write<'_> {
                 // The numbering lock after the rows, in the order `files` sets out, only tried: a
                 // restore holding it may lock these rows next.
                 if !files::try_numbering_lock_in(tx, id).await.map_err(retry)? {
-                    return Err(JobError::Defer(
-                        "a restore was numbering its files as a size was written".into(),
+                    return Err(JobError::defer(
+                        Code::Busy,
+                        "a restore was numbering its files as a size was written",
                     ));
                 }
                 // Taken since they were picked: stored again under free ones.
@@ -836,9 +851,9 @@ impl Write<'_> {
                         // stored, so it isn't cancelled (it would never finish) nor relied on:
                         // this job waits for it, then queues its own.
                         if !jobs::replace_queued(tx, &verify).await.map_err(retry)? {
-                            return Err(JobError::Defer(
-                                "the file's verify run was running as its last size was written"
-                                    .into(),
+                            return Err(JobError::defer(
+                                Code::Busy,
+                                "the file's verify run was running as its last size was written",
                             ));
                         }
                     }
@@ -855,8 +870,8 @@ impl Write<'_> {
                 .extend(known(&Map::from_iter([(name.to_owned(), entry)])));
             return Ok(true);
         }
-        Err(JobError::Retry(
-            "the file kept being renamed while its size was written".into(),
+        Err(retry(
+            "the file kept being renamed while its size was written",
         ))
     }
 
@@ -971,15 +986,20 @@ async fn locked(
 ) -> Result<Box<files::FileRow>, JobError> {
     match files::lock_for_size_in(tx, c.id, id).await.map_err(retry)? {
         SizeLock::Released => Err(released()),
-        SizeLock::Moved => Err(JobError::Defer(
-            "a document took the file as its size was written".into(),
+        SizeLock::Moved => Err(JobError::defer(
+            Code::Busy,
+            "a document took the file as its size was written",
         )),
-        SizeLock::Busy => Err(JobError::Defer(
-            "a write held the file as its size was written".into(),
+        SizeLock::Busy => Err(JobError::defer(
+            Code::Busy,
+            "a write held the file as its size was written",
         )),
-        SizeLock::Live { schema_version, .. } if schema_version != c.schema_version => Err(
-            JobError::Defer("the collection's schema changed; its sizes are made again".into()),
-        ),
+        SizeLock::Live { schema_version, .. } if schema_version != c.schema_version => {
+            Err(JobError::defer(
+                Code::SchemaChanged,
+                "the collection's schema changed; its sizes are made again",
+            ))
+        }
         SizeLock::Live { file, .. } => Ok(file),
     }
 }
@@ -1172,7 +1192,12 @@ pub(crate) async fn seed_sweep(pool: &PgPool, storages: &[String]) -> Result<(),
 }
 
 fn retry(e: impl std::fmt::Display) -> JobError {
-    JobError::Retry(e.to_string())
+    JobError::retry(Code::Fault, e.to_string())
+}
+
+/// `retry`, for what a storage ran into.
+fn storage_fault(e: impl std::fmt::Display) -> JobError {
+    JobError::retry(Code::Storage, e.to_string())
 }
 
 fn storage<'a>(state: &'a AppState, name: &str) -> Result<&'a Arc<Storage>, JobError> {
@@ -1181,7 +1206,7 @@ fn storage<'a>(state: &'a AppState, name: &str) -> Result<&'a Arc<Storage>, JobE
         .storages
         .get(name)
         // A retry: the storage may be configured again, and the sweep revives it then.
-        .ok_or_else(|| JobError::Retry(format!("no storage named `{name}` is configured")))
+        .ok_or_else(|| storage_fault(format!("no storage named `{name}` is configured")))
 }
 
 /// Deletes a file's objects, then its row (`{"file": id}`), or only the objects named
@@ -1190,11 +1215,11 @@ fn storage<'a>(state: &'a AppState, name: &str) -> Result<&'a Arc<Storage>, JobE
 pub(crate) async fn run_cleanup(state: &AppState, job: &Job) -> Result<(), JobError> {
     if let Some(keys) = job.payload.get("keys") {
         let keys: Vec<String> = serde_json::from_value(keys.clone())
-            .map_err(|e| JobError::Permanent(format!("bad keys: {e}")))?;
+            .map_err(|e| JobError::permanent(Code::Fault, format!("bad keys: {e}")))?;
         // Guessing would delete from the wrong store.
         let name = job.payload["storage"]
             .as_str()
-            .ok_or_else(|| JobError::Permanent("the payload names no storage".into()))?;
+            .ok_or_else(|| JobError::permanent(Code::Fault, "the payload names no storage"))?;
         let storage = storage(state, name)?;
         let staging = job.payload.get("staging").is_some();
         for key in &keys {
@@ -1212,7 +1237,10 @@ pub(crate) async fn run_cleanup(state: &AppState, job: &Job) -> Result<(), JobEr
                         .await
                         .map_err(retry)?
                 {
-                    return Err(JobError::Defer(format!("`{key}` is being claimed")));
+                    return Err(JobError::defer(
+                        Code::Busy,
+                        format!("`{key}` is being claimed"),
+                    ));
                 }
                 // Bounded, so a stalled store can't hold the file's row from the writes that
                 // wait on it.
@@ -1224,8 +1252,8 @@ pub(crate) async fn run_cleanup(state: &AppState, job: &Job) -> Result<(), JobEr
                 };
                 tokio::time::timeout(DELETE_TIMEOUT, delete)
                     .await
-                    .map_err(|_| JobError::Retry(format!("deleting `{key}` took too long")))?
-                    .map_err(retry)?;
+                    .map_err(|_| storage_fault(format!("deleting `{key}` took too long")))?
+                    .map_err(storage_fault)?;
                 Ok(End::Commit(()))
             })
             .await?;
@@ -1243,27 +1271,29 @@ pub(crate) async fn run_cleanup(state: &AppState, job: &Job) -> Result<(), JobEr
         "gone" => {}
         "pending" => {
             if !files::expire(&state.pool, id).await.map_err(retry)? {
-                return Err(JobError::Retry(format!(
-                    "the file `{id}` is still within its grace or was taken meanwhile"
-                )));
+                return Err(JobError::retry(
+                    Code::Busy,
+                    format!("the file `{id}` is still within its grace or was taken meanwhile"),
+                ));
             }
         }
         _ => {
-            return Err(JobError::Permanent(format!(
-                "the file `{id}` is in use, so it's kept"
-            )));
+            return Err(JobError::permanent(
+                Code::Refused,
+                format!("the file `{id}` is in use, so it's kept"),
+            ));
         }
     }
     let storage = storage(state, &file.storage)?;
     // Sizes sit beside the original, under the file's own prefix. The key keeps the name
     // the file had when stored, which a rename since may have changed in `names`.
     let dir = file.key.rsplit_once('/').map_or("", |(dir, _)| dir);
-    storage.delete(&file.key).await.map_err(retry)?;
+    storage.delete(&file.key).await.map_err(storage_fault)?;
     for name in &file.names {
         storage
             .delete(&format!("{dir}/{name}"))
             .await
-            .map_err(retry)?;
+            .map_err(storage_fault)?;
     }
     complete(state, job, Some(id)).await
 }
@@ -1337,6 +1367,14 @@ pub(crate) async fn run_cleanup_sweep(state: &AppState, job: &Job) -> Result<(),
         Ok(counts) => tracing::info!(counts, "deleted wrong-password counts that had run out"),
         Err(error) => {
             tracing::error!(%error, "couldn't delete old wrong-password counts; the next sweep tries in an hour");
+        }
+    }
+    if state.trash_empty_after_days > 0 {
+        // As the config caps it: a longer limit would reach past the dates Postgres keeps.
+        let days = state.trash_empty_after_days.min(crate::TRASH_MAX_DAYS) as i32;
+        let documents = crate::trash::auto_purge(state, days).await;
+        if documents > 0 {
+            tracing::info!(documents, "purged documents past the trash's limit");
         }
     }
     // Walks in a transaction of their own, so one that can't be queued again never takes

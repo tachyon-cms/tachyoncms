@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-deny
       - run: cargo deny check
@@ -93,6 +93,17 @@ jobs:
       # guard on work done outside the test's thread.
       RUST_TEST_THREADS: 12
     steps:
+      # Twelve tests at once, each with its own pools, can open more than Postgres's default
+      # 100 connections: a test then fails with "too many clients" before it starts. A
+      # service can't be given a command, so the setting is made and the server restarted.
+      - name: Let every test's pool connect
+        run: |
+          docker exec "$PG" psql -U tachyon -c "ALTER SYSTEM SET max_connections = 300"
+          docker restart "$PG"
+          until docker exec "$PG" pg_isready -U tachyon; do sleep 1; done
+          docker exec "$PG" psql -U tachyon -tAc "SHOW max_connections"
+        env:
+          PG: ${{ job.services.postgres.id }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -241,10 +252,11 @@ jobs:
 
   # The admin app in admin/: lint, types, unit tests, the build, then the binary that embeds it,
   # then Playwright against that binary: every test on Chromium, those tagged @cross on Firefox.
-  # WebKit runs every test too, in admin-webkit, so neither job nears its timeout.
+  # WebKit runs every test too, in admin-webkit. Each job takes about 20 minutes, and
+  # apt alone has taken 11 when Ubuntu's mirror was slow, so the timeout leaves room for that.
   admin:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:17
@@ -294,7 +306,7 @@ jobs:
       - run: cargo build -p tachyon
       # What the release puts in each archive and the image, so a dependency under a
       # license about.toml doesn't accept fails here and not on release day.
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-about@0.9.3
       - run: cargo fetch --locked
@@ -323,7 +335,7 @@ jobs:
   # Every admin e2e test on WebKit, beside the admin job rather than in it.
   admin-webkit:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:17
@@ -374,3 +386,136 @@ jobs:
           name: admin-webkit-playwright-report
           path: admin/test-results
           retention-days: 7
+
+  # The upgrade drill. Every released version's fixture in crates/tachyon/tests/upgrade-fixtures
+  # is restored, migrated by this build and smoke-tested, on the oldest and newest Postgres
+  # supported; and this build's own seeded database survives pg_dump and pg_restore. Every
+  # step is scripts/upgrade-drill.sh, which runs the same by hand. upgrade-drill, the gate,
+  # is the one check main requires, so a new fixture's cells need no change to the ruleset.
+  drill-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      fixtures: ${{ steps.fixtures.outputs.fixtures }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: fixtures
+        name: List the fixtures
+        shell: bash
+        run: |
+          # With no folders, the glob is empty rather than itself, so the guard fails.
+          shopt -s nullglob
+          fixtures=$(for d in crates/tachyon/tests/upgrade-fixtures/*/; do basename "$d"; done | jq -Rnc '[inputs]')
+          jq -e 'length > 0' <<<"$fixtures" >/dev/null
+          echo "fixtures=$fixtures" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # rav1d, the AVIF decoder, assembles its x86 kernels with nasm.
+      - run: sudo apt-get update && sudo apt-get install -y nasm
+      - run: cargo build --release --locked -p tachyon
+      # Built once for every cell, and tarred, as an artifact keeps no file modes.
+      - name: Build the smoke test
+        shell: bash
+        run: |
+          test=$(cargo test --release --locked -p tachyon --test upgrade_drill --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "upgrade_drill" and .executable != null) | .executable')
+          cp "$test" target/release/upgrade_drill
+          tar -cf drill.tar -C target/release tachyon upgrade_drill
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: drill
+          path: drill.tar
+          retention-days: 1
+
+  drill-upgrade:
+    needs: drill-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: ${{ fromJSON(needs.drill-build.outputs.fixtures) }}
+        postgres: ["16", "19"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: tachyon
+          POSTGRES_PASSWORD: tachyon
+          POSTGRES_DB: tachyon
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tachyon"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: drill
+      - run: mkdir -p target/release && tar -xf drill.tar -C target/release
+      - name: Restore, migrate and smoke-test ${{ matrix.fixture }}
+        run: scripts/upgrade-drill.sh upgrade "crates/tachyon/tests/upgrade-fixtures/$FIXTURE"
+        # psql runs in the service container, so the client is the server's own version.
+        env:
+          PG: ${{ job.services.postgres.id }}
+          PG_URL: postgres://tachyon:tachyon@localhost:5432
+          FIXTURE: ${{ matrix.fixture }}
+
+  drill-roundtrip:
+    needs: drill-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["16", "19"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: tachyon
+          POSTGRES_PASSWORD: tachyon
+          POSTGRES_DB: tachyon
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tachyon"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: drill
+      - run: mkdir -p target/release && tar -xf drill.tar -C target/release
+      - name: Seed, dump, restore and smoke-test
+        run: scripts/upgrade-drill.sh roundtrip
+        # pg_dump and pg_restore run in the service container: an older client fails on 19.
+        env:
+          PG: ${{ job.services.postgres.id }}
+          PG_URL: postgres://tachyon:tachyon@localhost:5432
+
+  # Fails unless every drill job and cell passed; a skipped or cancelled one fails it too.
+  upgrade-drill:
+    needs: [drill-build, drill-upgrade, drill-roundtrip]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every drill job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do [ "$result" = success ] || exit 1; done

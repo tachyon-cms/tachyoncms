@@ -36,7 +36,7 @@ use crate::access::Access;
 use crate::auth::authorize;
 use crate::auth::principal::Principal;
 use crate::documents::json_body;
-use crate::jobs::{JobError, LEASE, keep_leased};
+use crate::jobs::{Code, JobError, LEASE, keep_leased};
 use crate::schemas::Indexing;
 use crate::{ApiError, AppState, UploadLimits};
 use tachyon_media::storage::check_prefix;
@@ -451,7 +451,12 @@ pub async fn list(
         }
         Some(shown) => shown.iter().map(shown_json).collect(),
     };
-    Ok(Json(json!({ "docs": docs })))
+    let mut out = json!({ "docs": docs });
+    // So the Trash can say when its documents go for good.
+    if state.trash_empty_after_days > 0 {
+        out["trashEmptyAfterDays"] = json!(state.trash_empty_after_days);
+    }
+    Ok(Json(out))
 }
 
 /// The storage names and upload limits the builder offers, for callers who change schemas.
@@ -1068,7 +1073,7 @@ fn already_queued(slug: &str, job: Uuid) -> ApiError {
 /// A job as its route shows it. One that failed with no answer kept, such as one whose
 /// lease ran out on its last attempt, still gets one, so a client never sees a failure it
 /// can't read.
-fn job_json(s: &jobs::Status) -> Result<Value, ApiError> {
+pub(crate) fn job_json(s: &jobs::Status) -> Result<Value, ApiError> {
     let at = |t: OffsetDateTime| {
         t.format(&Rfc3339)
             .map_err(|e| ApiError::Internal(e.to_string()))
@@ -1098,28 +1103,6 @@ fn job_json(s: &jobs::Status) -> Result<Value, ApiError> {
     }))
 }
 
-/// `GET /api/admin/jobs/{id}`: a schema change or preview a request queued, for whoever may
-/// change schemas, as they're the ones who queue them. Any other job is missing. Its
-/// `last_error` is never shown; `result` says what went wrong.
-pub async fn job(
-    State(state): State<AppState>,
-    principal: Principal,
-    path: Result<Path<String>, PathRejection>,
-) -> Result<Json<Value>, ApiError> {
-    authorize(&principal, Action::Schemas, "")?;
-    let Path(id) = path.map_err(|_| ApiError::NotFound)?;
-    let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
-    match jobs::status(&state.pool, id).await? {
-        Some(s)
-            if [SCHEMA_CHANGE, SCHEMA_PREVIEW, SCHEMA_CREATE, SCHEMA_DELETE]
-                .contains(&s.kind.as_str()) =>
-        {
-            Ok(Json(job_json(&s)?))
-        }
-        _ => Err(ApiError::NotFound),
-    }
-}
-
 /// A fault worth running again: ours, or the database's, a deadlock or serialization
 /// failure included, which `ApiError` reports as a 409 asking to try again.
 fn fault(e: &ApiError) -> bool {
@@ -1134,31 +1117,17 @@ fn fault(e: &ApiError) -> bool {
 /// else ends the job with what the route would have answered: its status and problem,
 /// without a request ID, there being no request.
 fn failed(job: &Job, e: ApiError, retry: bool) -> JobError {
-    // Logged and kept: as long as the answer, at most.
-    fn cap(e: ApiError) -> ApiError {
-        match e {
-            ApiError::Validation(errors) => ApiError::Validation(crate::error::capped(errors)),
-            ApiError::Coded { code, extra, inner } => ApiError::Coded {
-                code,
-                extra,
-                inner: Box::new(cap(*inner)),
-            },
-            e => e,
-        }
-    }
-    let e = cap(e);
+    failed_as(job, Code::of(&e), e, retry)
+}
+
+/// `failed`, recorded as `code`.
+fn failed_as(job: &Job, code: Code, e: ApiError, retry: bool) -> JobError {
+    let e = crate::jobs::capped(e);
     let error = format!("{e:?}");
     if retry && job.attempts < job.max_attempts {
-        return JobError::Retry(error);
+        return JobError::retry(code, error);
     }
-    let (status, mut problem) = e.problem();
-    if let Some(p) = problem.as_object_mut() {
-        p.remove("requestId");
-    }
-    JobError::Failed {
-        error,
-        result: json!({ "status": status.as_u16(), "problem": problem }),
-    }
+    JobError::failed(code, error, crate::jobs::failed_answer(e))
 }
 
 /// Runs a queued schema change or preview as whoever queued it is now, making every check
@@ -1174,7 +1143,10 @@ pub(crate) async fn run_job(state: &AppState, job: &Job) -> Result<(), JobError>
         .await
         .unwrap_or_else(|e| match e.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
-            Err(_) => Err(JobError::Retry("stopped as the server shut down".into())),
+            Err(_) => Err(JobError::retry(
+                Code::Fault,
+                "stopped as the server shut down",
+            )),
         })
 }
 
@@ -1186,8 +1158,9 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         job.payload["slug"].as_str(),
         ChangeRequest::deserialize(&job.payload["request"]),
     ) else {
-        return Err(JobError::Permanent(
-            "the job's payload isn't a schema change".into(),
+        return Err(JobError::permanent(
+            Code::Fault,
+            "the job's payload isn't a schema change",
         ));
     };
     let leased = keep_leased(state, job, LEASE).await?;
@@ -1375,13 +1348,13 @@ async fn may_still_change_schemas(state: &AppState, job: &Job) -> Result<(), Job
     };
     let user = job
         .created_by
-        .ok_or_else(|| JobError::Permanent("nobody queued it".into()))?;
+        .ok_or_else(|| JobError::permanent(Code::NotScheduledByAnyone, "nobody queued it"))?;
     let principal = Principal::for_job(state, user, job.key_id)
         .await
         .map_err(api)?
         .ok_or_else(|| {
             let why = "whoever queued this change was removed, or the API key they used was revoked or has expired";
-            failed(job, ApiError::Forbidden(why.into()), false)
+            failed_as(job, Code::SchedulerRemoved, ApiError::Forbidden(why.into()), false)
         })?;
     authorize(&principal, Action::Schemas, "").map_err(api)?;
     Ok(())
@@ -1394,8 +1367,9 @@ async fn run_delete(state: &AppState, job: &Job) -> Result<(), JobError> {
         job.payload["slug"].as_str(),
         DeleteParams::deserialize(&job.payload["request"]),
     ) else {
-        return Err(JobError::Permanent(
-            "the job's payload isn't a schema delete".into(),
+        return Err(JobError::permanent(
+            Code::Fault,
+            "the job's payload isn't a schema delete",
         ));
     };
     let leased = keep_leased(state, job, LEASE).await?;
@@ -1501,6 +1475,7 @@ mod tests {
         .unwrap();
         schema_change::create(pool, &posts).await.unwrap();
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: std::sync::Arc::new(Schemas::load(pool).await.unwrap()),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -1509,6 +1484,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
         let request = json!({
@@ -1551,31 +1527,40 @@ mod tests {
             .unwrap();
     }
 
-    /// Waits until `n` of this database's sessions are waiting on a lock.
-    async fn waiting(pool: &PgPool, n: i64) {
+    /// Waits until a session of this database waits on a lock in `statement`. Only that
+    /// one: the router's index builds wait on a test's open transaction too.
+    async fn waiting(pool: &PgPool, statement: &str) {
         for _ in 0..200 {
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity
-                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'
+                   AND query = $1)",
             )
+            .bind(statement)
             .fetch_one(pool)
             .await
             .unwrap();
-            if waiting >= n {
+            if waiting {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        panic!("{n} sessions never waited on a lock");
+        panic!("nothing waited on a lock in `{statement}`");
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_run_that_lost_its_job_cant_commit_the_change(pool: PgPool) {
         let (state, id) = queued(&pool).await;
         // Worker A claims, then stalls past its lease; worker B takes the job over.
-        let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let a = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         expire(&pool, id).await;
-        let b = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let b = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((b.id, a.attempts, b.attempts), (id, 1, 2));
 
         // A runs first, and changes nothing.
@@ -1612,9 +1597,15 @@ mod tests {
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_run_that_lost_its_lease_stops_before_the_work(pool: PgPool) {
         let (state, id) = queued(&pool).await;
-        let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let a = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         expire(&pool, id).await;
-        let b = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let b = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         // Every schema save waits on this lock, so a run that starts the change hangs here.
         let mut held = pool.begin().await.unwrap();
         sqlx::query("SELECT pg_advisory_xact_lock(7311002)")
@@ -1644,7 +1635,10 @@ mod tests {
             .await
             .unwrap();
         let (state, id) = queued(&pool).await;
-        let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let a = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         // Hold the collection's row, so A stops midway with its transaction open.
         let mut held = pool.begin().await.unwrap();
         sqlx::query("SELECT id FROM collections WHERE schema->>'slug' = 'posts' FOR UPDATE")
@@ -1655,20 +1649,24 @@ mod tests {
             let (state, a) = (state.clone(), a.clone());
             tokio::spawn(async move { run_job(&state, &a).await })
         };
-        waiting(&pool, 1).await;
+        waiting(&pool, "SELECT id FROM collections WHERE id = $1 FOR UPDATE").await;
 
         // A's lease runs out mid-run; B takes the job over and waits on A's locks.
         expire(&pool, id).await;
-        let b = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let b = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((a.attempts, b.attempts), (1, 2));
         let run_b = {
             let state = state.clone();
             tokio::spawn(async move { run_job(&state, &b).await })
         };
-        waiting(&pool, 2).await;
+        waiting(&pool, "SELECT pg_advisory_xact_lock(7311002)").await;
 
         held.rollback().await.unwrap();
-        assert!(run_a.await.unwrap().is_ok(), "A loses at the fence");
+        let ran_a = run_a.await.unwrap();
+        assert!(ran_a.is_ok(), "A loses at the fence: {ran_a:?}");
         assert!(run_b.await.unwrap().is_ok());
         assert_eq!(version(&pool).await, 2, "the change went in once");
         let done = jobs::status(&pool, id).await.unwrap().unwrap();
@@ -1715,7 +1713,7 @@ mod tests {
             run_at: OffsetDateTime::UNIX_EPOCH,
         };
         let e = ApiError::Validation(errors).coded("duplicates");
-        let JobError::Failed { error, result } = failed(&job, e, false) else {
+        let JobError::Failed { error, result, .. } = failed(&job, e, false) else {
             panic!("not failed");
         };
         assert_eq!(result["problem"]["code"], "duplicates");

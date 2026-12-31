@@ -174,3 +174,61 @@ test("upload can PATCH with headers, as replacing a file does", async () => {
   xhr.answer(200, '{"id":"m1"}', { "content-type": "application/json" });
   expect(await done).toEqual({ id: "m1" });
 });
+
+const busy = (retryAfter: string) =>
+  new Response(JSON.stringify({ title: "Service Unavailable", status: 503, detail: "The server is busy." }), {
+    status: 503,
+    headers: { "content-type": "application/problem+json", "retry-after": retryAfter },
+  });
+
+test("a read the server is too busy for is tried once more after its Retry-After", async () => {
+  vi.useFakeTimers();
+  try {
+    fetchMock.mockResolvedValueOnce(busy("1")).mockResolvedValueOnce(json({ ok: 1 }));
+    const out = api.request("GET", "/api/posts");
+    await vi.advanceTimersByTimeAsync(999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await out).toEqual({ ok: 1 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a second busy answer, a long wait and a write all reach the caller untried", async () => {
+  vi.useFakeTimers();
+  try {
+    fetchMock.mockResolvedValueOnce(busy("1")).mockResolvedValueOnce(busy("1"));
+    const twice = api.request("GET", "/api/posts");
+    const caught = expect(twice).rejects.toMatchObject({ status: 503, extra: { retryAfter: 1 } });
+    await vi.advanceTimersByTimeAsync(1000);
+    await caught;
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+  fetchMock.mockReset();
+  fetchMock.mockResolvedValueOnce(busy("30"));
+  await expect(api.request("GET", "/api/posts")).rejects.toMatchObject({ status: 503, extra: { retryAfter: 30 } });
+  fetchMock.mockResolvedValueOnce(busy("1"));
+  await expect(api.request("POST", "/api/posts", { json: {} })).rejects.toMatchObject({ status: 503 });
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
+
+test("a read cancelled while it waits to try again stops there", async () => {
+  vi.useFakeTimers();
+  try {
+    fetchMock.mockResolvedValueOnce(busy("2"));
+    const stop = new AbortController();
+    const out = api.request("GET", "/api/posts", { signal: stop.signal });
+    const caught = expect(out).rejects.toMatchObject({ name: "AbortError" });
+    await vi.advanceTimersByTimeAsync(500);
+    stop.abort();
+    await caught;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});

@@ -20,6 +20,11 @@ export const CEILINGS = {
   accountProfile: ["account profile route", 10],
   accountSecurity: ["password and sessions route", 10],
   accountKeys: ["API keys route", 10],
+  // Admin step 4's lazy route (spec D1): its budget is its ceiling, as step 3's are.
+  trashed: ["trashed document route", 10],
+  history: ["history route", 10],
+  // Safe-to-expose's Tools › Jobs (spec, Performance budgets).
+  toolsJobs: ["tools jobs route", 10],
 };
 /** The build as measured on 2026-12-07 plus 10%, rounded up to a whole KB: growth shows here
  * long before it reaches a ceiling. Never above the ceilings. `builder`, `total` and `css` are
@@ -29,8 +34,18 @@ export const CEILINGS = {
  * re-measure. Sign-in is unaffected: only an Admin loads the builder. On 2026-12-23 the total
  * had grown to 399.9, and dropping TipTap's unused extensions (vite.config.ts) took it to 397.8.
  * On 2026-12-24 admin step 3's screens (spec D23, M1) raised the total from 400 to 420 when
- * Your account's Password and sessions tab took it to 403.1; the other budgets stay. */
-export const BUDGETS = { signIn: 67, largest: 148, total: 420, css: 22, builder: 50, roles: 10, accountProfile: 10, accountSecurity: 10, accountKeys: 10 };
+ * Your account's Password and sessions tab took it to 403.1; the other budgets stay. On
+ * 2026-12-24 admin step 4's Trash tab took the total to 421.4, and its one allowed raise [R1]
+ * set it to 440; over that, step 4 cuts in R1's order rather than raising again. On 2026-12-24
+ * the trashed view took CSS to 22.0 after sharing the edit screen's frame (forms.css doc-*), with
+ * History and the lock screens still to come, so ruling R11 raised `css` from 22 to 24. History
+ * (spec D1) adds its own route budget at its ceiling, 10 KB, as the trashed view did, and took the
+ * total to 438.3. The total counts every lazy chunk, rolldown's re-splitting of shared modules
+ * added about 3 KB of it, and step 4's remaining screens (the Revisions line, restore, locking)
+ * can't fit in 1.7 KB, so ruling R12 raised `total` from 440 to 460, once; sign-in, largest,
+ * CSS and the route budgets stay. On 2026-12-27 Tools › Jobs (Safe-to-expose spec, Performance
+ * budgets) added its own route budget at its ceiling, 10 KB; total and CSS stay at R11 and R12. */
+export const BUDGETS = { signIn: 67, largest: 148, total: 460, css: 24, builder: 50, roles: 10, accountProfile: 10, accountSecurity: 10, accountKeys: 10, trashed: 10, history: 10, toolsJobs: 10 };
 const EDIT = "/content-types/edit/[slug]";
 /** The route each per-route budget measures, and any route that mounts the same code. A new
  * route a step adds goes here too, with its budget in CEILINGS and BUDGETS: one left out has
@@ -42,6 +57,10 @@ const ROUTES = {
   accountProfile: ["/account"],
   accountSecurity: ["/account/security"],
   accountKeys: ["/account/keys"],
+  trashed: ["/collections/[slug]/trash/[id]"],
+  // A global's History mounts the same component.
+  history: ["/collections/[slug]/[id]/history", ["/globals/[slug]/history"]],
+  toolsJobs: ["/tools/jobs"],
 };
 const gz = (p) => gzipSync(readFileSync(p), { level: 9 }).length;
 

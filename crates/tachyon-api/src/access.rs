@@ -1176,6 +1176,21 @@ impl Access {
         })
     }
 
+    /// How the caller reads the document a job works on, of `c`: its draft where `c` has
+    /// drafts (`ReadDrafts` and the read rule), else its published copy. `None` when they
+    /// can't, and then the job doesn't show its kept problem.
+    pub(crate) fn job_readable(&self, c: &Collection) -> Option<Readable> {
+        let drafts = c.schema.drafts();
+        self.readable_in(c, drafts)
+            .filter(|r| (r.copy == DocCopy::Draft) == drafts)
+    }
+
+    /// How the caller reads a document of `c` to name it: its draft where they may read
+    /// that, else what's published (`linked_in`).
+    pub(crate) fn title_readable(&self, c: &Collection) -> Option<Readable> {
+        self.linked_in(c, true)
+    }
+
     /// Document `id` of `c` as this request reads it, when the caller may; a 404 when they
     /// may not. Always through the read filter, copy and owner together: an own-only draft
     /// read must never fall back to a plain get.
@@ -1193,6 +1208,27 @@ impl Access {
             .pop()
             .map(|(_, doc)| doc)
             .ok_or(ApiError::NotFound)
+    }
+
+    /// How the caller reads `c`'s drafts, whatever this request works on: `None` when they
+    /// may read none (or `c` has none). Asking changes nothing about the request.
+    pub(crate) fn draft_read(&self, c: &Collection) -> Option<Readable> {
+        self.readable_in(c, true)
+            .filter(|r| r.copy == DocCopy::Draft)
+    }
+
+    /// Those of `ids` whose draft the caller may read (see `draft_read`).
+    pub(crate) async fn draft_readable_ids(
+        &self,
+        pool: &PgPool,
+        c: &Collection,
+        ids: &[Uuid],
+    ) -> Result<HashSet<Uuid>, ApiError> {
+        let Some(read) = self.draft_read(c) else {
+            return Ok(HashSet::new());
+        };
+        let one = HashMap::from([(c.id, read)]);
+        Ok(readable_ids(pool, ids, &one).await?.into_iter().collect())
     }
 
     /// Whether the caller may read the published copy of document `id` of `c`.
@@ -2487,6 +2523,7 @@ mod tests {
             collections::create(&pool, &schema(s)).await.unwrap();
         }
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -2495,6 +2532,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
         let viewer = builtin_roles()
@@ -2557,6 +2595,7 @@ mod tests {
             .await
             .unwrap();
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -2565,6 +2604,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
         let principal = Principal::User {
@@ -2601,6 +2641,7 @@ mod tests {
                 .unwrap();
         }
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -2609,6 +2650,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
         let posts = state.schemas.get("posts").unwrap();

@@ -4,7 +4,6 @@ use serde_json::json;
 use tachyon_core::FieldError;
 use tachyon_db::DbError;
 use tachyon_db::documents::is_missing_link;
-use uuid::Uuid;
 
 /// What a write whose `updatedAt` no longer matches the copy it writes is told: a publish's
 /// draft, or what a PATCH with `Tachyon-If-Updated-At` saves.
@@ -21,10 +20,16 @@ pub(crate) const ID_TAKEN: &str = "that id is taken; leave `id` out to get a new
 pub(crate) const SCHEMA_CHANGED: &str =
     "This collection's fields just changed. Reload and try again.";
 
-/// Put on the answer to a `SchemaChanged` write, with the collection's ID, so a layer can
-/// tell it from other conflicts (`folders::retry_stale`).
+/// Put on the answer to a `SchemaChanged` write, with the collection and the version the
+/// write was judged against, so a layer can tell it from other conflicts
+/// (`schemas::retry_stale`).
 #[derive(Clone, Copy)]
-pub(crate) struct SchemaChangedIn(pub Uuid);
+pub(crate) struct SchemaChangedIn(pub tachyon_db::SchemaAt);
+
+/// On a coded error's response: its `code`, so a layer can tell refusals apart without
+/// reading the body.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProblemCode(pub(crate) &'static str);
 
 /// Every API error, rendered as RFC 9457 `application/problem+json`.
 #[derive(Debug)]
@@ -60,8 +65,8 @@ pub enum ApiError {
     /// A `Range` that starts past the end of a file of this many bytes.
     RangeNotSatisfiable(u64),
     Conflict(String),
-    /// `SCHEMA_CHANGED`, from a write to the collection with this ID.
-    SchemaChanged(Uuid),
+    /// `SCHEMA_CHANGED`, from a write judged against this version of the collection.
+    SchemaChanged(tachyon_db::SchemaAt),
     Validation(Vec<FieldError>),
     /// A unique index rejected the write; handlers turn this into a field error when they can.
     Unique(String),
@@ -405,6 +410,19 @@ impl ApiError {
     }
 }
 
+impl ApiError {
+    /// The `Retry-After` this error answers with, a coded one's too.
+    fn retry_after(&self) -> Option<u64> {
+        match self {
+            Self::TooManyRequests { retry_after, .. } | Self::Busy { retry_after, .. } => {
+                Some(*retry_after)
+            }
+            Self::Coded { inner, .. } => inner.retry_after(),
+            _ => None,
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let range = match self {
@@ -415,15 +433,9 @@ impl IntoResponse for ApiError {
             Self::SchemaChanged(id) => Some(SchemaChangedIn(id)),
             _ => None,
         };
-        // A code wraps the error; the header belongs to what's inside.
-        let mut inner = &self;
-        while let Self::Coded { inner: i, .. } = inner {
-            inner = i;
-        }
-        let retry = match inner {
-            Self::TooManyRequests { retry_after, .. } | Self::Busy { retry_after, .. } => {
-                Some(*retry_after)
-            }
+        let retry = self.retry_after();
+        let code = match &self {
+            Self::Coded { code, .. } => Some(ProblemCode(code)),
             _ => None,
         };
         let (status, body) = self.problem();
@@ -441,6 +453,9 @@ impl IntoResponse for ApiError {
                 .insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
         }
         if let Some(c) = changed {
+            res.extensions_mut().insert(c);
+        }
+        if let Some(c) = code {
             res.extensions_mut().insert(c);
         }
         res
