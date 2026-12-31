@@ -1,0 +1,172 @@
+//! What the server answers while it starts: the probes from the moment it listens, and a
+//! 503 everywhere else until migrations have run and the app is built. A liveness probe
+//! that waited for migrations could kill a server mid-migration.
+
+use std::sync::Arc;
+
+use arc_swap::ArcSwapOption;
+use axum::Router;
+use axum::extract::Request;
+use tower::ServiceExt;
+use tower::service_fn;
+
+use crate::ApiError;
+use crate::health::{self, Health};
+
+pub struct Switch {
+    health: Arc<Health>,
+    hsts: bool,
+    app: Arc<ArcSwapOption<Router>>,
+}
+
+impl Switch {
+    /// `hsts` when the public URL is https, as the app sets it.
+    pub fn new(health: Arc<Health>, hsts: bool) -> Switch {
+        Switch {
+            health,
+            hsts,
+            app: Arc::new(ArcSwapOption::empty()),
+        }
+    }
+
+    /// `/healthz` and `/readyz`, then the app once `ready` has it, or a 503 until then. The
+    /// app is forwarded as it is: it carries its own request ID and security headers.
+    pub fn router(&self) -> Router {
+        let busy = || async {
+            ApiError::Busy {
+                detail: "The server is starting up.".into(),
+                retry_after: 5,
+            }
+        };
+        let own = crate::identified(
+            health::router(self.health.clone()).fallback(busy),
+            self.hsts,
+        );
+        let app = self.app.clone();
+        Router::new().fallback_service(service_fn(move |req: Request| {
+            let target = match app.load_full() {
+                Some(app) if !matches!(req.uri().path(), "/healthz" | "/readyz") => {
+                    Router::clone(&app)
+                }
+                _ => own.clone(),
+            };
+            target.oneshot(req)
+        }))
+    }
+
+    /// Serves `app` from now on, and marks startup done.
+    pub fn ready(&self, app: Router) {
+        self.app.store(Some(Arc::new(app)));
+        self.health.finish_starting();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, Bytes};
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::routing::get;
+    use http_body_util::BodyExt;
+    use sqlx::postgres::PgConnectOptions;
+
+    /// A Health whose database is a closed port, so its checks fail fast.
+    fn switch() -> Switch {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        Switch::new(
+            Health::new(PgConnectOptions::new().host("127.0.0.1").port(port)),
+            false,
+        )
+    }
+
+    fn app() -> Router {
+        Router::new().route("/api/x", get(|| async { "app" }))
+    }
+
+    async fn call(router: &Router, uri: &str) -> (StatusCode, HeaderMap, Bytes) {
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let (parts, body) = router.clone().oneshot(req).await.unwrap().into_parts();
+        let body = body.collect().await.unwrap().to_bytes();
+        (parts.status, parts.headers, body)
+    }
+
+    fn json_of(body: &Bytes) -> serde_json::Value {
+        serde_json::from_slice(body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn before_ready_everything_but_health_is_503_starting() {
+        let s = switch();
+        let router = s.router();
+        let (status, headers, body) = call(&router, "/api/x").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(headers[header::RETRY_AFTER], "5");
+        assert!(headers.contains_key("x-request-id"));
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(json_of(&body)["detail"], "The server is starting up.");
+        assert_eq!(call(&router, "/healthz").await.0, StatusCode::OK);
+        let (status, _, body) = call(&router, "/readyz").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json_of(&body)["checks"]["starting"], "starting");
+    }
+
+    #[tokio::test]
+    async fn healthz_through_the_switch_has_the_apps_headers() {
+        let s = switch();
+        let (status, headers, _) = call(&s.router(), "/healthz").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.contains_key("x-request-id"));
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+    }
+
+    #[tokio::test]
+    async fn after_ready_requests_reach_the_app() {
+        let s = switch();
+        let router = s.router();
+        s.ready(app());
+        let (status, _, body) = call(&router, "/api/x").await;
+        assert_eq!((status, &body[..]), (StatusCode::OK, &b"app"[..]));
+        assert_eq!(call(&router, "/healthz").await.0, StatusCode::OK);
+        let (_, _, body) = call(&router, "/readyz").await;
+        assert_eq!(json_of(&body)["checks"]["starting"], "ok");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn requests_racing_the_swap_see_one_or_the_other() {
+        let s = Arc::new(switch());
+        let router = s.router();
+        let calls: Vec<_> = (0..500)
+            .map(|i| {
+                let router = router.clone();
+                let s = s.clone();
+                tokio::spawn(async move {
+                    if i == 250 {
+                        s.ready(app());
+                    }
+                    let (status, _, body) = call(&router, "/api/x").await;
+                    (status, body)
+                })
+            })
+            .collect();
+        let all = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            futures_util::future::join_all(calls),
+        )
+        .await
+        .expect("a request hung");
+        for answer in all {
+            let (status, body) = answer.unwrap();
+            match status {
+                StatusCode::OK => assert_eq!(&body[..], b"app"),
+                StatusCode::SERVICE_UNAVAILABLE => {
+                    assert_eq!(json_of(&body)["detail"], "The server is starting up.")
+                }
+                other => panic!("{other}: {body:?}"),
+            }
+        }
+        // After the swap, only the app answers.
+        assert_eq!(call(&router, "/api/x").await.0, StatusCode::OK);
+    }
+}
