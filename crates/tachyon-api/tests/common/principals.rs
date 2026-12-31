@@ -420,7 +420,7 @@ pub async fn world(pool: PgPool) -> World {
         .send_as(P::ExpiredSession, POSTS, Method::GET, me, None)
         .await;
     assert_eq!(res.status, 200, "before it expires: {}", res.json);
-    sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 second' WHERE id = $1")
+    sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 hour' WHERE id = $1")
         .bind(expired)
         .execute(&pool)
         .await
@@ -489,7 +489,7 @@ impl World {
 
         let (key, token) = self.key(self.ids["admin"], &["admin".to_owned()]).await;
         alive(self, &token, false, "/api/auth/me").await;
-        sqlx::query("UPDATE api_keys SET expires_at = now() - interval '1 second' WHERE id = $1")
+        sqlx::query("UPDATE api_keys SET expires_at = now() - interval '1 hour' WHERE id = $1")
             .bind(key)
             .execute(&pool)
             .await
@@ -510,7 +510,7 @@ impl World {
         let (id, token) = self.share_token(minter, POSTS, Some(doc)).await;
         alive(self, &token, true, &read).await;
         sqlx::query(
-            "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE id = $1",
+            "UPDATE preview_tokens SET expires_at = now() - interval '1 hour' WHERE id = $1",
         )
         .bind(Uuid::parse_str(&id).unwrap())
         .execute(&pool)
@@ -544,7 +544,7 @@ impl World {
         alive(self, &token, false, &read).await;
         let prefix = token.split('_').nth(1).unwrap().to_owned();
         sqlx::query(
-            "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE prefix = $1",
+            "UPDATE preview_tokens SET expires_at = now() - interval '1 hour' WHERE prefix = $1",
         )
         .bind(prefix)
         .execute(&pool)
