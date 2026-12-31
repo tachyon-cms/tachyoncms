@@ -32,6 +32,18 @@ const DATABASE_BOUND: Duration = Duration::from_secs(2);
 /// How long the schema listener may be down before the server stops being ready.
 const LISTENER_GRACE: Duration = Duration::from_secs(10);
 
+/// A failed check: `debug!` while starting, when the database may be mid-migration or not
+/// yet migrated at all; `warn!` once started.
+macro_rules! failed {
+    ($starting:expr, $($arg:tt)+) => {
+        if $starting {
+            tracing::debug!($($arg)+)
+        } else {
+            tracing::warn!($($arg)+)
+        }
+    };
+}
+
 #[derive(Serialize, PartialEq, Clone, Copy, Debug)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Check {
@@ -125,9 +137,10 @@ impl Health {
         #[cfg(test)]
         self.evaluations.fetch_add(1, Ordering::Relaxed);
         let mut conn = self.conn.lock().await;
-        let database = self.database(&mut conn).await;
+        let starting = !self.started.load(Ordering::Relaxed);
+        let database = self.database(&mut conn, starting).await;
         let migrations = if database == Check::Ok {
-            migrations(&mut conn).await
+            migrations(&mut conn, starting).await
         } else {
             // Unreachable: `database` carries the failure, and the last verdict stands.
             cached.map_or(Check::Ok, |c| c.migrations)
@@ -143,7 +156,7 @@ impl Health {
 
     /// `SELECT 1` on the held connection; on any error, reopens it and tries once more,
     /// all within `DATABASE_BOUND`.
-    async fn database(&self, conn: &mut Option<PgConnection>) -> Check {
+    async fn database(&self, conn: &mut Option<PgConnection>, starting: bool) -> Check {
         let attempts = async {
             if self.attempt(conn).await.is_ok() {
                 return Ok(());
@@ -159,7 +172,7 @@ impl Health {
             Ok(()) => Check::Ok,
             Err(error) => {
                 *conn = None;
-                tracing::warn!(%error, "readiness: the database check failed");
+                failed!(starting, %error, "readiness: the database check failed");
                 Check::Failed
             }
         }
@@ -200,7 +213,7 @@ async fn select_1(c: impl PgExecutor<'_>) -> Result<(), sqlx::Error> {
 /// must keep serving, which they can because migrations are online (expand, then
 /// contract) by rule. Drops the connection when the query fails, so the next check
 /// starts on a fresh one.
-async fn migrations(conn: &mut Option<PgConnection>) -> Check {
+async fn migrations(conn: &mut Option<PgConnection>, starting: bool) -> Check {
     let Some(c) = conn.as_mut() else {
         return Check::Failed;
     };
@@ -213,7 +226,8 @@ async fn migrations(conn: &mut Option<PgConnection>) -> Check {
     match within(row).await {
         Ok((applied, failed)) if applied >= needed && failed != Some(true) => Check::Ok,
         Ok((applied, failed)) => {
-            tracing::warn!(
+            failed!(
+                starting,
                 ?applied,
                 ?failed,
                 ?needed,
@@ -223,7 +237,7 @@ async fn migrations(conn: &mut Option<PgConnection>) -> Check {
         }
         Err(error) => {
             *conn = None;
-            tracing::warn!(%error, "readiness: the migrations check failed");
+            failed!(starting, %error, "readiness: the migrations check failed");
             Check::Failed
         }
     }

@@ -12,7 +12,8 @@ use std::time::Duration;
 use anyhow::Context;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tracing_subscriber::EnvFilter;
 
 use config::Config;
@@ -182,23 +183,17 @@ async fn main() -> anyhow::Result<()> {
         }
         _ => None,
     };
-    // Serving, Postgres cancels a statement a little after its request has given up on it.
-    let base = match cli.command {
-        Command::Serve => {
-            tachyon_db::serving_pool(tachyon_api::REQUEST_TIMEOUT + Duration::from_secs(5))
-        }
-        _ => PgPoolOptions::new(),
-    };
-    let pool = config
-        .pool_options(base)
-        .connect(&config.database_url)
-        .await
-        .with_context(|| {
-            format!(
-                "couldn't connect to Postgres at {}; for local development, start it with `docker compose up -d`",
-                database_location(&config.database_url)
-            )
-        })?;
+    let connect: PgConnectOptions = config.database_url.parse().with_context(|| {
+        format!(
+            "database_url isn't a Postgres URL: {}",
+            database_location(&config.database_url)
+        )
+    })?;
+    if let Command::Serve = cli.command {
+        let (jobs, inline_rows) = jobs.expect("checked before connecting");
+        return serve(&config, connect, jobs, inline_rows).await;
+    }
+    let pool = connect_pool(&config, PgPoolOptions::new(), connect).await?;
     if matches!(cli.command, Command::Users { .. }) {
         // A recovery tool mustn't change the schema under a server of another version.
         if !tachyon_db::migrations_match(&pool).await? {
@@ -207,78 +202,11 @@ async fn main() -> anyhow::Result<()> {
             );
         }
     } else {
-        // A migration may rewrite a big table; the connection, unlimited, ends after it.
-        let mut conn = pool.acquire().await?;
-        conn.close_on_drop();
-        sqlx::query("SET statement_timeout = 0")
-            .execute(&mut *conn)
-            .await?;
-        tachyon_db::MIGRATOR.run(&mut *conn).await?;
+        migrate(&pool).await?;
     }
 
     match cli.command {
-        Command::Serve => {
-            let (jobs, inline_rows) = jobs.expect("checked before connecting");
-            let running = jobs.running.clone();
-            let auth = config.auth_config().map_err(anyhow::Error::msg)?;
-            let public_url = auth.public_url.clone();
-            let delay = config.shutdown_delay().map_err(anyhow::Error::msg)?;
-            let health = tachyon_api::health::Health::new((*pool.connect_options()).clone());
-            let options = tachyon_api::Options {
-                auth,
-                jobs,
-                schema_inline_rows: Some(inline_rows),
-                request_timeout: None,
-                uploads: config.uploads_config().map_err(anyhow::Error::msg)?,
-                live_preview: config.live_preview_config().map_err(anyhow::Error::msg)?,
-                allow_id_on_create: config.allow_id_on_create,
-                admin: tachyon_api::AdminFiles::default(),
-                health: Some(health.clone()),
-                limits: config.limits_config().map_err(anyhow::Error::msg)?,
-            };
-            let app = tachyon_api::router_with(pool.clone(), options).await?;
-            // Before the port opens: a stop sent once it takes connections waits for the
-            // drain rather than killing the process mid-start.
-            let signals = StopSignals::new();
-            let listener = tokio::net::TcpListener::bind(config.listen).await?;
-            let count = tachyon_db::auth::wipe_deleted_logins(&pool).await?;
-            if count > 0 {
-                tracing::info!(count, "wiped the logins of users an older server deleted");
-            }
-            tracing::info!(addr = %config.listen, "listening");
-            if let Some(warning) = config::database_tls_warning(&config.database_url) {
-                tracing::warn!("{warning}");
-            }
-            let has_accounts = tachyon_db::auth::has_accounts(&pool).await?;
-            let token = if has_accounts {
-                None
-            } else {
-                tachyon_api::auth::setup_token::on_start(&pool).await?
-            };
-            // The only place the token is logged, and only by the server that stored it.
-            if let Some(warning) =
-                config::setup_warning(has_accounts, &public_url, token.as_deref())
-            {
-                tracing::warn!("{warning}");
-            }
-            // The peer's address, which wrong passwords are counted against.
-            let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-            axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown(health, delay, signals))
-                .await?;
-            // Gives the job workers a while to finish what they're running; they stop with the
-            // pool. Cutting one off is safe: its transaction rolls back, its lease runs out,
-            // and the run that takes it over is the only one that can complete it.
-            if tokio::time::timeout(Duration::from_secs(30), pool.close())
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    jobs = ?running.ids(),
-                    "stopped with jobs still running; they run again once their lease runs out"
-                );
-            }
-        }
+        Command::Serve => unreachable!("served above"),
         Command::Migrate => {}
         Command::Users { command } => match command {
             UsersCommand::List { role, json } => {
@@ -347,6 +275,154 @@ async fn main() -> anyhow::Result<()> {
         },
     }
     Ok(())
+}
+
+/// Connects to the database and runs pending migrations.
+async fn connect_and_migrate(
+    config: &Config,
+    base: PgPoolOptions,
+    connect: PgConnectOptions,
+) -> anyhow::Result<PgPool> {
+    let pool = connect_pool(config, base, connect).await?;
+    migrate(&pool).await?;
+    Ok(pool)
+}
+
+/// Connects to the database without touching its schema.
+async fn connect_pool(
+    config: &Config,
+    base: PgPoolOptions,
+    connect: PgConnectOptions,
+) -> anyhow::Result<PgPool> {
+    config
+        .pool_options(base)
+        .connect_with(connect)
+        .await
+        .with_context(|| {
+            format!(
+                "couldn't connect to Postgres at {}; for local development, start it with `docker compose up -d`",
+                database_location(&config.database_url)
+            )
+        })
+}
+
+/// Runs pending migrations.
+async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
+    // A migration may rewrite a big table; the connection, unlimited, ends after it.
+    let mut conn = pool.acquire().await?;
+    conn.close_on_drop();
+    sqlx::query("SET statement_timeout = 0")
+        .execute(&mut *conn)
+        .await?;
+    tachyon_db::MIGRATOR.run(&mut *conn).await?;
+    Ok(())
+}
+
+/// Listens first, answering the probes and a 503 elsewhere, then connects, migrates and
+/// swaps the app in: a liveness probe mustn't kill a server that is still migrating. A
+/// startup that fails still exits non-zero; a stop signal during it stops cleanly.
+async fn serve(
+    config: &Config,
+    connect: PgConnectOptions,
+    jobs: tachyon_api::JobsConfig,
+    inline_rows: i64,
+) -> anyhow::Result<()> {
+    let running = jobs.running.clone();
+    let auth = config.auth_config().map_err(anyhow::Error::msg)?;
+    let public_url = auth.public_url.clone();
+    let delay = config.shutdown_delay().map_err(anyhow::Error::msg)?;
+    let uploads = config.uploads_config().map_err(anyhow::Error::msg)?;
+    let live_preview = config.live_preview_config().map_err(anyhow::Error::msg)?;
+    let limits = config.limits_config().map_err(anyhow::Error::msg)?;
+    let health = tachyon_api::health::Health::new(connect.clone());
+    let switch =
+        tachyon_api::startup::Switch::new(health.clone(), public_url.starts_with("https://"));
+    // Before the port opens: a stop sent once it takes connections waits for the drain
+    // rather than killing the process mid-start.
+    let signals = StopSignals::new();
+    let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    tracing::info!(addr = %config.listen, "listening");
+    if let Some(warning) = config::database_tls_warning(&config.database_url) {
+        tracing::warn!("{warning}");
+    }
+    // With the peer's address, which wrong passwords are counted against, and a cut-off
+    // for a client that stalls reading an answer.
+    let server = tachyon_api::serve(
+        listener,
+        switch.router(),
+        limits.send_timeout,
+        shutdown(health.clone(), delay, signals),
+    );
+    tokio::pin!(server);
+    // Set once the job workers run, so a stop before `ready` still gives them their grace.
+    let mut workers_pool = None;
+    let startup = async {
+        // Serving, Postgres cancels a statement a little after its request has given up on it.
+        let base = tachyon_db::serving_pool(tachyon_api::REQUEST_TIMEOUT + Duration::from_secs(5));
+        let pool = connect_and_migrate(config, base, connect).await?;
+        let options = tachyon_api::Options {
+            auth,
+            jobs,
+            schema_inline_rows: Some(inline_rows),
+            request_timeout: None,
+            uploads,
+            live_preview,
+            allow_id_on_create: config.allow_id_on_create,
+            admin: tachyon_api::AdminFiles::default(),
+            health: Some(health.clone()),
+            limits,
+        };
+        let app = tachyon_api::router_with(pool.clone(), options).await?;
+        workers_pool = Some(pool.clone());
+        let count = tachyon_db::auth::wipe_deleted_logins(&pool).await?;
+        if count > 0 {
+            tracing::info!(count, "wiped the logins of users an older server deleted");
+        }
+        let has_accounts = tachyon_db::auth::has_accounts(&pool).await?;
+        // Minted before the app is swapped in, so a setup sent once it serves finds it.
+        let token = if has_accounts {
+            None
+        } else {
+            tachyon_api::auth::setup_token::on_start(&pool).await?
+        };
+        // The only place the token is logged, and only by the server that stored it.
+        if let Some(warning) = config::setup_warning(has_accounts, &public_url, token.as_deref()) {
+            tracing::warn!("{warning}");
+        }
+        switch.ready(app);
+        anyhow::Ok(pool)
+    };
+    let pool = tokio::select! {
+        pool = startup => pool?,
+        served = &mut server => {
+            // Dropping the startup closes its connection, and Postgres rolls back a
+            // migration it was in the middle of.
+            served?;
+            tracing::info!("stopped before startup finished");
+            if let Some(pool) = workers_pool {
+                close(pool, &running).await;
+            }
+            return Ok(());
+        }
+    };
+    server.await?;
+    close(pool, &running).await;
+    Ok(())
+}
+
+/// Gives the job workers a while to finish what they're running; they stop with the
+/// pool. Cutting one off is safe: its transaction rolls back, its lease runs out, and the
+/// run that takes it over is the only one that can complete it.
+async fn close(pool: PgPool, running: &tachyon_api::RunningJobs) {
+    if tokio::time::timeout(Duration::from_secs(30), pool.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            jobs = ?running.ids(),
+            "stopped with jobs still running; they run again once their lease runs out"
+        );
+    }
 }
 
 fn read_schema(path: &Path) -> anyhow::Result<String> {
