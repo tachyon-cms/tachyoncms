@@ -33,9 +33,9 @@
 //! curator's API keys; and the curator's share links and preview token, which read with its
 //! rights.
 //!
-//! A lock conflict (423) has no route on this base: document locks aren't merged here
-//! (`crates/tachyon-api/tests/locks.rs` doesn't exist), so there is nothing to provoke.
-//! `lock_routes_get_a_423_case_before_they_merge` fails once they arrive.
+//! Lock answers name a holder and times, never a value: every lock route is swept, and
+//! `error_paths_never_carry_the_canary` has another caller's lock refuse a take with 409
+//! `locked` on a document holding canaries.
 //!
 //! `CANARY_DEBUG=1` prints each request with its status, to see what a sweep reached.
 //! `CANARY_PARTIAL_MIN` sets the shortest piece of a text canary reported (8).
@@ -2055,6 +2055,10 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
             .iter()
             .map(|(c, id)| format!("/api/{c}/{id}/access"))
             .collect()),
+        "/api/{collection}/{id}/lock" => get(docs
+            .iter()
+            .map(|(c, id)| format!("/api/{c}/{id}/lock"))
+            .collect()),
         "/api/{collection}/access" => {
             let vault: Vec<&str> = fx.docs.values().map(String::as_str).collect();
             let mut uris = vec![format!("/api/vault/access?ids={}", vault.join(","))];
@@ -2099,6 +2103,7 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
             })
             .collect()),
         "/api/globals/{slug}/access"
+        | "/api/globals/{slug}/lock"
         | "/api/globals/{slug}/share"
         | "/api/globals/{slug}/schedule" => one(&row.path.replace("{slug}", GLOBAL)),
         "/api/admin/collections/{slug}" => {
@@ -2373,6 +2378,45 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
             let at = format!("/api/globals/{GLOBAL}/schedule");
             fx.ok(Method::PUT, &at, body).await;
             send(&at, Value::Null, log).await;
+        }
+        // A take of the caller's own, then one refused because the Admin holds the lock:
+        // the 409 names the holder, and only the holder.
+        ("POST", "/api/{collection}/{id}/lock") => {
+            for c in WRITTEN {
+                let (id, _) = fx.fresh_in(c, w, "lock-own").await;
+                send(&format!("/api/{c}/{id}/lock"), Value::Null, log).await;
+                let (id, _) = fx.fresh_in(c, w, "lock-held").await;
+                let at = format!("/api/{c}/{id}/lock");
+                fx.ok(Method::POST, &at, Value::Null).await;
+                send(&at, Value::Null, log).await;
+            }
+        }
+        ("DELETE", "/api/{collection}/{id}/lock") => {
+            let (id, _) = fx.fresh(w, "unlocked").await;
+            let at = format!("/api/vault/{id}/lock");
+            let took = fx.check(caller, Method::POST, &at, None, &[], log).await;
+            let token = took.json()["lockToken"].as_str().unwrap_or("").to_owned();
+            let sent = [("tachyon-lock-token", token.as_str())];
+            fx.check(caller, m.clone(), &at, None, &sent, log).await;
+        }
+        // Callers share the global's lock, so each gives back what it takes: its own, then
+        // the Admin's, which refuses the caller's take with the holder named.
+        ("POST" | "DELETE", "/api/globals/{slug}/lock") => {
+            let at = format!("/api/globals/{GLOBAL}/lock");
+            let release = async |who: &Caller, took: Raw, log: &mut Log| {
+                let token = took.json()["lockToken"].as_str().unwrap_or("").to_owned();
+                let sent = [("tachyon-lock-token", token.as_str())];
+                fx.check(who, Method::DELETE, &at, None, &sent, log).await;
+            };
+            let took = fx.check(caller, Method::POST, &at, None, &[], log).await;
+            release(caller, took, log).await;
+            if row.method == Method::POST {
+                let admin = admin_caller(fx);
+                let held = fx.check(&admin, Method::POST, &at, None, &[], log).await;
+                assert_eq!(held.status, 200, "{:?}", held.json());
+                send(&at, Value::Null, log).await;
+                release(&admin, held, log).await;
+            }
         }
         ("DELETE", "/api/auth/shares") => {
             let twin = fx.twin(caller).await;
@@ -3394,10 +3438,66 @@ async fn error_paths_never_carry_the_canary(opts: PgPoolOptions, connect: PgConn
         .await;
     }
 
+    // Another caller's lock on a document with canaries: a take is refused with 409
+    // `locked`, naming the holder, and reading the lock names them too. Neither answer
+    // carries a value of the document's, to anyone who may edit it or anyone refused.
+    let admin = admin_caller(&fx);
+    let global = format!("/api/globals/{GLOBAL}/lock");
+    for caller in &callers {
+        let refused = caller.label == "Viewer";
+        let writer = match caller.label.contains("uthor") {
+            true => caller.writer.as_str(),
+            false => fx.admin(),
+        };
+        let (id, _) = fx.fresh(writer, "lock-other").await;
+        let at = format!("/api/vault/{id}/lock");
+        let mut held = Vec::new();
+        for uri in [&at, &global] {
+            held.push(
+                expect(
+                    &admin,
+                    Method::POST,
+                    uri,
+                    Value::Null,
+                    &[],
+                    &[200],
+                    &mut log,
+                )
+                .await,
+            );
+            // An Author may not change the global.
+            let refused = refused || (uri == &global && caller.label.contains("uthor"));
+            let (take, read): (&[u16], &[u16]) = match refused {
+                true => (&[401, 403, 404], &[401, 403, 404]),
+                false => (&[409], &[200]),
+            };
+            let raw = expect(caller, Method::POST, uri, Value::Null, &[], take, &mut log).await;
+            let got = expect(caller, Method::GET, uri, Value::Null, &[], read, &mut log).await;
+            if !refused {
+                let admin_id = json!(fx.ids["admin"]);
+                assert_eq!(raw.json()["code"], "locked", "{uri}: {:?}", raw.json());
+                assert_eq!(raw.json()["lockedBy"]["id"], admin_id, "{:?}", raw.json());
+                assert_eq!(got.json()["lockedBy"]["id"], admin_id, "{:?}", got.json());
+            }
+        }
+        // The global's lock given back, for the next caller.
+        let token = held[1].json()["lockToken"].as_str().unwrap().to_owned();
+        let sent = [("tachyon-lock-token", token.as_str())];
+        expect(
+            &admin,
+            Method::DELETE,
+            &global,
+            Value::Null,
+            &sent,
+            &[204],
+            &mut log,
+        )
+        .await;
+    }
+
     // Job errors (S8): the problem is filtered for a viewer who can't read the field, and
     // `last_error` (which may hold a Postgres detail with the value) is never shown, to
     // anyone, the Admin included.
-    let admin = admin_caller(&fx);
     for caller in [&curator, &admin] {
         let list = fx
             .check(
@@ -3885,19 +3985,4 @@ fn the_matcher_finds_a_canary_however_its_carried() {
         "shorter than the least piece"
     );
     assert!(all(other.as_bytes()).iter().all(|(place, ..)| place == "y"));
-}
-
-#[test]
-fn lock_routes_get_a_423_case_before_they_merge() {
-    let locks: Vec<String> = route_table()
-        .iter()
-        .filter(|r| r.path.contains("lock"))
-        .map(row_key)
-        .collect();
-    assert!(
-        locks.is_empty(),
-        "lock routes are in the table: {locks:?}. Give them requests in `reads` or `write`, \
-         and a 423 case in `error_paths_never_carry_the_canary` (another caller's lock on a \
-         document with canaries), then drop this test"
-    );
 }
