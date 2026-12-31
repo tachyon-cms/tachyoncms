@@ -454,3 +454,122 @@ async fn api_responses_carry_no_csp(pool: PgPool) {
     assert_eq!(csp(&res), "");
     assert_eq!(header(&res, "cross-origin-opener-policy"), "");
 }
+
+/// Why `policy` would let a script run that isn't the page's own, if it would: its script
+/// sources (`script-src`, or `default-src` without one, and the `-elem` and `-attr` forms) may
+/// be only `'self'`, a nonce, `'none'`, and `'strict-dynamic'` beside a nonce.
+fn loose_script_sources(policy: &str) -> Vec<String> {
+    let directives: Vec<(&str, Vec<&str>)> = policy
+        .split(';')
+        .filter_map(|d| {
+            let mut words = d.split_ascii_whitespace();
+            Some((words.next()?, words.collect()))
+        })
+        .collect();
+    let sources = |name: &str| {
+        directives
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+    };
+    let fallback = sources("script-src").or_else(|| sources("default-src"));
+    let mut loose = Vec::new();
+    if fallback.is_none()
+        && !directives
+            .iter()
+            .any(|(n, v)| *n == "sandbox" && !v.contains(&"allow-scripts"))
+    {
+        loose.push(format!("no script-src or default-src in {policy:?}"));
+    }
+    for (name, values) in [
+        fallback,
+        sources("script-src-elem"),
+        sources("script-src-attr"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let nonce = values
+            .iter()
+            .any(|v| v.starts_with("'nonce-") && v.ends_with('\''));
+        for v in values {
+            let lower = v.to_ascii_lowercase();
+            let ok = match lower.as_str() {
+                "'self'" | "'none'" => true,
+                "'strict-dynamic'" => nonce,
+                _ => lower.starts_with("'nonce-") && lower.ends_with('\'') && lower.len() > 9,
+            };
+            if !ok {
+                loose.push(format!("{name} {v}"));
+            }
+        }
+    }
+    loose
+}
+
+#[test]
+fn the_script_rule_catches_each_loose_source() {
+    for policy in [
+        "script-src 'self' 'unsafe-inline'",
+        "script-src 'self' 'unsafe-eval'",
+        "script-src 'self' 'wasm-unsafe-eval'",
+        "script-src 'self' 'unsafe-hashes'",
+        "script-src 'self' 'strict-dynamic'",
+        "script-src 'self' *",
+        "script-src 'self' data:",
+        "script-src 'self' blob:",
+        "script-src 'self' https:",
+        "script-src https://cdn.example.com",
+        "default-src 'self' 'unsafe-inline'",
+        "default-src 'none'; script-src-attr 'unsafe-inline'",
+        "default-src 'none'; script-src-elem data:",
+        "style-src 'self'",
+        "sandbox allow-scripts",
+    ] {
+        assert!(!loose_script_sources(policy).is_empty(), "{policy}");
+    }
+    for policy in [
+        "script-src 'self' 'nonce-abc123'",
+        "script-src 'nonce-abc123' 'strict-dynamic'",
+        "default-src 'none'; style-src 'unsafe-inline'",
+        "sandbox",
+    ] {
+        assert_eq!(
+            loose_script_sources(policy),
+            Vec::<String>::new(),
+            "{policy}"
+        );
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn no_admin_response_lets_an_inline_or_foreign_script_run(pool: PgPool) {
+    let app = app(pool.clone()).await;
+    let unbuilt = app_with(pool, unbuilt).await;
+    for (app, method, uri) in [
+        (&app, "GET", "/admin/"),
+        (&app, "GET", "/admin/collections/posts/1/"),
+        (&app, "GET", "/admin/robots.txt"),
+        (&app, "GET", "/admin/favicon.ico"),
+        (&app, "GET", "/admin/_app/immutable/a.js"),
+        (&app, "GET", "/admin/_app/immutable/gone.js"),
+        (&app, "GET", "/admin/%2e%2e/secret"),
+        (&app, "GET", "/admin"),
+        (&app, "GET", "/"),
+        (&app, "POST", "/admin/"),
+        (&unbuilt, "GET", "/admin/"),
+    ] {
+        let res = request(app, method, uri, &[]).await;
+        let policy = csp(&res);
+        assert!(!policy.is_empty(), "{method} {uri}: no policy");
+        assert_eq!(
+            loose_script_sources(policy),
+            Vec::<String>::new(),
+            "{method} {uri}: {policy}"
+        );
+        assert_eq!(
+            header(&res, "content-security-policy-report-only"),
+            "",
+            "{method} {uri}"
+        );
+    }
+}

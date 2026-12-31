@@ -9,6 +9,7 @@
 </script>
 
 <script lang="ts">
+  import { sizeOf } from "#lib/schema/width.ts";
   import type { Snippet } from "svelte";
   import { t } from "#lib/i18n/t.ts";
   import { fieldLabel } from "#lib/schema/labels.ts";
@@ -80,7 +81,7 @@
   {/if}
 {/snippet}
 
-<div class="field" class:compact style:max-width={admin.width}>
+<div class="field" class:compact style:max-width={sizeOf(admin.width)}>
   {#if layout === "fieldset"}
     <fieldset {...described} {role} aria-readonly={role ? ro : undefined}>
       <legend class:vh={compact}>{@render name()}</legend>
