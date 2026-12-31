@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use axum::body::{Body, Bytes, HttpBody};
-use axum::extract::{MatchedPath, Request, State};
+use axum::extract::{FromRequestParts, MatchedPath, RawPathParams, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -498,11 +498,15 @@ const FOLDER_RETRIES: usize = 3;
 /// `FOLDER_RETRIES` times; and so does one refused as invalid while this server was behind
 /// on them, which may have named a collection added elsewhere (`folders_behind`). Inside
 /// the rate limits, so a run again isn't counted again.
+///
+/// First, a route naming a collection or global this server doesn't hold catches up, so
+/// one just made elsewhere isn't a 404 here (`caught_up_on_unknown`).
 pub(crate) async fn retry_stale(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Response {
+    let req = caught_up_on_unknown(&state, req).await;
     let Some(route) = replayable(&req) else {
         let path = req.uri().path().to_owned();
         let res = next.run(req).await;
@@ -684,6 +688,23 @@ async fn folders_behind(state: &AppState, path: &str) -> Option<SchemaAt> {
             None
         }
     }
+}
+
+/// `req`, once this server has caught up when its route names a collection or global this
+/// server doesn't hold: one made on another server may not have reached its listener yet.
+/// A slug nothing holds costs one cheap query (`catch_up`) and is answered as before.
+async fn caught_up_on_unknown(state: &AppState, req: Request) -> Request {
+    let (mut parts, body) = req.into_parts();
+    let params = RawPathParams::from_request_parts(&mut parts, state).await;
+    let unknown = params.is_ok_and(|params| {
+        params.iter().any(|(k, slug)| {
+            matches!(k, "collection" | "slug") && state.schemas.get(slug).is_none()
+        })
+    });
+    if unknown && let Err(error) = state.schemas.catch_up(&state.pool).await {
+        tracing::warn!(%error, "couldn't catch up on a schema change");
+    }
+    Request::from_parts(parts, body)
 }
 
 /// The collection and version `res` refused a write as `SchemaChanged` at, if it did.

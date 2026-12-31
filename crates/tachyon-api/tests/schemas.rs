@@ -29,6 +29,14 @@ async fn a_second_server_sees_new_collections_without_a_restart(pool: PgPool) {
     panic!("server b never saw the new collection");
 }
 
+/// Whether `app` holds `slug`, as `/api/access` lists what it holds. Not asked through
+/// `/api/{slug}`, which catches up on a slug it doesn't hold.
+async fn held(app: &axum::Router, slug: &str) -> bool {
+    let res = send(app, "GET", "/api/access", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    res.json["collections"].get(slug).is_some()
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_listener_reloads_after_reconnecting(pool: PgPool) {
     let app = common::admin_app(pool.clone()).await;
@@ -50,11 +58,7 @@ async fn the_listener_reloads_after_reconnecting(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-        if send(&app, "GET", &format!("/api/{slug}"), None)
-            .await
-            .status
-            == 404
-        {
+        if !held(&app, &slug).await {
             unseen = Some(slug);
             break;
         }
@@ -82,11 +86,7 @@ async fn the_listener_reloads_after_reconnecting(pool: PgPool) {
         .unwrap();
 
     for _ in 0..100 {
-        if send(&app, "GET", &format!("/api/{slug}"), None)
-            .await
-            .status
-            == 200
-        {
+        if held(&app, &slug).await {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
