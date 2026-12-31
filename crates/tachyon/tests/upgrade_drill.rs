@@ -20,13 +20,29 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// Fields a release after the fixture's adds to a document's answer, as
-/// `(collection, field, release that adds it)`; `"*"` is every collection. They're taken
-/// out of the new answer before it's hashed, so the hash still compares what the old
-/// release stored. An entry names one top-level field, as the answers are flat.
+/// `(collection, field, last release without it)`; `"*"` is every collection. For a
+/// fixture from that release or older they're taken out of the new answer before it's
+/// hashed, so the hash still compares what the old release stored. A fixture this build
+/// recorded (the round trip's, tagged `current`) keeps them. An entry names one
+/// top-level field, as the answers are flat.
 const ALLOWED_NEW_FIELDS: &[(&str, &str, &str)] = &[
     // A pending publish or unpublish, on a document whose draft the reader may read (#655).
-    ("*", "_scheduled", "next release after v0.7.0"),
+    ("*", "_scheduled", "v0.7.0"),
 ];
+
+/// `v1.2.3` as numbers; `None` for a tag that isn't a release, such as `current`.
+fn release(tag: &str) -> Option<Vec<u64>> {
+    tag.strip_prefix('v')?
+        .split('.')
+        .map(|n| n.parse().ok())
+        .collect()
+}
+
+/// Whether a fixture tagged `tag` predates a field `without` is the last release without.
+fn predates(tag: &str, without: &str) -> bool {
+    let last = release(without).expect("ALLOWED_NEW_FIELDS names a release like v0.7.0");
+    release(tag).is_some_and(|t| t <= last)
+}
 
 fn var(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set; see the file's header"))
@@ -164,9 +180,10 @@ async fn every_seeded_document_reads_back_the_same() {
         for id in c["ids"].as_array().unwrap() {
             let id = id.as_str().unwrap();
             let mut doc = drill.get(&format!("/api/{collection}/{id}{draft}")).await;
+            let tag = expect["tag"].as_str().unwrap_or_default();
             for (_, field, _) in ALLOWED_NEW_FIELDS
                 .iter()
-                .filter(|(c, _, _)| *c == "*" || c == collection)
+                .filter(|(c, _, without)| (*c == "*" || c == collection) && predates(tag, without))
             {
                 doc.as_object_mut().unwrap().remove(*field);
             }
@@ -493,4 +510,13 @@ async fn tachyon_users_set_password_works_on_the_restored_database() {
         .unwrap();
     let (status, body) = answer(res).await;
     assert_eq!(status, 200, "the new password doesn't sign in: {body}");
+}
+
+#[test]
+fn only_an_older_fixture_drops_a_newer_field() {
+    assert!(predates("v0.6.0", "v0.7.0"));
+    assert!(predates("v0.7.0", "v0.7.0"));
+    assert!(!predates("v0.8.0", "v0.7.0"));
+    assert!(!predates("v0.10.0", "v0.7.0"));
+    assert!(!predates("current", "v0.7.0"));
 }
