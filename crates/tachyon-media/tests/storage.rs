@@ -260,13 +260,51 @@ async fn s3_round_trip() {
     let storage = Storage::open("s3test", &c).unwrap();
     assert!(!storage.is_local());
     round_trip(&storage).await;
+    active_types_download_from_the_bucket(&storage).await;
 
     client_put_round_trip(&storage, true).await;
 }
 
+/// The bucket itself serves a page or an SVG as a download, and an image inline.
+async fn active_types_download_from_the_bucket(storage: &Storage) {
+    let id = Uuid::now_v7();
+    let from = source(br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#);
+    for (name, mime, want) in [
+        (
+            "a.svg",
+            "image/svg+xml",
+            Some("attachment; filename=\"a.svg\"; filename*=UTF-8''a.svg"),
+        ),
+        (
+            "a.html",
+            "text/html",
+            Some("attachment; filename=\"a.html\"; filename*=UTF-8''a.html"),
+        ),
+        ("a.png", "image/png", None),
+    ] {
+        let key = object_key(None, "media", id, name).unwrap();
+        storage.put_file(&key, &from, mime).await.unwrap();
+        let got = storage.get_range(&key, None).await.unwrap();
+        let disposition = got
+            .attributes
+            .get(&object_store::Attribute::ContentDisposition)
+            .map(|v| v.as_ref().to_owned());
+        assert_eq!(disposition.as_deref(), want, "{name}");
+        assert!(storage.stored_as(&key, mime).await.unwrap(), "{name}");
+        // An object stored inline, as SVGs were, is one for the walk to store again.
+        assert_eq!(
+            storage.stored_as(&key, "image/svg+xml").await.unwrap(),
+            want.is_some(),
+            "{name}"
+        );
+        storage.delete(&key).await.unwrap();
+    }
+}
+
 /// A client's put through a signed URL to a staging key, with the headers its instructions
 /// carry; the sweeper's one-level listing of it; a signed read of it. With `type_signed`, a
-/// put of another type is refused by the bucket too.
+/// put of another type, or of another length than the one signed, is refused by the bucket
+/// too.
 async fn client_put_round_trip(storage: &Storage, type_signed: bool) {
     let key = staging_key();
     let ten = Duration::from_secs(600);
@@ -285,6 +323,15 @@ async fn client_put_round_trip(storage: &Storage, type_signed: bool) {
     if type_signed {
         let wrong = send("text/html", "<p>").await.unwrap();
         assert!(!wrong.status().is_success(), "another type is refused");
+        for body in ["0123456789a", "012345678"] {
+            let wrong = send("image/png", body).await.unwrap();
+            assert!(
+                !wrong.status().is_success(),
+                "{} bytes are refused",
+                body.len()
+            );
+        }
+        assert!(storage.head(&key).await.unwrap_err().is_not_found());
     }
     let done = send("image/png", "0123456789").await.unwrap();
     assert!(done.status().is_success(), "{}", done.status());
@@ -333,7 +380,7 @@ fn open(name: &str, c: &StorageConfig, vars: &[(&str, &str)]) -> Result<Storage,
         })
         .collect();
     Storage::open_with(name, c, |var| {
-        vars.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone())
+        Ok(vars.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone()))
     })
 }
 
@@ -436,8 +483,8 @@ async fn azure_instructions_carry_blob_type() {
         .unwrap();
     assert_eq!(
         query(&put, "X-Amz-SignedHeaders").as_deref(),
-        Some("content-disposition;content-type;host"),
-        "the type and the download are signed"
+        Some("content-disposition;content-length;content-type;host"),
+        "the type, the download and the length are signed"
     );
 }
 

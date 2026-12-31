@@ -195,7 +195,7 @@ test.describe("list filters", { tag: "@cross" }, () => {
     await signIn(page, "editor");
     const where = { and: [{ views: { gt: 10 } }, { internal: { equals: "x" } }, { gone: { equals: "x" } }, { views: { lt: "lots" } }] };
     await page.goto(`${list}?where=${encodeURIComponent(JSON.stringify(where))}`);
-    await expect(page.getByText("Some filters in the address couldn’t be used, so they were left out.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Some filters in the address couldn’t be used, so they were left out.")).toBeVisible();
     await expect(titles(page)).toHaveText(["High"]);
     await expect(chip(page, "Views is more than 10")).toBeVisible();
     await expect(page.getByRole("button", { name: /^Remove filter/ })).toHaveCount(1);
@@ -277,7 +277,7 @@ test.describe("list filters", { tag: "@cross" }, () => {
     await row(page, 2).getByLabel("Condition").selectOption({ label: "is more than" });
     await row(page, 2).getByLabel("Value").fill("10");
     await apply(page).click();
-    await expect(page.getByText("Some filters in the address couldn’t be used, so they were left out.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Some filters in the address couldn’t be used, so they were left out.")).toBeVisible();
     await expect(chip(page, "Topic is set")).toBeVisible();
     await expect(page.getByRole("button", { name: /^Remove filter/ })).toHaveCount(1);
     await expect(titles(page)).toHaveText(["High"]);

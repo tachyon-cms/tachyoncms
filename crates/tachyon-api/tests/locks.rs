@@ -120,6 +120,8 @@ async fn posts_with(pool: &PgPool, schemas: &[Value]) -> Posts {
     let id = id_of(&ok(&admin, "POST", "/api/posts", Some(json!({"title": "Hi"}))).await);
     let (editor, editor_id) = editor_named(pool, "editor").await;
     let (editor2, editor2_id) = editor_named(pool, "editor2").await;
+    // Each router's start builds them, and a build waits on any open transaction.
+    common::until_time_indexes(pool).await;
     Posts {
         admin,
         editor,
@@ -279,7 +281,7 @@ async fn two_concurrent_first_takes_give_one_lock(pool: PgPool) {
 async fn a_lapsed_lock_is_absent(pool: PgPool) {
     let p = posts(&pool).await;
     token(&lock(&p.editor, "POST", &p.uri, Some(json!({})), None).await);
-    sqlx::query("UPDATE doc_locks SET expires_at = now() - interval '1 second'")
+    sqlx::query("UPDATE doc_locks SET expires_at = now() - interval '1 hour'")
         .execute(&pool)
         .await
         .unwrap();
@@ -795,7 +797,7 @@ fn no_token(res: &Res, tokens: &[&str]) {
 }
 
 async fn lapse(pool: &PgPool) {
-    sqlx::query("UPDATE doc_locks SET expires_at = now() - interval '1 second'")
+    sqlx::query("UPDATE doc_locks SET expires_at = now() - interval '1 hour'")
         .execute(pool)
         .await
         .unwrap();

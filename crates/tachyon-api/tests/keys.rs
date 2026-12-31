@@ -169,7 +169,7 @@ async fn expired_and_revoked_keys_are_refused(pool: PgPool) {
             .status,
         200
     );
-    sqlx::query("UPDATE api_keys SET expires_at = now() - interval '1 second'")
+    sqlx::query("UPDATE api_keys SET expires_at = now() - interval '1 hour'")
         .execute(&pool)
         .await
         .unwrap();
@@ -191,6 +191,23 @@ async fn expired_and_revoked_keys_are_refused(pool: PgPool) {
         &with_key(&admin, &key, "GET", "/api/posts", None).await,
         401,
     );
+}
+
+/// A key has no session to end: logout refuses it as the other session-only routes do,
+/// a 403, not the 401 that tells someone to sign in.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_cant_sign_out(pool: PgPool) {
+    let admin = site(&pool).await;
+    let made = make_key(&admin, json!({"name": "k", "scopes": ["admin"]})).await;
+    let key = made.json["key"].as_str().unwrap();
+    let res = with_key(&admin, key, "POST", "/api/auth/logout", None).await;
+    assert_problem(&res, 403);
+    assert_eq!(
+        res.json["detail"],
+        "Sign out from a signed-in session, not with an API key."
+    );
+    let anon = tachyon_api::router(pool).await.unwrap();
+    assert_problem(&send(&anon, "POST", "/api/auth/logout", None).await, 401);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

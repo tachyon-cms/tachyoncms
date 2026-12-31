@@ -257,6 +257,35 @@ async fn only_a_publisher_of_the_document_may_share_it(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_share_url_never_carries_a_field_the_minter_cant_read(pool: PgPool) {
+    let admin = shared(&pool).await;
+    let memos = json!({"slug": "memos", "versions": {"drafts": true},
+                       "admin": {"preview": {"url": "/m/{id}", "shareUrl": "/m/{path}?t={token}"}},
+                       "fields": [{"name": "path", "type": "text",
+                                   "access": {"read": {"role": ["admin"]}}}]});
+    ok(&admin, "POST", "/api/admin/collections", Some(memos)).await;
+    let editor = on(&admin, "editor").await;
+    let doc = ok(
+        &admin,
+        "POST",
+        "/api/memos",
+        Some(json!({"path": "SECRET"})),
+    )
+    .await;
+    let share = format!("/api/memos/{}/share", doc["id"].as_str().unwrap());
+    // The Editor may share it, but can't read `path`: the link is minted, with no URL.
+    let res = call(&editor, "POST", &share, None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(res.json["url"], Value::Null);
+    assert!(!res.json.to_string().contains("SECRET"), "{}", res.json);
+    // Who reads it gets it.
+    let res = call(&admin, "POST", &share, None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let token = res.json["token"].as_str().unwrap();
+    assert_eq!(res.json["url"], format!("{SITE}/m/SECRET?t={token}"));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_publish_rule_that_filters_decides_each_mint_and_read(pool: PgPool) {
     let admin = shared(&pool).await;
     let rule = json!({"publish": {"path": "ok"}});
@@ -432,7 +461,7 @@ async fn sharing_refuses_what_it_cant_share(pool: PgPool) {
     .await
     .unwrap();
     sqlx::query(
-        "UPDATE preview_tokens SET expires_at = now() - interval '1 second'
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 hour'
          WHERE prefix = 'fill1'",
     )
     .execute(&pool)
@@ -866,7 +895,7 @@ async fn a_link_ends_with_its_minters_rights(pool: PgPool) {
 
     // Its own end.
     let (_, holder) = fresh().await;
-    sqlx::query("UPDATE preview_tokens SET expires_at = now() - interval '1 second'")
+    sqlx::query("UPDATE preview_tokens SET expires_at = now() - interval '1 hour'")
         .execute(&pool)
         .await
         .unwrap();
@@ -983,7 +1012,7 @@ async fn a_key_minted_link_reads_no_more_than_the_key(pool: PgPool) {
     let (key, token) = keyed(json!(["posts:share"])).await;
     let holder = as_link(&admin, &token, &["1"]);
     ok(&holder, "GET", &read, None).await;
-    sqlx::query("UPDATE api_keys SET expires_at = now() - interval '1 second' WHERE id = $1")
+    sqlx::query("UPDATE api_keys SET expires_at = now() - interval '1 hour' WHERE id = $1")
         .bind(key.parse::<Uuid>().unwrap())
         .execute(&pool)
         .await
@@ -1538,7 +1567,7 @@ async fn only_the_shared_uploads_file_url_asks_for_its_draft(pool: PgPool) {
     let setup = tachyon_api::router_with(pool.clone(), options)
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&setup, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "{}", res.json);
     let admin = common::signed_in(setup, ADMIN).await;
@@ -1821,7 +1850,7 @@ async fn a_documents_list_pages_and_drops_ended_links(pool: PgPool) {
 
     // Expired: unlisted, then deleted.
     sqlx::query(
-        "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE id = $1::uuid",
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 hour' WHERE id = $1::uuid",
     )
     .bind(&made[0])
     .execute(&pool)
@@ -2032,7 +2061,7 @@ async fn your_own_links_are_listed_across_documents(pool: PgPool) {
 
     // Expired: unlisted.
     sqlx::query(
-        "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE id = $1::uuid",
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 hour' WHERE id = $1::uuid",
     )
     .bind(&lh)
     .execute(&pool)

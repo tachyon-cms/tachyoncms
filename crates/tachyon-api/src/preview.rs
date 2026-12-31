@@ -10,7 +10,7 @@ use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{MatchedPath, Path, RawQuery, Request, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_MAX_AGE, CACHE_CONTROL, ORIGIN, VARY,
+    ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE, CACHE_CONTROL, ORIGIN, VARY,
 };
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
@@ -402,6 +402,15 @@ pub(crate) async fn cors(
     if !live {
         return next.run(req).await;
     }
+    cors_any(State(site), req, next).await
+}
+
+/// `cors` for any route: the startup answer has no matched route to ask.
+pub(crate) async fn cors_any(
+    State(site): State<Option<HeaderValue>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let allowed = site.filter(|s| req.headers().get(ORIGIN) == Some(s));
     let mut response = match &allowed {
         // `Access-Control-Request-Method` isn't checked: the answer grants only POST, and a
@@ -426,6 +435,12 @@ pub(crate) async fn cors(
     headers.append(VARY, HeaderValue::from_static("origin"));
     if let Some(origin) = allowed {
         headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        // So the site's script can read how long a 429 or a 503 (a full cap's, or a server
+        // still starting) asks it to wait.
+        headers.insert(
+            ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("retry-after"),
+        );
     }
     response
 }
@@ -530,6 +545,7 @@ async fn overlay(
             c,
             data,
             Sent::All,
+            &before,
             access.linked(),
             false,
         )

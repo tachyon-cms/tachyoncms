@@ -5,13 +5,11 @@ use axum::Router;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, SET_COOKIE, USER_AGENT};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tachyon_core::access::{Caller, strip_unreadable};
-use tachyon_core::auth::check_password;
 use tachyon_core::{FieldError, is_email};
 use tachyon_db::DocCopy;
 use tachyon_db::auth::{self, Attempt, NewAccount};
@@ -22,49 +20,44 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use super::client::Client;
-use super::password::Breach;
 use super::principal::{Principal, SESSION_COOKIE};
 use super::{new_session_token, token_hash};
 use crate::access::{caller_of, signed_in_as};
 use crate::documents::json_body;
 use crate::populate::to_value;
+use crate::routes::{RouteInfo, Routes};
 use crate::{ApiError, AppState};
 
-pub(crate) fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/api/setup", get(setup_needed).post(setup))
-        .route("/api/auth/login", post(login))
-        .route("/api/auth/logout", post(logout))
-        .route("/api/auth/me", get(me))
-        .route("/api/auth/sessions", get(sessions))
-        .route("/api/auth/sessions/{id}", delete(end_session))
-        .route("/api/auth/password", post(change_password))
-        .route(
-            "/api/auth/keys",
-            get(super::keys::list).post(super::keys::create),
-        )
-        .route("/api/auth/keys/{id}", delete(super::keys::revoke))
-        .route("/api/auth/keys/{id}/rotate", post(super::keys::rotate))
-        .route(
-            "/api/users",
-            get(super::users::list).post(super::users::create),
-        )
+/// These routes, each with its row in the route table.
+pub(crate) fn routes() -> (Router<AppState>, Vec<RouteInfo>) {
+    use crate::routes::{Info, Need::*, Who};
+    use Method as M;
+    const SIGN_IN: &str = r#"{"email": "ada@example.com", "password": "correct horse battery"}"#;
+    Routes::new()
+        .add(M::GET, "/api/setup", setup_needed, Info::read(Who::Public))
+        .add(M::POST, "/api/setup", setup, Info::exempt(Who::Public).docs().body(r#"{"email": "ada@example.com", "name": "Ada", "password": "correct horse battery"}"#))
+        .add(M::POST, "/api/auth/login", login, Info::exempt(Who::Public).docs().body(SIGN_IN))
+        .add(M::POST, "/api/auth/logout", logout, Info::exempt(Who::Session))
+        .add(M::GET, "/api/auth/me", me, Info::read(Who::SessionOrAdminKey).docs())
+        .add(M::GET, "/api/auth/sessions", sessions, Info::read(Who::SessionOrAdminKey))
+        .add(M::DELETE, "/api/auth/sessions/{id}", end_session, Info::write(Who::SessionOrAdminKey).needs(&[Session]))
+        .add(M::POST, "/api/auth/password", change_password, Info::write(Who::Session).body(r#"{"current": "correct horse battery", "new": "another horse battery"}"#))
+        .add(M::GET, "/api/auth/keys", super::keys::list, Info::read(Who::Session))
+        .add(M::POST, "/api/auth/keys", super::keys::create, Info::write(Who::Session).needs(&[Collection]).body(r#"{"name": "site", "scopes": ["{collection}:read"]}"#))
+        .add(M::DELETE, "/api/auth/keys/{id}", super::keys::revoke, Info::write(Who::Session).needs(&[Key]))
+        .add(M::POST, "/api/auth/keys/{id}/rotate", super::keys::rotate, Info::write(Who::Session).needs(&[Key]))
+        .add(M::GET, "/api/users", super::users::list, Info::read(Who::Users).docs())
+        .add(M::POST, "/api/users", super::users::create, Info::write(Who::Users).docs().body(r#"{"email": "ed@example.com", "name": "Ed", "password": "correct horse battery", "role": "editor"}"#))
         // Before `/api/users/{id}`'s fallback could read "access" as an id.
-        .route("/api/users/access", get(crate::access::users_report))
-        .route(
-            "/api/users/{id}",
-            get(super::users::get)
-                .patch(super::users::update)
-                .delete(super::users::delete),
-        )
-        .route(
-            "/api/admin/roles",
-            get(super::roles::list).post(super::roles::create),
-        )
-        .route(
-            "/api/admin/roles/{slug}",
-            axum::routing::put(super::roles::update).delete(super::roles::delete),
-        )
+        .add(M::GET, "/api/users/access", crate::access::users_report, Info::read(Who::Rules).needs(&[User]).query("ids={id}"))
+        .add(M::GET, "/api/users/{id}", super::users::get, Info::read(Who::OwnOrUsers).docs().needs(&[User]))
+        .add(M::PATCH, "/api/users/{id}", super::users::update, Info::write(Who::OwnOrUsers).docs().needs(&[User]).body(r#"{"name": "Ed"}"#))
+        .add(M::DELETE, "/api/users/{id}", super::users::delete, Info::write(Who::Users).needs(&[User]))
+        .add(M::GET, "/api/admin/roles", super::roles::list, Info::read(Who::SessionOrAdminKey))
+        .add(M::POST, "/api/admin/roles", super::roles::create, Info::write(Who::Users).body(r#"{"slug": "writer", "name": "Writer", "abilities": {"content": "own", "schemas": false, "users": false}}"#))
+        .add(M::PUT, "/api/admin/roles/{slug}", super::roles::update, Info::write(Who::Users).needs(&[Role]).body(r#"{"name": "Writer", "abilities": {"content": "own", "schemas": false, "users": false}}"#))
+        .add(M::DELETE, "/api/admin/roles/{slug}", super::roles::delete, Info::write(Who::Users).needs(&[Role]))
+        .finish()
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(
@@ -81,23 +74,17 @@ fn field(path: &str, message: &str) -> FieldError {
 }
 
 /// A new password must pass `check_password` for the account's `email`, and not be known
-/// from a breach.
+/// from a breach (`AuthState::refusal`).
 pub(crate) async fn check_new_password(
     state: &AppState,
     path: &str,
     password: &str,
     email: &str,
 ) -> Result<(), ApiError> {
-    check_password(password, email).map_err(|m| ApiError::Validation(vec![field(path, m)]))?;
-    if let Some(breach) = &state.auth.breach
-        && breach.check(password).await == Breach::Found
-    {
-        return Err(ApiError::Validation(vec![field(
-            path,
-            "This password has appeared in a data breach. Choose another.",
-        )]));
+    match state.auth.refusal(password, email).await {
+        Some(message) => Err(ApiError::Validation(vec![field(path, message)])),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// A user as the API shows `caller` them: their profile document, without the fields the
@@ -126,6 +113,7 @@ async fn setup_needed(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     Ok(Json(json!({
         "needed": !auth::has_accounts(&state.pool).await?,
         "publicUrl": super::principal::origin_of(&state.auth.config.public_url),
+        "tokenRequired": true,
     })))
 }
 
@@ -135,6 +123,10 @@ struct SetupRequest {
     email: String,
     name: String,
     password: String,
+    /// The setup token from the server's log or `tachyon setup-token`. Missing is refused as
+    /// wrong is. No `Debug` on this struct, so it can't reach a log.
+    #[serde(default)]
+    token: String,
     /// Ignored, as a create's `id` is with `allow_id_on_create` off: setup never takes one.
     #[serde(default, rename = "id")]
     _id: Option<serde::de::IgnoredAny>,
@@ -145,6 +137,18 @@ async fn setup(
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let req: SetupRequest = parse(body)?;
+    // Refuse early when setup has run, then a wrong token, before anything costs time or
+    // calls out: the breach check, and hashing.
+    if auth::has_accounts(&state.pool).await? {
+        return Err(setup_done());
+    }
+    let stored = auth::setup_token_hash(&state.pool).await?;
+    let token_hash = match &stored {
+        Some(hash) if super::setup_token::matches(&req.token, hash) => hash.as_slice(),
+        // A setup that won since the check above took its token with it.
+        _ if auth::has_accounts(&state.pool).await? => return Err(setup_done()),
+        _ => return Err(ApiError::setup_token()),
+    };
     let email = req.email.trim();
     let mut errors = Vec::new();
     if !is_email(email) {
@@ -156,10 +160,6 @@ async fn setup(
     if !errors.is_empty() {
         return Err(ApiError::Validation(errors));
     }
-    // Refuse early when setup has run, before spending time hashing.
-    if auth::has_accounts(&state.pool).await? {
-        return Err(setup_done());
-    }
     check_new_password(&state, "password", &req.password, email).await?;
     let hash = state.auth.hasher.hash(&req.password).await?;
     let users = auth::ensure_users_collection(&state.pool).await?;
@@ -170,7 +170,7 @@ async fn setup(
         password_hash: &hash,
         role: "admin",
     };
-    let id = match auth::create_account(&state.pool, &users, &new, true).await {
+    let id = match auth::create_account(&state.pool, &users, &new, Some(token_hash)).await {
         Ok(id) => id,
         Err(DbError::Conflict(_)) => return Err(setup_done()),
         Err(e) => return Err(e.into()),
@@ -182,7 +182,7 @@ async fn setup(
 }
 
 fn setup_done() -> ApiError {
-    ApiError::Conflict("Setup has already been done. Sign in instead.".into())
+    ApiError::Conflict("Setup has already been done. Sign in instead.".into()).coded("setup_done")
 }
 
 #[derive(Deserialize)]
@@ -342,7 +342,14 @@ async fn logout(State(state): State<AppState>, principal: Principal) -> Result<R
         identity, session, ..
     } = &principal
     else {
-        return Err(ApiError::Unauthorized("Sign in first.".into()));
+        // As the other session-only routes refuse: a key is someone, just not a session.
+        return Err(match principal {
+            Principal::Anonymous => ApiError::Unauthorized("Sign in first.".into()),
+            Principal::Preview { .. } => super::principal::preview_refused(),
+            Principal::Key { .. } | Principal::User { .. } => ApiError::Forbidden(
+                "Sign out from a signed-in session, not with an API key.".into(),
+            ),
+        });
     };
     auth::revoke_session(&state.pool, identity.user_id, *session).await?;
     let mut response = StatusCode::NO_CONTENT.into_response();
@@ -455,6 +462,7 @@ mod tests {
 
     async fn state(pool: &sqlx::PgPool) -> AppState {
         AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(crate::schemas::Schemas::load(pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -463,6 +471,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         }
     }
@@ -481,6 +490,7 @@ mod tests {
         let client = Client {
             key: ip.to_string(),
             ip,
+            peer_trusted: false,
         };
         let body = json!({"email": email, "password": password});
         let before = checks();
@@ -508,7 +518,7 @@ mod tests {
             password_hash,
             role: "editor",
         };
-        auth::create_account(pool, &users, &new, false)
+        auth::create_account(pool, &users, &new, None)
             .await
             .unwrap();
     }
@@ -591,6 +601,7 @@ mod tests {
         let client = Client {
             key: ip.to_string(),
             ip,
+            peer_trusted: false,
         };
         let body =
             json!({"email": "a@example.com", "password": "the right passphrase", "bearer": true});
@@ -713,7 +724,7 @@ mod tests {
             password_hash: "not a hash",
             role: "editor",
         };
-        auth::create_account(&pool, &users, &new, false)
+        auth::create_account(&pool, &users, &new, None)
             .await
             .unwrap();
         let state = state(&pool).await;
@@ -732,6 +743,7 @@ mod tests {
             let client = Client {
                 key: ip.to_string(),
                 ip,
+                peer_trusted: false,
             };
             let busy = check_attempt(&state, &account, &client, "a guess").await;
             assert!(matches!(busy, Err(ApiError::TooManyRequests { .. })));

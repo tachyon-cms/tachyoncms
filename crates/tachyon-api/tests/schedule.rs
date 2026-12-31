@@ -920,6 +920,66 @@ async fn a_snapshot_checks_links_and_unique_values_when_it_runs(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_failed_publish_stores_no_submitted_value(pool: PgPool) {
+    // One in a unique value that clashes, one in a value that fails validation.
+    const CANARY: &str = "canary-7f3a";
+    const TITLE: &str = "canary-title-9b2e";
+    let admin = blog(&pool).await;
+    let _worker = worker(&pool).await;
+    let create = async |body: Value| {
+        ok(&admin, "POST", "/api/posts", Some(body)).await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let twin = create(json!({"title": "Twin", "slug": CANARY})).await;
+    let bad = create(json!({"title": "Bad"})).await;
+    for id in [&twin, &bad] {
+        ok(
+            &admin,
+            "PUT",
+            &format!("/api/posts/{id}/schedule"),
+            Some(json!({"publishAt": at(1)})),
+        )
+        .await;
+    }
+    // The snapshot's title stops being text, as a write since could never leave it.
+    sqlx::query("UPDATE versions SET data = data || jsonb_build_object('title', jsonb_build_array($1::text)) WHERE document_id = $2")
+        .bind(TITLE)
+        .bind(bad.parse::<Uuid>().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let first = create(json!({"title": "First", "slug": CANARY})).await;
+    ok(&admin, "POST", &format!("/api/posts/{first}/publish"), None).await;
+    run_due(&pool).await;
+    for (id, path) in [(&twin, "slug"), (&bad, "title")] {
+        let (state, code, result, last_error): (
+            String,
+            Option<String>,
+            Option<Value>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT state, error_code, result, last_error FROM jobs WHERE document_id = $1",
+        )
+        .bind(id.parse::<Uuid>().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, "failed");
+        assert_eq!(code.as_deref(), Some("invalid"));
+        let result = result.expect("a failed publish keeps its problem");
+        assert_eq!(result["status"], 422, "{result}");
+        assert_eq!(result["problem"]["errors"][0]["path"], path, "{result}");
+        let last_error = last_error.unwrap();
+        for canary in [CANARY, TITLE] {
+            assert!(!result.to_string().contains(canary), "{result}");
+            assert!(!last_error.contains(canary), "{last_error}");
+        }
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_clash_enqueue_cant_retry_past_is_a_409(pool: PgPool) {
     let admin = blog(&pool).await;
     let id = post(&admin, "Busy").await;
@@ -1368,13 +1428,13 @@ async fn a_publish_queued_again_to_retry_stays_scheduled(pool: PgPool) {
         .unwrap();
     // As a worker would: claimed, then a fault worth trying again.
     let lease = Duration::from_secs(60);
-    let claimed = tachyon_db::jobs::claim(&pool, lease)
+    let claimed = tachyon_db::jobs::claim(&pool, lease, &tachyon_db::jobs::Retention::default())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(claimed.kind, "publish");
     assert_eq!(state(&admin, &id).await, "scheduled");
-    tachyon_db::jobs::fail(&pool, &claimed, "the database blinked", true)
+    tachyon_db::jobs::fail(&pool, &claimed, "the database blinked", "fault", true)
         .await
         .unwrap();
     let ran = jobs(&pool, &id).await;
@@ -1464,6 +1524,7 @@ async fn a_scheduled_publish_taken_over_leaves_the_job_to_the_taker(pool: PgPool
         jobs: tachyon_api::JobsConfig {
             workers: 1,
             running: running.clone(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1855,4 +1916,66 @@ async fn scheduled_is_read_only(pool: PgPool) {
     assert_eq!(res.status, nope.status, "{}", res.json);
     assert_eq!(res.json["code"], nope.json["code"], "{}", res.json);
     assert!(jobs(&pool, &id).await.is_empty());
+}
+/// A scheduled publish runs as whoever scheduled it, and judges the snapshot's links with
+/// their rights: a link to a draft never published, in a field the Editor who scheduled it
+/// can neither read nor write, goes live as it is, as their own publish would let it. The
+/// same link in a field they write but can't read is judged, and so is the hidden field
+/// when the Admin, who reads it, schedules the publish.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_scheduled_publish_judges_links_with_the_schedulers_rights(pool: PgPool) {
+    let admin = blog(&pool).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "hidden", "type": "relationship", "relationTo": "authors",
+                 "access": {"read": false}},
+                {"name": "writeOnly", "type": "relationship", "relationTo": "authors",
+                 "access": {"read": false, "update": true}}
+            ]}),
+        ),
+    )
+    .await;
+    add_user(&pool, "editor@example.com", "editor").await;
+    let editor = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "editor@example.com",
+    )
+    .await;
+    let _worker = worker(&pool).await;
+    let made = async |slug: &str, body: Value| {
+        ok(&admin, "POST", &format!("/api/{slug}"), Some(body)).await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let unpublished = made("authors", json!({"name": "D"})).await;
+    let kept = made("notes", json!({"title": "K", "hidden": unpublished})).await;
+    let judged = made("notes", json!({"title": "J", "writeOnly": unpublished})).await;
+    let by_admin = made("notes", json!({"title": "A", "hidden": unpublished})).await;
+    for (app, id) in [(&editor, &kept), (&editor, &judged), (&admin, &by_admin)] {
+        ok(
+            app,
+            "PUT",
+            &format!("/api/notes/{id}/schedule"),
+            Some(json!({"publishAt": at(1)})),
+        )
+        .await;
+    }
+    run_due(&pool).await;
+
+    assert_eq!(jobs(&pool, &kept).await, [job("publish", "done")]);
+    let note = ok(&admin, "GET", &format!("/api/notes/{kept}?depth=0"), None).await;
+    assert_eq!(note["hidden"], json!(unpublished), "{note}");
+    // The Editor's refusal is about a field they can't read, so it doesn't say why.
+    failed_with(&pool, &judged, tachyon_core::validate::HIDDEN_ERRORS).await;
+    failed_with(&pool, &by_admin, MISSING_LINK).await;
+    for id in [&judged, &by_admin] {
+        let res = call(&admin, "GET", &format!("/api/notes/{id}"), None).await;
+        assert_problem(&res, 404);
+    }
 }

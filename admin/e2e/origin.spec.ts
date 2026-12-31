@@ -29,8 +29,10 @@ test("at an address other than public_url, a refused write names both", async ({
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page).toHaveURL(`${base}/admin/`);
   await signOut(page);
-  // The words around `public_url` and `[auth] allowed_origins`, which show as code.
-  await expect(page.getByRole("alert")).toContainText(
+  // The words around `public_url` and `[auth] allowed_origins`, which show as code. The one
+  // alert that says so: the dashboard lists every type on the shared install, so a type another
+  // test deletes meanwhile adds the content-model banner beside it, as it should.
+  await expect(page.getByRole("alert").filter({ hasText: "The server expects to be used at" })).toContainText(
     `The server expects to be used at ${BASE}, but this page is at ${base}. Open the admin there, or add this address to public_url or [auth] allowed_origins.`,
   );
   await expect(page).toHaveURL(`${base}/admin/`);

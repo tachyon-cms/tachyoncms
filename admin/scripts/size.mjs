@@ -23,6 +23,8 @@ export const CEILINGS = {
   // Admin step 4's lazy route (spec D1): its budget is its ceiling, as step 3's are.
   trashed: ["trashed document route", 10],
   history: ["history route", 10],
+  // Safe-to-expose's Tools › Jobs (spec, Performance budgets).
+  toolsJobs: ["tools jobs route", 10],
 };
 /** The build as measured on 2026-12-07 plus 10%, rounded up to a whole KB: growth shows here
  * long before it reaches a ceiling. Never above the ceilings. `builder`, `total` and `css` are
@@ -44,8 +46,10 @@ export const CEILINGS = {
  * approved a second raise against that plan: `total` from 440 to 460 (#661), once; sign-in, largest,
  * CSS and the route budgets stay. On 2026-12-25, admin step 4's screens (History, Trash,
  * locking) took the total to 449.7 KB; total raised 420 to 440 in #657, then 440 to 460 in #661.
- * More room needs a saving. */
-export const BUDGETS = { signIn: 67, largest: 148, total: 460, css: 24, builder: 50, roles: 10, accountProfile: 10, accountSecurity: 10, accountKeys: 10, trashed: 10, history: 10 };
+ * More room needs a saving. On 2026-12-27 Tools › Jobs (Safe-to-expose spec, Performance
+ * budgets) added its own route budget at its ceiling, 10 KB; total and CSS stay as #660 and
+ * #661 set them. */
+export const BUDGETS = { signIn: 67, largest: 148, total: 460, css: 24, builder: 50, roles: 10, accountProfile: 10, accountSecurity: 10, accountKeys: 10, trashed: 10, history: 10, toolsJobs: 10 };
 const EDIT = "/content-types/edit/[slug]";
 /** The route each per-route budget measures, and any route that mounts the same code. A new
  * route a step adds goes here too, with its budget in CEILINGS and BUDGETS: one left out has
@@ -60,6 +64,7 @@ const ROUTES = {
   trashed: ["/collections/[slug]/trash/[id]"],
   // A global's History mounts the same component.
   history: ["/collections/[slug]/[id]/history", ["/globals/[slug]/history"]],
+  toolsJobs: ["/tools/jobs"],
 };
 const gz = (p) => gzipSync(readFileSync(p), { level: 9 }).length;
 
