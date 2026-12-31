@@ -24,6 +24,7 @@ mod preview;
 mod request_id;
 mod schedule;
 mod schemas;
+mod serve;
 mod share;
 pub mod startup;
 mod trash;
@@ -64,6 +65,7 @@ pub use schedule::pause_next_scheduled;
 use schemas::Schemas;
 #[doc(hidden)]
 pub use schemas::deafen_next_listener;
+pub use serve::serve;
 #[doc(hidden)]
 pub use trash::pause_next_purge;
 pub use uploads::decodes_peak;
@@ -564,13 +566,13 @@ fn layers<S: Clone + Send + Sync + 'static>(
             ApiError::Internal(format!("handler panicked: {message}")).into_response()
         }))
         .layer(axum::middleware::from_fn_with_state(limit, time_limit))
-        // Outside the time and panic limits, so every answer on its routes carries it, a
-        // time limit's or panic's too; inside the request ID and security headers, so its
-        // preflight gets them.
-        .layer(axum::middleware::from_fn_with_state(site, preview::cors))
         // Outside everything a request's work runs in, so a full cap turns it away before
-        // any; inside the request ID and security headers, so its 503 gets them.
-        .layer(axum::middleware::from_fn_with_state(all, limits::in_flight));
+        // any; inside CORS, the request ID and security headers, so its 503 gets them.
+        .layer(axum::middleware::from_fn_with_state(all, limits::in_flight))
+        // Outside the time, panic and in-flight limits, so every answer on its routes carries
+        // it, their refusals too; inside the request ID and security headers, so its
+        // preflight gets them. It reads nothing but headers, so it costs a full cap nothing.
+        .layer(axum::middleware::from_fn_with_state(site, preview::cors));
     identified(routes, hsts)
 }
 

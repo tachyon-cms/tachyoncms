@@ -59,7 +59,7 @@ test("signed out, a screen goes to sign-in with next", async () => {
 
 test.each([
   ["no answer", () => Promise.reject(new TypeError("offline")), "The server didn't answer."],
-  ["busy", () => Promise.resolve(answer(503, { title: "Busy", requestId: "r1" }, { "retry-after": "3" })), "try again in 3 seconds"],
+  ["busy", () => Promise.resolve(answer(503, { title: "Busy", requestId: "r1" }, { "retry-after": "30" })), "try again in 30 seconds"],
   ["a 500", () => Promise.resolve(answer(500, { title: "Internal Server Error", requestId: "r2" })), "Internal Server Error"],
 ])("a first load that fails (%s) shows the error, not a redirect", async (_, fail, words) => {
   fetchMock.mockImplementationOnce(fail);
