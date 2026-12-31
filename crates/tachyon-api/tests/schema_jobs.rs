@@ -357,7 +357,7 @@ async fn a_change_whose_creator_lost_schemas_fails(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn the_job_route_shows_only_schema_jobs_to_schema_admins(pool: PgPool) {
+async fn the_job_route_shows_schema_jobs_to_schema_admins(pool: PgPool) {
     let app = admin(&pool).await;
     collection(&app, "posts", 3).await;
     let res = call(&app, "PUT", "/api/admin/collections/posts", rename("posts")).await;
@@ -383,13 +383,39 @@ async fn the_job_route_shows_only_schema_jobs_to_schema_admins(pool: PgPool) {
     let other = jobs::enqueue(&mut pool.acquire().await.unwrap(), &schedule)
         .await
         .unwrap();
+    // An Admin also manages users, so sees any job, as the jobs list shows it.
+    let res = send(&app, "GET", &format!("/api/admin/jobs/{other}"), None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(
+        res.json["maxAttempts"],
+        jobs::DEFAULT_ATTEMPTS,
+        "{}",
+        res.json
+    );
+    assert!(res.json.get("result").is_none(), "{}", res.json);
     for uri in [
-        format!("/api/admin/jobs/{other}"),
         format!("/api/admin/jobs/{}", Uuid::now_v7()),
         "/api/admin/jobs/not-an-id".to_owned(),
     ] {
         assert_problem(&send(&app, "GET", &uri, None).await, 404);
     }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_admin_polls_a_schema_preview_to_its_result(pool: PgPool) {
+    let app = admin(&pool).await;
+    collection(&app, "posts", 3).await;
+    let drop = json!({"schema": {"slug": "posts", "fields": [{"name": "title", "type": "text"}]}});
+    let res = call(&app, "POST", "/api/admin/collections/posts/preview", drop).await;
+    let (location, _) = queued(&res);
+    let _worker = worker(&pool).await;
+    let done = finished(&app, &location).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["result"]["documents"], 3, "{done}");
+    assert!(
+        done.get("maxAttempts").is_none(),
+        "the builder's shape: {done}"
+    );
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
