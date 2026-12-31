@@ -1417,6 +1417,17 @@ fn content(info: &RouteInfo, p: &P, caller: &Caller) -> Option<u16> {
         // A lock is the right to change the document, as an update judges it before its
         // body (`locks::locking`), whether it takes, reads or frees the lock.
         ("PATCH", "/api/{collection}/{id}") | (_, "/api/{collection}/{id}/lock") => write(Update),
+        // The list of locks: refused as an update refuses the whole collection; a document
+        // the caller may not update is just left out (`Access::updatable_ids`).
+        ("GET", "/api/{collection}/locks") => {
+            if !scoped(Update) {
+                403
+            } else if !coll(Update) || !coll(ReadDrafts) {
+                refuse
+            } else {
+                ok
+            }
+        }
         ("DELETE", "/api/{collection}/{id}") => write(Delete),
         // Its access answer, for a document the caller can't read in either copy, is the
         // 404 of one that isn't there, a key's scope included.
@@ -1826,6 +1837,7 @@ pub const SUCCESS: &[(&str, &str, u16)] = &[
     ("GET", "/api/{collection}/trash/{id}", 200),
     ("DELETE", "/api/{collection}/trash/{id}", 204),
     ("GET", "/api/{collection}/access", 200),
+    ("GET", "/api/{collection}/locks", 200),
     ("GET", "/api/{collection}/file/{filename}", 200),
     ("POST", "/api/{collection}/trash/{id}/restore", 200),
     ("GET", "/api/{collection}/{id}", 200),

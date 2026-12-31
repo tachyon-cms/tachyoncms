@@ -438,6 +438,7 @@ fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
         .add(M::GET, "/api/{collection}/trash/{id}", trash::get_one, Info::read(Who::Rules).docs().needs(&[Trashed]))
         .add(M::DELETE, "/api/{collection}/trash/{id}", trash::purge, Info::write(Who::Rules).needs(&[Trashed]))
         .add(M::GET, "/api/{collection}/access", access::documents_report, Info::read(Who::Rules).needs(&[Document]).query("ids={id}"))
+        .add(M::GET, "/api/{collection}/locks", locks::list, Info::read(Who::Rules).needs(&[Collection]))
         // `GET` answers `HEAD` too.
         .add(M::GET, "/api/{collection}/file/{filename}", files::serve, Info::read(Who::Rules).docs().needs(&[File]))
         .add(M::POST, "/api/{collection}/trash/{id}/restore", trash::restore, Info::write(Who::Rules).docs().needs(&[Trashed]))

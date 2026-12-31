@@ -33,9 +33,10 @@
 //! curator's API keys; and the curator's share links and preview token, which read with its
 //! rights.
 //!
-//! Lock answers name a holder and times, never a value: every lock route is swept, and
-//! `error_paths_never_carry_the_canary` has another caller's lock refuse a take with 409
-//! `locked` on a document holding canaries.
+//! Lock answers name a holder and times, never a value: every lock route is swept, the
+//! collection's list of locks too, and `error_paths_never_carry_the_canary` has another
+//! caller's lock refuse a take with 409 `locked` on a document holding canaries, and the
+//! list keep a lock on a document only the Admin reads from everyone else.
 //!
 //! `CANARY_DEBUG=1` prints each request with its status, to see what a sweep reached.
 //! `CANARY_PARTIAL_MIN` sets the shortest piece of a text canary reported (8).
@@ -2055,6 +2056,10 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
             .iter()
             .map(|(c, id)| format!("/api/{c}/{id}/access"))
             .collect()),
+        "/api/{collection}/locks" => get([VAULT, REL, MEDIA, SHAPES, DERIVED, LOCKED]
+            .iter()
+            .map(|c| format!("/api/{c}/locks"))
+            .collect()),
         "/api/{collection}/{id}/lock" => get(docs
             .iter()
             .map(|(c, id)| format!("/api/{c}/{id}/lock"))
@@ -3438,6 +3443,25 @@ async fn error_paths_never_carry_the_canary(opts: PgPoolOptions, connect: PgConn
         .await;
     }
 
+    // A lock on a document only the Admin may read: its ID is a canary, so the list of
+    // `locked`'s locks may not name it to anyone else.
+    let hidden = format!("/api/{LOCKED}/{}/lock", fx.locked[0]);
+    expect(
+        &admin_caller(&fx),
+        Method::POST,
+        &hidden,
+        Value::Null,
+        &[],
+        &[200],
+        &mut log,
+    )
+    .await;
+    for caller in &callers {
+        let uri = format!("/api/{LOCKED}/locks");
+        fx.check(caller, Method::GET, &uri, None, &[], &mut log)
+            .await;
+    }
+
     // Another caller's lock on a document with canaries: a take is refused with 409
     // `locked`, naming the holder, and reading the lock names them too. Neither answer
     // carries a value of the document's, to anyone who may edit it or anyone refused.
@@ -3479,6 +3503,25 @@ async fn error_paths_never_carry_the_canary(opts: PgPoolOptions, connect: PgConn
                 assert_eq!(raw.json()["lockedBy"]["id"], admin_id, "{:?}", raw.json());
                 assert_eq!(got.json()["lockedBy"]["id"], admin_id, "{:?}", got.json());
             }
+        }
+        // The collection's list names the same holder, keyed by the document's ID.
+        let (want, read): (&[u16], _) = match refused {
+            true => (&[401, 403, 404], false),
+            false => (&[200], true),
+        };
+        let list = expect(
+            caller,
+            Method::GET,
+            "/api/vault/locks",
+            Value::Null,
+            &[],
+            want,
+            &mut log,
+        )
+        .await;
+        if read {
+            let by = &list.json()["locks"][&id]["lockedBy"]["id"];
+            assert_eq!(by, &json!(fx.ids["admin"]), "{:?}", list.json());
         }
         // The global's lock given back, for the next caller.
         let token = held[1].json()["lockToken"].as_str().unwrap().to_owned();
