@@ -14,16 +14,17 @@
   }: {
     text: string;
     requestId?: string;
-    tone?: "error" | "info";
-    /** False for an info banner whose words a live region elsewhere already reads out. An info
-     *  banner reads out through the layout's region (announce), so its controls sit outside it. */
+    tone?: "error" | "info" | "warn";
+    /** False for an info or warn banner whose words a live region elsewhere already reads out.
+     *  Those banners read out through the layout's region (announce), so their controls sit
+     *  outside it. */
     live?: boolean;
     children?: Snippet;
   } = $props();
   const parts = $derived(text.split("`"));
   // Gone from the screen, so taken back from the region too.
   $effect(() => {
-    if (tone === "info" && live) return announce(parts.join(""));
+    if (tone !== "error" && live) return announce(parts.join(""));
   });
 </script>
 

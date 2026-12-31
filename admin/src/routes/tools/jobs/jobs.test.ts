@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { goto } from "$app/navigation";
 import { session } from "#lib/session.svelte.ts";
 import type { Job } from "#lib/jobs/api.ts";
+import { failedCount } from "#lib/jobs/count.svelte.ts";
 import { page } from "../../test-page.svelte.ts";
 import Jobs from "./+page.svelte";
 
@@ -101,6 +102,26 @@ test("opens on Failed when something failed this week", async () => {
   expect(lists().at(-1)).toBe("/api/admin/jobs?page=1&limit=20");
   // No creator: a system job or a removed user, so it claims neither.
   expect(screen.getByRole("cell", { name: "Not recorded" }).textContent).toBe("—Not recorded");
+});
+
+test("opening the Failed view marks its newest failure seen, and clears the bubble", async () => {
+  localStorage.clear();
+  session.me = { id: "u1", email: "ann@example.com", role: "admin" };
+  failedCount.count = 2;
+  const older = job({ id: "j0", state: "failed", canRetry: true });
+  serve([failedPublish, older, sizes]);
+  // A kind filter shows only some failures: nothing is marked.
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=failed&kind=image_sizes");
+  render(Jobs);
+  await vi.waitFor(() => screen.getByText("No jobs in this view."));
+  expect(localStorage.getItem("tachyon.jobs.seen.u1")).toBeNull();
+  cleanup();
+  page.url = new URL("https://cms.test/admin/tools/jobs/?state=failed");
+  render(Jobs);
+  await vi.waitFor(() => screen.getByRole("table", { name: "Failed jobs" }));
+  // When it failed, too: the mark is that moment, so a retry of it can't undo it.
+  expect(JSON.parse(localStorage.getItem("tachyon.jobs.seen.u1")!)).toEqual({ id: "j1", finishedAt: failedPublish.finishedAt });
+  expect(failedCount.count).toBe(0);
 });
 
 test("status links carry their counts and aria-current", async () => {

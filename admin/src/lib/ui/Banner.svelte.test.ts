@@ -54,6 +54,12 @@ test("a banner gone before it is read is not read, and leaves the region empty",
   expect(said.text).toBe("");
 });
 
+test("a warn banner is read out too, its controls outside", async () => {
+  const { container } = render(Banner, { props: { tone: "warn", text: "2 jobs failed.", children: button } });
+  await vi.waitFor(() => expect(said.text).toBe("2 jobs failed."));
+  expect(container.querySelector("[role]")).toBeNull();
+});
+
 test("an error banner keeps role=alert and is not sent to the region", async () => {
   render(Banner, { props: { text: "It broke." } });
   expect(screen.getByRole("alert").textContent).toContain("It broke.");
