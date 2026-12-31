@@ -1199,6 +1199,9 @@ async fn a_stored_token_placeholder_loads_and_fills_nothing(pool: PgPool) {
 async fn mint_racing(pool: &PgPool, app: &Router, id: &str, delete: &'static str) -> Res {
     let mut tx = pool.begin().await.unwrap();
     sqlx::query(delete).execute(&mut *tx).await.unwrap();
+    // Held from before the ask: under load the ask can take every other pooled
+    // connection, and a poll that asks the pool each time then times out.
+    let mut watch = pool.acquire().await.unwrap();
     let (app, uri) = (app.clone(), format!("/api/pages/{id}/preview"));
     let body = Some(json!({"previewToken": true}));
     let ask = tokio::spawn(async move { call(&app, "POST", &uri, body).await });
@@ -1208,7 +1211,7 @@ async fn mint_racing(pool: &PgPool, app: &Router, id: &str, delete: &'static str
             "SELECT count(*) FROM pg_stat_activity
              WHERE datname = current_database() AND wait_event_type = 'Lock'",
         )
-        .fetch_one(pool)
+        .fetch_one(&mut *watch)
         .await
         .unwrap()
             == 0
@@ -1218,6 +1221,7 @@ async fn mint_racing(pool: &PgPool, app: &Router, id: &str, delete: &'static str
     })
     .await
     .expect("the preview never waited on the delete");
+    drop(watch);
     tx.commit().await.unwrap();
     ask.await.unwrap()
 }
