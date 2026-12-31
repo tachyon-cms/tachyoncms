@@ -303,6 +303,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     let probes = health::router(health.clone());
     let limiter = Arc::new(limits::Limiter::new(options.limits.clone()));
     let all = limiter.permits.all.clone();
+    let anonymous = limiter.permits.anonymous.clone();
     tokio::spawn(limits::keep_sweeping(
         pool.clone(),
         Duration::from_secs(300),
@@ -362,13 +363,18 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         // `layers`, so they still get the request ID and security headers. In the binary,
         // `startup::Switch` answers the probes itself, so these serve tests and embedders
         // that call `router_with` directly: a change to one copy belongs in the other.
-        .merge(admin::routes(state.admin.clone()))
+        .merge(
+            admin::routes(state.admin.clone()).layer(axum::middleware::from_fn_with_state(
+                anonymous.clone(),
+                limits::unresolved,
+            )),
+        )
         .merge(routes::probe_routes(probes).0);
     jobs::spawn_workers(state.clone(), &options.jobs);
     // Over https, browsers keep to https from then on.
     let hsts = state.auth.config.public_url.starts_with("https://");
     let site = preview::site_origin(&state.live_preview);
-    let app = layers(routes, limits, hsts, site, all);
+    let app = layers(routes, limits, hsts, site, all, anonymous);
     if own_health {
         health.finish_starting();
     }
@@ -513,9 +519,15 @@ fn layers<S: Clone + Send + Sync + 'static>(
     hsts: bool,
     site: Option<HeaderValue>,
     all: Option<Arc<tokio::sync::Semaphore>>,
+    anonymous: Option<Arc<tokio::sync::Semaphore>>,
 ) -> Router<S> {
+    let not_found = || async { ApiError::NotFound };
     let routes = routes
-        .fallback(|| async { ApiError::NotFound })
+        // No route, so no caller: it takes an anonymous slot, as `guard` gives one.
+        .fallback(axum::handler::Handler::layer(
+            not_found,
+            axum::middleware::from_fn_with_state(anonymous, limits::unresolved),
+        ))
         .layer(DefaultBodyLimit::max(documents::JSON_LIMIT))
         .layer(CatchPanicLayer::custom(|panic: Box<dyn Any + Send>| {
             let message = panic
@@ -763,7 +775,7 @@ mod tests {
         };
         // No `resolve` here, so every caller is signed out.
         let routes = routes.layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        layers(routes, limits, false, None, None)
+        layers(routes, limits, false, None, None, None)
     }
 
     #[tokio::test]
@@ -853,7 +865,7 @@ mod tests {
                     async move { req }
                 },
             ));
-        let app = layers(routes, limits, false, None, None);
+        let app = layers(routes, limits, false, None, None, None);
         for (uri, status) in [
             ("/api/images?wait=true", StatusCode::OK),
             ("/api/images", StatusCode::SERVICE_UNAVAILABLE),
@@ -880,7 +892,7 @@ mod tests {
         let routes = Router::new()
             .route("/api/{collection}", post(left))
             .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        let app = layers(routes, limits, false, None, None);
+        let app = layers(routes, limits, false, None, None, None);
         for (uri, most) in [("/api/images?wait=true", 50), ("/api/images", 5_000)] {
             let req = Request::builder()
                 .method("POST")
@@ -988,7 +1000,7 @@ mod tests {
             .route("/api/{collection}", post(pasted.clone()))
             .route("/api/{collection}/{id}", axum::routing::patch(pasted))
             .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        let app = layers(routes, limits, false, None, None);
+        let app = layers(routes, limits, false, None, None, None);
         let json =
             |addr: std::net::SocketAddr| format!(r#"{{"file": {{"url": "http://{addr}/a.txt"}}}}"#);
         let named_part = |name: &str, addr| {
