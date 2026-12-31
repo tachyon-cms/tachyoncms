@@ -435,7 +435,8 @@ pub(crate) async fn cors_any(
     headers.append(VARY, HeaderValue::from_static("origin"));
     if let Some(origin) = allowed {
         headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
-        // A script may read how long to back off from a 503 or 429.
+        // So the site's script can read how long a 429 or a 503 (a full cap's, or a server
+        // still starting) asks it to wait.
         headers.insert(
             ACCESS_CONTROL_EXPOSE_HEADERS,
             HeaderValue::from_static("retry-after"),

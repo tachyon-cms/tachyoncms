@@ -345,13 +345,14 @@ async fn serve(
     let signals = StopSignals::new();
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(addr = %config.listen, "listening");
-    // The peer's address, which wrong passwords are counted against.
-    let app = switch
-        .router()
-        .into_make_service_with_connect_info::<std::net::SocketAddr>();
-    let server = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown(health.clone(), delay, signals))
-        .into_future();
+    // With the peer's address, which wrong passwords are counted against, and a cut-off
+    // for a client that stalls reading an answer.
+    let server = tachyon_api::serve(
+        listener,
+        switch.router(),
+        limits.send_timeout,
+        shutdown(health.clone(), delay, signals),
+    );
     tokio::pin!(server);
     // Set once the job workers run, so a stop before `ready` still gives them their grace.
     let mut workers_pool = None;
