@@ -628,6 +628,19 @@ impl Storage {
         }
     }
 
+    /// Whether the object at `key` is already stored with the disposition `put_file` gives
+    /// a file of type `mime` now, read from its first byte. An empty object can't be read
+    /// so, and is an error: stored again, it costs nothing.
+    pub async fn stored_as(&self, key: &str, mime: &str) -> Result<bool, StorageError> {
+        let want = attributes(&self.key(key)?, mime);
+        let got = self.get_range(key, Some(0..1)).await?;
+        let disposition = |a: &Attributes| {
+            a.get(&Attribute::ContentDisposition)
+                .map(|v| v.as_ref().to_owned())
+        };
+        Ok(disposition(&got.attributes) == disposition(&want))
+    }
+
     /// `key`, or the bytes of it in `range`.
     pub async fn get_range(
         &self,

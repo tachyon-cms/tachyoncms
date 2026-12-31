@@ -594,13 +594,16 @@ async fn a_restored_files_sizes_keep_serving(pool: PgPool) {
 /// Local storage whose puts of sizes (names ending `-<w>x<h>.<ext>`), and of the key in
 /// `hold`, wait until `open`; puts of the key in `fail` fail. What each put asked to be
 /// served with (`Content-Disposition`) is noted, by key, and not passed on: a local store
-/// keeps no attributes.
+/// keeps no attributes. A get answers with the noted one, as a bucket would; a key whose
+/// note is cleared reads as stored before there were any.
 #[derive(Debug)]
 struct Gated {
     inner: LocalFileSystem,
     open: tokio::sync::watch::Sender<bool>,
     waiting: AtomicUsize,
     disposition: std::sync::Mutex<HashMap<String, Option<String>>>,
+    /// Every put, counted.
+    puts: AtomicUsize,
     hold: std::sync::Mutex<Option<String>>,
     fail: std::sync::Mutex<Option<String>>,
     /// The runs of the API's workers.
@@ -618,6 +621,7 @@ impl Gated {
         let d = attributes
             .get(&object_store::Attribute::ContentDisposition)
             .map(|v| v.as_ref().to_owned());
+        self.puts.fetch_add(1, Ordering::SeqCst);
         self.disposition
             .lock()
             .unwrap()
@@ -683,7 +687,14 @@ impl ObjectStore for Gated {
         location: &Key,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        self.inner.get_opts(location, options).await
+        let mut got = self.inner.get_opts(location, options).await?;
+        if let Some(Some(d)) = self.disposition.lock().unwrap().get(location.as_ref()) {
+            got.attributes.insert(
+                object_store::Attribute::ContentDisposition,
+                d.clone().into(),
+            );
+        }
+        Ok(got)
     }
 
     fn delete_stream(
@@ -731,6 +742,7 @@ async fn gated_as(
         open: tokio::sync::watch::Sender::new(false),
         waiting: AtomicUsize::new(0),
         disposition: Default::default(),
+        puts: AtomicUsize::new(0),
         hold: Default::default(),
         fail: Default::default(),
         running: Default::default(),
@@ -1835,6 +1847,96 @@ async fn files_stored_before_downloads_are_stored_again_as_downloads(pool: PgPoo
     assert!(!seen.contains_key(&image_key), "an image is left: {seen:?}");
 }
 
+/// An SVG stored inline before SVGs were downloads on a bucket is stored again as one by
+/// the walk the migration queues; a second walk finds it so and stores nothing.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_svg_stored_inline_is_stored_again_and_a_second_walk_stores_nothing(pool: PgPool) {
+    let d = dirs();
+    let (gate, app) = gated_as(&pool, &d, bucket(&d), 1).await;
+    gate.open.send_replace(true);
+    collection(&app, "media", json!({}), json!({})).await;
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+    let icon = post(&app, "/api/media", svg, "a.svg", None).await;
+    assert_eq!(icon.status, 201, "{}", icon.json);
+    let key = key_of(&pool, &icon).await;
+    assert_eq!(
+        gate.disposition.lock().unwrap().get(&key),
+        Some(&Some(
+            "attachment; filename=\"a.svg\"; filename*=UTF-8''a.svg".to_owned()
+        )),
+        "a new SVG is stored as a download"
+    );
+    // As it was stored before: inline.
+    gate.disposition.lock().unwrap().insert(key.clone(), None);
+    let migration = include_str!("../../tachyon-db/migrations/20270107000000_svg_downloads.sql");
+    sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+    until("the walk is done", async || walked(&pool).await).await;
+    assert_eq!(
+        gate.disposition.lock().unwrap().get(&key),
+        Some(&Some(
+            "attachment; filename=\"a.svg\"; filename*=UTF-8''a.svg".to_owned()
+        )),
+    );
+    let puts = gate.puts.load(Ordering::SeqCst);
+    sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+    until("the second walk is done", async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM jobs WHERE kind = 'file_attributes' AND state = 'done'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            == 2
+    })
+    .await;
+    assert_eq!(
+        gate.puts.load(Ordering::SeqCst),
+        puts,
+        "nothing stored again"
+    );
+}
+
+/// A walk still pending when the migration runs starts again from the first file, so the
+/// SVGs it had passed over aren't missed; the migration doesn't fail on it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_pending_walk_starts_again_from_the_first_file(pool: PgPool) {
+    let migration = include_str!("../../tachyon-db/migrations/20270107000000_svg_downloads.sql");
+    let walks = async || -> Vec<Value> {
+        sqlx::query_scalar("SELECT payload FROM jobs WHERE kind = 'file_attributes'")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+    assert_eq!(walks().await, Vec::<Value>::new(), "no files, no walk");
+    let d = dirs();
+    let (_gate, app) = gated_as(&pool, &d, bucket(&d), 1).await;
+    collection(&app, "media", json!({}), json!({})).await;
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+    let icon = post(&app, "/api/media", svg, "a.svg", None).await;
+    assert_eq!(icon.status, 201, "{}", icon.json);
+    let mut conn = pool.acquire().await.unwrap();
+    tachyon_db::jobs::add(
+        &mut conn,
+        &tachyon_db::jobs::NewJob {
+            kind: "file_attributes",
+            document_id: None,
+            collection_id: None,
+            payload: json!({ "after": Uuid::max() }),
+            // Not due, so no worker takes it.
+            run_at: common::db_now(&pool).await + time::Duration::days(1),
+            dedupe_key: Some("file_attributes".into()),
+            created_by: None,
+            key_id: None,
+            max_attempts: None,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+    assert_eq!(walks().await, vec![json!({ "after": null })]);
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_restore_renamed_file_keeps_its_object_through_the_walk(pool: PgPool) {
     let d = dirs();
@@ -1858,6 +1960,7 @@ async fn a_restore_renamed_file_keeps_its_object_through_the_walk(pool: PgPool) 
     assert_eq!(back["filename"], "a-1.xml");
     // Renamed, its object stays under the key it was stored with.
     assert!(key.ends_with("/a.xml"), "{key}");
+    gate.disposition.lock().unwrap().clear();
     walk_attributes(&pool).await;
     until("the walk is done", async || walked(&pool).await).await;
     until("the walk's cleanup of its key has run", async || {
@@ -1889,6 +1992,7 @@ async fn a_file_released_while_stored_again_loses_its_object(pool: PgPool) {
     assert_eq!(page.status, 201, "{}", page.json);
     let key = key_of(&pool, &page).await;
     *gate.hold.lock().unwrap() = Some(key.clone());
+    gate.disposition.lock().unwrap().clear();
     walk_attributes(&pool).await;
     until_waiting(&gate, 1).await;
     // Replaced while the walk stores it again: the old file goes, and its cleanup runs.
@@ -2237,6 +2341,7 @@ async fn an_attributes_walk_taken_over_leaves_the_job_to_the_taker(pool: PgPool)
         assert_eq!(more.status, 201, "{}", more.json);
     }
     *gate.hold.lock().unwrap() = Some(key_of(&pool, &page).await);
+    gate.disposition.lock().unwrap().clear();
     walk_attributes(&pool).await;
     until_waiting(&gate, 1).await;
     let job: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE kind = 'file_attributes'")

@@ -290,6 +290,13 @@ async fn active_types_download_from_the_bucket(storage: &Storage) {
             .get(&object_store::Attribute::ContentDisposition)
             .map(|v| v.as_ref().to_owned());
         assert_eq!(disposition.as_deref(), want, "{name}");
+        assert!(storage.stored_as(&key, mime).await.unwrap(), "{name}");
+        // An object stored inline, as SVGs were, is one for the walk to store again.
+        assert_eq!(
+            storage.stored_as(&key, "image/svg+xml").await.unwrap(),
+            want.is_some(),
+            "{name}"
+        );
         storage.delete(&key).await.unwrap();
     }
 }
