@@ -93,6 +93,17 @@ jobs:
       # guard on work done outside the test's thread.
       RUST_TEST_THREADS: 12
     steps:
+      # Twelve tests at once, each with its own pools, can open more than Postgres's default
+      # 100 connections: a test then fails with "too many clients" before it starts. A
+      # service can't be given a command, so the setting is made and the server restarted.
+      - name: Let every test's pool connect
+        run: |
+          docker exec "$PG" psql -U tachyon -c "ALTER SYSTEM SET max_connections = 300"
+          docker restart "$PG"
+          until docker exec "$PG" pg_isready -U tachyon; do sleep 1; done
+          docker exec "$PG" psql -U tachyon -tAc "SHOW max_connections"
+        env:
+          PG: ${{ job.services.postgres.id }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
