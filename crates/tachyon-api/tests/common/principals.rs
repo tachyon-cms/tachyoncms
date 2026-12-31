@@ -729,6 +729,15 @@ impl World {
                 global: made.global.clone(),
             },
         );
+        // A row's global is shared by its requests, so one caller's take would leave the
+        // next a 409 `locked`: each starts with the global unlocked.
+        if let (Some(g), true) = (&made.global, row.path.ends_with("/lock")) {
+            sqlx::query("DELETE FROM doc_locks WHERE global = $1")
+                .bind(g)
+                .execute(&self.site.pool)
+                .await
+                .unwrap();
+        }
         let owner = self.ids[p.owner()];
         if has(Need::Session) {
             made.session = Some(self.session(owner).await.0.to_string());
@@ -1405,7 +1414,9 @@ fn content(info: &RouteInfo, p: &P, caller: &Caller) -> Option<u16> {
                 ok
             }
         }
-        ("PATCH", "/api/{collection}/{id}") => write(Update),
+        // A lock is the right to change the document, as an update judges it before its
+        // body (`locks::locking`), whether it takes, reads or frees the lock.
+        ("PATCH", "/api/{collection}/{id}") | (_, "/api/{collection}/{id}/lock") => write(Update),
         ("DELETE", "/api/{collection}/{id}") => write(Delete),
         // Its access answer, for a document the caller can't read in either copy, is the
         // 404 of one that isn't there, a key's scope included.
@@ -1457,7 +1468,7 @@ fn content(info: &RouteInfo, p: &P, caller: &Caller) -> Option<u16> {
                 ok
             }
         }
-        ("PATCH", "/api/globals/{slug}") => {
+        ("PATCH", "/api/globals/{slug}") | (_, "/api/globals/{slug}/lock") => {
             if !scoped(UpdateGlobal) {
                 403
             } else if !coll(UpdateGlobal) || !coll(ReadDrafts) {
@@ -1792,6 +1803,9 @@ pub const SUCCESS: &[(&str, &str, u16)] = &[
     ("GET", "/api/globals/{slug}/versions/{vid}", 200),
     ("POST", "/api/globals/{slug}/versions/{vid}/restore", 200),
     ("GET", "/api/globals/{slug}/diff", 200),
+    ("POST", "/api/globals/{slug}/lock", 200),
+    ("GET", "/api/globals/{slug}/lock", 200),
+    ("DELETE", "/api/globals/{slug}/lock", 204),
     ("GET", "/api/globals/{slug}/access", 200),
     ("POST", "/api/globals/{slug}/preview", 200),
     ("POST", "/api/globals/{slug}/share", 201),
@@ -1824,6 +1838,9 @@ pub const SUCCESS: &[(&str, &str, u16)] = &[
     ("GET", "/api/{collection}/{id}/versions/{vid}", 200),
     ("POST", "/api/{collection}/{id}/versions/{vid}/restore", 200),
     ("GET", "/api/{collection}/{id}/diff", 200),
+    ("POST", "/api/{collection}/{id}/lock", 200),
+    ("GET", "/api/{collection}/{id}/lock", 200),
+    ("DELETE", "/api/{collection}/{id}/lock", 204),
     ("GET", "/api/{collection}/{id}/access", 200),
     ("POST", "/api/{collection}/{id}/preview", 200),
     ("POST", "/api/{collection}/{id}/share", 201),
