@@ -212,6 +212,8 @@ pub async fn update(
         let round = in_tx(&state.pool, async |tx| {
             // The locked copy, when the write would change nothing.
             let mut unchanged = None;
+            // The links the locked copy holds, for `filtered_links` to keep.
+            let mut held = Held::new();
             let stale = match stale_in(tx, &c, c.id, copy, seen).await {
                 // Never saved: no time the client saw can match, and the guard judges as below.
                 Err(ApiError::NotFound) if guard.is_none() => return Err(ApiError::Stale),
@@ -233,7 +235,8 @@ pub async fn update(
                     }
                     let (next, own) = apply(Some(current))?;
                     let own = own.as_ref().unwrap_or(&next);
-                    vouched_links(&access, &c, own, &before(Some(current)), &vouched)?;
+                    held = before(Some(current));
+                    vouched_links(&access, &c, own, &held, &vouched)?;
                     // Judged under the lock, on what would be stored. A global never saved
                     // isn't here: its first save always writes.
                     if skip && next.data == *current {
@@ -249,8 +252,8 @@ pub async fn update(
                     // After the row lock `update_in` took, and only once its checks pass [B9].
                     refuse_if_held(tx, check.as_ref(), &d).await?;
                     let sent = Sent::Keys(&patch);
-                    filtered_links(tx, &state, &access, &c, &doc.data.0, sent, access.linked())
-                        .await?;
+                    let read = access.linked();
+                    filtered_links(tx, &state, &access, &c, &doc.data.0, sent, &held, read).await?;
                     record(tx, &c, &doc, copy, by, autosave).await?;
                     Ok(End::Commit(Round::Saved(doc)))
                 }
@@ -261,8 +264,8 @@ pub async fn update(
                     refuse_if_held(tx, check.as_ref(), &d).await?;
                     if let Some(current) = &unchanged {
                         let sent = Sent::Keys(&patch);
-                        filtered_links(tx, &state, &access, &c, current, sent, access.linked())
-                            .await?;
+                        let read = access.linked();
+                        filtered_links(tx, &state, &access, &c, current, sent, &held, read).await?;
                     }
                     Ok(End::Rollback(Round::Unchanged))
                 }
@@ -292,8 +295,18 @@ pub async fn update(
                     // A first save holds its new row until commit: a racing one waits on it.
                     refuse_if_held(tx, check.as_ref(), &d).await?;
                     let sent = Sent::Keys(&patch);
-                    filtered_links(tx, &state, &access, &c, &doc.data.0, sent, access.linked())
-                        .await?;
+                    let read = access.linked();
+                    filtered_links(
+                        tx,
+                        &state,
+                        &access,
+                        &c,
+                        &doc.data.0,
+                        sent,
+                        &Held::new(),
+                        read,
+                    )
+                    .await?;
                     record(tx, &c, &doc, copy, by, autosave).await?;
                     Ok(End::Commit(Some(doc)))
                 }

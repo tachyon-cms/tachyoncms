@@ -3,7 +3,9 @@
   import { resolve } from "$app/paths";
   import { page } from "$app/state";
   import { t } from "#lib/i18n/t.ts";
-  import type { NavItem } from "#lib/nav.ts";
+  import { failedCount, refreshFailed } from "#lib/jobs/count.svelte.ts";
+  import { jobsHref, type NavItem } from "#lib/nav.ts";
+  import { session } from "#lib/session.svelte.ts";
   import Icon, { type IconName } from "./icons/Icon.svelte";
 
   let { items }: { items: NavItem[] } = $props();
@@ -28,7 +30,13 @@
   const close = () => {
     if (nav?.matches(":popover-open")) nav.hidePopover();
   };
-  afterNavigate(close);
+  afterNavigate(() => {
+    close();
+    refreshFailed();
+  });
+  // Failed jobs the Admin hasn't seen (spec D3): a bubble on Tools and on Jobs.
+  // The ability too, so losing it hides the bubble at once, before the next read.
+  const failed = $derived(session.access?.users ? failedCount.count : 0);
   $effect(() => {
     const wide = matchMedia("(min-width: 960px)");
     wide.addEventListener("change", close);
@@ -44,12 +52,18 @@
     </li>
   </ul>
   {#each groups as group, i (i)}
-    {#if group.name}<h2>{group.name}</h2>{/if}
+    <!-- The heading's bubble is for the eye: the Jobs link under it says the count. -->
+    {#if group.name}<h2>
+        {group.name}{#if failed && group.items.some((it) => it.href === jobsHref())}<span class="bubble" aria-hidden="true">{failed}</span>{/if}
+      </h2>{/if}
     <!-- A group named "" is a last section with no heading (R16), set apart by a rule. -->
     <ul class:apart={group.name === ""}>
       {#each group.items as item (item.href)}
+        {@const bubble = failed && item.href === jobsHref()}
         <li>
-          <a href={item.href} aria-current={current(item.href)}><Icon name={item.icon as IconName} />{item.label}</a>
+          <a href={item.href} aria-current={current(item.href)} aria-label={bubble ? t("jobs.count", { count: failed, label: item.label }) : undefined}
+            ><Icon name={item.icon as IconName} />{item.label}{#if bubble}<span class="bubble" aria-hidden="true">{failed}</span>{/if}</a
+          >
         </li>
       {/each}
     </ul>
@@ -137,6 +151,15 @@
     border-left-color: var(--c-side-active);
     color: var(--c-side-active);
     font-weight: 600;
+  }
+  .bubble {
+    margin-left: 0.25rem;
+    padding: 0 0.375rem;
+    border-radius: 999px;
+    background: var(--c-danger);
+    color: #fff;
+    font-size: 0.75rem;
+    line-height: 1.25rem;
   }
   a:focus-visible {
     outline-color: var(--c-side-active);

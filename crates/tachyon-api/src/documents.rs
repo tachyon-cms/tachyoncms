@@ -470,6 +470,7 @@ pub async fn create(
                     &c,
                     &doc.data.0,
                     Sent::All,
+                    &Held::new(),
                     access.linked(),
                 )
                 .await?;
@@ -926,6 +927,9 @@ pub async fn update(
                 let mut filed_before = None;
                 // The locked copy, when the write would change nothing.
                 let mut unchanged = None;
+                // The links the locked copy holds: what `filtered_links` keeps is what's
+                // there under the lock, not what was read before it.
+                let mut held = Held::new();
                 // A copy not there is the update's to answer; any other failure, at once.
                 let stale = match stale_in(tx, &c, id, copy, seen).await {
                     Err(ApiError::NotFound) => false,
@@ -948,7 +952,8 @@ pub async fn update(
                         filed_before = current.get("folder").cloned();
                         let (mut next, own) = apply(current, saved.as_ref().map(|s| &s.fields))?;
                         let own = own.as_ref().unwrap_or(&next);
-                        vouched_links(&access, &c, own, &link_ids(&c, current), &vouched)?;
+                        held = link_ids(&c, current);
+                        vouched_links(&access, &c, own, &held, &vouched)?;
                         // Judged under the lock, on what would be stored: validated, with what
                         // the caller can't read put back, so it neither hides nor fakes a change.
                         if skip && next.data == *current {
@@ -983,7 +988,8 @@ pub async fn update(
                 // check after it are checked before it's given up.
                 if let Some(current) = &unchanged {
                     let sent = Sent::Keys(&sent);
-                    filtered_links(tx, &state, &access, &c, current, sent, access.linked()).await?;
+                    let read = access.linked();
+                    filtered_links(tx, &state, &access, &c, current, sent, &held, read).await?;
                 }
                 let doc = doc.map_err(|e| access.hide(&c, unique_error(&c, e), None))?;
                 if moves {
@@ -999,6 +1005,7 @@ pub async fn update(
                     &c,
                     data,
                     Sent::Keys(&sent),
+                    &held,
                     access.linked(),
                 )
                 .await?;

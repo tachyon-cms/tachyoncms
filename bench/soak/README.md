@@ -73,6 +73,7 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 
+export TACHYON_SOAK_SETUP_TOKEN="$(./target/debug/tachyon setup-token | sed 's/.*token=//')"
 python3 bench/soak/seed.py \
   --base-url http://127.0.0.1:3000 \
   --manifest "$SOAK_TMP/seed.json" \

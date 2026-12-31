@@ -1,5 +1,6 @@
 //! PostgreSQL storage for TachyonCMS.
 
+pub mod audit;
 pub mod auth;
 pub mod collections;
 pub mod documents;
@@ -9,6 +10,7 @@ pub mod indexes;
 pub mod jobs;
 pub mod locks;
 pub mod query;
+pub mod rates;
 pub mod schema_change;
 pub mod tx;
 pub mod versions;
@@ -19,6 +21,30 @@ pub use tx::{End, in_tx, roll_back};
 use uuid::Uuid;
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
+
+/// Whether the migrations applied to `pool`'s database are exactly the ones this binary
+/// carries, each with the same checksum, so a command that doesn't migrate may run against
+/// it. Only successful ones count; a database never migrated doesn't match.
+pub async fn migrations_match(pool: &PgPool) -> Result<bool, DbError> {
+    let applied: Vec<(i64, Vec<u8>)> = match sqlx::query_as(
+        "SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(v) => v,
+        // undefined_table: never migrated.
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let mut ours: Vec<(i64, Vec<u8>)> = MIGRATOR
+        .iter()
+        .filter(|m| m.migration_type.is_up_migration())
+        .map(|m| (m.version, m.checksum.to_vec()))
+        .collect();
+    ours.sort_unstable();
+    Ok(applied == ours)
+}
 
 /// How long a serving connection's transaction may sit idle before Postgres ends it: past
 /// any storage call a job makes inside one, short of leaving locks held for good.
@@ -59,6 +85,13 @@ pub(crate) async fn unlimited(conn: &mut sqlx::PgConnection) -> Result<(), DbErr
 /// Every row belongs to a tenant. Until multi-tenancy ships, this is the only one.
 pub const DEFAULT_TENANT: Uuid = Uuid::from_u128(1);
 
+/// A collection, and the version of its schema a write was judged against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaAt {
+    pub collection: Uuid,
+    pub version: i32,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("not found")]
@@ -95,13 +128,16 @@ pub enum DbError {
     #[error("{label} changed since it was read")]
     Stale { label: String },
     /// The collection's schema changed after the caller validated against it; carries the
-    /// collection's ID.
+    /// collection and the version it was validated against.
     #[error("schema changed")]
-    SchemaChanged(Uuid),
+    SchemaChanged(SchemaAt),
     /// A client's id for a new document that's taken: in use, retired, a collection's, nil
     /// or max. Which of those is never said.
     #[error("id taken")]
     IdTaken,
+    /// A first account whose setup token is missing, wrong or replaced.
+    #[error("the setup token is missing or wrong")]
+    SetupToken,
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
 }

@@ -36,7 +36,7 @@ async fn admin(pool: &PgPool) -> Router {
     let app = tachyon_api::router_with(pool.clone(), options(Some(ROWS), 0))
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     signed_in(app, ADMIN).await
@@ -357,7 +357,7 @@ async fn a_change_whose_creator_lost_schemas_fails(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn the_job_route_shows_only_schema_jobs_to_schema_admins(pool: PgPool) {
+async fn the_job_route_shows_schema_jobs_to_schema_admins(pool: PgPool) {
     let app = admin(&pool).await;
     collection(&app, "posts", 3).await;
     let res = call(&app, "PUT", "/api/admin/collections/posts", rename("posts")).await;
@@ -383,13 +383,39 @@ async fn the_job_route_shows_only_schema_jobs_to_schema_admins(pool: PgPool) {
     let other = jobs::enqueue(&mut pool.acquire().await.unwrap(), &schedule)
         .await
         .unwrap();
+    // An Admin also manages users, so sees any job, as the jobs list shows it.
+    let res = send(&app, "GET", &format!("/api/admin/jobs/{other}"), None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(
+        res.json["maxAttempts"],
+        jobs::DEFAULT_ATTEMPTS,
+        "{}",
+        res.json
+    );
+    assert!(res.json.get("result").is_none(), "{}", res.json);
     for uri in [
-        format!("/api/admin/jobs/{other}"),
         format!("/api/admin/jobs/{}", Uuid::now_v7()),
         "/api/admin/jobs/not-an-id".to_owned(),
     ] {
         assert_problem(&send(&app, "GET", &uri, None).await, 404);
     }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_admin_polls_a_schema_preview_to_its_result(pool: PgPool) {
+    let app = admin(&pool).await;
+    collection(&app, "posts", 3).await;
+    let drop = json!({"schema": {"slug": "posts", "fields": [{"name": "title", "type": "text"}]}});
+    let res = call(&app, "POST", "/api/admin/collections/posts/preview", drop).await;
+    let (location, _) = queued(&res);
+    let _worker = worker(&pool).await;
+    let done = finished(&app, &location).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["result"]["documents"], 3, "{done}");
+    assert!(
+        done.get("maxAttempts").is_none(),
+        "the builder's shape: {done}"
+    );
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -955,7 +981,17 @@ async fn a_key_without_the_admin_scope_never_sees_pending(pool: PgPool) {
 /// Another worker takes a change over while it waits to lock its collection: the run's
 /// rewrite rolls back with its completion, and the job is left as the taker has it.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn a_change_taken_over_as_it_saves_commits_nothing(pool: PgPool) {
+async fn a_change_taken_over_as_it_saves_commits_nothing(
+    opts: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    // Past the test pool's 5: both routers' index builds can wait on `hold` with a
+    // connection each, beside it, the run's heartbeats and change, and this test's polls.
+    let pool = opts
+        .max_connections(10)
+        .connect_with(connect)
+        .await
+        .unwrap();
     let app = admin(&pool).await;
     collection(&app, "posts", ROWS as usize + 1).await;
     let before = send(&app, "GET", "/api/admin/collections/posts", None)

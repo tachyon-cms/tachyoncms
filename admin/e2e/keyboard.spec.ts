@@ -93,8 +93,8 @@ test("the WordPress test by keyboard alone, with bulk actions", { tag: "@cross" 
   };
   let api: Awaited<ReturnType<typeof apiAs>> | undefined;
   try {
-    // Setup, step 1: Enter in the last field sends the form.
-    await page.goto(`${base}/admin/`);
+    // Setup, step 1, from the link the server logs: Enter in the last field sends the form.
+    await page.goto(own.setupLink);
     await expect(page).toHaveURL(`${base}/admin/setup/`);
     await tabTo(page, page.getByLabel("Name"));
     await page.keyboard.type(ADMIN.name);
@@ -474,7 +474,7 @@ test("the builder test runs by keyboard alone", { tag: "@cross" }, async ({ page
     await page.keyboard.type("priceUsd");
     await tab(page);
     await saveWith("Save changes");
-    await expect(page.getByText("Saved. Products now has 4 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Products now has 4 fields.")).toBeVisible();
     let stored = (await (await admin.get(`/api/${slug}/${docId}?depth=0`)).json()) as Record<string, unknown>;
     expect(stored).toMatchObject({ priceUsd: 12 });
     expect(stored).not.toHaveProperty("price");
@@ -496,7 +496,7 @@ test("the builder test runs by keyboard alone", { tag: "@cross" }, async ({ page
     await press(page);
     await expect(undo).toBeFocused();
     await saveWith("Delete Category from 1 product and save");
-    await expect(page.getByText("Saved. Products now has 3 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Products now has 3 fields.")).toBeVisible();
     stored = (await (await admin.get(`/api/${slug}/${docId}?depth=0`)).json()) as Record<string, unknown>;
     expect(stored).not.toHaveProperty("category");
   } finally {
@@ -641,7 +641,7 @@ test("the users test runs by keyboard alone", { tag: "@cross" }, async ({ page }
   await tabTo(page, confirm.getByRole("button", { name: `Delete ${name}`, exact: true }));
   await press(page);
   await expect(page).toHaveURL(/\/admin\/collections\/users\/$/);
-  await expect(main.getByRole("status").filter({ hasText: `Deleted ${name}.` })).toHaveCount(1);
+  await expect(page.getByRole("status").filter({ hasText: `Deleted ${name}.` })).toHaveCount(1);
 
   // Nobody holds the role now, so it can go. Its confirm's Cancel gives the focus back; after
   // the delete it's on the next row's first action, else the heading (D22).
@@ -914,13 +914,13 @@ test("the step 4 test runs by keyboard alone", { tag: "@cross" }, async ({ page,
       await tabTo(page, page.getByRole("button", { name: "Move to Trash" }));
       await press(page);
       await expect(page).toHaveURL(`/admin/collections/${slug}/`);
-      await expect(page.getByText(`Moved “${title} two” to the Trash.`)).toBeVisible();
+      await expect(page.getByRole("main").getByText(`Moved “${title} two” to the Trash.`)).toBeVisible();
       await tabTo(page, page.getByRole("link", { name: "Trash (2)", exact: true }));
       await press(page);
       await expect(page).toHaveURL(`/admin/collections/${slug}/?status=trash`);
       await tabTo(page, page.getByRole("button", { name: `Restore ${title} two`, exact: true }));
       await press(page);
-      await expect(page.getByText(`“${title} two” is back.`, { exact: true })).toBeVisible();
+      await expect(page.getByRole("main").getByText(`“${title} two” is back.`, { exact: true })).toBeVisible();
       // Only the restored one leaves the Trash.
       await expect(page.locator("tbody .name")).toHaveText([goneTitle]);
     });
@@ -936,7 +936,7 @@ test("the step 4 test runs by keyboard alone", { tag: "@cross" }, async ({ page,
       await tab(page);
       await expect(empty.getByRole("button", { name: "Empty Trash" })).toBeFocused();
       await press(page);
-      await expect(page.getByText("Deleted 1.", { exact: true })).toBeVisible();
+      await expect(page.getByRole("main").getByText("Deleted 1.", { exact: true })).toBeVisible();
       await expect(page.getByText("The Trash is empty.")).toBeVisible();
       await expectAccessible(page);
     });

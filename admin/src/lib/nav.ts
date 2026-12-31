@@ -50,6 +50,9 @@ export const usersHref = (): ResolvedPathname => listHref("users");
 /** Roles (D10), under Settings. */
 export const rolesHref = (): ResolvedPathname => resolve("settings/roles/");
 
+/** Tools › Jobs (spec D2), on its Failed view with `"failed"`. */
+export const jobsHref = (view?: "failed"): ResolvedPathname => (view ? resolve("tools/jobs/?state=failed") : resolve("tools/jobs/"));
+
 /** The Content types list (D4). */
 export const typesHref = (): ResolvedPathname => resolve("content-types/");
 /** The Content types screen with its template dialog open (D4). */
@@ -74,7 +77,8 @@ export type NavItem = { href: ResolvedPathname; label: string; icon: string; gro
 
 /** The sidebar's collections and globals (R21): ungrouped collections in the schema list's
  * order, upload collections under "Media", each named group A-Z with its items A-Z, then
- * ungrouped globals under "Settings", then Roles there for whoever holds the users ability (D2). Left out: whatever `access` doesn't list,
+ * ungrouped globals under "Settings", then Roles there for whoever holds the users ability (D2),
+ * then Jobs under "Tools" for them too (spec D1). Left out: whatever `access` doesn't list,
  * `admin.hidden`, shared blocks and the built-in collections. Last, in a section with no
  * heading (R16), Users for whoever holds the users ability (U1) and Content types for whoever
  * holds the Schemas ability. */
@@ -83,6 +87,7 @@ export function navItems(schemas: SchemaEntry[], access: Access | null): NavItem
   const media: NavItem[] = [];
   const named: NavItem[] = [];
   const settings: NavItem[] = [];
+  const tools: NavItem[] = [];
   for (const { schema: s, builtin } of schemas) {
     const global = s.kind === "global";
     const listed = (global ? access?.globals : access?.collections)?.[s.slug];
@@ -98,13 +103,15 @@ export function navItems(schemas: SchemaEntry[], access: Access | null): NavItem
     const group = s.admin?.group;
     if (group === t("nav.settings") || (!group && global)) settings.push({ ...item, group: t("nav.settings") });
     else if (group === t("nav.media") || (!group && s.upload)) media.push({ ...item, group: t("nav.media") });
+    else if (group === t("nav.tools")) tools.push(item);
     else if (group) named.push(item);
     else top.push(item);
   }
   if (access?.users) settings.push({ href: rolesHref(), label: t("nav.roles"), icon: "key", group: t("nav.settings") });
   named.sort((a, b) => a.group!.localeCompare(b.group!) || a.label.localeCompare(b.label));
+  if (access?.users) tools.push({ href: jobsHref(), label: t("nav.jobs"), icon: "clock", group: t("nav.tools") });
   const last: NavItem[] = [];
   if (access?.users) last.push({ href: usersHref(), label: t("nav.users"), icon: "users", group: "" });
   if (access?.schemas) last.push({ href: typesHref(), label: t("nav.contentTypes"), icon: "blocks", group: "" });
-  return [...top, ...media, ...named, ...settings, ...last];
+  return [...top, ...media, ...named, ...settings, ...tools, ...last];
 }

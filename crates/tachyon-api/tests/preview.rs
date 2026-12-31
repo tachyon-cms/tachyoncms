@@ -822,7 +822,7 @@ async fn a_preview_tokens_refusals_look_like_a_missing_document(pool: PgPool) {
     // `a_read_token_reads_its_draft_and_nothing_else`.
 
     // An unknown or expired token stays 401.
-    sqlx::query("UPDATE preview_tokens SET expires_at = now() - interval '1 second'")
+    sqlx::query("UPDATE preview_tokens SET expires_at = now() - interval '1 hour'")
         .execute(&pool)
         .await
         .unwrap();
@@ -878,7 +878,7 @@ async fn a_preview_token_ends_with_its_time_and_its_session(pool: PgPool) {
 
     // Expired.
     sqlx::query(
-        "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE prefix = $1",
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 hour' WHERE prefix = $1",
     )
     .bind(prefix)
     .execute(&pool)
@@ -1199,6 +1199,9 @@ async fn a_stored_token_placeholder_loads_and_fills_nothing(pool: PgPool) {
 async fn mint_racing(pool: &PgPool, app: &Router, id: &str, delete: &'static str) -> Res {
     let mut tx = pool.begin().await.unwrap();
     sqlx::query(delete).execute(&mut *tx).await.unwrap();
+    // Held from before the ask: under load the ask can take every other pooled
+    // connection, and a poll that asks the pool each time then times out.
+    let mut watch = pool.acquire().await.unwrap();
     let (app, uri) = (app.clone(), format!("/api/pages/{id}/preview"));
     let body = Some(json!({"previewToken": true}));
     let ask = tokio::spawn(async move { call(&app, "POST", &uri, body).await });
@@ -1208,7 +1211,7 @@ async fn mint_racing(pool: &PgPool, app: &Router, id: &str, delete: &'static str
             "SELECT count(*) FROM pg_stat_activity
              WHERE datname = current_database() AND wait_event_type = 'Lock'",
         )
-        .fetch_one(pool)
+        .fetch_one(&mut *watch)
         .await
         .unwrap()
             == 0
@@ -1218,6 +1221,7 @@ async fn mint_racing(pool: &PgPool, app: &Router, id: &str, delete: &'static str
     })
     .await
     .expect("the preview never waited on the delete");
+    drop(watch);
     tx.commit().await.unwrap();
     ask.await.unwrap()
 }
@@ -2043,7 +2047,7 @@ async fn an_uploads_built_ins_come_from_storage(pool: PgPool) {
     let setup = tachyon_api::router_with(pool.clone(), options.clone())
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&setup, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "{}", res.json);
     let admin = signed_in(setup, ADMIN).await;
@@ -2154,4 +2158,42 @@ async fn an_uploads_built_ins_come_from_storage(pool: PgPool) {
     .expect("the preview doesn't wait on the writer");
     assert_eq!(res.json["pic"]["id"], id.as_str(), "{}", res.json);
     hold.rollback().await.unwrap();
+}
+
+/// A token for a collection made on another server is good on one whose listener hasn't
+/// heard of it yet: checking the token catches that server up. A made-up token naming a
+/// collection nothing holds is refused as before.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_server_behind_takes_a_token_for_a_collection_made_elsewhere(pool: PgPool) {
+    let admin = site(&pool).await;
+    tachyon_api::deafen_next_listener(&pool);
+    let options = Options {
+        live_preview: config(),
+        ..Options::default()
+    };
+    let deaf = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+
+    let schema = json!({"slug": "jots", "versions": {"drafts": true},
+                        "admin": {"preview": {"url": "/{path}"}},
+                        "fields": [{"name": "path", "type": "text"}]});
+    ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    let jot = ok(&admin, "POST", "/api/jots", Some(json!({"path": "j"}))).await;
+    let id = jot["id"].as_str().unwrap().to_owned();
+    let token = read_token(&admin, &format!("/api/jots/{id}/preview")).await;
+
+    let t = with_key(deaf.clone(), &token);
+    let read = ok(&t, "GET", &format!("/api/jots/{id}?draft=true"), None).await;
+    assert_eq!(read["path"], "j", "{read}");
+
+    let made_up = with_key(deaf, "tcp_nothing_nothing");
+    let res = call(
+        &made_up,
+        "GET",
+        &format!("/api/ghosts/{id}?draft=true"),
+        None,
+    )
+    .await;
+    assert_problem(&res, 401);
 }

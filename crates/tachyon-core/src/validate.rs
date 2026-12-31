@@ -390,8 +390,13 @@ fn check_document(
     if existing.is_none() {
         apply_defaults(fields, &mut doc);
         for f in fields {
+            // A source with a read rule (stored before that was refused) makes no slug,
+            // which would show its value to everyone reading the slug.
             if let FieldKind::Slug { from: Some(source) } = &f.kind
                 && !doc.contains_key(&f.name)
+                && !fields
+                    .iter()
+                    .any(|s| &s.name == source && crate::schema::read_ruled(s))
                 && let Some(Value::String(text)) = doc.get(source)
             {
                 let mut slug = slugify(text);

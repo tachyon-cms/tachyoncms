@@ -66,7 +66,12 @@ def login(base_url: str, email: str, password: str, timeout: float = 10.0) -> st
 
 
 def setup_or_login(
-    base_url: str, email: str, name: str, password: str, timeout: float = 10.0
+    base_url: str,
+    email: str,
+    name: str,
+    password: str,
+    setup_token: str,
+    timeout: float = 10.0,
 ) -> str:
     client = HttpClient(base_url, timeout=timeout)
     try:
@@ -76,7 +81,7 @@ def setup_or_login(
                 client,
                 "POST",
                 "/api/setup",
-                body={"email": email, "name": name, "password": password},
+                body={"email": email, "name": name, "password": password, "token": setup_token},
                 expected=(201,),
             )
     finally:
@@ -334,7 +339,9 @@ def post_body(
 def seed(args: argparse.Namespace, password: str) -> dict:
     base_url = args.base_url
     print(f"setup/login at {base_url}", flush=True)
-    token = setup_or_login(base_url, args.email, args.name, password, args.timeout)
+    token = setup_or_login(
+        base_url, args.email, args.name, password, args.setup_token, args.timeout
+    )
     clients = ThreadClients(base_url, args.timeout)
     admin = clients.get()
     try:
@@ -445,6 +452,11 @@ def main(argv: list[str] | None = None) -> int:
         "--password",
         default=os.environ.get("TACHYON_SOAK_PASSWORD"),
         help="admin password; defaults to TACHYON_SOAK_PASSWORD",
+    )
+    parser.add_argument(
+        "--setup-token",
+        default=os.environ.get("TACHYON_SOAK_SETUP_TOKEN", ""),
+        help="for a fresh server: the token from `tachyon setup-token`; defaults to TACHYON_SOAK_SETUP_TOKEN",
     )
     parser.add_argument("--manifest", default="bench/soak/seed.json")
     parser.add_argument("--authors", type=int, default=40)
