@@ -9,6 +9,7 @@ pub mod folders;
 pub mod indexes;
 pub mod jobs;
 pub mod query;
+pub mod rates;
 pub mod schema_change;
 pub mod tx;
 pub mod versions;
@@ -83,6 +84,13 @@ pub(crate) async fn unlimited(conn: &mut sqlx::PgConnection) -> Result<(), DbErr
 /// Every row belongs to a tenant. Until multi-tenancy ships, this is the only one.
 pub const DEFAULT_TENANT: Uuid = Uuid::from_u128(1);
 
+/// A collection, and the version of its schema a write was judged against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaAt {
+    pub collection: Uuid,
+    pub version: i32,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("not found")]
@@ -119,13 +127,16 @@ pub enum DbError {
     #[error("{label} changed since it was read")]
     Stale { label: String },
     /// The collection's schema changed after the caller validated against it; carries the
-    /// collection's ID.
+    /// collection and the version it was validated against.
     #[error("schema changed")]
-    SchemaChanged(Uuid),
+    SchemaChanged(SchemaAt),
     /// A client's id for a new document that's taken: in use, retired, a collection's, nil
     /// or max. Which of those is never said.
     #[error("id taken")]
     IdTaken,
+    /// A first account whose setup token is missing, wrong or replaced.
+    #[error("the setup token is missing or wrong")]
+    SetupToken,
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
 }

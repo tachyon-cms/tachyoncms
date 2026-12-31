@@ -473,7 +473,7 @@ async fn row_exists(pool: &PgPool, file: Uuid) -> bool {
 async fn a_refused_upload_storage_wont_delete_is_cleaned_up_by_its_job(pool: PgPool) {
     let (storage, root) = named("default", 1);
     let app = serve(&pool, storage).await;
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "{}", res.json);
     let app = signed_in(app, ADMIN).await;
@@ -1133,7 +1133,7 @@ async fn the_sweep_requeues_only_what_still_waits(pool: PgPool) {
 async fn the_sweep_deletes_ended_sessions(pool: PgPool) {
     let (storage, _root) = storage(0);
     let app = serve(&pool, storage).await;
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     // Two sessions; one is about to end.
     let _first = signed_in(app.clone(), ADMIN).await;
@@ -1283,7 +1283,7 @@ async fn api_with(pool: &PgPool, d: &Dirs, inline_rows: Option<i64>) -> Router {
     let app = tachyon_api::router_with(pool.clone(), api_options(d, 0, inline_rows))
         .await
         .unwrap();
-    let setup = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let setup = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&setup.to_string())).await;
     if res.status != 201 {
         assert_eq!(res.status, 403, "setup: {}", res.json);
@@ -1302,7 +1302,7 @@ async fn api_on(pool: &PgPool, d: &Dirs, store: Arc<dyn ObjectStore>) -> Router 
     let app = tachyon_api::router_with(pool.clone(), options_on(d, storages, 0, None))
         .await
         .unwrap();
-    let setup = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let setup = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&setup.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     signed_in(app, ADMIN).await
@@ -1324,6 +1324,18 @@ async fn worker_with(pool: &PgPool, options: Options) -> PgPool {
         .await
         .unwrap();
     own
+}
+
+/// How many size jobs a walk queued are done. Waited on rather than `busy`: a job's due
+/// time comes from this server's clock, which can run ahead of the database's, and `busy`
+/// passes over a job that isn't due there yet, such as the one a walk has just queued.
+async fn sizes_remade(pool: &PgPool) -> i64 {
+    count(
+        pool,
+        "SELECT count(*) FROM jobs
+         WHERE kind = 'image_sizes' AND payload->>'regenerate' = 'true' AND state = 'done'",
+    )
+    .await
 }
 
 /// Whether any job is due or running, other than the hourly sweep.
@@ -1578,13 +1590,7 @@ async fn regeneration_takes_the_focal_point_from_the_document(pool: PgPool) {
     assert_eq!(res.status, 200, "{}", res.json);
     let w = worker(&pool, &d).await;
     until("the sizes are made again", async || {
-        !busy(&pool).await
-            && count(
-                &pool,
-                "SELECT count(*) FROM jobs WHERE kind = 'regenerate_sizes' AND state = 'done'",
-            )
-            .await
-                == 1
+        !busy(&pool).await && sizes_remade(&pool).await == 1
     })
     .await;
     w.close().await;
@@ -2157,13 +2163,7 @@ async fn a_size_remade_under_its_name_gets_a_new_etag(pool: PgPool) {
     assert_eq!(res.status, 200, "{}", res.json);
     let w = worker(&pool, &d).await;
     until("the size is made again", async || {
-        !busy(&pool).await
-            && count(
-                &pool,
-                "SELECT count(*) FROM jobs WHERE kind = 'regenerate_sizes' AND state = 'done'",
-            )
-            .await
-                == 1
+        !busy(&pool).await && sizes_remade(&pool).await == 1
     })
     .await;
     w.close().await;

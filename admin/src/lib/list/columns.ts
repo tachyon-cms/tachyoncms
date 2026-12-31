@@ -1,5 +1,6 @@
 import { titleField, topLevel } from "#lib/schema/title.ts";
 import type { Field, Schema } from "#lib/session.svelte.ts";
+import type { ListState } from "./query.ts";
 
 /** Field kinds that hold one plain value, so they fit a column and sort. */
 const SCALAR = new Set(["text", "textarea", "email", "url", "slug", "number", "date", "select", "radio", "boolean"]);
@@ -25,9 +26,10 @@ export function columnsFor(schema: Schema): string[] {
   return [...(title ? [title] : []), ...others.map((f) => f.name!), ...(status ? ["status"] : []), "updatedAt"];
 }
 
-/** Whether the list can sort by `column`: a top-level scalar field or one of the dates. */
-export const sortable = (schema: Schema, column: string): boolean =>
-  column === "createdAt" || column === "updatedAt" || scalar(fieldOf(schema, column));
+/** Whether the list can sort by `column`: a top-level scalar field or one of the dates, with
+ * `deletedAt` only in the Trash (P23). */
+export const sortable = (schema: Schema, column: string, status?: ListState["status"]): boolean =>
+  column === "createdAt" || column === "updatedAt" || (column === "deletedAt" && status === "trash") || scalar(fieldOf(schema, column));
 
 /** Rich text's first `max` characters as plain text, for a cell. */
 export function plainText(value: unknown, max: number): string {
@@ -47,4 +49,11 @@ export function plainText(value: unknown, max: number): string {
   walk(value);
   const text = [...parts.join("").replace(/\s+/g, " ").trim()];
   return text.length > max ? `${text.slice(0, max).join("")}…` : text.join("");
+}
+
+/** A select or radio value as its option's label, else as stored. */
+export function optionLabel(field: Field | undefined, v: unknown): string {
+  const options = (field?.options ?? []) as (string | { label?: string; value: string })[];
+  const o = options.find((o) => (typeof o === "string" ? o : o.value) === v);
+  return typeof o === "object" ? (o.label ?? o.value) : String(v);
 }
