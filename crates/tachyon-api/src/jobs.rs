@@ -136,6 +136,7 @@ impl Code {
             | ApiError::Forbidden(_)
             | ApiError::CrossSite
             | ApiError::Conflict(_)
+            | ApiError::Lock { .. }
             | ApiError::Stale
             | ApiError::Unchanged => Self::Refused,
             ApiError::Timeout | ApiError::Unavailable(_) | ApiError::Internal(_) => Self::Fault,

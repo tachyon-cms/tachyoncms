@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO doc_locks (id, tenant_id, collection, doc_id, user_id, token_hash,\n                                        taken_at, renewed_at, expires_at, taken_from_token_hash)\n                 VALUES ($1, $2, $3, $4, $5, $6, now(), now(), now() + make_interval(secs => $7), $8)\n                 ON CONFLICT (tenant_id, collection, doc_id) WHERE doc_id IS NOT NULL\n                 DO UPDATE SET user_id = EXCLUDED.user_id, token_hash = EXCLUDED.token_hash,\n                               taken_at = EXCLUDED.taken_at, renewed_at = EXCLUDED.renewed_at,\n                               expires_at = EXCLUDED.expires_at,\n                               taken_from_token_hash = EXCLUDED.taken_from_token_hash\n                 WHERE doc_locks.expires_at <= now() OR doc_locks.token_hash = $8\n                 RETURNING expires_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "doc_locks",
+            "name": "expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Float8",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a203787145e58bbb450af9781a68cf1e968f6147311c953fb6b5df84c096d273"
+}

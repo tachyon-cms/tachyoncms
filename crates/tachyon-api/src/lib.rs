@@ -14,6 +14,7 @@ mod jobs;
 mod jobs_api;
 mod joins;
 mod limits;
+mod locks;
 mod media_jobs;
 #[cfg(test)]
 mod multipart_fuzz;
@@ -411,6 +412,9 @@ fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
         .add(M::GET, "/api/globals/{slug}/versions/{vid}", versions::get_global, Info::read(Who::Rules).docs().needs(&[Global, Version]))
         .add(M::POST, "/api/globals/{slug}/versions/{vid}/restore", versions::restore_global, Info::write(Who::Rules).docs().needs(&[Global, Version]))
         .add(M::GET, "/api/globals/{slug}/diff", versions::diff_global, Info::read(Who::Rules).docs().needs(&[Global, Version]).query("from={vid}&to=draft"))
+        .add(M::POST, "/api/globals/{slug}/lock", locks::take_global, Info::write(Who::Rules).needs(&[Global]))
+        .add(M::GET, "/api/globals/{slug}/lock", locks::get_global, Info::read(Who::Rules).needs(&[Global]))
+        .add(M::DELETE, "/api/globals/{slug}/lock", locks::release_global, Info::write(Who::Rules).needs(&[Global]))
         .add(M::GET, "/api/globals/{slug}/access", access::global_report, Info::read(Who::Rules).needs(&[Global]))
         .add(M::POST, "/api/globals/{slug}/preview", preview::global, Info::write(Who::Session).docs().needs(&[Global, PreviewUrl]))
         .add(M::POST, "/api/globals/{slug}/share", share::mint_global, Info::write(Who::SessionOrShareOrAdminKey).docs().needs(&[Global]))
@@ -447,6 +451,9 @@ fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
         .add(M::GET, "/api/{collection}/{id}/versions/{vid}", versions::get, Info::read(Who::Rules).docs().needs(&[Document, Version]))
         .add(M::POST, "/api/{collection}/{id}/versions/{vid}/restore", versions::restore, Info::write(Who::Rules).docs().needs(&[Document, Version]))
         .add(M::GET, "/api/{collection}/{id}/diff", versions::diff, Info::read(Who::Rules).docs().needs(&[Document, Version]).query("from={vid}&to=draft"))
+        .add(M::POST, "/api/{collection}/{id}/lock", locks::take, Info::write(Who::Rules).needs(&[Document]))
+        .add(M::GET, "/api/{collection}/{id}/lock", locks::get, Info::read(Who::Rules).needs(&[Document]))
+        .add(M::DELETE, "/api/{collection}/{id}/lock", locks::release, Info::write(Who::Rules).needs(&[Document]))
         .add(M::GET, "/api/{collection}/{id}/access", access::document_report, Info::read(Who::Rules).needs(&[Document]))
         .add(M::POST, "/api/{collection}/{id}/preview", preview::document, Info::write(Who::Session).docs().needs(&[Document, PreviewUrl]))
         .add(M::POST, "/api/{collection}/{id}/share", share::mint_document, Info::write(Who::SessionOrShareOrAdminKey).docs().needs(&[Document]))

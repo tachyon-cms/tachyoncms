@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM doc_locks WHERE tenant_id = $1\n           AND ((collection = $2 AND doc_id IS NOT NULL) OR global = $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cfb713744b1c35e70c19a58635ddee129e0a7a5f98bd6eb28142d6f2f3287225"
+}

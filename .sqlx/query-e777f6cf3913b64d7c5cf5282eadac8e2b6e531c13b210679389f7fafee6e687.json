@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE doc_locks SET renewed_at = now(),\n                                      expires_at = now() + make_interval(secs => $3)\n                 WHERE tenant_id = $1 AND global = $2\n                 RETURNING expires_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "doc_locks",
+            "name": "expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e777f6cf3913b64d7c5cf5282eadac8e2b6e531c13b210679389f7fafee6e687"
+}

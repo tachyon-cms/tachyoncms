@@ -47,6 +47,9 @@ While it migrates at startup, the server answers every other path with a 503 fro
 | GET | `/api/globals/{slug}/versions/{vid}` | Rules | CredentialOnly | yes | Global, Version |
 | POST | `/api/globals/{slug}/versions/{vid}/restore` | Rules | AnonymousWrites | yes | Global, Version |
 | GET | `/api/globals/{slug}/diff` | Rules | CredentialOnly | yes | Global, Version |
+| POST | `/api/globals/{slug}/lock` | Rules | AnonymousWrites | no | Global |
+| GET | `/api/globals/{slug}/lock` | Rules | CredentialOnly | no | Global |
+| DELETE | `/api/globals/{slug}/lock` | Rules | AnonymousWrites | no | Global |
 | GET | `/api/globals/{slug}/access` | Rules | CredentialOnly | no | Global |
 | POST | `/api/globals/{slug}/preview` | Session | AnonymousWrites | yes | Global, PreviewUrl |
 | POST | `/api/globals/{slug}/share` | SessionOrShareOrAdminKey | AnonymousWrites | yes | Global |
@@ -82,6 +85,9 @@ While it migrates at startup, the server answers every other path with a 503 fro
 | GET | `/api/{collection}/{id}/versions/{vid}` | Rules | CredentialOnly | yes | Document, Version |
 | POST | `/api/{collection}/{id}/versions/{vid}/restore` | Rules | AnonymousWrites | yes | Document, Version |
 | GET | `/api/{collection}/{id}/diff` | Rules | CredentialOnly | yes | Document, Version |
+| POST | `/api/{collection}/{id}/lock` | Rules | AnonymousWrites | no | Document |
+| GET | `/api/{collection}/{id}/lock` | Rules | CredentialOnly | no | Document |
+| DELETE | `/api/{collection}/{id}/lock` | Rules | AnonymousWrites | no | Document |
 | GET | `/api/{collection}/{id}/access` | Rules | CredentialOnly | no | Document |
 | POST | `/api/{collection}/{id}/preview` | Session | AnonymousWrites | yes | Document, PreviewUrl |
 | POST | `/api/{collection}/{id}/share` | SessionOrShareOrAdminKey | AnonymousWrites | yes | Document |
