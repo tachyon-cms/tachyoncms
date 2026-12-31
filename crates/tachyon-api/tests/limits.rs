@@ -547,6 +547,63 @@ async fn failed_setups_are_counted(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn wrong_setup_tokens_are_counted(pool: PgPool) {
+    let app = tachyon_api::router_with(pool.clone(), limits("off", "2/hour"))
+        .await
+        .unwrap();
+    let token = common::setup_token(&pool).await;
+    let setup = |token: &str| {
+        json!({"email": ADMIN, "name": "B", "password": PASSWORD, "token": token}).to_string()
+    };
+    let post = |body: String| {
+        let app = app.clone();
+        async move {
+            let req = from("203.0.113.1", "POST", "/api/setup");
+            send_with(&app, req, Some(&body)).await
+        }
+    };
+    let res = post(setup("wrong")).await;
+    assert_problem(&res, 403);
+    assert_eq!(res.json["code"], "setup_token", "{}", res.json);
+    // Under the limit, the right token still sets up.
+    assert_eq!(post(setup(&token)).await.status, 201);
+    assert_eq!(
+        counts(&pool, "credential_failures").await,
+        [("203.0.113.1".into(), 1)]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn wrong_setup_tokens_over_the_limit_are_429(pool: PgPool) {
+    let app = tachyon_api::router_with(pool.clone(), limits("off", "2/hour"))
+        .await
+        .unwrap();
+    let token = common::setup_token(&pool).await;
+    let setup = |token: &str| {
+        json!({"email": ADMIN, "name": "B", "password": PASSWORD, "token": token}).to_string()
+    };
+    let post = |body: String| {
+        let app = app.clone();
+        async move {
+            let req = from("203.0.113.1", "POST", "/api/setup");
+            send_with(&app, req, Some(&body)).await
+        }
+    };
+    for _ in 0..2 {
+        let res = post(setup("wrong")).await;
+        assert_problem(&res, 403);
+        assert_eq!(res.json["code"], "setup_token", "{}", res.json);
+    }
+    assert_limited(&post(setup("wrong")).await);
+    // Refused before the handler: even the right token waits out the limit.
+    assert_limited(&post(setup(&token)).await);
+    assert_eq!(
+        counts(&pool, "credential_failures").await,
+        [("203.0.113.1".into(), 2)]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_refused_requests_body_is_never_read(pool: PgPool) {
     let (app, _) = site(&pool, limits("1/hour", "off")).await;
     assert_eq!(write(&app, "203.0.113.1").await.status, 201);

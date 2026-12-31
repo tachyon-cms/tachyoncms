@@ -522,7 +522,7 @@ impl<B: HttpBody + Unpin> HttpBody for HeldBody<B> {
 /// Middleware, directly inside `principal::resolve`. For a caller who isn't signed in: a
 /// refusal still live in the deny cache first, so the client hears its real wait; then
 /// `anonymous_in_flight`; then the count of an anonymous write, before the body is read, or
-/// of a failed setup (`setup_done`), on the way out.
+/// of a failed setup (`setup_done`, or a wrong `setup_token`), on the way out.
 pub(crate) async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
     // Signed-in callers are never counted per address.
     let anonymous = matches!(
@@ -595,7 +595,8 @@ async fn count(
     }
     let response = next.run(req).await;
     let code = response.extensions().get::<ProblemCode>().map(|c| c.0);
-    if code != Some("setup_done") {
+    // A wrong token is a guess, as a wrong password is; a 422 is the caller's typo.
+    if !matches!(code, Some("setup_done" | "setup_token")) {
         return response;
     }
     counted.failed(state, response).await
