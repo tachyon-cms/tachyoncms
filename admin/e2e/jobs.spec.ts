@@ -78,8 +78,10 @@ test.describe("Tools › Jobs", { tag: "@cross" }, () => {
     await signIn(page, { email: ADMIN.email }, base);
     const jobs = page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: /^Jobs/ });
     await expect(jobs).toHaveAccessibleName("Jobs, 1 failed");
-    const notice = page.getByRole("main").getByRole("status").filter({ hasText: "failed in the last 7 days" });
+    const notice = page.getByRole("main").locator(".banner").filter({ hasText: "failed in the last 7 days" });
     await expect(notice).toContainText("1 job failed in the last 7 days.");
+    // Read out through the layout's region; Review jobs and Dismiss stay outside it.
+    await expect(page.getByRole("status").filter({ hasText: "1 job failed in the last 7 days." })).toHaveCount(1);
     await expect(notice.getByRole("link", { name: "Review jobs" })).toHaveAttribute("href", "/admin/tools/jobs/?state=failed");
     await expectAccessible(page);
     await page.setViewportSize({ width: 320, height: 800 });

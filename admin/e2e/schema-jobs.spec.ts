@@ -73,12 +73,12 @@ test("a change over 6 documents runs as a job; leaving and coming back shows Cha
 
     // Back in the builder, it's read-only while it runs, then loads the result.
     await notes.getByRole("link", { name: "Notes", exact: true }).click();
-    await expect(page.getByText(/^A change to Notes is running \(started .+\)\. You can edit once it's done\.$/)).toBeVisible();
+    await expect(page.getByRole("main").getByText(/^A change to Notes is running \(started .+\)\. You can edit once it's done\.$/)).toBeVisible();
     await expect(page.getByRole("button", { name: "Add field", exact: true })).toBeDisabled();
     await expectAccessible(page);
     await release();
     release = undefined;
-    await expect(page.getByText(/^A change to Notes is running/)).toBeHidden({ timeout: 15_000 });
+    await expect(page.getByRole("main").getByText(/^A change to Notes is running/)).toBeHidden({ timeout: 15_000 });
     await expect(page.getByRole("button", { name: /^Title, / })).toBeVisible();
     await expect(page.getByRole("button", { name: /^Excerpt, / })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Add field", exact: true })).toBeEnabled();

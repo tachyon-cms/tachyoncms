@@ -474,7 +474,7 @@ test("the builder test runs by keyboard alone", { tag: "@cross" }, async ({ page
     await page.keyboard.type("priceUsd");
     await tab(page);
     await saveWith("Save changes");
-    await expect(page.getByText("Saved. Products now has 4 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Products now has 4 fields.")).toBeVisible();
     let stored = (await (await admin.get(`/api/${slug}/${docId}?depth=0`)).json()) as Record<string, unknown>;
     expect(stored).toMatchObject({ priceUsd: 12 });
     expect(stored).not.toHaveProperty("price");
@@ -496,7 +496,7 @@ test("the builder test runs by keyboard alone", { tag: "@cross" }, async ({ page
     await press(page);
     await expect(undo).toBeFocused();
     await saveWith("Delete Category from 1 product and save");
-    await expect(page.getByText("Saved. Products now has 3 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Products now has 3 fields.")).toBeVisible();
     stored = (await (await admin.get(`/api/${slug}/${docId}?depth=0`)).json()) as Record<string, unknown>;
     expect(stored).not.toHaveProperty("category");
   } finally {
@@ -641,7 +641,7 @@ test("the users test runs by keyboard alone", { tag: "@cross" }, async ({ page }
   await tabTo(page, confirm.getByRole("button", { name: `Delete ${name}`, exact: true }));
   await press(page);
   await expect(page).toHaveURL(/\/admin\/collections\/users\/$/);
-  await expect(main.getByRole("status").filter({ hasText: `Deleted ${name}.` })).toHaveCount(1);
+  await expect(page.getByRole("status").filter({ hasText: `Deleted ${name}.` })).toHaveCount(1);
 
   // Nobody holds the role now, so it can go. Its confirm's Cancel gives the focus back; after
   // the delete it's on the next row's first action, else the heading (D22).

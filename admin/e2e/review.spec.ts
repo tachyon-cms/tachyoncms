@@ -92,7 +92,7 @@ test.describe("every kind through the type picker", { tag: "@cross" }, () => {
       "Makes Path faster to filter and sort.",
     ]);
     await box.getByRole("button", { name: "Save changes" }).click();
-    await expect(page.getByText("Saved. Notes now has 9 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Notes now has 9 fields.")).toBeVisible();
     await expect(page.getByRole("button", { name: "No changes" })).toBeDisabled();
     await expectAccessible(page);
 
@@ -111,7 +111,7 @@ test.describe("every kind through the type picker", { tag: "@cross" }, () => {
     const box = await review(page);
     expect(await said(box)).toEqual(["Adds Size (Dropdown).", "Adds Side (Radio buttons)."]);
     await box.getByRole("button", { name: "Save changes" }).click();
-    await expect(page.getByText("Saved. Notes now has 3 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Notes now has 3 fields.")).toBeVisible();
 
     const values = { title: "Picked", size: "large", side: "left" };
     expect(await read(admin, slug, await doc(admin, slug, values))).toMatchObject(values);
@@ -147,7 +147,7 @@ test.describe("every kind through the type picker", { tag: "@cross" }, () => {
       "Adds Layout (Flexible content (blocks)).",
     ]);
     await box.getByRole("button", { name: "Save changes" }).click();
-    await expect(page.getByText("Saved. Notes now has 7 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Notes now has 7 fields.")).toBeVisible();
 
     const tag = await doc(admin, tagSlug, { name: "News" });
     const shot = await admin.post(`/api/${shotSlug}?wait=true`, { multipart: { file: png("cover.png"), _data: JSON.stringify({ alt: "A cover" }) } });
@@ -186,7 +186,7 @@ test.describe("every kind through the type picker", { tag: "@cross" }, () => {
     // Rows, collapsibles and tabs store nothing: only the fields in them are said.
     expect(await said(box)).toEqual(["Adds Left (Text).", "Adds Hidden (Text).", "Adds Lede (Text)."]);
     await box.getByRole("button", { name: "Save changes" }).click();
-    await expect(page.getByText("Saved. Notes now has 4 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Notes now has 4 fields.")).toBeVisible();
 
     const values = { title: "Laid out", left: "l", hidden: "h", lede: "m" };
     expect(await read(admin, slug, await doc(admin, slug, values))).toMatchObject(values);
@@ -228,7 +228,7 @@ test.describe("every kind through the type picker", { tag: "@cross" }, () => {
       "Adds Topic name (Value from linked content (virtual)).",
     ]);
     await box.getByRole("button", { name: "Save changes" }).click();
-    await expect(page.getByText("Saved. Notes now has 7 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Notes now has 7 fields.")).toBeVisible();
 
     const tag = await doc(admin, tagSlug, { name: "News" });
     const values = { title: "Odd", snippet: "let x = 1;", data: { a: [1, 2] }, spot: [-0.1276, 51.5072], topic: tag };
@@ -259,7 +259,7 @@ test.describe("review and save", () => {
     let box = await review(page);
     expect(await said(box)).toEqual(["Moves fields around the edit screen."]);
     await box.getByRole("button", { name: "Save changes" }).click();
-    await expect(page.getByText("Saved. Notes now has 4 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Notes now has 4 fields.")).toBeVisible();
     // Same data level: the value didn't move.
     expect(await read(admin, slug, kept)).toMatchObject({ subtitle: "Stays" });
 
@@ -271,7 +271,7 @@ test.describe("review and save", () => {
     box = await review(page);
     expect(await said(box)).toEqual(["Subtitle is removed. 1 of 1 notes has one; it's deleted from it.", "Adds SEO › Subtitle (Text)."]);
     await box.getByRole("button", { name: "Delete Subtitle from 1 note and save" }).click();
-    await expect(page.getByText("Saved. Notes now has 3 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Notes now has 3 fields.")).toBeVisible();
     const stored = await read(admin, slug, kept);
     expect(stored).not.toHaveProperty("subtitle");
     expect(stored.seo ?? {}).not.toHaveProperty("subtitle");
@@ -313,7 +313,7 @@ test.describe("review and save", () => {
     await expect(examples).toHaveText([b, c].sort());
     await expect(box.getByRole("link", { name: b })).toHaveAttribute("href", `/admin/collections/${slug}/${ids[1]}/`);
     await box.getByRole("button", { name: "Delete Excerpt from 2 notes and save" }).click();
-    await expect(page.getByText("Saved. Notes now has 2 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Notes now has 2 fields.")).toBeVisible();
     await expectAccessible(page);
 
     const schema = await schemaOf(admin, slug);
@@ -384,7 +384,7 @@ test.describe("review and save", () => {
     const box = await review(page);
     expect(await said(box)).toEqual([`Topic now links to ${pins.plural}. 2 notes lose a link that no longer fits.`]);
     await box.getByRole("button", { name: "Clear Topic links in 2 notes and save" }).click();
-    await expect(page.getByText("Saved. Notes now has 2 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Notes now has 2 fields.")).toBeVisible();
     for (const i of ids) expect((await read(admin, slug, i)).topic ?? null).toBeNull();
   });
 
@@ -415,7 +415,7 @@ test.describe("review and save", () => {
       `Layout › Quote › By is removed. 1 of 1 ${posts} has one; it's deleted from it.`,
     ]);
     await box.getByRole("button", { name: "Delete Layout › Quote › By from 1 page and save" }).click();
-    await expect(page.getByText("Saved. Quote now has 1 field.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Quote now has 1 field.")).toBeVisible();
     for (const slug of [notes, memos]) {
       const { docs } = (await (await admin.get(`/api/${slug}?depth=0`)).json()) as { docs: { layout: Record<string, unknown>[] }[] };
       expect(docs).toHaveLength(slug === notes ? 2 : 1);
@@ -476,7 +476,7 @@ test.describe("review and save", () => {
       const box = await review(page);
       expect(await said(box)).toEqual(["Adds Bio (Paragraph text)."]);
       await box.getByRole("button", { name: "Save changes" }).click();
-      await expect(page.getByText(/^Saved\. Users now has \d+ fields\.$/)).toBeVisible();
+      await expect(page.getByRole("main").getByText(/^Saved\. Users now has \d+ fields\.$/)).toBeVisible();
       const me = (await (await api.get("/api/auth/me")).json()) as { id: string };
       const patched = await api.patch(`/api/users/${me.id}`, { data: { bio: "Writes things." } });
       expect(patched.status(), await patched.text()).toBe(200);
@@ -598,7 +598,7 @@ test.describe("review and save", () => {
     await add(page, "Number", "Rating");
     const first = await review(page);
     await first.getByRole("button", { name: "Save changes" }).click();
-    await expect(page.getByText("Saved. Notes now has 2 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Notes now has 2 fields.")).toBeVisible();
     // A value in their new field, so the removal has something to count.
     expect((await admin.patch(`/api/${slug}/${only}`, { data: { rating: 5 } })).status()).toBe(200);
 
@@ -614,7 +614,7 @@ test.describe("review and save", () => {
     expect(await said(box)).toEqual(["Rating is removed. 1 of 1 notes has one; it's deleted from it.", "Adds Summary (Text)."]);
     await expectAccessible(other);
     await box.getByRole("button", { name: "Delete Rating from 1 note and save" }).click();
-    await expect(other.getByText("Saved. Notes now has 2 fields.")).toBeVisible();
+    await expect(other.getByRole("main").getByText("Saved. Notes now has 2 fields.")).toBeVisible();
     expect((await schemaOf(admin, slug)).fields.map((f) => f.name)).toEqual(["title", "summary"]);
   });
 
@@ -646,7 +646,7 @@ test.describe("review and save", () => {
     });
     box = await review(page);
     await box.getByRole("button", { name: "Save changes" }).click();
-    await expect(page.getByText("Saved. Notes now has 2 fields.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Saved. Notes now has 2 fields.")).toBeVisible();
     expect(landed).toBe(200);
     await expect(page.getByRole("button", { name: "No changes" })).toBeDisabled();
     expect((await schemaOf(admin, slug)).fields.map((f) => f.name)).toEqual(["title", "subtitle"]);
