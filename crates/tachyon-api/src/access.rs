@@ -626,6 +626,27 @@ impl Access {
         error_visible(c.schema.data(), path, &self.caller(), doc)
     }
 
+    /// Whether the field at `path` of `c`'s document `doc` is one the caller can neither
+    /// read, create or update. A link there wasn't put there by them, and judging it would
+    /// answer by what it holds; one they write but can't read, at create or after, may hold
+    /// a link they added.
+    pub(crate) fn blind_to(
+        &self,
+        c: &Collection,
+        path: &str,
+        doc: Option<&Map<String, Value>>,
+    ) -> bool {
+        // A global has no create: it's only ever updated.
+        let writes: &[Action] = match c.schema.kind {
+            CollectionKind::Global => &[Action::UpdateGlobal],
+            _ => &[Action::Create, Action::Update],
+        };
+        let (fields, caller) = (c.schema.data(), self.caller());
+        !error_visible(fields, path, &caller, doc)
+            && !(writes.iter())
+                .any(|&a| tachyon_core::access::path_writable(fields, path, a, &caller, doc))
+    }
+
     /// A 403 naming each field in `input` the caller may not write with `action`, over
     /// `existing` (the stored document) when it's known.
     pub(crate) fn writes(
@@ -1153,6 +1174,21 @@ impl Access {
                     .map(|(_, d)| d)
             }
         })
+    }
+
+    /// How the caller reads the document a job works on, of `c`: its draft where `c` has
+    /// drafts (`ReadDrafts` and the read rule), else its published copy. `None` when they
+    /// can't, and then the job doesn't show its kept problem.
+    pub(crate) fn job_readable(&self, c: &Collection) -> Option<Readable> {
+        let drafts = c.schema.drafts();
+        self.readable_in(c, drafts)
+            .filter(|r| (r.copy == DocCopy::Draft) == drafts)
+    }
+
+    /// How the caller reads a document of `c` to name it: its draft where they may read
+    /// that, else what's published (`linked_in`).
+    pub(crate) fn title_readable(&self, c: &Collection) -> Option<Readable> {
+        self.linked_in(c, true)
     }
 
     /// Document `id` of `c` as this request reads it, when the caller may; a 404 when they
@@ -2498,7 +2534,7 @@ mod tests {
             password_hash: "x",
             role: "viewer",
         };
-        let me = create_account(&pool, &users, &new, false).await.unwrap();
+        let me = create_account(&pool, &users, &new, None).await.unwrap();
         let schema = |v: Value| -> CollectionSchema { serde_json::from_value(v).unwrap() };
         for s in [
             json!({"slug": "boards", "access": {"read": {"title": "$user.name"}},
@@ -2512,6 +2548,7 @@ mod tests {
             collections::create(&pool, &schema(s)).await.unwrap();
         }
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -2520,6 +2557,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
         let viewer = builtin_roles()
@@ -2574,7 +2612,7 @@ mod tests {
             password_hash: "x",
             role: "viewer",
         };
-        let me = create_account(&pool, &users, &new, false).await.unwrap();
+        let me = create_account(&pool, &users, &new, None).await.unwrap();
         // Only an update rule reads the profile, which references never need.
         let tasks = json!({"slug": "tasks", "access": {"update": {"title": "$user.name"}},
                            "fields": [{"name": "title", "type": "text"}]});
@@ -2582,6 +2620,7 @@ mod tests {
             .await
             .unwrap();
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -2590,6 +2629,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
         let principal = Principal::User {
@@ -2626,6 +2666,7 @@ mod tests {
                 .unwrap();
         }
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -2634,6 +2675,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
         let posts = state.schemas.get("posts").unwrap();

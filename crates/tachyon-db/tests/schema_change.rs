@@ -616,6 +616,7 @@ async fn a_schema_reached_by_two_saved_blocks_is_listed_under_both(pool: PgPool)
             renames: &none,
             new: false,
             version: None,
+            allow_skip_safe_fetch: true,
         },
         Save {
             slug: "cta",
@@ -623,6 +624,7 @@ async fn a_schema_reached_by_two_saved_blocks_is_listed_under_both(pool: PgPool)
             renames: &none,
             new: false,
             version: None,
+            allow_skip_safe_fetch: true,
         },
     ];
     let out = preview_all(&pool, &saves).await.unwrap();
@@ -961,6 +963,7 @@ async fn prebuilt_indexes_go_when_dropped_unkept(pool: PgPool) {
         renames: &Renames::new(),
         new: false,
         version: None,
+        allow_skip_safe_fetch: true,
     };
     let built = tachyon_db::schema_change::prebuild(&pool, &[save])
         .await
@@ -1001,6 +1004,7 @@ async fn a_change_reaching_more_collections_than_connections_completes(pool: PgP
             renames: &renames,
             new: false,
             version: None,
+            allow_skip_safe_fetch: true,
         })
         .collect();
     tachyon_db::schema_change::apply_all(&small, &saves, true)
@@ -1139,6 +1143,7 @@ async fn a_change_whose_index_is_dropped_before_it_commits_is_refused(pool: PgPo
                     renames: &none,
                     new: false,
                     version: None,
+                    allow_skip_safe_fetch: true,
                 },
                 tachyon_db::schema_change::Save {
                     slug: "b",
@@ -1146,6 +1151,7 @@ async fn a_change_whose_index_is_dropped_before_it_commits_is_refused(pool: PgPo
                     renames: &renames,
                     new: false,
                     version: None,
+                    allow_skip_safe_fetch: true,
                 },
             ];
             tachyon_db::schema_change::apply_all(&pool, &saves, true).await
@@ -1295,6 +1301,7 @@ async fn a_filter_follows_its_targets_renames_in_the_same_change(pool: PgPool) {
             renames: &renames,
             new: false,
             version: None,
+            allow_skip_safe_fetch: true,
         },
         Save {
             slug: "posts",
@@ -1302,6 +1309,7 @@ async fn a_filter_follows_its_targets_renames_in_the_same_change(pool: PgPool) {
             renames: &none,
             new: false,
             version: None,
+            allow_skip_safe_fetch: true,
         },
     ];
     let out = preview_all(&pool, &saves).await.unwrap();
@@ -2097,4 +2105,57 @@ async fn a_delete_takes_the_folders_tree_before_its_row(pool: PgPool) {
     moving.commit().await.unwrap();
     deleting.await.unwrap().unwrap();
     assert!(collections::get_by_slug(&pool, "posts").await.is_err());
+}
+
+/// Without the host's consent, a change may keep the `skipSafeFetch` its locked stored row
+/// holds, but not set a new one or change it, and a create's is always new. Compared with
+/// the row, not a cache: a value cleared meanwhile can't come back as "unchanged".
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_new_skip_safe_fetch_is_refused_against_the_stored_row(pool: PgPool) {
+    use tachyon_core::SchemaError;
+    use tachyon_db::schema_change::{Save, apply_all};
+    let media = |skip: Value| {
+        schema(json!({"slug": "media", "upload": {"skipSafeFetch": skip}, "fields": []}))
+    };
+    let none = Renames::new();
+    let change = async |s: &CollectionSchema, new: bool| {
+        let save = Save {
+            slug: "media",
+            schema: s,
+            renames: &none,
+            new,
+            version: None,
+            allow_skip_safe_fetch: false,
+        };
+        apply_all(&pool, &[save], true).await
+    };
+    let refused = |r: Result<_, ChangeError>| match r {
+        Err(ChangeError::Invalid(SchemaError::At { path, message })) => {
+            assert_eq!(path, "upload.skipSafeFetch");
+            assert_eq!(message, tachyon_core::uploads::SKIP_REFUSED);
+        }
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("applied"),
+    };
+    refused(change(&media(json!(true)), true).await);
+    change(&media(json!(false)), true).await.unwrap();
+    let list = json!([{"hostname": "localhost"}]);
+    refused(change(&media(json!(true)), false).await);
+    refused(change(&media(list.clone()), false).await);
+    // Stored by a server that allows it: unchanged passes, changed doesn't.
+    let on = media(json!(true));
+    let allowed = Save {
+        slug: "media",
+        schema: &on,
+        renames: &none,
+        new: false,
+        version: None,
+        allow_skip_safe_fetch: true,
+    };
+    apply_all(&pool, &[allowed], true).await.unwrap();
+    change(&media(json!(true)), false).await.unwrap();
+    refused(change(&media(list), false).await);
+    // Cleared, the old value is new again.
+    change(&media(json!([])), false).await.unwrap();
+    refused(change(&media(json!(true)), false).await);
 }

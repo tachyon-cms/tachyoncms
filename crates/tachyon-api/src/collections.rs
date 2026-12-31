@@ -36,7 +36,7 @@ use crate::access::Access;
 use crate::auth::authorize;
 use crate::auth::principal::Principal;
 use crate::documents::json_body;
-use crate::jobs::{JobError, LEASE, keep_leased};
+use crate::jobs::{Code, JobError, LEASE, keep_leased};
 use crate::schemas::Indexing;
 use crate::{ApiError, AppState, UploadLimits};
 use tachyon_media::storage::check_prefix;
@@ -79,6 +79,17 @@ fn entry_json(c: &Collection, data_only: &[Field]) -> Value {
 /// Answers `e` at its place in the schema sent (`fields.1.fields.0.maxLength`), or at no
 /// path when it's about another schema or has no place.
 fn schema_error(e: SchemaError) -> ApiError {
+    // Each `At` its own path.
+    if let SchemaError::Several(all) = e {
+        let errors = all.into_iter().map(|e| match e {
+            SchemaError::At { path, message } => FieldError { path, message },
+            e => FieldError {
+                path: e.path().unwrap_or_default().to_owned(),
+                message: e.into_unlocated().to_string(),
+            },
+        });
+        return ApiError::Validation(errors.collect());
+    }
     let (place, e) = match e {
         SchemaError::Located { path, source } => (Some(path), source.into_unlocated()),
         e => (None, e),
@@ -137,12 +148,15 @@ fn parse_schema(value: &Value) -> Result<CollectionSchema, ApiError> {
 /// Every schema as it would be with `schema` saved (see `Schemas::with_saved`), after
 /// checking `schema` with its shared blocks in place, since a select or condition may
 /// reach into one. Unknown keys were refused first: a typo such as `nmae` should be named,
-/// not reported as a bad name. `new` when `schema` is to be created.
+/// not reported as a bad name. `at` is the route's slug of the stored schema it changes,
+/// `None` when `schema` is to be created.
 fn saved(
     state: &AppState,
     schema: &CollectionSchema,
-    new: bool,
+    at: Option<&str>,
+    renames: &Renames,
 ) -> Result<Vec<CollectionSchema>, ApiError> {
+    let new = at.is_none();
     // Folders can't be on while the slug is taken by a collection or global of the owner's.
     if schema.folders
         && state
@@ -164,14 +178,32 @@ fn saved(
     }
     let world = state.schemas.with_saved(schema).map_err(schema_error)?;
     world[0].check_as(builtin).map_err(schema_error)?;
-    check_upload(&state.media.limits(), schema).map_err(|e| ApiError::Validation(vec![e]))?;
+    // By the route's slug, not the body's, so a body naming another collection can't
+    // borrow its value. From the cache, for an early answer: the change compares with its
+    // locked row again (`Save::allow_skip_safe_fetch`), which is what counts.
+    let stored = at.and_then(|slug| state.schemas.get(slug));
+    world[0]
+        .check_slug_sources(stored.as_ref().map(|c| &c.schema.0), renames)
+        .map_err(schema_error)?;
+    check_upload(
+        &state.media.limits(),
+        schema,
+        stored.as_ref().map(|c| &c.schema.0),
+    )
+    .map_err(|e| ApiError::Validation(vec![e]))?;
     Ok(world)
 }
 
-/// The parts of `upload` that depend on this server: the storage it names, `staticDir` and
-/// the pixel cap. The error is at its path, such as `upload.storage`. The schema routes and
-/// `tachyon schema apply` both run it.
-pub fn check_upload(limits: &UploadLimits, schema: &CollectionSchema) -> Result<(), FieldError> {
+pub use tachyon_core::uploads::SKIP_REFUSED;
+
+/// The parts of `upload` that depend on this server: the storage it names, `skipSafeFetch`,
+/// `staticDir` and the pixel cap. `stored` is the schema as saved, if it is. The error is at
+/// its path, such as `upload.storage`. The schema routes and `tachyon schema apply` both run it.
+pub fn check_upload(
+    limits: &UploadLimits,
+    schema: &CollectionSchema,
+    stored: Option<&CollectionSchema>,
+) -> Result<(), FieldError> {
     let Some(u) = &schema.upload else {
         return Ok(());
     };
@@ -203,6 +235,15 @@ pub fn check_upload(limits: &UploadLimits, schema: &CollectionSchema) -> Result<
             );
         }
         Some(_) => {}
+    }
+    // A new or changed value is refused; the stored one, sent back unchanged, passes so a
+    // save of other settings still works. It stays inert: the fetch ignores it unless the
+    // host allows it (`SafeFetch::allowing_skip`), which is the guard that counts.
+    let unchanged = stored
+        .and_then(|s| s.upload.as_ref())
+        .is_some_and(|s| s.skip_safe_fetch == u.skip_safe_fetch);
+    if u.skip_safe_fetch.is_set() && !limits.allow_skip_safe_fetch && !unchanged {
+        return refuse("upload.skipSafeFetch", SKIP_REFUSED.into());
     }
     // The same rule every storage key follows, so a saved staticDir can't fail every upload.
     if let Some(dir) = &u.static_dir
@@ -410,7 +451,12 @@ pub async fn list(
         }
         Some(shown) => shown.iter().map(shown_json).collect(),
     };
-    Ok(Json(json!({ "docs": docs })))
+    let mut out = json!({ "docs": docs });
+    // So the Trash can say when its documents go for good.
+    if state.trash_empty_after_days > 0 {
+        out["trashEmptyAfterDays"] = json!(state.trash_empty_after_days);
+    }
+    Ok(Json(out))
 }
 
 /// The storage names and upload limits the builder offers, for callers who change schemas.
@@ -464,10 +510,21 @@ pub async fn create(
     let room = state.schemas.write().await?;
     let (pool, new) = (state.pool.clone(), schema.clone());
     let indexing = state.schemas.indexing.clone();
+    let allow_skip_safe_fetch = state.media.allow_skip_safe_fetch;
     let (created, pending) = in_room(room, async move {
-        let created = schema_change::create(&pool, &new)
+        let save = Save {
+            slug: &new.slug,
+            schema: &new,
+            renames: &Renames::new(),
+            new: true,
+            version: None,
+            allow_skip_safe_fetch,
+        };
+        let created = schema_change::apply_all(&pool, &[save], true)
             .await
-            .map_err(change_error)?;
+            .map_err(change_error)?
+            .remove(0)
+            .collection;
         // The schema is saved either way, so it's served even while its indexes aren't.
         let pending = index_after_change(&pool, &indexing, created.id, &new.slug).await;
         Ok((created, pending))
@@ -499,7 +556,7 @@ async fn check_create(state: &AppState, schema: &CollectionSchema) -> Result<(),
         Err(DbError::NotFound) => {}
         Err(e) => return Err(e.into()),
     }
-    let world = saved(state, schema, true)?;
+    let world = saved(state, schema, None, &Renames::new())?;
     for target in world[0].relation_targets() {
         let ok = (target == schema.slug && schema.kind != CollectionKind::Block)
             || world
@@ -862,7 +919,7 @@ pub async fn preview(
     authorize(&principal, Action::Schemas, "")?;
     let (slug, req, schema) = change_request(path, body)?;
     check_version(&state, &slug, req.schema_version).await?;
-    let world = saved(&state, &schema, false)?;
+    let world = saved(&state, &schema, Some(&slug), &req.renames)?;
     check_virtuals(&world)?;
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_status_referrers(&world[0], &world[1..]).map_err(schema_error)?;
@@ -872,15 +929,19 @@ pub async fn preview(
     if let Some(queued) = queue(&state, &principal, SCHEMA_PREVIEW, &slug, &req, inline).await? {
         return Ok(queued);
     }
-    let p = schema_change::preview(
-        &state.pool,
-        &slug,
-        &schema,
-        &req.renames,
-        req.schema_version,
-    )
-    .await
-    .map_err(change_error)?;
+    let save = Save {
+        slug: &slug,
+        schema: &schema,
+        renames: &req.renames,
+        new: false,
+        version: req.schema_version,
+        allow_skip_safe_fetch: state.media.allow_skip_safe_fetch,
+    };
+    let p = schema_change::preview_all(&state.pool, &[save])
+        .await
+        .map_err(change_error)?
+        .remove(0)
+        .preview;
     Ok(Json(json!(p)).into_response())
 }
 
@@ -893,7 +954,7 @@ pub async fn update(
     authorize(&principal, Action::Schemas, "")?;
     let (slug, req, schema) = change_request(path, body)?;
     check_version(&state, &slug, req.schema_version).await?;
-    let world = saved(&state, &schema, false)?;
+    let world = saved(&state, &schema, Some(&slug), &req.renames)?;
     check_virtuals(&world)?;
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_status_referrers(&world[0], &world[1..]).map_err(schema_error)?;
@@ -913,10 +974,21 @@ pub async fn update(
         req.renames.clone(),
         req.schema_version,
     );
+    let allow_skip_safe_fetch = state.media.allow_skip_safe_fetch;
     let (c, p, pending) = in_room(room, async move {
-        let (c, p) = schema_change::apply(&pool, &at, &new, &renames, req.confirm, version)
+        let save = Save {
+            slug: &at,
+            schema: &new,
+            renames: &renames,
+            new: false,
+            version,
+            allow_skip_safe_fetch,
+        };
+        let o = schema_change::apply_all(&pool, &[save], req.confirm)
             .await
-            .map_err(change_error)?;
+            .map_err(change_error)?
+            .remove(0);
+        let (c, p) = (o.collection, o.preview);
         let pending = index_after_change(&pool, &indexing, c.id, &at).await;
         Ok((c, p, pending))
     })
@@ -1001,7 +1073,7 @@ fn already_queued(slug: &str, job: Uuid) -> ApiError {
 /// A job as its route shows it. One that failed with no answer kept, such as one whose
 /// lease ran out on its last attempt, still gets one, so a client never sees a failure it
 /// can't read.
-fn job_json(s: &jobs::Status) -> Result<Value, ApiError> {
+pub(crate) fn job_json(s: &jobs::Status) -> Result<Value, ApiError> {
     let at = |t: OffsetDateTime| {
         t.format(&Rfc3339)
             .map_err(|e| ApiError::Internal(e.to_string()))
@@ -1031,28 +1103,6 @@ fn job_json(s: &jobs::Status) -> Result<Value, ApiError> {
     }))
 }
 
-/// `GET /api/admin/jobs/{id}`: a schema change or preview a request queued, for whoever may
-/// change schemas, as they're the ones who queue them. Any other job is missing. Its
-/// `last_error` is never shown; `result` says what went wrong.
-pub async fn job(
-    State(state): State<AppState>,
-    principal: Principal,
-    path: Result<Path<String>, PathRejection>,
-) -> Result<Json<Value>, ApiError> {
-    authorize(&principal, Action::Schemas, "")?;
-    let Path(id) = path.map_err(|_| ApiError::NotFound)?;
-    let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
-    match jobs::status(&state.pool, id).await? {
-        Some(s)
-            if [SCHEMA_CHANGE, SCHEMA_PREVIEW, SCHEMA_CREATE, SCHEMA_DELETE]
-                .contains(&s.kind.as_str()) =>
-        {
-            Ok(Json(job_json(&s)?))
-        }
-        _ => Err(ApiError::NotFound),
-    }
-}
-
 /// A fault worth running again: ours, or the database's, a deadlock or serialization
 /// failure included, which `ApiError` reports as a 409 asking to try again.
 fn fault(e: &ApiError) -> bool {
@@ -1067,31 +1117,17 @@ fn fault(e: &ApiError) -> bool {
 /// else ends the job with what the route would have answered: its status and problem,
 /// without a request ID, there being no request.
 fn failed(job: &Job, e: ApiError, retry: bool) -> JobError {
-    // Logged and kept: as long as the answer, at most.
-    fn cap(e: ApiError) -> ApiError {
-        match e {
-            ApiError::Validation(errors) => ApiError::Validation(crate::error::capped(errors)),
-            ApiError::Coded { code, extra, inner } => ApiError::Coded {
-                code,
-                extra,
-                inner: Box::new(cap(*inner)),
-            },
-            e => e,
-        }
-    }
-    let e = cap(e);
+    failed_as(job, Code::of(&e), e, retry)
+}
+
+/// `failed`, recorded as `code`.
+fn failed_as(job: &Job, code: Code, e: ApiError, retry: bool) -> JobError {
+    let e = crate::jobs::capped(e);
     let error = format!("{e:?}");
     if retry && job.attempts < job.max_attempts {
-        return JobError::Retry(error);
+        return JobError::retry(code, error);
     }
-    let (status, mut problem) = e.problem();
-    if let Some(p) = problem.as_object_mut() {
-        p.remove("requestId");
-    }
-    JobError::Failed {
-        error,
-        result: json!({ "status": status.as_u16(), "problem": problem }),
-    }
+    JobError::failed(code, error, crate::jobs::failed_answer(e))
 }
 
 /// Runs a queued schema change or preview as whoever queued it is now, making every check
@@ -1107,7 +1143,10 @@ pub(crate) async fn run_job(state: &AppState, job: &Job) -> Result<(), JobError>
         .await
         .unwrap_or_else(|e| match e.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
-            Err(_) => Err(JobError::Retry("stopped as the server shut down".into())),
+            Err(_) => Err(JobError::retry(
+                Code::Fault,
+                "stopped as the server shut down",
+            )),
         })
 }
 
@@ -1119,8 +1158,9 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         job.payload["slug"].as_str(),
         ChangeRequest::deserialize(&job.payload["request"]),
     ) else {
-        return Err(JobError::Permanent(
-            "the job's payload isn't a schema change".into(),
+        return Err(JobError::permanent(
+            Code::Fault,
+            "the job's payload isn't a schema change",
         ));
     };
     let leased = keep_leased(state, job, LEASE).await?;
@@ -1144,7 +1184,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
     if creating {
         check_create(state, &schema).await.map_err(api)?;
     } else {
-        let world = saved(state, &schema, false).map_err(api)?;
+        let world = saved(state, &schema, Some(slug), &req.renames).map_err(api)?;
         check_virtuals(&world).map_err(api)?;
         check_dependents(&world).map_err(api)?;
         check_rules(state, &world).await.map_err(api)?;
@@ -1166,6 +1206,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
                 renames: &req.renames,
                 new: creating,
                 version: req.schema_version,
+                allow_skip_safe_fetch: state.media.allow_skip_safe_fetch,
             };
             schema_change::prebuild(&state.pool, &[save])
                 .await
@@ -1177,15 +1218,19 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         let preview = match job.kind == SCHEMA_PREVIEW {
             false => None,
             true => {
-                let p = schema_change::preview(
-                    &state.pool,
+                let save = Save {
                     slug,
-                    &schema,
-                    &req.renames,
-                    req.schema_version,
-                )
-                .await
-                .map_err(change)?;
+                    schema: &schema,
+                    renames: &req.renames,
+                    new: false,
+                    version: req.schema_version,
+                    allow_skip_safe_fetch: state.media.allow_skip_safe_fetch,
+                };
+                let p = schema_change::preview_all(&state.pool, &[save])
+                    .await
+                    .map_err(change)?
+                    .remove(0)
+                    .preview;
                 if leased.lost() {
                     return Ok(None);
                 }
@@ -1195,23 +1240,24 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         in_tx(&state.pool, async |tx: &mut PgConnection| {
             let (result, changed) = if let Some(p) = preview {
                 (p, None)
-            } else if creating {
-                let c = schema_change::create_in(tx, &schema, &built)
-                    .await
-                    .map_err(change)?;
-                (to_json(&c), Some(c.id))
             } else {
-                let (c, p) = schema_change::apply_in(
-                    tx,
+                let save = Save {
                     slug,
-                    &schema,
-                    &req.renames,
-                    req.confirm,
-                    req.schema_version,
-                )
-                .await
-                .map_err(change)?;
-                let result = json!({ "collection": to_json(&c), "preview": p });
+                    schema: &schema,
+                    renames: &req.renames,
+                    new: creating,
+                    version: (!creating).then_some(req.schema_version).flatten(),
+                    allow_skip_safe_fetch: state.media.allow_skip_safe_fetch,
+                };
+                let o = schema_change::apply_all_in(tx, &[save], req.confirm || creating, &built)
+                    .await
+                    .map_err(change)?
+                    .remove(0);
+                let c = o.collection;
+                let result = match creating {
+                    true => to_json(&c),
+                    false => json!({ "collection": to_json(&c), "preview": o.preview }),
+                };
                 (result, Some(c.id))
             };
             drop(leased);
@@ -1302,13 +1348,13 @@ async fn may_still_change_schemas(state: &AppState, job: &Job) -> Result<(), Job
     };
     let user = job
         .created_by
-        .ok_or_else(|| JobError::Permanent("nobody queued it".into()))?;
+        .ok_or_else(|| JobError::permanent(Code::NotScheduledByAnyone, "nobody queued it"))?;
     let principal = Principal::for_job(state, user, job.key_id)
         .await
         .map_err(api)?
         .ok_or_else(|| {
             let why = "whoever queued this change was removed, or the API key they used was revoked or has expired";
-            failed(job, ApiError::Forbidden(why.into()), false)
+            failed_as(job, Code::SchedulerRemoved, ApiError::Forbidden(why.into()), false)
         })?;
     authorize(&principal, Action::Schemas, "").map_err(api)?;
     Ok(())
@@ -1321,8 +1367,9 @@ async fn run_delete(state: &AppState, job: &Job) -> Result<(), JobError> {
         job.payload["slug"].as_str(),
         DeleteParams::deserialize(&job.payload["request"]),
     ) else {
-        return Err(JobError::Permanent(
-            "the job's payload isn't a schema delete".into(),
+        return Err(JobError::permanent(
+            Code::Fault,
+            "the job's payload isn't a schema delete",
         ));
     };
     let leased = keep_leased(state, job, LEASE).await?;
@@ -1410,8 +1457,9 @@ mod tests {
         tachyon_db::indexes::ensure_time_indexes(pool)
             .await
             .unwrap();
-        let setup =
-            json!({"email": "a@example.com", "name": "A", "password": "a long enough passphrase"});
+        let token = crate::auth::setup_token::replace(pool).await.unwrap();
+        let setup = json!({"email": "a@example.com", "name": "A",
+                           "password": "a long enough passphrase", "token": token});
         let res = app
             .oneshot(
                 Request::post("/api/setup")
@@ -1432,6 +1480,7 @@ mod tests {
         .unwrap();
         schema_change::create(pool, &posts).await.unwrap();
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: std::sync::Arc::new(Schemas::load(pool).await.unwrap()),
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
@@ -1440,6 +1489,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
         let request = json!({
@@ -1482,31 +1532,40 @@ mod tests {
             .unwrap();
     }
 
-    /// Waits until `n` of this database's sessions are waiting on a lock.
-    async fn waiting(pool: &PgPool, n: i64) {
+    /// Waits until a session of this database waits on a lock in `statement`. Only that
+    /// one: the router's index builds wait on a test's open transaction too.
+    async fn waiting(pool: &PgPool, statement: &str) {
         for _ in 0..200 {
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity
-                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'
+                   AND query = $1)",
             )
+            .bind(statement)
             .fetch_one(pool)
             .await
             .unwrap();
-            if waiting >= n {
+            if waiting {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        panic!("{n} sessions never waited on a lock");
+        panic!("nothing waited on a lock in `{statement}`");
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_run_that_lost_its_job_cant_commit_the_change(pool: PgPool) {
         let (state, id) = queued(&pool).await;
         // Worker A claims, then stalls past its lease; worker B takes the job over.
-        let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let a = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         expire(&pool, id).await;
-        let b = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let b = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((b.id, a.attempts, b.attempts), (id, 1, 2));
 
         // A runs first, and changes nothing.
@@ -1543,9 +1602,15 @@ mod tests {
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_run_that_lost_its_lease_stops_before_the_work(pool: PgPool) {
         let (state, id) = queued(&pool).await;
-        let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let a = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         expire(&pool, id).await;
-        let b = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let b = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         // Every schema save waits on this lock, so a run that starts the change hangs here.
         let mut held = pool.begin().await.unwrap();
         sqlx::query("SELECT pg_advisory_xact_lock(7311002)")
@@ -1575,7 +1640,10 @@ mod tests {
             .await
             .unwrap();
         let (state, id) = queued(&pool).await;
-        let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let a = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         // Hold the collection's row, so A stops midway with its transaction open.
         let mut held = pool.begin().await.unwrap();
         sqlx::query("SELECT id FROM collections WHERE schema->>'slug' = 'posts' FOR UPDATE")
@@ -1586,20 +1654,24 @@ mod tests {
             let (state, a) = (state.clone(), a.clone());
             tokio::spawn(async move { run_job(&state, &a).await })
         };
-        waiting(&pool, 1).await;
+        waiting(&pool, "SELECT id FROM collections WHERE id = $1 FOR UPDATE").await;
 
         // A's lease runs out mid-run; B takes the job over and waits on A's locks.
         expire(&pool, id).await;
-        let b = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let b = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((a.attempts, b.attempts), (1, 2));
         let run_b = {
             let state = state.clone();
             tokio::spawn(async move { run_job(&state, &b).await })
         };
-        waiting(&pool, 2).await;
+        waiting(&pool, "SELECT pg_advisory_xact_lock(7311002)").await;
 
         held.rollback().await.unwrap();
-        assert!(run_a.await.unwrap().is_ok(), "A loses at the fence");
+        let ran_a = run_a.await.unwrap();
+        assert!(ran_a.is_ok(), "A loses at the fence: {ran_a:?}");
         assert!(run_b.await.unwrap().is_ok());
         assert_eq!(version(&pool).await, 2, "the change went in once");
         let done = jobs::status(&pool, id).await.unwrap().unwrap();
@@ -1646,7 +1718,7 @@ mod tests {
             run_at: OffsetDateTime::UNIX_EPOCH,
         };
         let e = ApiError::Validation(errors).coded("duplicates");
-        let JobError::Failed { error, result } = failed(&job, e, false) else {
+        let JobError::Failed { error, result, .. } = failed(&job, e, false) else {
             panic!("not failed");
         };
         assert_eq!(result["problem"]["code"], "duplicates");

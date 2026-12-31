@@ -174,10 +174,46 @@ pub(crate) async fn resolve(
     next: Next,
 ) -> Response {
     let state = &state;
-    let p = match principal(state, req.headers()).await {
+    let presented = Presented::of(req.headers());
+    let hash = presented.hash();
+    // Until a credential has verified on this server, it's no one, and needs a slot to be
+    // looked up (S7 amendment).
+    let admitted = if matches!(presented, Presented::Nothing) {
+        None
+    } else {
+        let (parts, body) = req.into_parts();
+        let admitted = crate::limits::before_lookup(state, &parts, hash.as_ref());
+        req = Request::from_parts(parts, body);
+        match admitted {
+            crate::limits::Lookup::Go(admitted) => admitted,
+            crate::limits::Lookup::Answered(answer) => return answer,
+        }
+    };
+    let p = match principal(state, &presented).await {
         Ok(p) => p,
+        // A credential presented that didn't work counts against the client [M2], holding
+        // its slot until it's answered.
+        Err(e @ ApiError::Unauthorized(_)) if req.headers().contains_key(AUTHORIZATION) => {
+            if let Some(hash) = &hash {
+                state.limits.forget(hash);
+            }
+            let (parts, _) = req.into_parts();
+            let answer = crate::limits::credential_failed(state, &parts, e).await;
+            return crate::limits::held(answer, admitted);
+        }
         Err(e) => return e.into_response(),
     };
+    // Only a lookup that found someone proves a credential; a stale cookie is forgotten.
+    if let Some(hash) = hash {
+        if p.identity().is_some() {
+            state.limits.prove(hash);
+        } else {
+            state.limits.forget(&hash);
+        }
+    }
+    // Looked up, the slot goes back: someone now, or anonymous (a stale cookie), whom
+    // `guard` gives an anonymous slot.
+    drop(admitted);
     // A browser sends cookies with requests other sites start, so a cookie-signed write must
     // also come from one of ours. Bearer tokens and keys aren't sent automatically.
     if matches!(p, Principal::User { cookie: true, .. })
@@ -251,7 +287,18 @@ async fn preview_allows(state: &AppState, token: &PreviewToken, parts: &mut Part
         return false;
     };
     let param = |name: &str| params.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
-    let Some(c) = param(slug_param).and_then(|slug| state.schemas.get(slug)) else {
+    let held = || param(slug_param).and_then(|slug| state.schemas.get(slug));
+    let mut found = held();
+    // Its collection may have been made on another server this one's listener hasn't
+    // heard from yet. Asked only for a verified token's own collection, so a made-up
+    // token or slug can't buy a query.
+    if found.is_none() && state.schemas.get_by_id(token.collection_id).is_none() {
+        if let Err(error) = state.schemas.catch_up(&state.pool).await {
+            tracing::warn!(%error, "couldn't catch up on a schema change");
+        }
+        found = held();
+    }
+    let Some(c) = found else {
         return false;
     };
     // Only the ID as it was minted: no other spelling of it is a way in.
@@ -293,62 +340,89 @@ pub(crate) fn origin_of(url: &str) -> Option<String> {
         .map(|u| u.origin().ascii_serialization())
 }
 
-async fn principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, ApiError> {
-    let limits = state.auth.config.limits();
-    if let Some(value) = headers.get(AUTHORIZATION) {
-        let malformed = || {
-            ApiError::Unauthorized(
-                "Use Authorization: Bearer followed by an API key or a session token.".into(),
-            )
+/// What a request presents to be known by, read once, so admission and the lookup can't
+/// disagree: the `Authorization` header if there is one, else the session cookie.
+enum Presented {
+    Nothing,
+    /// An `Authorization` that isn't a bearer token, or isn't UTF-8.
+    Unreadable,
+    /// A bearer token, trimmed.
+    Bearer(String),
+    Cookie(String),
+}
+
+impl Presented {
+    fn of(headers: &HeaderMap) -> Self {
+        let Some(value) = headers.get(AUTHORIZATION) else {
+            return session_cookie(headers).map_or(Self::Nothing, Self::Cookie);
         };
         // The scheme is case-insensitive (RFC 9110), the token isn't.
-        let token = value
+        value
             .to_str()
             .ok()
             .and_then(|v| {
                 let (scheme, rest) = v.split_at_checked(7)?;
                 scheme.eq_ignore_ascii_case("bearer ").then_some(rest)
             })
-            .map(str::trim)
-            .ok_or_else(malformed)?;
-        if let Some(rest) = token.strip_prefix("tcy_") {
-            return key(state, rest).await;
-        }
-        if let Some(rest) = token.strip_prefix("tcp_") {
-            return preview_token(state, rest, &limits).await;
-        }
-        if let Some(rest) = token.strip_prefix("tcl_") {
-            return share_link(state, rest).await;
-        }
-        if token.starts_with("tcs_") {
-            let (session, identity) =
-                auth::session_by_hash(&state.pool, &token_hash(token), &limits)
-                    .await?
-                    .ok_or_else(|| {
-                        ApiError::Unauthorized("This session has ended. Sign in again.".into())
-                    })?;
-            return Ok(Principal::User {
-                identity,
-                session,
-                cookie: false,
-            });
-        }
-        return Err(malformed());
+            .map_or(Self::Unreadable, |t| Self::Bearer(t.trim().to_owned()))
     }
-    let Some(token) = session_cookie(headers) else {
-        return Ok(Principal::Anonymous);
+
+    /// What the proven set knows it by; `None` for a value that can't be a credential.
+    fn hash(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Bearer(token) | Self::Cookie(token) => Some(token_hash(token)),
+            Self::Nothing | Self::Unreadable => None,
+        }
+    }
+}
+
+async fn principal(state: &AppState, presented: &Presented) -> Result<Principal, ApiError> {
+    let limits = state.auth.config.limits();
+    let malformed = || {
+        ApiError::Unauthorized(
+            "Use Authorization: Bearer followed by an API key or a session token.".into(),
+        )
     };
-    // An expired or revoked cookie just means signed out: browsers send stale cookies.
-    Ok(
-        match auth::session_by_hash(&state.pool, &token_hash(&token), &limits).await? {
-            Some((session, identity)) => Principal::User {
-                identity,
-                session,
-                cookie: true,
-            },
-            None => Principal::Anonymous,
-        },
-    )
+    let token = match presented {
+        Presented::Nothing => return Ok(Principal::Anonymous),
+        Presented::Unreadable => return Err(malformed()),
+        Presented::Bearer(token) => token.as_str(),
+        // An expired or revoked cookie just means signed out: browsers send stale cookies.
+        Presented::Cookie(token) => {
+            return Ok(
+                match auth::session_by_hash(&state.pool, &token_hash(token), &limits).await? {
+                    Some((session, identity)) => Principal::User {
+                        identity,
+                        session,
+                        cookie: true,
+                    },
+                    None => Principal::Anonymous,
+                },
+            );
+        }
+    };
+    if let Some(rest) = token.strip_prefix("tcy_") {
+        return key(state, rest).await;
+    }
+    if let Some(rest) = token.strip_prefix("tcp_") {
+        return preview_token(state, rest, &limits).await;
+    }
+    if let Some(rest) = token.strip_prefix("tcl_") {
+        return share_link(state, rest).await;
+    }
+    if token.starts_with("tcs_") {
+        let (session, identity) = auth::session_by_hash(&state.pool, &token_hash(token), &limits)
+            .await?
+            .ok_or_else(|| {
+                ApiError::Unauthorized("This session has ended. Sign in again.".into())
+            })?;
+        return Ok(Principal::User {
+            identity,
+            session,
+            cookie: false,
+        });
+    }
+    Err(malformed())
 }
 
 /// `tcy_<prefix>_<secret>`: found by its prefix, checked by its secret's hash.

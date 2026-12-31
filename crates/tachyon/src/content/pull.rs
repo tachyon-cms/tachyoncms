@@ -443,7 +443,7 @@ impl<'a> Run<'a> {
 }
 
 async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
-    let key = std::env::var("TACHYON_API_KEY").ok();
+    let key = tachyon_core::env::env_value("TACHYON_API_KEY").map_err(Fatal)?;
     let (server, key) = client::key_and_server(&args.client, key)?;
     let client = client::connect(server, &key)?;
     let access = client.first_contact().await?;

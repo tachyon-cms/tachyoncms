@@ -37,7 +37,7 @@ async function leaks(page: Page, secret: string) {
 /** An install of its own with its Admin, signed in on `page`; `api` is that Admin. Stop it after. */
 async function fresh(page: Page, env?: Record<string, string>) {
   const own = await ownInstall({ env });
-  const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD }, headers: { origin: own.base } });
+  const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD, token: own.setupToken }, headers: { origin: own.base } });
   expect(made.status()).toBe(201);
   const api = await apiAs(ADMIN.email, PASSWORD, own.base);
   await signIn(page, { email: ADMIN.email }, own.base);
@@ -106,7 +106,7 @@ test.describe("deleting users (D8)", () => {
     await single.getByRole("button", { name: `Delete ${one.name}`, exact: true }).click();
     await expect(single).toBeHidden();
     await expect(row).toHaveCount(0);
-    await expect(page.getByRole("main").getByRole("status").filter({ hasText: `Deleted ${one.name}.` })).toHaveCount(1);
+    await expect(page.getByRole("status").filter({ hasText: `Deleted ${one.name}.` })).toHaveCount(1);
     await expect(page.getByRole("main").getByRole("button", { name: "Undo" })).toHaveCount(0);
     await expect(page.getByRole("heading", { level: 1 })).toBeFocused();
     await expectAccessible(page);
@@ -156,7 +156,7 @@ test.describe("deleting users (D8)", () => {
     await confirm.click();
     await expect(page).toHaveURL(/\/admin\/collections\/users\/$/);
     const main = page.getByRole("main");
-    await expect(main.getByRole("status").filter({ hasText: `Deleted ${gone.name}.` })).toHaveCount(1);
+    await expect(page.getByRole("status").filter({ hasText: `Deleted ${gone.name}.` })).toHaveCount(1);
     await expect(main.getByRole("button", { name: "Undo" })).toHaveCount(0);
 
     // S17: their login is wiped, and their address is free for a new account.
@@ -228,7 +228,7 @@ test.describe("adding and changing users (D5, D6)", () => {
 
     // D19: their tab's next focus hears it, says so, and offers Publish.
     await theirs.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-    await expect(theirs.getByText("Your role is now Editor. The admin shows what you can do now.")).toBeVisible();
+    await expect(theirs.locator(".reload").getByText("Your role is now Editor. The admin shows what you can do now.")).toBeVisible();
     await expect(publishBox.getByRole("button", { name: "Publish", exact: true })).toBeVisible();
 
     // The Admin adds a role that only reads: nobody has it yet.
