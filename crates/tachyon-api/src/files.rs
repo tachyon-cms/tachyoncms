@@ -24,7 +24,9 @@ use serde_json::{Map, Value};
 use sha2::Digest;
 use tachyon_core::auth::Action;
 use tachyon_core::query::DocCopy;
-use tachyon_core::uploads::{PROTECTED_HEADERS, content_disposition, encoded, sandboxed};
+use tachyon_core::uploads::{
+    PROTECTED_HEADERS, content_disposition, encoded, opens_as_page, sandboxed,
+};
 use tachyon_db::collections::Collection;
 use tachyon_db::files::{self, FileRow};
 use tachyon_media::storage::StorageError;
@@ -147,7 +149,12 @@ async fn serve_file(
         let at_second = modified
             .as_deref()
             .and_then(|m| httpdate::parse_http_date(m).ok());
-        let disposition = content_disposition("inline", &name);
+        // A page a visit would open downloads instead, sandboxed all the same.
+        let kind = match opens_as_page(&found.mime) {
+            true => "attachment",
+            false => "inline",
+        };
+        let disposition = content_disposition(kind, &name);
         let mut set = |k: HeaderName, v: &str| {
             if let Ok(v) = HeaderValue::from_str(v) {
                 out.insert(k, v);

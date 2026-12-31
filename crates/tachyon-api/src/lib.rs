@@ -9,19 +9,24 @@ mod error;
 mod files;
 mod folders;
 mod globals;
+pub mod health;
 mod jobs;
 mod jobs_api;
 mod joins;
+mod limits;
 mod media_jobs;
 #[cfg(test)]
 mod multipart_fuzz;
+mod names;
 mod params;
 mod populate;
 mod preview;
 mod request_id;
 mod schedule;
 mod schemas;
+mod serve;
 mod share;
+pub mod startup;
 mod trash;
 mod uploads;
 mod versions;
@@ -46,17 +51,21 @@ use tower_http::catch_panic::CatchPanicLayer;
 
 pub use admin::{AdminFile, AdminFiles};
 pub use auth::{AuthConfig, AuthState};
-pub use collections::check_upload;
+pub use collections::{SKIP_REFUSED, check_upload};
 #[doc(hidden)]
 pub use documents::{Pause, pause_next_create, pause_next_update};
 pub use error::ApiError;
 pub use jobs::{JobsConfig, RunningJobs};
+pub use limits::{LimitsConfig, Rate, parse_rate};
 #[doc(hidden)]
 pub use media_jobs::{keep_requeuing_hashes, requeue_hashes};
 pub use preview::LivePreviewConfig;
 #[doc(hidden)]
 pub use schedule::pause_next_scheduled;
 use schemas::Schemas;
+#[doc(hidden)]
+pub use schemas::deafen_next_listener;
+pub use serve::serve;
 #[doc(hidden)]
 pub use trash::pause_next_purge;
 pub use uploads::decodes_peak;
@@ -79,6 +88,7 @@ pub(crate) struct AppState {
     pub admin: Arc<admin::AdminState>,
     /// See `Options::trash_empty_after_days`.
     pub trash_empty_after_days: u32,
+    pub limits: Arc<limits::Limiter>,
 }
 
 /// `[uploads]` and the `[storage.*]` they go to.
@@ -96,6 +106,9 @@ pub struct UploadsConfig {
     pub decodes: usize,
     /// Of those, the most a size job may hold; under `decodes` unless that's 1.
     pub job_decodes: usize,
+    /// Whether a collection's `skipSafeFetch` is honoured (`[uploads]
+    /// allow_skip_safe_fetch`). Off, it's ignored at fetch time and refused at write time.
+    pub allow_skip_safe_fetch: bool,
     pub storages: Arc<Storages>,
 }
 
@@ -105,6 +118,8 @@ pub struct UploadsConfig {
 pub struct UploadLimits {
     pub storages: BTreeMap<String, bool>,
     pub max_pixels: u64,
+    /// See `UploadsConfig::allow_skip_safe_fetch`.
+    pub allow_skip_safe_fetch: bool,
 }
 
 impl UploadsConfig {
@@ -120,6 +135,7 @@ impl UploadsConfig {
                 .map(|(name, s)| (name.clone(), s.is_local()))
                 .collect(),
             max_pixels: self.max_pixels,
+            allow_skip_safe_fetch: self.allow_skip_safe_fetch,
         }
     }
 }
@@ -134,6 +150,7 @@ impl Default for UploadsConfig {
             timeout: Duration::from_secs(600),
             decodes: Self::DECODES,
             job_decodes: Self::JOB_DECODES,
+            allow_skip_safe_fetch: false,
             storages: Arc::default(),
         }
     }
@@ -164,9 +181,34 @@ pub struct Options {
     /// Days a document stays in the trash before the hourly sweep purges it; 0, the
     /// default, keeps it until someone empties the trash.
     pub trash_empty_after_days: u32,
+    /// What `/readyz` reports. `None` makes one on the pool's database, started once the
+    /// router is built; the binary passes its own, which `startup::Switch::ready` starts and
+    /// shutdown drains.
+    pub health: Option<Arc<health::Health>>,
+    /// Rate and in-flight limits; `Default` is the production limits.
+    pub limits: LimitsConfig,
 }
 
 /// Why the API couldn't start.
+/// One warning per slug made from a field with a read rule, saved before that was refused:
+/// it loads, but makes no slug from that field, and slugs it made already still show it.
+/// Logged each time the schemas are read: at startup and on every reload.
+pub fn slug_source_warnings<'a>(
+    schemas: impl IntoIterator<Item = &'a tachyon_core::CollectionSchema>,
+) -> Vec<String> {
+    schemas
+        .into_iter()
+        .flat_map(|s| {
+            s.slugs_from_ruled_fields().into_iter().map(|(slug, from)| {
+                format!(
+                    "slug {}.{slug} is made from {from}, which has a read rule: its value shows in the slug, so no slug is made from it until `from` changes",
+                    s.slug
+                )
+            })
+        })
+        .collect()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
     #[error(transparent)]
@@ -249,7 +291,20 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         pool.clone(),
         media_jobs::REQUEUE_HASHES_EVERY,
     ));
-    schemas::spawn_listener(pool.clone(), schemas.clone());
+    // A passed-in one is the caller's to mark started, once it serves this router.
+    let own_health = options.health.is_none();
+    let health = options
+        .health
+        .unwrap_or_else(|| health::Health::new((*pool.connect_options()).clone()));
+    health.watch_listener(schemas::spawn_listener(pool.clone(), schemas.clone()));
+    let probes = health::router(health.clone());
+    let limiter = Arc::new(limits::Limiter::new(options.limits.clone()));
+    let all = limiter.permits.all.clone();
+    tokio::spawn(limits::keep_sweeping(
+        pool.clone(),
+        Duration::from_secs(300),
+        limiter.sweep_after(),
+    ));
     let routes = Router::new()
         .route(
             "/api/admin/collections",
@@ -341,7 +396,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             "/api/{collection}/trash",
             get(trash::list).delete(trash::empty),
         )
-        .route("/api/{collection}/trash/{id}", delete(trash::purge))
+        .route(
+            "/api/{collection}/trash/{id}",
+            get(trash::get_one).delete(trash::purge),
+        )
         .route("/api/{collection}/access", get(access::documents_report))
         // `GET` answers `HEAD` too.
         .route("/api/{collection}/file/{filename}", get(files::serve))
@@ -405,7 +463,8 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             .schema_inline_rows
             .unwrap_or(collections::INLINE_ROWS),
         fetch: tachyon_media::fetch::SafeFetch::new(options.uploads.timeout)
-            .map_err(StartError::Config)?,
+            .map_err(StartError::Config)?
+            .allowing_skip(options.uploads.allow_skip_safe_fetch),
         media: Arc::new(options.uploads),
         live_preview: Arc::new(options.live_preview),
         allow_id_on_create: options.allow_id_on_create,
@@ -413,6 +472,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             admin::AdminState::new(options.admin, origins).map_err(StartError::Config)?,
         ),
         trash_empty_after_days: options.trash_empty_after_days,
+        limits: limiter,
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
@@ -421,24 +481,36 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         uploads: state.media.timeout,
     };
     let routes = routes
-        // Innermost, so a write run again keeps the caller resolved once.
+        // Innermost, so a write run again keeps the caller resolved and counted once.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            folders::retry_stale,
+            schemas::retry_stale,
         ))
         .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait))
+        // Directly inside `resolve`, which it reads the caller from (P1).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            limits::guard,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::principal::resolve,
         ))
-        // After `resolve`, so admin files skip the session; before `layers`, so they still
-        // get the request ID and security headers.
-        .merge(admin::routes(state.admin.clone()));
+        // After `resolve`, so admin files and probes skip the session and its limits; before
+        // `layers`, so they still get the request ID and security headers. In the binary,
+        // `startup::Switch` answers the probes itself, so these serve tests and embedders
+        // that call `router_with` directly: a change to one copy belongs in the other.
+        .merge(admin::routes(state.admin.clone()))
+        .route_service("/healthz", probes.clone())
+        .route_service("/readyz", probes);
     jobs::spawn_workers(state.clone(), &options.jobs);
     // Over https, browsers keep to https from then on.
     let hsts = state.auth.config.public_url.starts_with("https://");
     let site = preview::site_origin(&state.live_preview);
-    let app = layers(routes, limits, hsts, site);
+    let app = layers(routes, limits, hsts, site, all);
+    if own_health {
+        health.finish_starting();
+    }
     Ok(app.with_state(state))
 }
 
@@ -475,16 +547,7 @@ fn upload_time(req: &Request) -> Option<UploadTime> {
     if !document {
         return None;
     }
-    let multipart = req
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("multipart/form-data")
-        });
-    if multipart {
+    if uploads::is_multipart(req.headers()) {
         Some(UploadTime::File)
     } else if params::wants_wait(req.uri().query()) {
         Some(UploadTime::Wait)
@@ -501,8 +564,9 @@ fn layers<S: Clone + Send + Sync + 'static>(
     limit: TimeLimits,
     hsts: bool,
     site: Option<HeaderValue>,
+    all: Option<Arc<tokio::sync::Semaphore>>,
 ) -> Router<S> {
-    routes
+    let routes = routes
         .fallback(|| async { ApiError::NotFound })
         .layer(DefaultBodyLimit::max(documents::JSON_LIMIT))
         .layer(CatchPanicLayer::custom(|panic: Box<dyn Any + Send>| {
@@ -514,12 +578,24 @@ fn layers<S: Clone + Send + Sync + 'static>(
             ApiError::Internal(format!("handler panicked: {message}")).into_response()
         }))
         .layer(axum::middleware::from_fn_with_state(limit, time_limit))
-        // Outside the time and panic limits, so every answer on its routes carries it, a
-        // time limit's or panic's too; inside the request ID and security headers, so its
-        // preflight gets them.
-        .layer(axum::middleware::from_fn_with_state(site, preview::cors))
+        // Outside everything a request's work runs in, so a full cap turns it away before
+        // any; inside CORS, the request ID and security headers, so its 503 gets them.
+        .layer(axum::middleware::from_fn_with_state(all, limits::in_flight))
+        // Outside the time, panic and in-flight limits, so every answer on its routes carries
+        // it, their refusals too; inside the request ID and security headers, so its
+        // preflight gets them. It reads nothing but headers, so it costs a full cap nothing.
+        .layer(axum::middleware::from_fn_with_state(site, preview::cors));
+    identified(routes, hsts)
+}
+
+/// The request ID, then the security headers, with `hsts` when the public URL is https.
+/// Outermost, so they also decorate responses created by panic/timeout guards.
+pub(crate) fn identified<S: Clone + Send + Sync + 'static>(
+    routes: Router<S>,
+    hsts: bool,
+) -> Router<S> {
+    routes
         .layer(axum::middleware::from_fn(request_id::middleware))
-        // Outermost: also decorate responses created by panic/timeout guards.
         .layer(axum::middleware::map_response_with_state(
             hsts,
             add_security_headers,
@@ -738,7 +814,7 @@ mod tests {
         };
         // No `resolve` here, so every caller is signed out.
         let routes = routes.layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        layers(routes, limits, false, None)
+        layers(routes, limits, false, None, None)
     }
 
     #[tokio::test]
@@ -828,7 +904,7 @@ mod tests {
                     async move { req }
                 },
             ));
-        let app = layers(routes, limits, false, None);
+        let app = layers(routes, limits, false, None, None);
         for (uri, status) in [
             ("/api/images?wait=true", StatusCode::OK),
             ("/api/images", StatusCode::SERVICE_UNAVAILABLE),
@@ -855,7 +931,7 @@ mod tests {
         let routes = Router::new()
             .route("/api/{collection}", post(left))
             .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        let app = layers(routes, limits, false, None);
+        let app = layers(routes, limits, false, None, None);
         for (uri, most) in [("/api/images?wait=true", 50), ("/api/images", 5_000)] {
             let req = Request::builder()
                 .method("POST")
@@ -893,6 +969,7 @@ mod tests {
             uploads: Duration::from_millis(2_000),
         };
         let state = AppState {
+            limits: Default::default(),
             pool: pool.clone(),
             schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
             auth: Arc::new(auth::AuthState::new(Default::default()).unwrap()),
@@ -902,7 +979,9 @@ mod tests {
                 timeout: limits.uploads,
                 ..UploadsConfig::default()
             }),
-            fetch: tachyon_media::fetch::SafeFetch::new(limits.uploads).unwrap(),
+            fetch: tachyon_media::fetch::SafeFetch::new(limits.uploads)
+                .unwrap()
+                .allowing_skip(true),
             live_preview: Default::default(),
             allow_id_on_create: false,
             trash_empty_after_days: 0,
@@ -938,7 +1017,7 @@ mod tests {
                     work(1_000).await;
                     return ApiError::Forbidden("no".into()).into_response();
                 }
-                match file.spool(&state, &u).await {
+                match file.spool(&state, &route, &u).await {
                     Ok(_) => {
                         let ms = match route.as_str() {
                             "work" => 1_000,
@@ -960,7 +1039,7 @@ mod tests {
             .route("/api/{collection}", post(pasted.clone()))
             .route("/api/{collection}/{id}", axum::routing::patch(pasted))
             .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        let app = layers(routes, limits, false, None);
+        let app = layers(routes, limits, false, None, None);
         let json =
             |addr: std::net::SocketAddr| format!(r#"{{"file": {{"url": "http://{addr}/a.txt"}}}}"#);
         let named_part = |name: &str, addr| {

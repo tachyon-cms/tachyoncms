@@ -59,6 +59,14 @@ test("Roles is its own screen kind (D10)", () => {
   expect(screenOf("/\\/admin\\/settings\\/roles\\/$/", "")).toBe("roles");
 });
 
+test("a document's History and a global's History are one screen kind (D1)", () => {
+  expect(screenOf("`/admin/collections/${slug}/${id}/history/`", "")).toBe("history");
+  expect(screenOf("/\\/admin\\/collections\\/hist_x\\/[^/]+\\/history\\/$/", "")).toBe("history");
+  expect(screenOf("`/admin/globals/${slug}/history/`", "")).toBe("history");
+  expect(screenOf("`/admin/globals/${slug}/`", "")).toBe("global");
+  expect(screenOf("`/admin/collections/${slug}/${id}/`", "")).toBe("edit screen");
+});
+
 test("Tools › Jobs is its own screen kind, whatever its view", () => {
   expect(screenOf("`${own.base}/admin/tools/jobs/`", "")).toBe("tools jobs");
   expect(screenOf("`${own.base}/admin/tools/jobs/?state=all`", "")).toBe("tools jobs");
@@ -144,4 +152,17 @@ test("finding too few screens or dialogs is an error, not a pass: the patterns m
   const dir = mkdtempSync(join(tmpdir(), "axe-audit-"));
   writeFileSync(join(dir, "a.spec.ts"), 'test("a", async ({ page }) => {\n  await page.goto("/admin/");\n  await expectAccessible(page);\n});\n');
   expect(() => audit(dir)).toThrow(/found only 1 kind of screen and 0 dialogs/);
+});
+
+test("axe-audit knows the trash list", () => {
+  expect(screenOf("`/admin/collections/x/?status=trash`", "")).toBe("trash list");
+  expect(screenOf("`/admin/collections/${slug}/?search=a&status=trash`", "")).toBe("trash list");
+  expect(screenOf("`/admin/collections/${slug}/?status=draft`", "")).toBe("list");
+});
+
+test("axe-audit knows the trashed document", () => {
+  expect(screenOf('"/admin/collections/x/trash/y/"', "")).toBe("trashed document");
+  expect(screenOf("`/admin/collections/${slug}/trash/${id}/`", "")).toBe("trashed document");
+  // A document whose id happens to start with "trash" is still an edit screen.
+  expect(screenOf('"/admin/collections/x/trashy/"', "")).toBe("edit screen");
 });

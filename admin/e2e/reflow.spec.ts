@@ -169,7 +169,7 @@ test.describe("320 px reflow", { tag: "@cross" }, () => {
   test("setup, both steps", async ({ page }) => {
     const own = await ownInstall();
     try {
-      await page.goto(`${own.base}/admin/setup/`);
+      await page.goto(own.setupLink);
       await expect(page.getByRole("heading", { name: "Your account" })).toBeVisible();
       await noSidewaysScroll(page);
       await page.getByLabel("Name").fill("Ada");
@@ -252,7 +252,7 @@ test.describe("320 px reflow", { tag: "@cross" }, () => {
     test.setTimeout(90_000);
     const own = await ownInstall();
     try {
-      await page.goto(`${own.base}/admin/`);
+      await page.goto(own.setupLink);
       await createAccount(page);
       await page.getByRole("radio", { name: /^Blog/ }).check();
       await page.getByRole("button", { name: "Finish setup" }).click();

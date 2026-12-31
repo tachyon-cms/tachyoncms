@@ -24,21 +24,50 @@ function certificate() {
   }
 }
 
+const STUCK_MS = 10_000;
+
 /** Serves https on `port` and passes each request to `target` as it came, `Host` included,
  * adding nothing. */
 export async function startProxy(target: string, port: number): Promise<{ stop: () => Promise<void> }> {
   const to = new URL(target);
   const server = createServer(certificate(), (req, res) => {
+    // How far a request got, logged if it hasn't finished in STUCK_MS: a CI run once saw a
+    // page hang with the server's 200 logged and no headers in the browser.
+    const began = Date.now();
+    const steps: string[] = [];
+    const step = (name: string) => steps.push(`${name}+${Date.now() - began}ms`);
+    const stuck = setTimeout(
+      () => console.error(`tls-proxy: ${req.method} ${req.url} unfinished after ${STUCK_MS}ms: ${steps.join(" ") || "no step"}`),
+      STUCK_MS,
+    );
+    stuck.unref();
     const upstream = request(
       { host: to.hostname, port: to.port, method: req.method, path: req.url, headers: req.headers },
       (answer) => {
+        step(`answer ${answer.statusCode}`);
         res.writeHead(answer.statusCode ?? 502, answer.rawHeaders);
+        step("head");
+        answer.on("end", () => step("answer-end"));
+        // A reply cut off mid-body: end the browser's response too, not leave it waiting.
+        answer.on("error", (e) => {
+          step(`answer-error ${e.message}`);
+          res.destroy(e);
+        });
+        answer.on("aborted", () => step("answer-aborted"));
         answer.pipe(res);
       },
     );
-    upstream.on("error", () => {
+    upstream.on("socket", (socket) => step(socket.connecting ? "socket new" : "socket reused"));
+    upstream.on("error", (e) => {
+      step(`upstream-error ${e.message}`);
       if (!res.headersSent) res.writeHead(502);
       res.end();
+    });
+    res.on("finish", () => clearTimeout(stuck));
+    // The browser gave up: drop the request to the server with it.
+    res.on("close", () => {
+      clearTimeout(stuck);
+      if (!res.writableFinished) upstream.destroy();
     });
     req.pipe(upstream);
   });

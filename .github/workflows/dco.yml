@@ -2,6 +2,7 @@ name: DCO
 
 on:
   pull_request:
+  merge_group:
 
 permissions:
   contents: read
@@ -14,7 +15,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # A queued PR's commits were checked on the PR; the queue's own squash commit
+      # is GitHub's and carries no sign-off, so the queue run only reports the check.
       - name: Check Signed-off-by on every commit
+        if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
