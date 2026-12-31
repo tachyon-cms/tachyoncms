@@ -385,8 +385,7 @@ async fn serve(
             tachyon_api::auth::setup_token::on_start(&pool).await?
         };
         // The only place the token is logged, and only by the server that stored it.
-        if let Some(warning) = config::setup_warning(has_accounts, &public_url, token.as_deref())
-        {
+        if let Some(warning) = config::setup_warning(has_accounts, &public_url, token.as_deref()) {
             tracing::warn!("{warning}");
         }
         switch.ready(app);
