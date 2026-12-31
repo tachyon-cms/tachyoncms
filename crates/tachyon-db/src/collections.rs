@@ -126,7 +126,11 @@ pub(crate) async fn insert(
     })
 }
 
-pub async fn get_by_slug(pool: &PgPool, slug: &str) -> Result<Collection, DbError> {
+/// Collection `slug`, on `conn`: a pool, or a caller's transaction.
+pub async fn get_by_slug<'e>(
+    conn: impl sqlx::PgExecutor<'e>,
+    slug: &str,
+) -> Result<Collection, DbError> {
     sqlx::query_as!(
         Collection,
         r#"SELECT id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at, builtin
@@ -134,7 +138,7 @@ pub async fn get_by_slug(pool: &PgPool, slug: &str) -> Result<Collection, DbErro
         DEFAULT_TENANT,
         slug,
     )
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?
     .ok_or(DbError::NotFound)
 }

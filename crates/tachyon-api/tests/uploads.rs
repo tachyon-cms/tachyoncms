@@ -63,6 +63,8 @@ fn options(d: &Dirs, workers: usize) -> Options {
         uploads: UploadsConfig {
             temp_dir: d.temp.clone(),
             storages: Arc::new(storages),
+            // Pastes reach fixture servers on 127.0.0.1 through skipSafeFetch.
+            allow_skip_safe_fetch: true,
             ..UploadsConfig::default()
         },
         ..Options::default()
@@ -78,7 +80,7 @@ async fn router(pool: &PgPool, d: &Dirs) -> Router {
 /// The API over `d`, set up and signed in as its first Admin.
 async fn admin(pool: &PgPool, d: &Dirs) -> Router {
     let app = router(pool, d).await;
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     signed_in(app, ADMIN).await
@@ -1092,7 +1094,7 @@ async fn the_server_limit_applies_without_a_collection_one(pool: PgPool) {
     let mut o = options(&d, 0);
     o.uploads.max_file_size = 1000;
     let app = tachyon_api::router_with(pool.clone(), o).await.unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     assert_eq!(
         send(&app, "POST", "/api/setup", Some(&body.to_string()))
             .await
@@ -2045,7 +2047,7 @@ async fn upload_limits_list_storages_and_limits(pool: PgPool) {
     let app = tachyon_api::router_with(pool.clone(), two_storages(&d))
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     let app = signed_in(app, ADMIN).await;
     let got = ok(&app, "GET", "/api/admin/uploads", None).await;
@@ -2110,8 +2112,10 @@ async fn upload_limits_name_a_remote_storage_without_leaking_it(pool: PgPool) {
     // Throwaway keys: nothing here reaches the network.
     let keys = |var: &str| {
         let var = var.to_ascii_lowercase();
-        (var.ends_with("access_key_id") || var.ends_with("secret_access_key"))
-            .then(|| "dummy-key-value".to_owned())
+        Ok(
+            (var.ends_with("access_key_id") || var.ends_with("secret_access_key"))
+                .then(|| "dummy-key-value".to_owned()),
+        )
     };
     let storages = Storages(std::collections::HashMap::from([
         (
@@ -2126,7 +2130,7 @@ async fn upload_limits_name_a_remote_storage_without_leaking_it(pool: PgPool) {
     let mut o = options(&d, 0);
     o.uploads.storages = Arc::new(storages);
     let app = tachyon_api::router_with(pool.clone(), o).await.unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(&pool, ADMIN, PASSWORD).await;
     send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     let app = signed_in(app, ADMIN).await;
     let got = ok(&app, "GET", "/api/admin/uploads", None).await;
@@ -2173,4 +2177,365 @@ async fn a_patch_refused_for_a_lock_keeps_no_file(pool: PgPool) {
     assert_eq!(file_rows(&pool).await, rows);
     assert_eq!(files_in(&d.root).len(), objects);
     assert_eq!(ok(&app, "GET", &uri, None).await["filename"], "a.png");
+}
+
+/// `options` with `[uploads] allow_skip_safe_fetch` off, as a server has by default.
+fn strict(d: &Dirs) -> Options {
+    let mut o = options(d, 0);
+    o.uploads.allow_skip_safe_fetch = false;
+    o
+}
+
+/// The 422 a schema write gets for `skipSafeFetch` while the host doesn't allow it.
+fn assert_skip_refused(res: &Res) {
+    assert_problem(res, 422);
+    assert_eq!(
+        res.json["errors"][0]["path"], "upload.skipSafeFetch",
+        "{}",
+        res.json
+    );
+    assert_eq!(
+        res.json["errors"][0]["message"],
+        "The server doesn't allow skipSafeFetch. Set [uploads] allow_skip_safe_fetch on the host to use it."
+    );
+}
+
+/// A schema stored with `skipSafeFetch` (by a server that allowed it) on a server that
+/// doesn't: the paste to a private address is refused, as if the schema didn't say it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn skip_safe_fetch_is_ignored_without_the_host_setting(pool: PgPool) {
+    let d = dirs();
+    let allowed = admin(&pool, &d).await;
+    collection(
+        &allowed,
+        "images",
+        json!({"upload": {"skipSafeFetch": true}}),
+    )
+    .await;
+    let app = tachyon_api::router_with(pool.clone(), strict(&d))
+        .await
+        .unwrap();
+    let app = signed_in(app, ADMIN).await;
+    let addr = file_server("cat.png", png(3, 2)).await;
+    let url = format!("http://{addr}/cat.png");
+    for _ in 0..2 {
+        let res = call(&app, "POST", "/api/images", Some(pasted(&url, "x"))).await;
+        assert_eq!(at_url(&res), "this URL points at a private address");
+    }
+    assert_eq!(file_rows(&pool).await, 0);
+}
+
+/// The list form is ignored the same way: a paste to the very host it lists is refused.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_listed_skip_safe_fetch_is_ignored_without_the_host_setting(pool: PgPool) {
+    let d = dirs();
+    let allowed = admin(&pool, &d).await;
+    let addr = file_server("cat.png", png(3, 2)).await;
+    let listed =
+        json!([{"protocol": "http", "hostname": "127.0.0.1", "port": addr.port().to_string()}]);
+    collection(
+        &allowed,
+        "images",
+        json!({"upload": {"skipSafeFetch": listed}}),
+    )
+    .await;
+    let url = format!("http://{addr}/cat.png");
+    // Allowed, the listed host is reached.
+    let res = call(&allowed, "POST", "/api/images", Some(pasted(&url, "x"))).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let app = tachyon_api::router_with(pool.clone(), strict(&d))
+        .await
+        .unwrap();
+    let app = signed_in(app, ADMIN).await;
+    let res = call(&app, "POST", "/api/images", Some(pasted(&url, "y"))).await;
+    assert_eq!(at_url(&res), "this URL points at a private address");
+    assert_eq!(file_rows(&pool).await, 1);
+}
+
+/// A create has nothing stored to compare with, so any value is new, even one a collection
+/// of that slug held before it was deleted.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_create_treats_any_skip_safe_fetch_as_new(pool: PgPool) {
+    let d = dirs();
+    let allowed = admin(&pool, &d).await;
+    collection(&allowed, "kept", json!({"upload": {"skipSafeFetch": true}})).await;
+    let app = tachyon_api::router_with(pool.clone(), strict(&d))
+        .await
+        .unwrap();
+    let app = signed_in(app, ADMIN).await;
+    let res = call(&allowed, "DELETE", "/api/admin/collections/kept", None).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    let schema = json!({"slug": "kept", "upload": {"skipSafeFetch": true},
+                        "fields": [{"name": "alt", "type": "text"}]});
+    let res = call(&app, "POST", "/api/admin/collections", Some(schema)).await;
+    assert_skip_refused(&res);
+}
+
+/// The stored value is looked up by the route's slug: a body naming a collection that
+/// holds it doesn't make it "unchanged" for another.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_unchanged_value_is_the_routes_collections(pool: PgPool) {
+    let d = dirs();
+    let allowed = admin(&pool, &d).await;
+    collection(&allowed, "kept", json!({"upload": {"skipSafeFetch": true}})).await;
+    let app = tachyon_api::router_with(pool.clone(), strict(&d))
+        .await
+        .unwrap();
+    let app = signed_in(app, ADMIN).await;
+    collection(&app, "mine", json!({})).await;
+    let body = json!({"schema": {"slug": "kept", "upload": {"skipSafeFetch": true},
+                                 "fields": [{"name": "alt", "type": "text"}]}});
+    let res = call(
+        &app,
+        "PUT",
+        "/api/admin/collections/mine",
+        Some(body.clone()),
+    )
+    .await;
+    assert_skip_refused(&res);
+    let res = call(
+        &app,
+        "POST",
+        "/api/admin/collections/mine/preview",
+        Some(body),
+    )
+    .await;
+    assert_skip_refused(&res);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn skip_safe_fetch_works_with_the_host_setting(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({"upload": {"skipSafeFetch": true}})).await;
+    let addr = file_server("cat.png", png(3, 2)).await;
+    let res = call(
+        &app,
+        "POST",
+        "/api/images",
+        Some(pasted(&format!("http://{addr}/cat.png"), "x")),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    // A new value is taken on every write route, the change's own check included.
+    collection(&app, "plain", json!({})).await;
+    let list = json!([{"protocol": "http", "hostname": "127.0.0.1"}]);
+    let body = json!({"schema": {"slug": "plain", "upload": {"skipSafeFetch": list},
+                                 "fields": [{"name": "alt", "type": "text"}]}});
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections/plain/preview",
+        Some(body.clone()),
+    )
+    .await;
+    ok(&app, "PUT", "/api/admin/collections/plain", Some(body)).await;
+}
+
+/// Two servers on one database. A strict server whose cache still shows a stored `true`
+/// gets a write sending `true` back after the value was cleared elsewhere: its early check
+/// passes it as unchanged, but the change compares with the locked row and refuses it.
+/// The clear is made in SQL, without the notice another server's save sends, which stands
+/// in for a server that hasn't heard yet; a clear through a second API would race it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stale_cache_cant_pass_an_old_value_as_unchanged(pool: PgPool) {
+    let d = dirs();
+    let allowed = admin(&pool, &d).await;
+    let app = tachyon_api::router_with(pool.clone(), strict(&d))
+        .await
+        .unwrap();
+    let app = signed_in(app, ADMIN).await;
+    collection(&allowed, "kept", json!({"upload": {"skipSafeFetch": true}})).await;
+    // The strict server's cache has it once its collection route answers.
+    let mut seen = false;
+    for _ in 0..100 {
+        if call(&app, "GET", "/api/kept", None).await.status == 200 {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(seen, "the strict server never heard of `kept`");
+    let stored = ok(&app, "GET", "/api/admin/collections/kept", None).await;
+    let mut kept = stored["schema"].clone();
+    sqlx::query(
+        "UPDATE collections SET schema = jsonb_set(schema, '{upload,skipSafeFetch}', 'false'),
+         schema_version = schema_version + 1 WHERE slug = 'kept'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(kept["upload"]["skipSafeFetch"], true, "{stored}");
+    kept["fields"][0]["label"] = json!("Alt text");
+    let body = json!({"schema": kept});
+    let res = call(&app, "PUT", "/api/admin/collections/kept", Some(body)).await;
+    assert_skip_refused(&res);
+    let row = ok(&app, "GET", "/api/admin/collections/kept", None).await;
+    // Still cleared (an upload with every default is stored as `true`), the label unsaved.
+    assert_eq!(row["schema"]["upload"], true, "{row}");
+    assert!(row["schema"]["fields"][0]["label"].is_null(), "{row}");
+}
+
+/// A create, an update and a preview that set a new `skipSafeFetch`, or change a stored one,
+/// are refused while the host doesn't allow it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_schema_write_setting_skip_safe_fetch_is_refused_without_it(pool: PgPool) {
+    let d = dirs();
+    let allowed = admin(&pool, &d).await;
+    collection(&allowed, "kept", json!({"upload": {"skipSafeFetch": true}})).await;
+    let app = tachyon_api::router_with(pool.clone(), strict(&d))
+        .await
+        .unwrap();
+    let app = signed_in(app, ADMIN).await;
+    let schema = |slug: &str, skip: Value| {
+        json!({"slug": slug, "upload": {"skipSafeFetch": skip},
+               "fields": [{"name": "alt", "type": "text"}]})
+    };
+    let list = json!([{"protocol": "http", "hostname": "127.0.0.1"}]);
+    for skip in [json!(true), list.clone()] {
+        let res = call(
+            &app,
+            "POST",
+            "/api/admin/collections",
+            Some(schema("new", skip)),
+        )
+        .await;
+        assert_skip_refused(&res);
+    }
+    collection(&app, "plain", json!({})).await;
+    for skip in [json!(true), list.clone()] {
+        let body = json!({"schema": schema("plain", skip)});
+        let res = call(
+            &app,
+            "PUT",
+            "/api/admin/collections/plain",
+            Some(body.clone()),
+        )
+        .await;
+        assert_skip_refused(&res);
+        let res = call(
+            &app,
+            "POST",
+            "/api/admin/collections/plain/preview",
+            Some(body),
+        )
+        .await;
+        assert_skip_refused(&res);
+    }
+    // A stored `true` changed to a list is a new value too.
+    let body = json!({"schema": schema("kept", list)});
+    let res = call(
+        &app,
+        "PUT",
+        "/api/admin/collections/kept",
+        Some(body.clone()),
+    )
+    .await;
+    assert_skip_refused(&res);
+    let res = call(
+        &app,
+        "POST",
+        "/api/admin/collections/kept/preview",
+        Some(body),
+    )
+    .await;
+    assert_skip_refused(&res);
+}
+
+/// The stored value sent back unchanged with another change, as an admin save does, passes
+/// without the setting, and stays inert: a paste to a private address is still refused.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_unchanged_skip_safe_fetch_passes_and_stays_inert(pool: PgPool) {
+    let d = dirs();
+    let allowed = admin(&pool, &d).await;
+    collection(&allowed, "kept", json!({"upload": {"skipSafeFetch": true}})).await;
+    let app = tachyon_api::router_with(pool.clone(), strict(&d))
+        .await
+        .unwrap();
+    let app = signed_in(app, ADMIN).await;
+    let stored = ok(&app, "GET", "/api/admin/collections/kept", None).await;
+    let mut kept = stored["schema"].clone();
+    assert_eq!(kept["upload"]["skipSafeFetch"], true, "{stored}");
+    kept["fields"][0]["label"] = json!("Alt text");
+    let body = json!({"schema": kept});
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections/kept/preview",
+        Some(body.clone()),
+    )
+    .await;
+    ok(&app, "PUT", "/api/admin/collections/kept", Some(body)).await;
+    let saved = ok(&app, "GET", "/api/admin/collections/kept", None).await;
+    assert_eq!(saved["schema"]["fields"][0]["label"], "Alt text", "{saved}");
+    assert_eq!(saved["schema"]["upload"]["skipSafeFetch"], true, "{saved}");
+    let addr = file_server("cat.png", png(3, 2)).await;
+    let url = format!("http://{addr}/cat.png");
+    let res = call(&app, "POST", "/api/kept", Some(pasted(&url, "x"))).await;
+    assert_eq!(at_url(&res), "this URL points at a private address");
+    assert_eq!(file_rows(&pool).await, 0);
+}
+
+/// Clearing it, as `false`, an empty list or leaving it out, is allowed without the setting.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn clearing_skip_safe_fetch_is_allowed(pool: PgPool) {
+    let d = dirs();
+    let allowed = admin(&pool, &d).await;
+    for slug in ["a", "b", "c"] {
+        collection(&allowed, slug, json!({"upload": {"skipSafeFetch": true}})).await;
+    }
+    let app = tachyon_api::router_with(pool.clone(), strict(&d))
+        .await
+        .unwrap();
+    let app = signed_in(app, ADMIN).await;
+    for (slug, upload) in [
+        ("a", json!({"skipSafeFetch": false})),
+        ("b", json!({"skipSafeFetch": []})),
+        ("c", json!({})),
+    ] {
+        let schema = json!({"slug": slug, "upload": upload,
+                            "fields": [{"name": "alt", "type": "text"}]});
+        let uri = format!("/api/admin/collections/{slug}");
+        ok(&app, "PUT", &uri, Some(json!({"schema": schema}))).await;
+        let stored = ok(&app, "GET", &uri, None).await;
+        let skip = &stored["schema"]["upload"]["skipSafeFetch"];
+        assert!(
+            skip.is_null() || *skip == json!(false) || *skip == json!([]),
+            "{slug}: {stored}"
+        );
+    }
+    let new = json!({"slug": "d", "upload": {"skipSafeFetch": []}, "fields": []});
+    ok(&app, "POST", "/api/admin/collections", Some(new)).await;
+}
+
+/// A server without the setting starts over stored schemas that have it, and serves them.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stored_schema_with_it_still_loads(pool: PgPool) {
+    let d = dirs();
+    let allowed = admin(&pool, &d).await;
+    collection(
+        &allowed,
+        "images",
+        json!({"upload": {"skipSafeFetch": true}}),
+    )
+    .await;
+    let app = tachyon_api::router_with(pool.clone(), strict(&d))
+        .await
+        .expect("startup never fails over a stored skipSafeFetch");
+    let app = signed_in(app, ADMIN).await;
+    let stored = ok(&app, "GET", "/api/admin/collections/images", None).await;
+    assert_eq!(
+        stored["schema"]["upload"]["skipSafeFetch"], true,
+        "{stored}"
+    );
+    let res = upload(
+        &app,
+        "POST",
+        "/api/images",
+        Some(&png(3, 2)),
+        "cat.png",
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
 }

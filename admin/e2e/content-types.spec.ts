@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { request } from "@playwright/test";
-import { ADMIN, PASSWORD, expect, expectAccessible, ownInstall, signIn, test } from "./fixtures.ts";
+import { ADMIN, PASSWORD, apiAs, expect, expectAccessible, ownInstall, signIn, test } from "./fixtures.ts";
 
 const sidebar = (page: Page) => page.getByRole("navigation", { name: "Main" });
 const types = (page: Page) => page.getByRole("region", { name: "Content types" });
@@ -66,15 +66,18 @@ test.describe("content types", { tag: "@cross" }, () => {
     await expectAccessible(page);
   });
 
-  test("a content type called new opens in the builder", async ({ page, admin }) => {
-    const made = await admin.post("/api/admin/collections", {
+  test("a content type called new opens in the builder", async ({ page }) => {
+    // Each browser project runs this against the same install, so whichever makes it first
+    // leaves it for the rest: made outside the `admin` fixture, the test's end doesn't drop it.
+    const api = await apiAs(ADMIN.email);
+    const made = await api.post("/api/admin/collections", {
       data: { slug: "new", labels: { singular: "Newcomer", plural: "Newcomers" }, admin: { hidden: true }, fields: [{ name: "title", type: "text" }] },
     });
-    // Each browser project runs this against the same install.
     if (made.status() !== 201) {
       expect(made.status(), await made.text()).toBe(409);
       expect(((await made.json()) as { code?: string }).code).toBe("taken");
     }
+    await api.dispose();
     await signIn(page, "admin");
     await page.goto("/admin/content-types/");
     await typeRow(page, "Newcomers").getByRole("link", { name: "Edit fields" }).click();
@@ -90,7 +93,7 @@ test.describe("content types", { tag: "@cross" }, () => {
     const own = await ownInstall();
     try {
       const anon = await request.newContext({ baseURL: own.base, ignoreHTTPSErrors: true, extraHTTPHeaders: { origin: own.base } });
-      const made = await anon.post("/api/setup", { data: { ...ADMIN, password: PASSWORD } });
+      const made = await anon.post("/api/setup", { data: { ...ADMIN, password: PASSWORD, token: own.setupToken } });
       expect(made.status(), await made.text()).toBe(201);
       await anon.dispose();
 
@@ -118,7 +121,7 @@ test.describe("content types", { tag: "@cross" }, () => {
     const own = await ownInstall();
     try {
       const anon = await request.newContext({ baseURL: own.base, ignoreHTTPSErrors: true, extraHTTPHeaders: { origin: own.base } });
-      const made = await anon.post("/api/setup", { data: { ...ADMIN, password: PASSWORD } });
+      const made = await anon.post("/api/setup", { data: { ...ADMIN, password: PASSWORD, token: own.setupToken } });
       expect(made.status(), await made.text()).toBe(201);
       await anon.dispose();
 
