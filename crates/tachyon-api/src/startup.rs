@@ -196,6 +196,61 @@ mod tests {
         assert_eq!(json_of(&body)["checks"]["starting"], "ok");
     }
 
+    /// The binary answers the probes here, not through the route table's copy
+    /// (`routes::probe_routes`, which `router_with` mounts for tests and embedders), so the
+    /// two could drift. Both wrap `health::router`; this pins the Switch's paths and methods
+    /// to the table's probe rows, and its statuses to that router's, before and after `ready`.
+    #[tokio::test]
+    async fn the_probes_answer_as_the_route_table_says() {
+        use axum::http::Method;
+        let rows = crate::routes::probe_routes(Router::new()).1;
+        let mut paths: Vec<_> = rows.iter().map(|r| r.path).collect();
+        paths.dedup();
+        assert_eq!(
+            paths,
+            ["/healthz", "/readyz"],
+            "the paths `router` keeps for itself"
+        );
+        let s = switch();
+        let router = s.router();
+        let direct = health::router(s.health.clone());
+        let status = |router: &Router, method: &Method, path: &str| {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let router = router.clone();
+            async move { router.oneshot(req).await.unwrap().status() }
+        };
+        for ready in [false, true] {
+            if ready {
+                s.ready(app());
+            }
+            for path in &paths {
+                for method in [
+                    Method::GET,
+                    Method::HEAD,
+                    Method::POST,
+                    Method::PUT,
+                    Method::PATCH,
+                    Method::DELETE,
+                    Method::OPTIONS,
+                ] {
+                    let listed = rows.iter().any(|r| r.path == *path && r.method == method);
+                    let got = status(&router, &method, path).await;
+                    if listed {
+                        assert_ne!(got, StatusCode::METHOD_NOT_ALLOWED, "{method} {path}");
+                        let want = status(&direct, &method, path).await;
+                        assert_eq!(got, want, "{method} {path}, ready: {ready}");
+                    } else {
+                        assert_eq!(got, StatusCode::METHOD_NOT_ALLOWED, "{method} {path}");
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn requests_racing_the_swap_see_one_or_the_other() {
         let s = Arc::new(switch());
