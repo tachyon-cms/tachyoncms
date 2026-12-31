@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use axum::http::HeaderMap;
 use serde_json::{Map, Value};
 use tachyon_core::query::{
-    Cursor, Filter, Sort, check_status, parse_filter_with, parse_query, parse_sort,
+    Cursor, Filter, Sort, Target, check_status, parse_filter_with, parse_query, parse_sort,
 };
 use tachyon_core::schema::NEAR_IN_JOIN;
 use tachyon_core::select::{Select, parse_select};
@@ -202,6 +202,52 @@ fn page_of(params: &Map<String, Value>) -> Result<(i64, i64), ApiError> {
         return Err(bad("page must be at least 1"));
     }
     Ok((limit.min(MAX_LIMIT), page))
+}
+
+/// The jobs list's `?state&kind&since&until&after&page&limit`. `limit` is 20 unless given,
+/// at most 100, and `0` asks only for the count.
+pub(crate) fn job_params(raw: Option<&str>) -> Result<tachyon_db::jobs::ListFilter, ApiError> {
+    let params = params(
+        raw,
+        &["state", "kind", "since", "until", "after", "page", "limit"],
+    )?;
+    let state = single(&params, "state")?.map(str::to_owned);
+    if let Some(s) = &state
+        && !tachyon_db::jobs::STATES.contains(&s.as_str())
+    {
+        return Err(bad(
+            "state must be one of queued, running, done, failed and cancelled",
+        ));
+    }
+    let time = |name: &str| {
+        single(&params, name)?
+            .map(|s| {
+                OffsetDateTime::parse(s, &Rfc3339)
+                    .map_err(|_| bad(format!("{name} must be an RFC 3339 time")))
+            })
+            .transpose()
+    };
+    let after = single(&params, "after")?
+        .map(|s| Uuid::try_parse(s).map_err(|_| bad("after must be a job ID")))
+        .transpose()?;
+    let limit = number(&params, "limit")?.unwrap_or(20);
+    if limit < 0 {
+        return Err(bad("limit must be at least 0"));
+    }
+    let limit = limit.min(MAX_LIMIT);
+    let page = number(&params, "page")?.unwrap_or(1);
+    if page < 1 || (page - 1).checked_mul(limit).is_none() {
+        return Err(bad("page must be at least 1, and not too large"));
+    }
+    Ok(tachyon_db::jobs::ListFilter {
+        state,
+        kind: single(&params, "kind")?.map(str::to_owned),
+        since: time("since")?,
+        until: time("until")?,
+        after,
+        page,
+        limit,
+    })
 }
 
 /// `?limit&page` for a list of share links: `(limit, page, offset)`. Never clamped: a
@@ -635,6 +681,21 @@ fn list_params_of(
     let (sort, oldest_first) = match single(&params, "sort")? {
         Some("deletedAt") if trash => (None, true),
         Some("-deletedAt") if trash => (None, false),
+        Some(s @ ("_publishAt" | "-_publishAt")) if !trash => {
+            let Some(read) = access.draft_read(c) else {
+                return Err(bad(
+                    "sorting by `_publishAt` needs permission to read drafts",
+                ));
+            };
+            // Every draft theirs to read: no row's pending publish needs hiding (P17).
+            let draft = (read.filter.is_some() || read.owner.is_some()).then(|| Box::new(read));
+            let sort = Sort {
+                target: Target::PublishAt { draft },
+                descending: s.starts_with('-'),
+                indexed: false,
+            };
+            (Some(sort), false)
+        }
         sort => (
             sort.map(|s| parse_sort(&visible, s).map_err(|e| bad(e.to_string())))
                 .transpose()?,
@@ -647,6 +708,14 @@ fn list_params_of(
     if let Some(cursor) = &after {
         if page.is_some() {
             return Err(bad("use either page or after, not both"));
+        }
+        if sort
+            .as_ref()
+            .is_some_and(|s| matches!(s.target, Target::PublishAt { .. }))
+        {
+            return Err(bad(
+                "sorting by `_publishAt` pages by number only; use page, not after",
+            ));
         }
         if !cursor.fits(sort.as_ref()) {
             return Err(bad("after doesn't match this sort; start again without it"));

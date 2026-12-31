@@ -105,7 +105,7 @@ test.describe("creating content types", () => {
       box = await review(page);
       expect(await said(box)).toEqual(["Price is renamed to Price (USD). What's in it moves with it."]);
       await box.getByRole("button", { name: "Save changes" }).click();
-      await expect(page.getByText("Saved. Products now has 4 fields.")).toBeVisible();
+      await expect(page.getByRole("main").getByText("Saved. Products now has 4 fields.")).toBeVisible();
       let stored = (await (await admin.get(`/api/${slug}/${docId}?depth=0`)).json()) as Record<string, unknown>;
       expect(stored).toMatchObject({ priceUsd: 12 });
       expect(stored).not.toHaveProperty("price");
@@ -116,7 +116,7 @@ test.describe("creating content types", () => {
       box = await review(page);
       expect(await said(box)).toEqual(["Category is removed. 1 of 1 products has one; it's deleted from it."]);
       await box.getByRole("button", { name: "Delete Category from 1 product and save" }).click();
-      await expect(page.getByText("Saved. Products now has 3 fields.")).toBeVisible();
+      await expect(page.getByRole("main").getByText("Saved. Products now has 3 fields.")).toBeVisible();
       await page.goto(`/admin/collections/${slug}/${docId}/`);
       await expect(page.getByRole("textbox", { name: "Price (USD)" })).toHaveValue("12");
       await expect(page.getByRole("combobox", { name: "Category" })).toHaveCount(0);
@@ -243,7 +243,7 @@ test.describe("deleting content types", () => {
       await expectAccessible(page);
       await d.getByRole("button", { name: "Delete Call to action" }).click();
       await expect(page).toHaveURL(/\/admin\/content-types\/$/);
-      await expect(page.getByText("Deleted Call to action.")).toBeVisible();
+      await expect(page.getByRole("main").getByText("Deleted Call to action.")).toBeVisible();
       expect((await admin.get(`/api/admin/collections/${block}`)).status()).toBe(404);
     } finally {
       await drop(admin, [block, pages]);
@@ -294,7 +294,7 @@ test.describe("deleting content types", () => {
       await d.getByRole("button", { name: "Delete Products and everything in it" }).click();
 
       await expect(page).toHaveURL(/\/admin\/content-types\/$/);
-      await expect(page.getByText("Deleted Products.")).toBeVisible();
+      await expect(page.getByRole("main").getByText("Deleted Products.")).toBeVisible();
       await expect(sidebar(page).locator(`a[href="/admin/collections/${slug}/"]`)).toHaveCount(0);
       expect((await admin.get(`/api/admin/collections/${slug}`)).status()).toBe(404);
       await expect.poll(() => objects(slug), { timeout: 30_000 }).toEqual([]);

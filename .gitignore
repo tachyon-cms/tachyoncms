@@ -6,3 +6,4 @@ crates/*/uploads
 /admin/test-results/
 /admin/playwright-report/
 /THIRD-PARTY-NOTICES
+__pycache__/

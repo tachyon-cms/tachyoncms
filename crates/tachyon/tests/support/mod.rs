@@ -97,7 +97,10 @@ pub async fn serve_with(pool: PgPool, options: tachyon_api::Options) -> (u16, Ad
         closed: true,
     };
     let (email, password) = ("admin@example.com", PASSWORD);
-    let setup = json!({"email": email, "name": "Ada", "password": password});
+    let token = tachyon_api::auth::setup_token::replace(&pool)
+        .await
+        .unwrap();
+    let setup = json!({"email": email, "name": "Ada", "password": password, "token": token});
     let (status, res) = anon.send(Method::POST, "/api/setup", Some(setup)).await;
     assert_eq!(status, 201, "setup: {res}");
     let login = json!({"email": email, "password": password, "bearer": true});

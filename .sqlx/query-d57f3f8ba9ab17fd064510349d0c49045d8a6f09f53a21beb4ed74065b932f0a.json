@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT 1 FROM jobs j\n               LEFT JOIN documents d ON d.id = j.document_id\n               WHERE j.tenant_id = $1 AND j.id = $2\n                 AND ((j.document_id IS NOT NULL\n                       AND (d.id IS NULL OR d.deleted_at IS NOT NULL\n                            OR d.updated_at > j.finished_at\n                            OR d.published_updated_at > j.finished_at))\n                      OR EXISTS (SELECT 1 FROM jobs o\n                                 WHERE o.tenant_id = j.tenant_id AND o.dedupe_key = j.dedupe_key\n                                   AND o.id <> j.id AND o.created_at > j.created_at))\n           ) AS \"changed!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "changed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d57f3f8ba9ab17fd064510349d0c49045d8a6f09f53a21beb4ed74065b932f0a"
+}

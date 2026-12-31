@@ -52,40 +52,75 @@ export async function request<T>(method: string, path: string, opts: Options = {
     headers.set("content-type", "application/json");
     body = JSON.stringify(opts.json);
   }
-  let res: Response, text: string;
-  // A send past its timeout is aborted as a lost connection, not as a cancel; the caller's
-  // signal goes on cancelling it. One controller for both, by hand: AbortSignal.any is too new.
-  const timer = opts.timeout ? new AbortController() : undefined;
-  let timedOut = false;
-  const late =
-    timer &&
-    setTimeout(() => {
-      timedOut = true;
-      timer.abort(new DOMException("The request timed out.", "TimeoutError"));
-    }, opts.timeout);
-  const cancel = () => timer?.abort(opts.signal?.reason);
-  if (timer && opts.signal?.aborted) cancel();
-  else if (timer) opts.signal?.addEventListener("abort", cancel, { once: true });
-  try {
-    res = await fetch(withQuery(path, opts.query), {
-      method,
-      headers,
-      body,
-      signal: timer?.signal ?? opts.signal,
-      credentials: "same-origin",
-      redirect: "error",
-    });
-    text = await res.text();
-  } catch (e) {
-    // Ours, however the browser words it (some reject a reasoned abort as a plain AbortError).
-    if (timedOut) throw networkError();
-    if (e instanceof DOMException && e.name === "AbortError") throw e;
-    throw networkError();
-  } finally {
-    clearTimeout(late);
-    opts.signal?.removeEventListener("abort", cancel);
+  const send = async () => {
+    // A send past its timeout is aborted as a lost connection, not as a cancel; the caller's
+    // signal goes on cancelling it. One controller for both, by hand: AbortSignal.any is too new.
+    const timer = opts.timeout ? new AbortController() : undefined;
+    let timedOut = false;
+    const late =
+      timer &&
+      setTimeout(() => {
+        timedOut = true;
+        timer.abort(new DOMException("The request timed out.", "TimeoutError"));
+      }, opts.timeout);
+    const cancel = () => timer?.abort(opts.signal?.reason);
+    if (timer && opts.signal?.aborted) cancel();
+    else if (timer) opts.signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      const res = await fetch(withQuery(path, opts.query), {
+        method,
+        headers,
+        body,
+        signal: timer?.signal ?? opts.signal,
+        credentials: "same-origin",
+        redirect: "error",
+      });
+      return { res, text: await res.text() };
+    } catch (e) {
+      // Ours, however the browser words it (some reject a reasoned abort as a plain AbortError).
+      if (timedOut) throw networkError();
+      if (e instanceof DOMException && e.name === "AbortError") throw e;
+      throw networkError();
+    } finally {
+      clearTimeout(late);
+      opts.signal?.removeEventListener("abort", cancel);
+    }
+  };
+  let { res, text } = await send();
+  // A busy or starting server says when to come back. A read is safe to send again, so it's
+  // tried once more before anyone is told; a write never is.
+  const wait = method.toUpperCase() === "GET" ? retryIn(res) : undefined;
+  if (wait !== undefined) {
+    await sleep(wait, opts.signal);
+    ({ res, text } = await send());
   }
   return answer(method, path, res.status, (n) => res.headers.get(n), text);
+}
+
+/** The longest Retry-After a read waits out by itself, in seconds. */
+const MAX_RETRY_WAIT = 5;
+
+/** A 503's Retry-After, when it's whole seconds no longer than `MAX_RETRY_WAIT`. */
+function retryIn(res: Response): number | undefined {
+  const value = res.headers.get("retry-after");
+  if (res.status !== 503 || value === null || !/^\d+$/.test(value.trim())) return undefined;
+  const seconds = Number(value);
+  return seconds <= MAX_RETRY_WAIT ? seconds : undefined;
+}
+
+function sleep(seconds: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const stop = () => {
+      clearTimeout(timer);
+      reject(new DOMException("The request was cancelled.", "AbortError"));
+    };
+    if (signal?.aborted) return stop();
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", stop);
+      resolve();
+    }, seconds * 1000);
+    signal?.addEventListener("abort", stop, { once: true });
+  });
 }
 
 function answer<T>(method: string, path: string, status: number, header: (name: string) => string | null, text: string): T {

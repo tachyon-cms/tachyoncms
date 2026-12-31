@@ -1,5 +1,6 @@
 //! Who is editing a document: `POST`, `GET` and `DELETE` on `/api/{collection}/{id}/lock`
-//! and `/api/globals/{slug}/lock`. A lock belongs to one take and its token, which the
+//! and `/api/globals/{slug}/lock`, and `GET /api/{collection}/locks` for a whole
+//! list. A lock belongs to one take and its token, which the
 //! taker keeps and sends back to renew or release it; only the token's hash is stored.
 //!
 //! Every route needs the right to change the document, so a caller who may only read it
@@ -35,7 +36,7 @@ use uuid::Uuid;
 
 use crate::access::Access;
 use crate::auth::{new_lock_token, token_hash};
-use crate::documents::may_change;
+use crate::documents::{collection, may_change};
 use crate::names::{Named, names};
 use crate::params::LockCheck;
 use crate::versions::{Doc, DocPath, GlobalPath, in_collection, of_global};
@@ -467,4 +468,43 @@ pub async fn release_global(
 ) -> Result<StatusCode, ApiError> {
     let d = global(&state, path)?;
     release_lock(&state, &access, d, &headers).await
+}
+
+/// The most locks `list` answers: more than any list page shows.
+// shortcut: the cap applies before the update-rights filter, so a caller with narrow rights
+// on a collection with over 1,000 live locks can miss some; filter in SQL when that happens.
+const LIST_LIMIT: i64 = 1000;
+
+/// `GET /api/{collection}/locks`: who holds each live lock in the collection, for the
+/// documents among them the caller may update [B1]. Never a token, never an email.
+pub async fn list(
+    State(state): State<AppState>,
+    access: Access,
+    Path(slug): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    access.scope(Action::Update, &slug)?;
+    let c = collection(&state, &slug)?;
+    access.may_write(Action::Update, &c)?;
+    access.user_id().ok_or_else(|| access.refuse())?;
+    c.schema
+        .lock_seconds()
+        .ok_or_else(|| ApiError::NotFound.coded("locking_off"))?;
+    let rows = locks::live_in(&state.pool, &slug, LIST_LIMIT).await?;
+    let ids: Vec<Uuid> = rows.iter().filter_map(|r| r.doc_id).collect();
+    let may = access.updatable_ids(&state.pool, &c, &ids).await?;
+    let rows: Vec<(Uuid, LockRow)> = rows
+        .into_iter()
+        .filter_map(|r| Some((r.doc_id.filter(|id| may.contains(id))?, r)))
+        .collect();
+    let users: Vec<Uuid> = rows.iter().map(|(_, r)| r.user_id).collect();
+    let named = names(&state, &access, &users).await?;
+    let mut out = Map::new();
+    for (id, r) in rows {
+        let name = named.get(&r.user_id).and_then(|n| n.name.clone());
+        out.insert(
+            id.to_string(),
+            json!({"lockedBy": {"id": r.user_id, "name": name}, "until": rfc3339(r.expires_at)}),
+        );
+    }
+    Ok(Json(json!({"locks": out})))
 }

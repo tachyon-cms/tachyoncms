@@ -223,9 +223,42 @@ fn ways(read: &Readable) -> impl Iterator<Item = (&Readable, Option<&Readable>)>
 fn status_expr(columns: &str) -> String {
     format!(
         "CASE WHEN {columns}status = 'draft' AND {columns}id IN (SELECT document_id FROM jobs \
-         WHERE kind = 'publish' AND state IN ('queued', 'running')) THEN 'scheduled' \
+         WHERE tenant_id = '{DEFAULT_TENANT}' AND kind = 'publish' \
+         AND state IN ('queued', 'running')) THEN 'scheduled' \
          ELSE {columns}status END"
     )
+}
+
+/// `SELECT … FROM jobs …`: the publishes queued or running, read from
+/// `jobs_pending_publish`, of this tenant as `jobs::pending_times` reads them.
+fn push_pending_publishes(qb: &mut QueryBuilder<Postgres>, select: &str) {
+    qb.push(format!("SELECT {select} FROM jobs WHERE tenant_id = "))
+        .push_bind(DEFAULT_TENANT)
+        .push(" AND kind = 'publish' AND state IN ('queued', 'running')");
+}
+
+/// ` LEFT JOIN …`: each document's soonest pending publish as `pending_publish_at`, for a
+/// sort by `_publishAt`. Uncorrelated, so it's read once per query and hashed, not probed
+/// per row.
+fn push_pending_join(qb: &mut QueryBuilder<Postgres>) {
+    qb.push(" LEFT JOIN (");
+    push_pending_publishes(qb, "document_id, min(run_at) AS pending_publish_at");
+    qb.push(" GROUP BY document_id) AS pending ON pending.document_id = documents.id");
+}
+
+/// `_status` equals `scheduled`, or is in a list holding it (`others`, the rest of the
+/// list): written so Postgres can start from the pending publishes and fetch only their
+/// documents, rather than work out every row's status. Means what `status_expr` means.
+fn push_scheduled_status(qb: &mut QueryBuilder<Postgres>, columns: &str, others: &[Scalar]) {
+    qb.push(format!("(({columns}status = 'draft' AND {columns}id IN ("));
+    push_pending_publishes(qb, "document_id");
+    qb.push("))");
+    if !others.is_empty() {
+        qb.push(format!(" OR {} = ANY(", status_expr(columns)));
+        bind_list(qb, &Target::Status, others);
+        qb.push(")");
+    }
+    qb.push(")");
 }
 
 fn expr_in(target: &Target, base: &Base) -> String {
@@ -240,6 +273,8 @@ fn expr_in(target: &Target, base: &Base) -> String {
         }
         Target::UpdatedAt => format!("{columns}updated_at"),
         Target::Field { path, kind } => field_expr_on(&base.json, path, *kind),
+        // From `push_pending_join`, which a list sorted by it joins.
+        Target::PublishAt { .. } => "pending_publish_at".to_owned(),
         Target::Via { .. } | Target::Row { .. } => {
             unreachable!("nested targets compile to EXISTS, never to an expression")
         }
@@ -314,6 +349,7 @@ fn bind_list(qb: &mut QueryBuilder<Postgres>, target: &Target, values: &[Scalar]
         Target::Status | Target::Field { .. } => {
             qb.push_bind(texts().collect::<Vec<_>>());
         }
+        Target::PublishAt { .. } => unreachable!("only a sort reads `_publishAt`"),
         Target::Via { .. } | Target::Row { .. } => {
             unreachable!("values bind against the innermost target")
         }
@@ -574,6 +610,19 @@ fn push_guards(
 }
 
 fn push_cond(qb: &mut QueryBuilder<Postgres>, c: &Cond, base: &Base) {
+    let scheduled = Scalar::Text("scheduled".into());
+    if c.target == Target::Status {
+        match (c.op, &c.value) {
+            (Op::Equals, Operand::One(v)) if *v == scheduled => {
+                return push_scheduled_status(qb, &base.columns, &[]);
+            }
+            (Op::In, Operand::Many(vs)) if vs.contains(&scheduled) => {
+                let others: Vec<Scalar> = vs.iter().filter(|v| **v != scheduled).cloned().collect();
+                return push_scheduled_status(qb, &base.columns, &others);
+            }
+            _ => {}
+        }
+    }
     let e = expr_in(&c.target, base);
     let compare = |qb: &mut QueryBuilder<Postgres>, sql_op: &str, v: &Scalar| {
         qb.push(&e).push(sql_op);
@@ -672,7 +721,10 @@ fn order_by_in(base: &Base, sort: Option<&Sort>) -> String {
     let e = expr_in(&s.target, base);
     match &s.target {
         Target::Id => format!("id {direction}"),
-        Target::Field { .. } => format!("{e} {direction} NULLS LAST, id DESC"),
+        Target::Field { .. } | Target::PublishAt { draft: None } => {
+            format!("{e} {direction} NULLS LAST, id DESC")
+        }
+        Target::PublishAt { draft: Some(_) } => unreachable!("push_order writes it, with binds"),
         _ => format!("{e} {direction}, id DESC"),
     }
 }
@@ -684,6 +736,8 @@ struct Scope<'a> {
     read: &'a Readable,
     filter: Option<&'a Filter>,
     trashed: bool,
+    /// Whether rows carry `pending_publish_at` (`push_pending_join`), for its sort.
+    pending: bool,
 }
 
 impl Scope<'_> {
@@ -711,10 +765,16 @@ fn push_from(qb: &mut QueryBuilder<Postgres>, s: &Scope<'_>) {
     if s.mixed() {
         qb.push(" FROM ");
         push_source(qb, s.collection_id, s.read);
+        if s.pending {
+            push_pending_join(qb);
+        }
         qb.push(" WHERE TRUE");
     } else {
-        qb.push(" FROM documents WHERE tenant_id = ")
-            .push_bind(DEFAULT_TENANT);
+        qb.push(" FROM documents");
+        if s.pending {
+            push_pending_join(qb);
+        }
+        qb.push(" WHERE tenant_id = ").push_bind(DEFAULT_TENANT);
         // A literal (not a bind) so the planner can match per-collection partial indexes.
         qb.push(format!(
             " AND collection_id = '{}' AND deleted_at IS {}NULL",
@@ -782,13 +842,19 @@ async fn list_from(
 
     let total = if q.count {
         let mut qb = QueryBuilder::<Postgres>::new("SELECT count(*)");
+        let scope = Scope {
+            pending: false,
+            ..scope
+        };
         push_from(&mut qb, &scope);
         Some(qb.build_query_scalar::<i64>().fetch_one(pool).await?)
     } else {
         None
     };
 
-    let next = if has_more && !near {
+    // A pending publish isn't a stored value a cursor can resume from either.
+    let by_number = near || matches!(q.sort.map(|s| &s.target), Some(Target::PublishAt { .. }));
+    let next = if has_more && !by_number {
         docs.last().map(|last| Cursor {
             value: sort_value(q.sort, last, last_key),
             id: last.id,
@@ -819,6 +885,7 @@ fn list_select<'q>(
         read: q.read,
         filter: q.filter,
         trashed: trash.is_some(),
+        pending: matches!(q.sort.map(|s| &s.target), Some(Target::PublishAt { .. })),
     };
     let base = scope.base();
     let (sort_expr, descending) = match q.sort {
@@ -833,6 +900,11 @@ fn list_select<'q>(
         .is_none()
         .then(|| q.filter.and_then(Filter::near))
         .flatten();
+    if q.after.is_some() && matches!(q.sort.map(|s| &s.target), Some(Target::PublishAt { .. })) {
+        return Err(DbError::InvalidQuery(
+            "sorting by `_publishAt` pages by number only",
+        ));
+    }
     if near.is_some() && q.after.is_some() {
         return Err(DbError::InvalidQuery(
             "results near a point are ordered by distance; page through them with page, not after",
@@ -881,7 +953,11 @@ fn list_select<'q>(
             let from = |qb: &mut QueryBuilder<Postgres>| {
                 qb.push(" FROM (");
                 push_way(qb, collection_id, way, unless);
-                qb.push(") AS documents WHERE TRUE");
+                qb.push(") AS documents");
+                if scope.pending {
+                    push_pending_join(qb);
+                }
+                qb.push(" WHERE TRUE");
                 if let Some(f) = q.filter {
                     qb.push(" AND ");
                     push_filter_in(qb, f, &base);
@@ -1033,9 +1109,34 @@ fn push_order(
                 " ORDER BY deleted_at {direction}, id {direction} LIMIT "
             ));
         }
-        None => {
-            qb.push(format!(" ORDER BY {} LIMIT ", order_by_in(base, sort)));
-        }
+        None => match sort {
+            Some(Sort {
+                target: target @ Target::PublishAt { draft: Some(draft) },
+                descending,
+                ..
+            }) => {
+                // Others' pending publishes sort as none, so the order never shows them (P17).
+                qb.push(" ORDER BY CASE WHEN ");
+                match base.json == "data" {
+                    // Mixed, a row is its draft exactly where `draft` reads it.
+                    true => {
+                        qb.push(format!("{}copy = 'draft'", base.columns));
+                    }
+                    false => {
+                        qb.push("TRUE");
+                        push_readable(qb, &base.columns, base.depth, draft);
+                    }
+                }
+                let direction = if *descending { "DESC" } else { "ASC" };
+                qb.push(format!(
+                    " THEN {} END {direction} NULLS LAST, id DESC LIMIT ",
+                    expr_in(target, base)
+                ));
+            }
+            _ => {
+                qb.push(format!(" ORDER BY {} LIMIT ", order_by_in(base, sort)));
+            }
+        },
     }
 }
 
@@ -1570,6 +1671,34 @@ pub async fn lock_trash_in(
     Ok(qb.build_query_scalar().fetch_all(conn).await?)
 }
 
+/// Locks up to `limit` documents of `collection_id` that went to the trash more than
+/// `older_than_days` days ago, in id order, whoever may reach them: the system sweep's
+/// share of the trash. Rows another transaction holds, such as a restore under way, are
+/// passed over, and so is each of `skip`.
+pub async fn lock_old_trash_in(
+    conn: &mut sqlx::PgConnection,
+    collection_id: Uuid,
+    schema_version: i32,
+    older_than_days: i32,
+    limit: i64,
+    skip: &[Uuid],
+) -> Result<Vec<Uuid>, DbError> {
+    crate::documents::check_schema(&mut *conn, collection_id, schema_version).await?;
+    Ok(sqlx::query_scalar!(
+        "SELECT id FROM documents
+         WHERE tenant_id = $1 AND collection_id = $2 AND deleted_at IS NOT NULL
+           AND deleted_at < now() - make_interval(days => $3) AND id <> ALL($5)
+         ORDER BY id LIMIT $4 FOR UPDATE SKIP LOCKED",
+        DEFAULT_TENANT,
+        collection_id,
+        older_than_days,
+        limit,
+        skip,
+    )
+    .fetch_all(conn)
+    .await?)
+}
+
 /// `lock_trash_in`, as a plain read that locks nothing: whether `read` reaches trashed
 /// document `id` of `collection_id`.
 pub async fn in_trash(
@@ -1598,6 +1727,7 @@ fn push_trash_where(
             read,
             filter: None,
             trashed: true,
+            pending: false,
         },
     );
     if let Some(id) = id {
@@ -1668,7 +1798,7 @@ fn null_tail(sort: Option<&Sort>, e: &str, cursor: &Cursor) -> Option<String> {
 /// sort reads it.
 fn sort_value(sort: Option<&Sort>, doc: &Document, key: Option<String>) -> Option<Scalar> {
     match &sort?.target {
-        Target::Via { .. } | Target::Row { .. } => None,
+        Target::Via { .. } | Target::Row { .. } | Target::PublishAt { .. } => None,
         Target::Id => Some(Scalar::Text(doc.id.to_string())),
         Target::Status => Some(Scalar::Text(doc.status.clone())),
         Target::CreatedAt => doc.created_at.format(&Rfc3339).ok().map(Scalar::Text),

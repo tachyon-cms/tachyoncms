@@ -40,10 +40,10 @@ test.describe("publish box", { tag: "@cross" }, () => {
 
     await page.getByRole("button", { name: "Move to Trash" }).click();
     await expect(page).toHaveURL(/\/admin\/collections\/pages\/$/);
-    await expect(page.getByText(`Moved “${name} again” to the Trash.`)).toBeVisible();
+    await expect(page.getByRole("main").getByText(`Moved “${name} again” to the Trash.`)).toBeVisible();
     expect((await admin.get(`/api/pages/${id}`)).status()).toBe(404);
     await page.getByRole("button", { name: "Undo" }).click();
-    await expect(page.getByText(`“${name} again” is back from the Trash.`)).toBeVisible();
+    await expect(page.getByRole("main").getByText(`“${name} again” is back from the Trash.`)).toBeVisible();
     await expect(page.getByRole("link", { name: `${name} again`, exact: true })).toBeVisible();
   });
 
@@ -153,7 +153,7 @@ test.describe("publish box", { tag: "@cross" }, () => {
     await theirs.getByRole("link", { name: `View ${live}`, exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/articles/${id}/$`));
     await expect(page.getByRole("heading", { level: 1, name: live })).toBeVisible();
-    await expect(page.getByText("You're reading the published copy, as it stands on the site. The draft behind it is hidden from you.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("You're reading the published copy, as it stands on the site. The draft behind it is hidden from you.")).toBeVisible();
     await expect(page.getByText("You can view this article but not change it.")).toBeVisible();
     await expect(page.getByRole("link", { name: "API URL" })).toHaveAttribute("href", `/api/articles/${id}`);
     await expect(page.locator("main .crumb")).toContainText("View article");
@@ -259,8 +259,10 @@ test.describe("publish box", { tag: "@cross" }, () => {
     );
     await signIn(page, "editor");
     await page.goto(doc.href);
-    await expect(page.getByRole("alert")).toContainText("Boom");
-    await expect(page.getByRole("alert")).toContainText("Request ID: req-access");
+    // The load error's own alert: a type another test deletes meanwhile can add the content-model banner.
+    const failed = page.getByRole("alert").filter({ hasText: "Boom" });
+    await expect(failed).toBeVisible();
+    await expect(failed).toContainText("Request ID: req-access");
     await expect(title(page)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Save" })).toHaveCount(0);
   });
@@ -270,15 +272,15 @@ test.describe("publish box", { tag: "@cross" }, () => {
     await signIn(page, "editor");
     await page.goto(doc.href);
     await page.getByRole("button", { name: "Move to Trash" }).click();
-    await expect(page.getByText(`Moved “${doc.name}” to the Trash.`)).toBeVisible();
+    await expect(page.getByRole("main").getByText(`Moved “${doc.name}” to the Trash.`)).toBeVisible();
     await page.getByRole("button", { name: "Undo" }).click();
-    await expect(page.getByText(`“${doc.name}” is back from the Trash.`)).toBeVisible();
+    await expect(page.getByRole("main").getByText(`“${doc.name}” is back from the Trash.`)).toBeVisible();
     await page.getByRole("link", { name: doc.name, exact: true }).click();
     await expect(title(page)).toHaveValue(doc.name);
     await page.goBack();
     await expect(page).toHaveURL(/\/admin\/collections\/pages\/$/);
     await expect(page.getByRole("link", { name: doc.name, exact: true })).toBeVisible();
-    await expect(page.getByText("to the Trash.")).toHaveCount(0);
+    await expect(page.getByRole("main").getByText("to the Trash.")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Undo" })).toHaveCount(0);
   });
 

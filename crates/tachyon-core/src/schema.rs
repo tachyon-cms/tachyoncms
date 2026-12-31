@@ -1089,6 +1089,14 @@ fn or_made(written: Option<&Labels>, made: impl FnOnce() -> Labels) -> Labels {
     }
 }
 
+/// The field has a read rule some callers may fail; `true` lets everyone read.
+pub(crate) fn read_ruled(f: &Field) -> bool {
+    f.access
+        .as_ref()
+        .and_then(|a| a.read.as_ref())
+        .is_some_and(|r| *r != crate::access::Rule::Bool(true))
+}
+
 /// Labels made from a block type's slug, which names one row: the slug as words, and that
 /// made plural (`hero` reads "Hero" and "Heroes", `features` stays "Features").
 fn labels_from(slug: &str) -> Labels {
@@ -2023,6 +2031,9 @@ pub enum SchemaError {
     /// A problem at a path in the schema, such as `fields.0.relationTo`.
     #[error("{path}: {message}")]
     At { path: String, message: String },
+    /// Several problems, each `At` its path, refused together.
+    #[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Several(Vec<SchemaError>),
     /// `source`, about the part of the schema at `path` (`fields.1.fields.0.maxLength`), so
     /// an editor can show it there. It reads as `source` does.
     // Raw, so thiserror doesn't take it as the cause: a chain would say it twice.
@@ -2039,6 +2050,14 @@ impl SchemaError {
         match self {
             Self::Located { source, .. } => source.into_unlocated(),
             e => e,
+        }
+    }
+
+    /// Its place, located or `At` one.
+    fn path_or_at(&self) -> Option<&str> {
+        match self {
+            Self::At { path, .. } => Some(path),
+            e => e.path(),
         }
     }
 
@@ -3556,6 +3575,95 @@ impl CollectionSchema {
             .find(|f| matches!(f.kind, FieldKind::Slug { .. }))
     }
 
+    /// Each slug made `from` a field with a read rule, as (slug, from): a write copies the
+    /// source's value into the slug, which shows it to everyone who reads the slug. A
+    /// source is a top-level field, so no group, array or block around it holds a rule.
+    pub fn slugs_from_ruled_fields(&self) -> Vec<(&str, &str)> {
+        let data = self.data();
+        data.iter()
+            .filter_map(|f| match &f.kind {
+                FieldKind::Slug { from: Some(from) } => Some((f.name.as_str(), from.as_str())),
+                _ => None,
+            })
+            .filter(|(_, from)| data.iter().any(|s| &s.name == from && read_ruled(s)))
+            .collect()
+    }
+
+    /// Refuses each slug made from a field with a read rule (`slugs_from_ruled_fields`),
+    /// at the slug's `from`; or at the field's `access.read` when the change adds that rule
+    /// to the field the slug was made from `before`, the schema as stored, `renames` applied.
+    pub fn check_slug_sources(
+        &self,
+        before: Option<&CollectionSchema>,
+        renames: &crate::diff::Renames,
+    ) -> Result<(), SchemaError> {
+        let located = self.located(self.data());
+        let loc = |name: &str| {
+            located
+                .iter()
+                .find(|(f, _)| f.name == name)
+                .map(|(_, loc)| loc.clone())
+                .unwrap_or_default()
+        };
+        let mut refused: Vec<SchemaError> = Vec::new();
+        for (slug, from) in self.slugs_from_ruled_fields() {
+            let message = format!(
+                "This slug can't be made from {from}, which some people can't read: its value would show in the slug."
+            );
+            let rule_added = before.is_some_and(|b| {
+                let (old_slug, old_from) = (
+                    crate::diff::old_path(renames, slug),
+                    crate::diff::old_path(renames, from),
+                );
+                let data = b.data();
+                let was_made_from = data.iter().any(|f| {
+                    f.name == old_slug
+                        && matches!(&f.kind, FieldKind::Slug { from: Some(was) } if *was == old_from)
+                });
+                was_made_from && data.iter().any(|s| s.name == old_from && !read_ruled(s))
+            });
+            // A built-in source has no place in the schema's JSON to point at.
+            let path = match (rule_added, loc(from)) {
+                (true, at) if !at.is_empty() => format!("{at}.access.read"),
+                _ => format!("{}.from", loc(slug)),
+            };
+            if !refused
+                .iter()
+                .any(|e| e.path_or_at() == Some(path.as_str()))
+            {
+                refused.push(SchemaError::At { path, message });
+            }
+        }
+        match refused.len() {
+            0 => Ok(()),
+            1 => Err(refused.remove(0)),
+            _ => Err(SchemaError::Several(refused)),
+        }
+    }
+
+    /// The read-ruled fields that slugs were made from `before` (the schema as stored) and
+    /// that had no read rule there, by their name now, each with the slug it fed, by its
+    /// stored name: documents keep slugs copied from them once the rule is in place.
+    pub fn ruled_slug_sources(
+        &self,
+        before: &CollectionSchema,
+        renames: &crate::diff::Renames,
+    ) -> Vec<(String, String)> {
+        let old = before.data();
+        self.data()
+            .iter()
+            .filter(|f| read_ruled(f))
+            .filter_map(|f| {
+                let was = crate::diff::old_path(renames, &f.name);
+                old.iter().find(|o| o.name == was && !read_ruled(o))?;
+                let slug = old.iter().find(
+                    |o| matches!(&o.kind, FieldKind::Slug { from: Some(from) } if *from == was),
+                )?;
+                Some((f.name.clone(), slug.name.clone()))
+            })
+            .collect()
+    }
+
     /// The shared blocks this schema's `blocks` fields name directly, each once, in schema
     /// order. Those name others in turn; `expand_placed` follows them.
     pub fn block_refs(&self) -> Vec<String> {
@@ -4313,6 +4421,15 @@ fn check_field<'f>(
             ..
         } if a > b => {
             return Err(pair("maxRows", "minRows is greater than maxRows"));
+        }
+        FieldKind::Slug { from: Some(source) }
+            if fields
+                .iter()
+                .any(|(s, _)| &s.name == source && s.virtual_path.is_some()) =>
+        {
+            return Err(invalid(format!(
+                "from can't name `{source}`, a virtual field: it holds no stored value to make a slug from"
+            )));
         }
         FieldKind::Slug { from: Some(source) }
             if !fields.iter().any(|(s, _)| {
