@@ -22,9 +22,11 @@ use sha2::{Digest, Sha256};
 /// Fields a release after the fixture's adds to a document's answer, as
 /// `(collection, field, release that adds it)`; `"*"` is every collection. They're taken
 /// out of the new answer before it's hashed, so the hash still compares what the old
-/// release stored. Empty: no release since v0.6.0 adds a field to any answer the seed
-/// records. An entry names one top-level field, as the answers are flat.
-const ALLOWED_NEW_FIELDS: &[(&str, &str, &str)] = &[];
+/// release stored. An entry names one top-level field, as the answers are flat.
+const ALLOWED_NEW_FIELDS: &[(&str, &str, &str)] = &[
+    // A pending publish or unpublish, on a document whose draft the reader may read (#655).
+    ("*", "_scheduled", "next release after v0.7.0"),
+];
 
 fn var(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set; see the file's header"))
