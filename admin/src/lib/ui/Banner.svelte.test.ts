@@ -33,6 +33,16 @@ test("banners that show at once are read together", async () => {
   await vi.waitFor(() => expect(said.text).toBe("One. Two."));
 });
 
+test("banners read together leave the region once both are gone", async () => {
+  const one = render(Banner, { props: { tone: "info", text: "One." } });
+  render(Banner, { props: { tone: "info", text: "Two." } });
+  await vi.waitFor(() => expect(said.text).toBe("One. Two."));
+  one.unmount();
+  expect(said.text).toBe("One. Two.");
+  cleanup();
+  expect(said.text).toBe("");
+});
+
 test("a banner gone before it is read is not read, and leaves the region empty", async () => {
   render(Banner, { props: { tone: "info", text: "Gone." } });
   cleanup();
