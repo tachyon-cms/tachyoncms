@@ -260,8 +260,45 @@ async fn s3_round_trip() {
     let storage = Storage::open("s3test", &c).unwrap();
     assert!(!storage.is_local());
     round_trip(&storage).await;
+    active_types_download_from_the_bucket(&storage).await;
 
     client_put_round_trip(&storage, true).await;
+}
+
+/// The bucket itself serves a page or an SVG as a download, and an image inline.
+async fn active_types_download_from_the_bucket(storage: &Storage) {
+    let id = Uuid::now_v7();
+    let from = source(br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#);
+    for (name, mime, want) in [
+        (
+            "a.svg",
+            "image/svg+xml",
+            Some("attachment; filename=\"a.svg\"; filename*=UTF-8''a.svg"),
+        ),
+        (
+            "a.html",
+            "text/html",
+            Some("attachment; filename=\"a.html\"; filename*=UTF-8''a.html"),
+        ),
+        ("a.png", "image/png", None),
+    ] {
+        let key = object_key(None, "media", id, name).unwrap();
+        storage.put_file(&key, &from, mime).await.unwrap();
+        let got = storage.get_range(&key, None).await.unwrap();
+        let disposition = got
+            .attributes
+            .get(&object_store::Attribute::ContentDisposition)
+            .map(|v| v.as_ref().to_owned());
+        assert_eq!(disposition.as_deref(), want, "{name}");
+        assert!(storage.stored_as(&key, mime).await.unwrap(), "{name}");
+        // An object stored inline, as SVGs were, is one for the walk to store again.
+        assert_eq!(
+            storage.stored_as(&key, "image/svg+xml").await.unwrap(),
+            want.is_some(),
+            "{name}"
+        );
+        storage.delete(&key).await.unwrap();
+    }
 }
 
 /// A client's put through a signed URL to a staging key, with the headers its instructions

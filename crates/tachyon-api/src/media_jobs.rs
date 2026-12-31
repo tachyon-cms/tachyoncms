@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool};
 use tachyon_core::uploads::{
-    ImageFormat, ImageSize, essence, numbered, rename_filenames, rename_sizes, sandboxed,
+    ImageFormat, ImageSize, numbered, rename_filenames, rename_sizes, sandboxed,
     suffixed_size_filename,
 };
 use tachyon_db::collections::Collection;
@@ -126,9 +126,10 @@ pub(crate) async fn run_regenerate(state: &AppState, job: &Job) -> Result<(), Jo
 
 /// Stores again, with the attributes `Storage::put_file` gives them now, the originals of
 /// active types on a bucket, which were stored before they were made downloads there. Queued
-/// once, by a migration, for a database that had files. A run takes a batch of live files
-/// after `after` and queues the next batch from the last, as a size walk goes; one cut off
-/// goes on from its batch, and storing a file again twice does no harm.
+/// by a migration, for a database that had files, each time those attributes change; an
+/// object stored so already is passed over. A run takes a batch of live files after `after`
+/// and queues the next batch from the last, as a size walk goes; one cut off goes on from its
+/// batch, and storing a file again twice does no harm.
 pub(crate) const FILE_ATTRIBUTES: &str = "file_attributes";
 const ATTRIBUTES_BATCH: i64 = 50;
 /// How many runs of a batch try a file its storage keeps refusing, before it's passed over
@@ -158,14 +159,22 @@ pub(crate) async fn run_attributes(state: &AppState, job: &Job) -> Result<(), Jo
         if leased.lost() {
             return Ok(());
         }
-        // Raster images, audio, video, PDF and sanitised SVG are served inline as before.
-        if !sandboxed(&f.mime_type) || essence(&f.mime_type) == "image/svg+xml" {
+        // Raster images, audio, video and PDF are served inline as before.
+        if !sandboxed(&f.mime_type) {
             continue;
         }
         let Some(storage) = state.media.storages.get(&f.storage) else {
             continue;
         };
         if storage.is_local() {
+            continue;
+        }
+        // One read of a byte, not a download and an upload, for what an earlier walk stored.
+        if storage
+            .stored_as(&f.key, &f.mime_type)
+            .await
+            .unwrap_or(false)
+        {
             continue;
         }
         // Kept while the file serves it; removed with it should the file go meanwhile. One
