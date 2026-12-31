@@ -771,6 +771,56 @@ pub async fn list_accounts(pool: &PgPool, role: Option<&str>) -> Result<Vec<Acco
     .collect())
 }
 
+/// What `host_set_password` did: sessions ended, whether a lockout was cleared, and the
+/// API keys that were live: revoked, unless the host kept them.
+#[derive(Debug)]
+pub struct HostReset {
+    pub sessions: u64,
+    pub was_locked: bool,
+    pub keys: i64,
+}
+
+/// `tachyon users set-password`'s change, in one transaction: `hash` becomes `user_id`'s
+/// password, their lockout clears, every session of theirs ends and, unless `keep_keys`,
+/// every API key, with the host's audit row (`user.password_set`, carrying `detail` and
+/// `keys_revoked`).
+pub async fn host_set_password(
+    pool: &PgPool,
+    user_id: Uuid,
+    hash: &str,
+    keep_keys: bool,
+    mut detail: serde_json::Map<String, Value>,
+) -> Result<HostReset, DbError> {
+    in_tx(pool, async |tx| {
+        lock_live_user(tx, user_id).await?;
+        set_password(&mut *tx, user_id, hash).await?;
+        let was_locked = clear_account_failures(&mut *tx, user_id).await?;
+        let sessions = revoke_all_sessions(&mut *tx, user_id).await?;
+        let keys = live_key_count(&mut *tx, user_id).await?;
+        if !keep_keys {
+            revoke_api_keys(&mut *tx, user_id).await?;
+        }
+        detail.insert(
+            "keys_revoked".into(),
+            (if keep_keys { 0 } else { keys }).into(),
+        );
+        let entry = crate::audit::Entry {
+            actor: crate::audit::Actor::Host,
+            action: "user.password_set",
+            subject: Some(("user", user_id)),
+            client: None,
+            detail: Value::Object(detail),
+        };
+        crate::audit::write(tx, &entry).await?;
+        Ok(End::Commit(HostReset {
+            sessions,
+            was_locked,
+            keys,
+        }))
+    })
+    .await
+}
+
 /// API keys of `user_id`'s that still work: not revoked, not expired.
 pub async fn live_key_count(db: impl sqlx::PgExecutor<'_>, user_id: Uuid) -> Result<i64, DbError> {
     Ok(sqlx::query_scalar!(
