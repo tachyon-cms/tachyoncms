@@ -36,7 +36,7 @@ const sent = () => vi.mocked(fetch).mock.calls.map((c) => String(c[0]));
 beforeEach(() => {
   theirs = { update: false, delete: false };
   session.schemas = [
-    { id: "posts", schemaVersion: 1, builtin: false, dataOnly: [], schema: { slug: "posts", fields: [{ name: "title", type: "text" }] } },
+    { id: "posts", schemaVersion: 1, builtin: false, dataOnly: [], schema: { slug: "posts", lockDocuments: false, fields: [{ name: "title", type: "text" }] } },
   ] as typeof session.schemas;
   vi.stubGlobal(
     "fetch",

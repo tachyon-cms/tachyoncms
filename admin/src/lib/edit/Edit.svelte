@@ -2,6 +2,7 @@
   import { setContext, tick, untrack } from "svelte";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import { beforeNavigate, goto } from "$app/navigation";
+  import { resolve } from "$app/paths";
   import { page } from "$app/state";
   import { ApiError } from "#lib/api/errors.ts";
   import { type Autosaver, autosaver } from "#lib/edit/autosave.ts";
@@ -18,6 +19,7 @@
     getSchedule,
     isCreateRedirect,
     loadDocument,
+    pathOf,
     publish,
     putSchedule,
     readDoc,
@@ -44,12 +46,14 @@
   import { t } from "#lib/i18n/t.ts";
   import { accountHref, builderHref, docHref, historyHref, listHref } from "#lib/nav.ts";
   import { countVersions } from "#lib/history/versions.ts";
+  import { createLock, type Holder, type Lock, type LockEvent, lockHeaders, lockSeconds } from "#lib/locks/lock.ts";
+  import { locksText } from "#lib/locks/text.ts";
   import FilePanel from "#lib/media/FilePanel.svelte";
   import { uploadOf } from "#lib/media/upload.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { dataFields } from "#lib/schema/data-fields.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
-  import { can, errorText, heldRequest, refreshAccess, session, type Field, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
+  import { beforeSignOut, can, errorText, heldRequest, refreshAccess, session, type Field, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
   import type { Role } from "#lib/users/roles.ts";
@@ -113,6 +117,35 @@
   let loadError = $state<Problem>();
   // Opened as its published copy: the draft isn't the caller's to read, nor the post to change.
   let liveCopy = $state(false);
+  // Someone else holds the lock (D9): the form stays read only until a take over.
+  let heldBy = $state.raw<Holder | null>(null);
+  // The LockedDialog's question while it's open, and the dialog itself, loaded only then.
+  let lockAsk = $state.raw<{ by: Holder; lastActive: string; self: boolean }>();
+  let LockedDialog = $state<typeof import("#lib/locks/LockedDialog.svelte").default>();
+  // locks.json is loaded: the banner and the publish box's line can say who holds it.
+  let lockWords = $state(false);
+  let lockError = $state<Problem>();
+  // Someone took the lock from this tab (D9): the form goes read only, autosave stops, and the
+  // TakenBanner, loaded only then, keeps what was typed to copy until Take back.
+  let taken = $state.raw<{ by: Holder; mode: "taken" | "retake" | "self" | "otherTab" } | null>(null);
+  let TakenBanner = $state<typeof import("#lib/locks/TakenBanner.svelte").default>();
+  let changedText: typeof import("#lib/locks/changes.ts").changedText | undefined;
+  // When this screen last saved, or opened the document: the banner's "since".
+  let savedAt = $state("");
+  const holder = $derived(heldBy ?? taken?.by ?? null);
+  // Held by you, in another tab [B2].
+  const lockSelf = $derived(!!holder && holder.id === session.me?.id);
+  // The publish box's read-only line while someone holds the lock, once locks.json is loaded.
+  const lockLine = $derived(holder && lockWords ? (lockSelf ? t("locks.otherTab") : t("locks.editingThis", { name: holder.name?.trim() || t("locks.someone") })) : "");
+  let lock: Lock | undefined;
+  // The open document's full read (document, access, schedule, diff), for a Take over.
+  let reread: (() => Promise<boolean>) | undefined;
+  let taking = false;
+  // The take failed outright (P32): the form stays editable, a status says so, and the next
+  // activity tries again.
+  let lockFailed = false;
+  let lockUnsure = $state("");
+  let retrying = false;
   let problem = $state<Problem>();
   let saving = $state(false);
   // Set on the way out after a trash, which the leave guard has no reason to stop.
@@ -225,7 +258,10 @@
     // A password write held for the last document is never sent once another opens.
     keysCtl?.abort();
     keysCtl = undefined;
-    form = access = loadError = problem = staleAsk = undefined;
+    form = access = loadError = problem = staleAsk = lockAsk = lockError = undefined;
+    heldBy = taken = null;
+    lockFailed = false;
+    lockUnsure = "";
     createdId = "";
     auto = null;
     held = liveCopy = false;
@@ -243,15 +279,20 @@
     if (!e) return;
     // What the create screen handed over, taken off the history entry at once, so leaving
     // before the load ends can't have Back replay it.
-    const created = m === "edit" && !!page.state.created;
+    const made = m === "edit" && !!page.state.created;
     const published = !!page.state.published;
-    const left = created ? page.state.unsaved : undefined;
-    const invited = created ? page.state.invited : undefined;
+    const handed = made ? page.state.unsaved : undefined;
+    const invited = made ? page.state.invited : undefined;
     // The trashed view's Restore landed here (D8): said once, as Create's handover is.
-    const restored = m === "edit" ? page.state.restored : undefined;
+    const back = m === "edit" ? page.state.restored : undefined;
     // eslint-disable-next-line svelte/no-navigation-without-resolve
-    if (created || restored) void goto(page.url.href, { shallow: true, replace: true, state: {} });
+    if (made || back) void goto(page.url.href, { shallow: true, replace: true, state: {} });
+    // The handovers belong to the first read only: a Take over's read again replays none.
+    let first = true;
     const start = (doc: Obj | null, a: DocAccess) => {
+      const [left, created, restored] = first ? [handed, made, back] : [undefined, false, undefined];
+      first = false;
+      savedAt = new Date().toISOString();
       access = a;
       stored = doc;
       loaded = doc && accountOf(doc);
@@ -279,7 +320,7 @@
       return;
     }
     const ctl = new AbortController();
-    loadDocument(s, i, { draft, signal: ctl.signal, global })
+    const read = () => loadDocument(s, i, { draft, signal: ctl.signal, global })
       .then(async ({ doc, access: a, published: p }) => {
         liveCopy = !!p;
         if (draft && !p) {
@@ -298,11 +339,160 @@
           [diff, diffUnknown] = [d ?? null, d === undefined];
         }
         start(doc, a);
+        return true;
       })
       .catch((err: unknown) => {
         if (!(err instanceof DOMException && err.name === "AbortError")) loadError = errorText(err);
+        return false;
       });
-    return () => ctl.abort();
+    reread = read;
+    // Users never lock [B3], nor does a caller who can't change the document (P14).
+    const seconds = !account && can(s, "update") ? lockSeconds(e.schema) : null;
+    if (seconds === null) {
+      void read();
+      return () => ctl.abort();
+    }
+    const l = (lock = createLock({ path: pathOf({ slug: s, id: i, global }), seconds, me: session.me?.id ?? "", on: onLock }));
+    // The take first, so the copy read is never older than it [B8]. A take that fails outright
+    // leaves the document unlocked here; the server still checks every write.
+    void l
+      .take()
+      .catch(() => null)
+      .then((ev) => {
+        if (ctl.signal.aborted) return;
+        if (!ev) void unsure();
+        else if (ev.kind === "locked") void locked(ev);
+        return read();
+      });
+    return () => {
+      ctl.abort();
+      l.stop();
+      if (lock === l) lock = undefined;
+    };
+  }
+
+  /** What the lock loop says after the first take, which the load handles: a renew or a write
+   * found it taken, or a re-take after a lapse found someone [B5]. A lapse itself is quiet (R7). */
+  function onLock(ev: LockEvent) {
+    if (ev.kind === "taken") void tookAway(ev.by, ev.by.id === session.me?.id ? "self" : "taken");
+    else if (ev.kind === "locked" && ev.retake) void tookAway(ev.by, ev.self ? "otherTab" : "retake");
+  }
+
+  /** The form goes read only and the TakenBanner says who, once its words and code load. */
+  async function tookAway(by: Holder, mode: "taken" | "retake" | "self" | "otherTab") {
+    taken = { by, mode };
+    lockAsk = lockError = undefined;
+    try {
+      const [b, c] = await Promise.all([import("#lib/locks/TakenBanner.svelte"), import("#lib/locks/changes.ts"), locksText().then(() => (lockWords = true))]);
+      [TakenBanner, changedText] = [b.default, c.changedText];
+    } catch (err) {
+      lockError = errorText(err);
+    }
+  }
+
+  /** A write refused with 423 (D9): someone took over or holds a lapsed lock. Not a problem to
+   * show: the lock says it was taken, and the banner follows. */
+  function lockRefused(err: unknown): boolean {
+    if (!lock || !(err instanceof ApiError && err.status === 423 && err.code === "locked")) return false;
+    lock.taken((err.extra.lockedBy as Holder | null | undefined) ?? { id: "", name: null });
+    return true;
+  }
+
+  /** Any input, click or key in the form keeps the lock renewing (R7), and after a failed take
+   * takes again (P32). */
+  function onActivity() {
+    lock?.activity();
+    void activity();
+  }
+  $effect(() => {
+    const el = formEl;
+    if (!el) return;
+    // Listened for here: svelte-check refuses click and key handlers on a <form>.
+    for (const k of ["input", "click", "keydown"]) el.addEventListener(k, onActivity);
+    return () => {
+      for (const k of ["input", "click", "keydown"]) el.removeEventListener(k, onActivity);
+    };
+  });
+
+  /** The form goes read only, and the dialog says who holds it once its words and code load. */
+  async function locked(ev: { by: Holder; lastActive: string; self: boolean }) {
+    heldBy = ev.by;
+    taken = null;
+    lockError = undefined;
+    try {
+      const [m] = await Promise.all([import("#lib/locks/LockedDialog.svelte"), locksText().then(() => (lockWords = true))]);
+      LockedDialog = m.default;
+      if (heldBy === ev.by) lockAsk = ev;
+    } catch (err) {
+      lockError = errorText(err);
+    }
+  }
+
+  /** A take that failed outright (P32): said in the status region, filled after it's mounted. */
+  async function unsure() {
+    lockFailed = true;
+    try {
+      await locksText();
+      await tick();
+      if (lockFailed) lockUnsure = t("locks.unsure");
+    } catch (err) {
+      lockError = errorText(err);
+    }
+  }
+
+  /** After a failed take, the next activity on the form takes again; a take that answers ends
+   * the doubt, and one that finds someone else asks as opening would have. */
+  async function activity() {
+    const l = lock;
+    if (!lockFailed || retrying || !l) return;
+    retrying = true;
+    try {
+      const ev = await l.take();
+      if (lock !== l) return;
+      lockFailed = false;
+      lockUnsure = "";
+      if (ev.kind === "locked") await locked(ev);
+    } catch {
+      // Still unsure: the status stays, and the next activity tries again.
+    } finally {
+      retrying = false;
+    }
+  }
+
+  /** Take over, Edit here or a confirmed Take back: take the lock from whoever holds it, read
+   * their last save, then edit (D9). Someone else taking it meanwhile asks again. */
+  async function takeOver() {
+    const l = lock;
+    if (!l || taking) return;
+    taking = true;
+    try {
+      const ev = await l.take(true);
+      if (lock !== l) return;
+      if (ev.kind === "locked") return void (await locked(ev));
+      // Their last save, with access, schedule and diff read afresh; a failed read says so and
+      // the form stays read only.
+      const ok = await reread?.();
+      if (lock !== l) return;
+      // The banner keeps Take over to try again, and the load error shows above it. After a Take
+      // back this tab holds the lock again, so the TakenBanner goes and only the error stays.
+      if (!ok) return void ([lockAsk, taken] = [undefined, null]);
+      lockAsk = undefined;
+      heldBy = taken = null;
+      await tick();
+      title?.focus();
+    } catch (err) {
+      lockAsk = undefined;
+      lockError = errorText(err);
+    } finally {
+      taking = false;
+    }
+  }
+
+  /** View only: the dialog closes, the banner stays, and focus starts at the title. */
+  async function viewOnly() {
+    lockAsk = undefined;
+    await tick();
+    title?.focus();
   }
 
   const action = $derived(mode === "create" ? "create" : "update");
@@ -313,7 +503,7 @@
   // Access answers name a field in a list's rows without the row's index (`items.label`).
   const answer = (path: string) => access?.fields?.[accessPath(path)];
   const readOnly = (f: Field, path: string) =>
-    answer(path)?.[action] !== true || !!adminOf(f).readOnly || !!f.virtual || (mode === "edit" && access?.update !== true);
+    answer(path)?.[action] !== true || !!adminOf(f).readOnly || !!f.virtual || (mode === "edit" && access?.update !== true) || !!holder;
   const fieldState = (f: Field, path: string): FieldState => ({
     readOnly: readOnly(f, path),
     errors: fieldErrors.get(path) ?? [],
@@ -356,6 +546,7 @@
   async function refused(err: unknown) {
     // Left while it was held: nothing was sent, and there's nowhere to say so.
     if (err instanceof DOMException && err.name === "AbortError") return;
+    if (lockRefused(err)) return;
     // A new user whose answer never came may exist (D20 Network): said so, and a retry's 409
     // isn't taken for someone else's account. Nothing is sent again by itself.
     if (users && mode === "create" && err instanceof ApiError && (err.status === 0 || err.status >= 500)) {
@@ -526,7 +717,12 @@
         problem = { text: t("account.user.changedThere") };
         return undefined;
       }
-      if (got.outcome === "reloaded") reload(got.doc);
+      // Theirs, read whole as opening reads it: access, schedule and diff afresh.
+      if (got.outcome === "reloaded") {
+        changes = {};
+        // A failed read still shows theirs, so autosave doesn't meet the stale answer again.
+        if (!(reread && (await reread()))) reload(got.doc);
+      }
       // Kept: an autosave would only ask again every interval, so it waits for a save by hand.
       held = got.outcome === "kept";
       return got.outcome === "retried" || got.outcome === "mine" ? got.value : undefined;
@@ -653,6 +849,7 @@
       );
       auto = done ? { kind: "saved", at: new Date().toISOString() } : null;
     } catch (err) {
+      if (lockRefused(err)) return void (auto = null);
       const detail = err instanceof ApiError && err.status === 0 ? t("autosave.offline") : errorText(err).text;
       auto = { kind: "failed", detail };
       // The autosaver waits for the next change; Try again is the editor's call.
@@ -695,6 +892,8 @@
       await saved(answer);
       return true;
     } catch (err) {
+      // Taken over: the panel keeps the old file, and the file picked is picked again after Take back.
+      if (lockRefused(err)) return false;
       // The panel says it wasn't replaced; what the server said of other fields goes on them, and
       // a refusal of the whole write (no right to it, another account here) where a save's goes.
       if (err instanceof ApiError && (err.status === 403 || session.switched)) await refused(err);
@@ -717,6 +916,7 @@
       await saved(answer);
       return true;
     } catch (err) {
+      if (lockRefused(err)) return false;
       const others = err instanceof ApiError ? err.errors.filter((e) => !e.path.startsWith("uploadEdits")) : [];
       if (err instanceof ApiError && (err.status === 403 || session.switched)) await refused(err);
       else if (others.length) await showErrors(others);
@@ -753,6 +953,7 @@
     // A save by hand landed (Save, or the save before Publish, Unpublish or Schedule):
     // autosave held after "Keep editing" can go on.
     held = false;
+    savedAt = new Date().toISOString();
     if (!drafts) return;
     stored = answer;
     if (sched?.publishAt) waiting = true;
@@ -834,7 +1035,7 @@
       try {
         sched = await putSchedule(target, { unpublishAt });
       } catch (err) {
-        problem = { ...errorText(err), text: t("publish.unpublishNotSet") };
+        if (!lockRefused(err)) problem = { ...errorText(err), text: t("publish.unpublishNotSet") };
       }
     });
     return done;
@@ -925,12 +1126,12 @@
     try {
       // Set before the chain moves on, so an autosave queued behind it finds the screen leaving.
       await serial(async () => {
-        await heldRequest("DELETE", `/api/${slug}/${encodeURIComponent(id)}`);
+        await heldRequest("DELETE", `/api/${slug}/${encodeURIComponent(id)}`, { headers: lockHeaders() });
         leaving = true;
       });
       await goto(listHref(slug), { state: { trashed: { slug, id, title: heading } } });
     } catch (err) {
-      problem = errorText(err);
+      if (!lockRefused(err)) problem = errorText(err);
     } finally {
       saving = false;
     }
@@ -942,7 +1143,7 @@
     await goto(listHref(slug), { state: { trashed: { slug, id, title: heading } } });
   }
 
-  const editable = $derived(!!form && (mode === "create" || access?.update === true));
+  const editable = $derived(!!form && (mode === "create" || access?.update === true) && !holder);
   // A boolean, so an access reload (D19) that leaves the answer as it was keeps the autosaver.
   // A new user is made with its account keys, which only Create user sends (D6).
   const mayAutosave = $derived(editable && (mode !== "create" || (!upload && !users && session.access?.collections[slug]?.update === true)));
@@ -960,14 +1161,25 @@
   beforeNavigate((nav) => {
     // The address taking a new document's id isn't leaving it.
     if (nav.shallow) return;
+    // Leaving for another screen gives the lock up at once (D9); closing or reloading the tab
+    // is pagehide's, and a link back to this same document isn't leaving it.
+    const l = lock;
+    if (stays(nav) || !l || nav.willUnload || nav.to?.url.pathname === nav.from?.url.pathname) return;
+    void l.release();
+    // A beforeNavigate after this one may still cancel; the editor stays, so takes it again.
+    nav.complete?.catch((e: unknown) => void (e instanceof Error && e.message === "navigation cancelled" && lock === l && retake(l, false)));
+  });
+
+  /** Whether leaving waits on what's unsaved: for the autosave, a confirm or the browser's own question. */
+  function stays(nav: Parameters<Parameters<typeof beforeNavigate>[0]>[0]): boolean {
     // A tab another account took over can't save anything, so there's nothing to keep.
     // Text an editor can't read counts as a change too, as it does for Save.
     // So does a file picked on create, which only the first save sends.
-    if (leaving || !(dirty || context.invalid.size || (mode === "create" && file)) || session.switched) return;
+    if (leaving || !(dirty || context.invalid.size || (mode === "create" && file)) || session.switched) return false;
     // Create moving to the document it made, which gets what was typed on the way.
-    if (isCreateRedirect(nav.to?.url)) return;
+    if (isCreateRedirect(nav.to?.url)) return false;
     // Closing or reloading the tab: the browser asks, in its own words.
-    if (nav.type === "leave") return nav.cancel();
+    if (nav.type === "leave") return (nav.cancel(), true);
     const to = nav.to?.url;
     if (saver && to && !context.invalid.size) {
       // What's waiting to autosave goes first (D13 Leaving); the question only if it can't.
@@ -980,10 +1192,41 @@
         // eslint-disable-next-line svelte/no-navigation-without-resolve -- where the editor was going, as given
         else void goto(to).finally(() => (leaving = false));
       });
-      return;
+      return true;
     }
-    if (!confirm(t("edit.leave"))) nav.cancel();
+    if (confirm(t("edit.leave"))) return false;
+    nav.cancel();
+    return true;
+  }
+
+  /** Takes the lock again for a tab that gave it up but stays: a cancelled leave, a failed
+   * sign-out or a page back from the back/forward cache. Someone else holding it now asks as
+   * opening does. With `read`, a take that holds reads the document again, as opening does
+   * [B8], unless there's typing to keep: then the save's stale check speaks for what changed. */
+  function retake(l: Lock, read: boolean) {
+    // A tab showing someone else's lock (View only, or taken over) gave nothing up.
+    if (holder) return;
+    void l.take().then(
+      (ev) => {
+        if (lock !== l) return;
+        if (ev.kind === "locked") void locked(ev);
+        else if (ev.kind === "held" && read && !dirty) void reread?.();
+      },
+      () => void (lock === l && unsure()),
+    );
+  }
+  // A sign-out that failed after giving the lock up takes it again.
+  $effect(() => {
+    beforeSignOut.retake = () => void (lock && retake(lock, false));
+    return () => {
+      beforeSignOut.retake = undefined;
+    };
   });
+
+  /** Back from the back/forward cache: pagehide gave the lock up, so this tab takes it again. */
+  function onpageshow(e: PageTransitionEvent) {
+    if (e.persisted && lock) retake(lock, true);
+  }
 
   function onkeydown(e: KeyboardEvent) {
     if (e.key.toLowerCase() !== "s" || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
@@ -996,7 +1239,8 @@
   }
 </script>
 
-<svelte:window {onkeydown} onclickcapture={(e) => (clicked = e.target instanceof Element ? e.target.closest("button") : null)} />
+<svelte:document onvisibilitychange={() => lock?.visible(document.visibilityState === "visible")} />
+<svelte:window {onkeydown} onpagehide={() => lock?.release(true)} {onpageshow} onclickcapture={(e) => (clicked = e.target instanceof Element ? e.target.closest("button") : null)} />
 
 <svelte:head>
   <!-- Your account's layout titles the page instead. -->
@@ -1035,6 +1279,23 @@
     </div>
     {#if loadError}<Banner text={loadError.text} requestId={loadError.requestId} />{/if}
     {#if liveCopy}<Banner tone="info" text={t("edit.liveCopy")} />{/if}
+    {#if lockError}<Banner text={lockError.text} requestId={lockError.requestId} />{/if}
+    <div role="status">{#if lockUnsure}<Banner tone="info" live={false} text={lockUnsure} />{/if}</div>
+    {#if heldBy && lockWords && !lockAsk}
+      <!-- Its words are said once, in the dialog; the banner only stays to offer Take over. -->
+      <Banner tone="info" live={false} text={lockSelf ? t("locks.otherTab") : t("locks.viewing", { name: heldBy.name?.trim() || t("locks.someone") })}>
+        <button type="button" onclick={takeOver}>{lockSelf ? t("locks.editHere") : t("locks.takeOver")}</button>
+      </Banner>
+    {/if}
+    {#if taken && TakenBanner}
+      <TakenBanner
+        by={taken.by}
+        since={zoned(savedAt)}
+        mode={taken.mode}
+        onretake={takeOver}
+        changes={() => (form && schema && changedText ? changedText(form, schema.fields) : "")}
+      />
+    {/if}
     {#if notice}<Banner tone="info" live={false} text={notice} />{/if}
     <div role="status">{#if said}<Banner tone="info" live={false} text={said} />{/if}</div>
     {#if form}
@@ -1125,7 +1386,7 @@
                 {mode}
                 label={global ? label.singular : inline}
                 {global}
-                readOnly={!editable}
+                readOnly={lockLine || !editable}
                 {saving}
                 disabled={blocked}
                 {status}
@@ -1167,6 +1428,16 @@
           publishing={staleAsk.publishing}
           returnTo={staleAsk.returnTo}
           onchoose={choose}
+        />{/if}
+      {#if lockAsk && LockedDialog}<LockedDialog
+          by={lockAsk.by}
+          lastActive={lockAsk.lastActive}
+          self={lockAsk.self}
+          label={global ? label.singular : inline}
+          {global}
+          onback={() => goto(global ? resolve("/") : listHref(slug))}
+          onview={viewOnly}
+          ontake={takeOver}
         />{/if}
     {/if}
   {/if}

@@ -95,8 +95,12 @@ test.describe("drafts", { tag: "@cross" }, () => {
     await expect(box(page).getByText("Changes since scheduling will wait for the next publish.")).toBeVisible();
     await expectAccessible(page);
 
-    // And it survives a reload, read from the server.
+    // And it survives a reload, read from the server. A reload whose old page's release hasn't
+    // landed finds the lock held by "another tab" [B2]: always so in WebKit with a route set,
+    // which drops a keepalive request sent on unload.
+    const took = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith(`/api/articles/${doc.id}/lock`));
     await page.reload();
+    if ((await took).status() === 409) await page.getByRole("dialog", { name: "You're editing this in another tab." }).getByRole("button", { name: "Edit here" }).click();
     await expect(statusLine(page)).toHaveText("Status: Scheduled");
 
     await button(page, "Cancel the schedule").click();
@@ -324,11 +328,12 @@ test.describe("drafts", { tag: "@cross" }, () => {
 // Articles autosave 2 s after the last change (schema.json).
 const INTERVAL = 2000;
 const autosaved = (page: Page) => box(page).getByText(/^Saved \d{1,2}:\d{2}\s?[AP]M \(autosaved\)$/);
+// Writes to the articles, not the lock's take and renews, which change no document.
 const articleWrites = (page: Page, id?: string) => {
   const seen: string[] = [];
   page.on("request", (r) => {
     const url = new URL(r.url());
-    if (["PATCH", "POST"].includes(r.method()) && url.pathname.startsWith(`/api/articles${id ? `/${id}` : ""}`)) seen.push(`${r.method()} ${url.pathname}${url.search}`);
+    if (["PATCH", "POST"].includes(r.method()) && !url.pathname.endsWith("/lock") && url.pathname.startsWith(`/api/articles${id ? `/${id}` : ""}`)) seen.push(`${r.method()} ${url.pathname}${url.search}`);
   });
   return seen;
 };
@@ -490,12 +495,14 @@ test.describe("autosave", { tag: "@cross" }, () => {
 });
 
 /** A page made through the API, and its edit screen's address. */
+/** A page in a collection that doesn't lock (schema.json), so a second tab of the same account
+ * can save over it: the stale check is what's under test here, not the lock. */
 async function newPage(api: APIRequestContext) {
   const title = uniqueTitle("Page");
-  const res = await api.post("/api/pages", { data: { title } });
+  const res = await api.post("/api/notes_unlocked", { data: { title } });
   expect(res.status(), await res.text()).toBe(201);
   const { id } = (await res.json()) as { id: string };
-  return { id, title, href: `/admin/collections/pages/${id}/` };
+  return { id, title, href: `/admin/collections/notes_unlocked/${id}/` };
 }
 
 test.describe("stale", { tag: "@cross" }, () => {
@@ -519,7 +526,7 @@ test.describe("stale", { tag: "@cross" }, () => {
     await expect(dialog(page)).toBeVisible();
     return doc;
   }
-  const title = async (api: APIRequestContext, id: string) => ((await (await api.get(`/api/pages/${id}`)).json()) as { title: string }).title;
+  const title = async (api: APIRequestContext, id: string) => ((await (await api.get(`/api/notes_unlocked/${id}`)).json()) as { title: string }).title;
 
   test("a second context saves first → dialog; Save my changes", async ({ page, admin, newContext }) => {
     const doc = await savedElsewhere(page, admin, newContext);
@@ -734,7 +741,8 @@ test.describe("autosave on create", { tag: "@cross" }, () => {
     await expect(statusLine(page)).toHaveText("Status: Draft");
     const sent: string[] = [];
     page.on("request", (r) => {
-      if (r.url().includes(`/api/articles/${doc.id}`) && ["PATCH", "DELETE"].includes(r.method())) sent.push(r.method());
+      // Not the lock's release on the way out, which writes no document.
+      if (r.url().includes(`/api/articles/${doc.id}`) && !r.url().endsWith("/lock") && ["PATCH", "DELETE"].includes(r.method())) sent.push(r.method());
     });
     let release = () => {};
     const held = new Promise<void>((r) => (release = r));

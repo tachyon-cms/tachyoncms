@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { heldRequest, type Schema } from "#lib/session.svelte.ts";
+import { heldRequest, type Schema, session, signOut } from "#lib/session.svelte.ts";
+import { sendFile } from "#lib/media/upload.ts";
 import { createLock, lockHeaders, lockSeconds, type LockEvent } from "./lock.ts";
 
 vi.mock("#lib/session.svelte.ts", async (load) => {
@@ -183,8 +184,8 @@ test("takes and renews are held over a re-sign-in, as every other call is", asyn
   lock.activity();
   await vi.advanceTimersByTimeAsync(100_000);
   expect(vi.mocked(heldRequest).mock.calls.slice(-2)).toEqual([
-    ["POST", `${PATH}/lock`, { json: {} }],
-    ["POST", `${PATH}/lock`, { json: { lockToken: "tcl_a" } }],
+    ["POST", `${PATH}/lock`, { json: {}, timeout: 15_000 }],
+    ["POST", `${PATH}/lock`, { json: { lockToken: "tcl_a" }, timeout: 15_000 }],
   ]);
   lock.stop();
 });
@@ -381,6 +382,22 @@ test("release sends the token with keepalive and forgets it", async () => {
   lock.stop();
 });
 
+test("signing out releases the lock first, while the cookie still holds", async () => {
+  const { lock } = make();
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  vi.stubGlobal("location", { replace: vi.fn() });
+  await signOut();
+  const sent = fetchMock.mock.calls.slice(1).map(([u, init]) => `${init.method} ${u}`);
+  expect(sent).toEqual([`DELETE ${PATH}/lock`, "POST /api/auth/logout"]);
+  expect(lock.headers()).toEqual({ "tachyon-if-not-locked": "true" });
+  lock.stop();
+  // Without a lock, signing out sends only the sign-out.
+  fetchMock.mockClear();
+  await signOut();
+  expect(fetchMock.mock.calls.map(([u, init]) => `${init.method} ${u}`)).toEqual(["POST /api/auth/logout"]);
+});
+
 test("a failed release is ignored", async () => {
   const { lock } = make();
   answers.push(ok("tcl_a"));
@@ -432,9 +449,179 @@ test("stopping an old lock keeps the newer one's headers", async () => {
   answers.push(ok("tcl_a"), ok("tcl_b"));
   await a.take();
   await b.take();
-  expect(lockHeaders()["tachyon-lock-token"]).toBe("tcl_b");
+  expect((await lockHeaders()())["tachyon-lock-token"]).toBe("tcl_b");
   a.stop();
-  expect(lockHeaders()["tachyon-lock-token"]).toBe("tcl_b");
+  expect((await lockHeaders()())["tachyon-lock-token"]).toBe("tcl_b");
   b.stop();
-  expect(lockHeaders()).toEqual({});
+  expect(await lockHeaders()()).toEqual({});
+});
+
+test("write headers come at once with no take on its way, and after the take answers with one", async () => {
+  const { lock } = make();
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  let headers: Record<string, string> | undefined;
+  void lockHeaders()().then((h) => (headers = h));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(headers?.["tachyon-lock-token"]).toBe("tcl_a");
+  // A renew whose answer is held back: the headers wait for it, then carry its token.
+  let answer: (v: { lockToken: string; until: string }) => void = () => {};
+  vi.mocked(heldRequest).mockImplementationOnce(() => new Promise((r) => (answer = r as typeof answer)));
+  vi.setSystemTime(Date.now() + 250_000);
+  const renewing = lock.take();
+  headers = undefined;
+  void lockHeaders()().then((h) => (headers = h));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(headers).toBeUndefined();
+  answer({ lockToken: "tcl_n", until: "2026-12-24T12:15:00Z" });
+  await renewing;
+  await vi.advanceTimersByTimeAsync(0);
+  expect(headers?.["tachyon-lock-token"]).toBe("tcl_n");
+  lock.stop();
+});
+
+test("a renew answering a new token long after it left (held over a re-sign-in) is a new take, not a takeover", async () => {
+  const { lock, events } = make();
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  let answer: (v: { lockToken: string; until: string }) => void = () => {};
+  vi.mocked(heldRequest).mockImplementationOnce(() => new Promise((r) => (answer = r as typeof answer)));
+  // Sent fresh, answered after the row's duration.
+  const renewing = lock.take();
+  vi.setSystemTime(Date.now() + 400_000);
+  answer({ lockToken: "tcl_n", until: "2026-12-24T12:15:00Z" });
+  expect(await renewing).toEqual({ kind: "held", until: "2026-12-24T12:15:00Z" });
+  expect(events.map((e) => e.kind)).toEqual(["held", "held"]);
+  expect(lock.headers()["tachyon-lock-token"]).toBe("tcl_n");
+  lock.stop();
+});
+
+/** A renew whose answer the test gives, standing for one held over a re-sign-in. */
+function heldRenew() {
+  let answer: (v: { lockToken: string; until: string }) => void = () => {};
+  vi.mocked(heldRequest).mockImplementationOnce(() => new Promise((r) => (answer = r as typeof answer)));
+  return (lockToken: string) => answer({ lockToken, until: "2026-12-24T12:15:00Z" });
+}
+
+test("a write waiting behind a held renew says it's waiting, and an abort ends the wait with nothing sent", async () => {
+  const { lock } = make();
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  const answer = heldRenew();
+  void lock.take();
+  session.expired = true;
+  const ctl = new AbortController();
+  const onHold = vi.fn();
+  const headers = lockHeaders({ signal: ctl.signal, onHold });
+  const sending = sendFile("posts", new File(["x"], "a.png"), {}, { onProgress: () => {}, signal: ctl.signal, onHold, id: "d1", headers });
+  // The upload's request: never made.
+  const xhr = vi.fn();
+  vi.stubGlobal("XMLHttpRequest", xhr);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onHold).toHaveBeenCalled();
+  ctl.abort();
+  await expect(sending).rejects.toMatchObject({ name: "AbortError" });
+  expect(xhr).not.toHaveBeenCalled();
+  // Aborted before it waits: rejected at once.
+  await expect(lockHeaders({ signal: ctl.signal })()).rejects.toMatchObject({ name: "AbortError" });
+  session.expired = false;
+  answer("tcl_a");
+  lock.stop();
+});
+
+test("a renew that never answers fails after its timeout, so writes waiting on it go on", async () => {
+  const { lock, events } = make();
+  answers.push(ok("tcl_a"));
+  await lock.take();
+  // A connection that has died: nothing comes back until the request is aborted.
+  fetchMock.mockImplementationOnce((_u: string, init: RequestInit) => new Promise((_r, fail) => init.signal?.addEventListener("abort", () => fail(init.signal?.reason))));
+  const renewing = lock.take();
+  let headers: Record<string, string> | undefined;
+  void lockHeaders()().then((h) => (headers = h));
+  await vi.advanceTimersByTimeAsync(14_999);
+  expect(headers).toBeUndefined();
+  await vi.advanceTimersByTimeAsync(1);
+  await expect(renewing).rejects.toMatchObject({ status: 0 });
+  await vi.advanceTimersByTimeAsync(0);
+  // As any renew that fails outright: the lock keeps its token and tries again at the next tick.
+  expect(headers?.["tachyon-lock-token"]).toBe("tcl_a");
+  expect(events.map((e) => e.kind)).toEqual(["held"]);
+  lock.stop();
+});
+
+test("a write started on one document never carries the next one's token", async () => {
+  const a = createLock({ path: "/api/posts/d1", seconds: 300, me: "u1", on: () => {} });
+  answers.push(ok("tcl_a"));
+  await a.take();
+  const answer = heldRenew();
+  void a.take();
+  const headers = lockHeaders();
+  let sent: Record<string, string> | undefined;
+  void headers().then((h) => (sent = h));
+  // The screen moves to another document while the write waits.
+  a.stop();
+  const b = createLock({ path: "/api/posts/d2", seconds: 300, me: "u1", on: () => {} });
+  answers.push(ok("tcl_b"));
+  await b.take();
+  answer("tcl_a");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(sent).toEqual({});
+  b.stop();
+});
+
+test("a first take that timed out but landed: the next take finds the lock in your name and takes it back without the other-tab dialog", async () => {
+  const { lock, events } = make();
+  const dead = () => fetchMock.mockImplementationOnce((_u: string, init: RequestInit) => new Promise((_r, fail) => init.signal?.addEventListener("abort", () => fail(init.signal?.reason))));
+  const mine = problem(409, { code: "locked", lockedBy: { id: "u1", name: "Ann" }, lastActive: "2026-12-24T12:00:00Z" });
+  dead();
+  const first = lock.take();
+  first.catch(() => {});
+  await vi.advanceTimersByTimeAsync(15_000);
+  await expect(first).rejects.toMatchObject({ status: 0 });
+  answers.push(mine, ok("tcl_b"));
+  expect(await lock.take()).toEqual({ kind: "held", until: "2026-12-24T12:05:00Z" });
+  expect(posts().slice(-2).map(bodyOf)).toEqual([{}, { takeOver: true }]);
+  expect(events.map((e) => e.kind)).toEqual(["held"]);
+  expect(lock.headers()["tachyon-lock-token"]).toBe("tcl_b");
+  lock.stop();
+});
+
+test("without an unanswered take, or held by someone else, a 409 still asks", async () => {
+  const mine = problem(409, { code: "locked", lockedBy: { id: "u1", name: "Ann" }, lastActive: "2026-12-24T12:00:00Z" });
+  const theirs = problem(409, { code: "locked", lockedBy: { id: "u2", name: "Ana" }, lastActive: "2026-12-24T12:00:00Z" });
+  // Your other tab, on a plain first take: the dialog.
+  const a = make();
+  answers.push(mine);
+  expect(await a.lock.take()).toMatchObject({ kind: "locked", self: true });
+  a.lock.stop();
+  // After an unanswered take, someone else's lock: the dialog, never a silent takeover.
+  const b = make();
+  fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+  await expect(b.lock.take()).rejects.toMatchObject({ status: 0 });
+  answers.push(theirs);
+  expect(await b.lock.take()).toMatchObject({ kind: "locked", self: false });
+  expect(posts().map(bodyOf).some((x) => x.takeOver)).toBe(false);
+  b.lock.stop();
+});
+
+test("only the take straight after an unanswered one is silent: after a release, or a retry that used it, a 409 naming you asks (P37)", async () => {
+  const mine = () => problem(409, { code: "locked", lockedBy: { id: "u1", name: "Ann" }, lastActive: "2026-12-24T12:00:00Z" });
+  // Released after the unanswered take: the next take asks.
+  const a = make();
+  fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+  await expect(a.lock.take()).rejects.toMatchObject({ status: 0 });
+  void a.lock.release();
+  answers.push(mine());
+  expect(await a.lock.take()).toMatchObject({ kind: "locked", self: true });
+  a.lock.stop();
+  // A retry that failed on a server error used it up; the one after asks.
+  const b = make();
+  fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+  await expect(b.lock.take()).rejects.toMatchObject({ status: 0 });
+  answers.push(problem(500, { title: "Server error" }));
+  await expect(b.lock.take()).rejects.toMatchObject({ status: 500 });
+  answers.push(mine());
+  expect(await b.lock.take()).toMatchObject({ kind: "locked", self: true });
+  expect(posts().map(bodyOf).some((x) => x.takeOver)).toBe(false);
+  b.lock.stop();
 });

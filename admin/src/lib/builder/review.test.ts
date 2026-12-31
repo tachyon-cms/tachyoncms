@@ -536,3 +536,23 @@ test("a content type being created says what it starts with", () => {
   expect(createLine(products)).toBe("Creates Products with 4 fields.");
   expect(createLine({ ...products, fields: [{ name: "title", type: "text" }] })).toBe("Creates Products with 1 field.");
 });
+
+test("a lock change gets its own line, and other option changes keep theirs", () => {
+  const p = preview([{ type: "collectionOptionsChanged" }]);
+  const lines = (lock: Schema["lockDocuments"], was: Schema["lockDocuments"] = undefined) =>
+    texts(reviewOf(p, { ...ctx, baseline: { ...baseline, lockDocuments: was }, draft: { ...draft, lockDocuments: lock } }).safe);
+  expect(lines(false)).toEqual(["Turns off the warning when someone else is editing posts."]);
+  expect(lines(undefined, false)).toEqual(["Turns on the warning when someone else is editing posts."]);
+  expect(lines({ duration: 600 })).toEqual(["A lock on posts now lasts 10 minutes."]);
+  expect(lines({ duration: 60 })).toEqual(["A lock on posts now lasts 1 minute."]);
+  expect(lines(true)).toEqual(["Changes how posts are listed and linked."]);
+  expect(lines({ duration: 300 })).toEqual(["Changes how posts are listed and linked."]);
+});
+
+test("a global's lock lines name the global", () => {
+  const g = (l?: Schema["lockDocuments"]): Schema => ({ slug: "settings", kind: "global", labels: { singular: "Site settings" }, fields: [], lockDocuments: l });
+  const p = preview([{ type: "collectionOptionsChanged" }]);
+  const run = (l: Schema["lockDocuments"]) => texts(reviewOf(p, { ...ctx, baseline: g(), draft: g(l) }).safe);
+  expect(run(false)).toEqual(["Turns off the warning when someone else is editing Site settings."]);
+  expect(run({ duration: 900 })).toEqual(["A lock on Site settings now lasts 15 minutes."]);
+});

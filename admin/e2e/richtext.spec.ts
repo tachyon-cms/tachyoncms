@@ -25,12 +25,12 @@ const read = async (api: APIRequestContext, id: string) =>
 const storedAs = (api: APIRequestContext, id: string, name: string, want: unknown) =>
   expect.poll(async () => (await read(api, id))[name], { timeout: 3 * INTERVAL + 5000 }).toEqual(want);
 
-/** Every write to stories the page makes. */
+/** Every write to stories the page makes, not counting the lock's take and renews. */
 function writes(page: Page) {
   const seen: string[] = [];
   page.on("request", (r) => {
     const url = new URL(r.url());
-    if (["PATCH", "POST", "PUT"].includes(r.method()) && url.pathname.startsWith("/api/stories")) seen.push(`${r.method()} ${url.pathname}${url.search}`);
+    if (["PATCH", "POST", "PUT"].includes(r.method()) && url.pathname.startsWith("/api/stories") && !url.pathname.endsWith("/lock")) seen.push(`${r.method()} ${url.pathname}${url.search}`);
   });
   return seen;
 }
