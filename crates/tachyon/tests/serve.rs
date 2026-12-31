@@ -121,12 +121,20 @@ fn spawn(pool: &sqlx::PgPool, port: u16, log: &std::path::Path, envs: &[(&str, &
     )
 }
 
+/// A port for a server a test starts, free when asked. Not one the OS picks: those come from
+/// the ephemeral range (32768 up on Linux, 49152 up on macOS), which every client connection
+/// the suite opens draws from too, so one could take it before the server binds. Below that,
+/// spread by process ID so two runs on one machine rarely meet.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20_000 + (std::process::id() % 1000) as u16 * 10;
+    loop {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 2000;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// Sent as `?token=` on the setup page; it must never reach the log.
@@ -478,10 +486,8 @@ async fn a_second_sigterm_skips_the_rest_of_the_delay(pool: sqlx::PgPool) {
 async fn two_servers_started_together_both_come_up(pool: sqlx::PgPool) {
     let dir = tempfile::tempdir().unwrap();
     let logs = [dir.path().join("a.log"), dir.path().join("b.log")];
-    // Both bound at once, so the OS can't hand the same port out twice.
-    let held = [(); 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-    let ports = held.each_ref().map(|l| l.local_addr().unwrap().port());
-    drop(held);
+    // Two calls never give the same port: each takes the next one.
+    let ports = [free_port(), free_port()];
     let pool_ref = &pool;
     let started: Vec<(Server, bool)> = std::thread::scope(|s| {
         let both: Vec<_> = (0..2)

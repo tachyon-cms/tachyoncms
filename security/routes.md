@@ -73,6 +73,7 @@ While it migrates at startup, the server answers every other path with a 503 fro
 | GET | `/api/{collection}/trash/{id}` | Rules | CredentialOnly | yes | Trashed |
 | DELETE | `/api/{collection}/trash/{id}` | Rules | AnonymousWrites | no | Trashed |
 | GET | `/api/{collection}/access` | Rules | CredentialOnly | no | Document |
+| GET | `/api/{collection}/locks` | Rules | CredentialOnly | no | Collection |
 | GET | `/api/{collection}/file/{filename}` | Rules | CredentialOnly | yes | File |
 | POST | `/api/{collection}/trash/{id}/restore` | Rules | AnonymousWrites | yes | Trashed |
 | GET | `/api/{collection}/{id}` | Rules | CredentialOnly | yes | Document |
