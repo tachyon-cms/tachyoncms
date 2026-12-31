@@ -695,16 +695,35 @@ async fn folders_behind(state: &AppState, path: &str) -> Option<SchemaAt> {
 /// A slug nothing holds costs one cheap query (`catch_up`) and is answered as before.
 async fn caught_up_on_unknown(state: &AppState, req: Request) -> Request {
     let (mut parts, body) = req.into_parts();
-    let params = RawPathParams::from_request_parts(&mut parts, state).await;
-    let unknown = params.is_ok_and(|params| {
-        params.iter().any(|(k, slug)| {
-            matches!(k, "collection" | "slug") && state.schemas.get(slug).is_none()
-        })
-    });
-    if unknown && let Err(error) = state.schemas.catch_up(&state.pool).await {
-        tracing::warn!(%error, "couldn't catch up on a schema change");
+    let route = parts
+        .extensions
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    if let Some(name) = route.and_then(schema_param) {
+        let params = RawPathParams::from_request_parts(&mut parts, state).await;
+        let unknown = params.is_ok_and(|params| {
+            params
+                .iter()
+                .any(|(k, slug)| k == name && state.schemas.get(slug).is_none())
+        });
+        if unknown && let Err(error) = state.schemas.catch_up(&state.pool).await {
+            tracing::warn!(%error, "couldn't catch up on a schema change");
+        }
     }
     Request::from_parts(parts, body)
+}
+
+/// The path parameter of `route` that names a collection or global, if one does. Listed,
+/// not guessed from the name: `/api/admin/roles/{slug}` names a role, which no catch-up
+/// can find.
+fn schema_param(route: &str) -> Option<&'static str> {
+    if route.starts_with("/api/globals/") || route.starts_with("/api/admin/collections/") {
+        Some("slug")
+    } else if route.starts_with("/api/{collection}") {
+        Some("collection")
+    } else {
+        None
+    }
 }
 
 /// The collection and version `res` refused a write as `SchemaChanged` at, if it did.
@@ -879,6 +898,15 @@ mod tests {
             .unwrap();
         schemas.catch_up(&pool).await.unwrap();
         assert!(schemas.get("posts").is_none());
+    }
+
+    #[test]
+    fn only_collection_and_global_routes_catch_up_on_a_slug() {
+        assert_eq!(schema_param("/api/{collection}/{id}"), Some("collection"));
+        assert_eq!(schema_param("/api/globals/{slug}/publish"), Some("slug"));
+        assert_eq!(schema_param("/api/admin/collections/{slug}"), Some("slug"));
+        assert_eq!(schema_param("/api/admin/roles/{slug}"), None);
+        assert_eq!(schema_param("/api/publish-batch"), None);
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
