@@ -23,6 +23,7 @@
     loadingMore = false,
     onmore,
     own,
+    held = () => undefined,
     busy = false,
     ontrash,
     picked,
@@ -41,6 +42,8 @@
     onmore?: () => void;
     /** Each file's own answer, where the list read them (`rowAccess`). */
     own?: Map<string, DocAccess>;
+    /** "{name} is editing" for a file someone else holds the lock on (D10, P38). */
+    held?: (doc: Doc) => string | undefined;
     busy?: boolean;
     ontrash?: (doc: Doc) => void;
     /** Whether a file is picked for a bulk action; without it, no checkboxes show. */
@@ -79,6 +82,7 @@
     {@const name = str(d.filename) || d.id}
     {@const thumb = str(d.thumbnailURL)}
     {@const mine = may(schema.slug, "update", own, d.id)}
+    {@const by = held(d)}
     <li class="tile" class:on={picked?.(d.id)}>
       {#if picked && pickable(d.id)}
         <label class="pick">
@@ -103,7 +107,9 @@
             <span class="type">{kind(d)}</span>
           {/if}
         </span>
-        <span class="name">{name}</span>
+        <!-- The lock's words are in the link, so its name says them too: "menu.pdf, Ana is editing". -->
+        <span class="name">{#if by}<Icon name="lock" />{/if}{name}{#if by}<span class="vh">,</span>{/if}</span>
+        {#if by}<span class="meta held">{by}</span>{/if}
         {#if processing(d, upload)}<span class="meta">{t("media.processing")}</span>{/if}
         {#if !mine}<span class="meta">{t("list.viewOnly")}</span>{/if}
       </a>
@@ -211,6 +217,17 @@
     padding: 0.125rem 0.75rem 0;
     color: var(--c-muted);
     font-size: 0.875rem;
+  }
+  .name :global(svg.icon) {
+    margin-right: 0.25rem;
+    vertical-align: -0.2em;
+  }
+  /* The lock's words show on hover and focus, and always on a narrow or touch screen, as the
+     list's do. Opacity, not visibility, keeps them in the link's name. */
+  @media (min-width: 960px) and (hover: hover) {
+    .tile:not(:hover):not(:focus-within) .held {
+      opacity: 0;
+    }
   }
   .tile > a {
     padding-bottom: 0.5rem;

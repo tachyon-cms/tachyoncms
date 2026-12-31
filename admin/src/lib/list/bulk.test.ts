@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { addText } from "#lib/i18n/t.ts";
 import trashText from "#lib/i18n/trash.json";
 import usersText from "#lib/i18n/users.json";
+import { session } from "#lib/session.svelte.ts";
 import { allMatching, failure, undoChange, move, pool, publish, purge, restore, running, summary, trash, unpublish, type Item } from "./bulk.ts";
 
 const fetchMock = vi.fn<typeof fetch>();
@@ -309,4 +310,87 @@ test("a refused restore keeps its first error and the server's errors", async ()
   fetchMock.mockImplementation(async (url) => (String(url).includes("/id1/") ? json(422, { title: "Validation failed", status: 422, errors }) : json(200, {})));
   const out = await restore("posts", items(2));
   expect(out.failed).toEqual([{ item: { id: "id1", title: "Doc 1" }, reason: "the draft: must be unique", errors, code: undefined, requestId: undefined }]);
+});
+
+const locked = (body: Record<string, unknown>) => json(423, { title: "Locked", status: 423, code: "locked", detail: "Ana is editing this document.", ...body });
+const headersOf = (n: number) => new Headers(fetchMock.mock.calls[n][1]?.headers);
+
+test("bulk writes ask not to land on held documents", async () => {
+  fetchMock.mockImplementation(async () => json(200, {}));
+  await trash("posts", items(1));
+  await unpublish("posts", items(1));
+  await move("posts", items(1), null);
+  await publish("posts", items(1));
+  expect(fetchMock).toHaveBeenCalledTimes(4);
+  for (let n = 0; n < 4; n++) {
+    expect(headersOf(n).get("tachyon-if-not-locked")).toBe("true");
+    expect(headersOf(n).has("tachyon-lock-token")).toBe(false);
+  }
+  // Users have no locks [B3]: their delete goes as it always did.
+  fetchMock.mockClear();
+  await trash("users", items(1), undefined, undefined, true);
+  expect(headersOf(0).has("tachyon-if-not-locked")).toBe(false);
+});
+
+test("a 423 reads as who is editing it", async () => {
+  fetchMock.mockImplementation(async (url) =>
+    String(url).endsWith("/id1") ? locked({ lockedBy: { id: "u2", name: "Ana" } }) : String(url).endsWith("/id2") ? locked({ lockedBy: null }) : new Response(null, { status: 204 }),
+  );
+  const out = await trash("posts", [items(1)[0], { id: "id1", title: "Spring sale" }, items(1, 2)[0]]);
+  expect(out.failed.map((f) => f.reason)).toEqual(["Ana is editing it", "Someone is editing it"]);
+  // A name keeps its capital in the sentence; the withheld one reads as any other reason.
+  expect(summary("trash", { done: [], failed: out.failed }, { one: "post", other: "posts" })).toContain("Spring sale (Ana is editing it) and Doc 2 (someone is editing it).");
+});
+
+test("a 423 without the locked code still keeps the holder's capital", async () => {
+  fetchMock.mockImplementation(async () => json(423, { title: "Locked", status: 423, lockedBy: { id: "u2", name: "Ana" } }));
+  for (const out of [await trash("posts", items(1)), await unpublish("posts", items(1)), await move("posts", items(1), null)]) {
+    expect(failure(out.failed[0])).toBe("Doc 0 (Ana is editing it)");
+  }
+});
+
+test("a locked entry stops the batch and publishes nothing until Publish the others", async () => {
+  fetchMock.mockImplementation(async () => locked({ lockedBy: { id: "u2", name: "Ana" }, entries: [{ index: 1, collection: "posts", id: "id1", lockedBy: { id: "u2", name: "Ana" } }] }));
+  const out = await publish("posts", items(3));
+  expect(calls().map((c) => c.url)).toEqual(["/api/publish-batch"]);
+  expect(out.done).toEqual([]);
+  expect(out.failed).toEqual([{ item: items(1, 1)[0], reason: "Ana is editing it", named: true, code: "locked" }]);
+  expect(out.held).toEqual([items(1)[0], items(1, 2)[0]]);
+  expect(summary("publish", out, { one: "post", other: "posts" })).toBe("Published 0 posts. 1 couldn't be published: Doc 1 (Ana is editing it). 2 not published yet.");
+  expect(summary("publish", { done: [], failed: [], held: items(1) }, { one: "post", other: "posts" })).toBe("Published 0 posts. 1 not published yet.");
+  fetchMock.mockReset();
+  fetchMock.mockImplementation(async () => json(200, { docs: [] }));
+  const again = await publish("posts", out.held!);
+  expect(calls().map((c) => c.url)).toEqual(["/api/publish-batch"]);
+  expect((JSON.parse(String(calls()[0].body)) as { documents: { id: string }[] }).documents.map((d) => d.id)).toEqual(["id0", "id2"]);
+  expect(again).toEqual({ done: out.held, failed: [] });
+});
+
+test("a 423 in the first chunk sends no second chunk", async () => {
+  fetchMock.mockImplementation(async () => locked({ lockedBy: null, entries: [{ index: 0, collection: "posts", id: "id0", lockedBy: null }] }));
+  const all = items(102);
+  const out = await publish("posts", all);
+  expect(calls()).toHaveLength(1);
+  expect(out.failed.map((f) => [f.item.id, f.reason])).toEqual([["id0", "Someone is editing it"]]);
+  expect(out.held).toEqual(all.slice(1));
+  expect(out.done).toEqual([]);
+});
+
+test("a 423 naming none of the chunk fails the chunk rather than holding it for ever", async () => {
+  fetchMock.mockImplementation(async () => locked({ lockedBy: { id: "u2", name: "Ana" } }));
+  const out = await publish("posts", items(2));
+  expect(out.failed.map((f) => f.reason)).toEqual(["Ana is editing it", "Ana is editing it"]);
+  expect(out.held).toBeUndefined();
+});
+
+test("a 423 for your own other tab says so", async () => {
+  session.me = { id: "me", email: "me@example.com", role: "admin", name: "Me" };
+  try {
+    fetchMock.mockImplementation(async () => locked({ lockedBy: { id: "me", name: "Me" } }));
+    const out = await unpublish("posts", items(1));
+    expect(out.failed[0].reason).toBe("You're editing this in another tab.");
+    expect(failure(out.failed[0])).toBe("Doc 0 (you're editing this in another tab)");
+  } finally {
+    session.me = null;
+  }
 });

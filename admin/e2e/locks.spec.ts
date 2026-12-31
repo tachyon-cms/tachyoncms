@@ -308,6 +308,74 @@ test.describe("Locks", () => {
     await openHeld(page, slug, id);
   });
 
+  test("the list marks a row someone else is editing", async ({ page, admin }) => {
+    const slug = await collection(admin);
+    const id = await make(admin, slug);
+    const editor = await apiAs(USERS.editor.email);
+    const took = await editor.post(`/api/${slug}/${id}/lock`, { data: {} });
+    expect(took.status(), await took.text()).toBe(200);
+    await signIn(page, "admin");
+    await page.goto(`/admin/collections/${slug}/`);
+    // Chrome sets the hidden comma apart, being out of flow ("Spring sale , Eddie"); a reader still pauses there.
+    const link = page.getByRole("link", { name: /Spring sale.* ?, Eddie Editor is editing$/ });
+    await link.focus();
+    await expect(link.getByText("Eddie Editor is editing", { exact: true })).toBeVisible();
+    await expect(link.locator("svg.icon")).toBeVisible();
+    await expectAccessible(page);
+    await atNarrow(page);
+
+    // A media library's grid marks the file's tile the same way (P38).
+    const files = await collection(admin, { upload: {}, versions: undefined, admin: { hidden: true }, fields: [] });
+    const made = await admin.post(`/api/${files}`, {
+      multipart: { file: { name: "menu.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\n%%EOF\n") }, _data: "{}" },
+    });
+    expect(made.status(), await made.text()).toBe(201);
+    const file = ((await made.json()) as { id: string }).id;
+    const held = await editor.post(`/api/${files}/${file}/lock`, { data: {} });
+    expect(held.status(), await held.text()).toBe(200);
+    await page.goto(`/admin/collections/${files}/`);
+    const tile = page.getByRole("list", { name: "Locked articles" }).getByRole("link", { name: /menu\.pdf ?, Eddie Editor is editing$/ });
+    await tile.focus();
+    await expect(tile.getByText("Eddie Editor is editing", { exact: true })).toBeVisible();
+    await expect(tile.locator("svg.icon")).toBeVisible();
+    await expectAccessible(page);
+    await atNarrow(page);
+  });
+
+  test("bulk publish with one post held reports it and publishes the others on request", async ({ page, admin }) => {
+    const slug = await collection(admin);
+    const ids = [await make(admin, slug), await make(admin, slug), await make(admin, slug)];
+    const editor = await apiAs(USERS.editor.email);
+    const took = await editor.post(`/api/${slug}/${ids[1]}/lock`, { data: {} });
+    expect(took.status(), await took.text()).toBe(200);
+    const heldTitle = ((await (await admin.get(`/api/${slug}/${ids[1]}?draft=true`)).json()) as { title: string }).title;
+    await signIn(page, "admin");
+    await page.goto(`/admin/collections/${slug}/`);
+    await page.getByRole("checkbox", { name: "Select all on this page" }).check();
+    const bar = page.getByRole("region", { name: "Bulk actions" });
+    // P16: one batch refused for the lock, and no single publishes behind it.
+    const singles: string[] = [];
+    page.on("request", (r) => r.method() === "POST" && /\/publish$/.test(r.url()) && singles.push(r.url()));
+    const refused = page.waitForResponse((r) => r.url().endsWith("/api/publish-batch"));
+    await bar.getByRole("button", { name: "Publish", exact: true }).click();
+    expect((await refused).status()).toBe(423);
+    await expect(bar.getByRole("status")).toHaveText(`Published 0 locked articles. 1 couldn't be published: ${heldTitle} (Eddie Editor is editing it). 2 not published yet.`);
+    const others = bar.getByRole("button", { name: "Publish the others" });
+    await expect(others).toBeVisible();
+    await expectAccessible(page);
+    await atNarrow(page);
+
+    const sent = page.waitForRequest((r) => r.url().endsWith("/api/publish-batch"));
+    await others.click();
+    expect(((await sent).postDataJSON() as { documents: { id: string }[] }).documents.map((d) => d.id).sort()).toEqual([ids[0], ids[2]].sort());
+    // P39: the first refusal stays in the summary.
+    await expect(bar.getByRole("status")).toHaveText(`Published 2 locked articles. 1 couldn't be published: ${heldTitle} (Eddie Editor is editing it).`);
+    await expect(others).toHaveCount(0);
+    expect(singles).toEqual([]);
+    const status = async (id: string) => ((await (await admin.get(`/api/${slug}/${id}?draft=true`)).json()) as { status: string }).status;
+    expect([await status(ids[0]), await status(ids[1]), await status(ids[2])]).toEqual(["published", "draft", "published"]);
+  });
+
   test("a content type with locking off, and users, open without a lock", async ({ page, admin, newContext }) => {
     const slug = await collection(admin, { lockDocuments: false });
     const id = await make(admin, slug);
