@@ -1,6 +1,6 @@
 import { request } from "@playwright/test";
 import { ADMIN, PASSWORD, expect, expectAccessible, ownInstall, signIn, tab, test } from "./fixtures.ts";
-import { seedFailedJob } from "./jobs.ts";
+import { seedFailedJob, seedQueuedJob } from "./jobs.ts";
 
 // Tools › Jobs (spec D2, D5) on an install of its own: the jobs list is install-wide, so the
 // shared install's other tests would change its rows and counts under it.
@@ -72,5 +72,58 @@ test.describe("Tools › Jobs", { tag: "@cross" }, () => {
     await expect(panel).toContainText("The server stopped while it ran.");
     await expect(panel).toContainText("Gave up after attempt 2.");
     await expectAccessible(page);
+  });
+
+  // Last: it adds a failed job, which the tests above count.
+  test("retry a failed job and cancel a queued one by keyboard alone", async ({ page }) => {
+    seedFailedJob(own!.db, { kind: "hash_files", errorCode: "storage", attempts: 5, maxAttempts: 5, finishedAgo: "1 hour", createdBy: ADMIN.email });
+    seedQueuedJob(own!.db, { kind: "schema_preview", dueIn: "1 day", createdBy: ADMIN.email });
+    /** Tabs on until `target` has focus, at most `stops` times. */
+    const tabTo = async (target: import("@playwright/test").Locator, stops = 15) => {
+      for (let i = 0; i < stops && !(await target.evaluate((el) => el === document.activeElement)); i++) await tab(page);
+      await expect(target).toBeFocused();
+    };
+    const row = (table: string, name: RegExp) => page.getByRole("table", { name: table }).getByRole("row").filter({ has: page.getByRole("rowheader", { name }) });
+    await signIn(page, { email: ADMIN.email }, base);
+    await page.goto(`${base}/admin/tools/jobs/?state=failed`);
+    const fingerprints = row("Failed jobs", /^File fingerprints/);
+    const retry = fingerprints.getByRole("button", { name: /^Retry/ });
+    const actions = fingerprints.locator(".row-actions");
+    // At 1280 px with a mouse, a row's actions hide until it's hovered or focused, and take no click.
+    await page.mouse.move(0, 0);
+    await expect(actions).toHaveCSS("opacity", "0");
+    await expect(actions).toHaveCSS("pointer-events", "none");
+    await page.getByRole("link", { name: /^Failed \(\d+\)$/ }).focus();
+    await tabTo(retry);
+    await expect(actions).toHaveCSS("opacity", "1");
+    await expect(actions).toHaveCSS("pointer-events", "auto");
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("main").getByRole("status")).toHaveText("Retried. It runs next.");
+    // Queued now, it leaves Failed on the re-read: focus goes to the row beside it.
+    await expect(fingerprints).toHaveCount(0);
+    await expect(killed(page).getByRole("rowheader")).toBeFocused();
+    await expect(page.getByRole("main").getByRole("status")).toHaveText("Retried. It runs next.");
+
+    await page.goto(`${base}/admin/tools/jobs/?state=all`);
+    const preview = row("All jobs", /^Content type preview/);
+    const cancel = preview.getByRole("button", { name: /^Cancel/ });
+    await page.getByRole("link", { name: /^All \(\d+\)$/ }).focus();
+    await tabTo(cancel);
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog", { name: "Cancel this job?" });
+    await expect(dialog).toContainText("It won't run. A scheduled publish is unscheduled.");
+    // The safe button first, so an Enter too many keeps the job.
+    await expect(dialog.getByRole("button", { name: "Keep it" })).toBeFocused();
+    await expectAccessible(page);
+    await page.setViewportSize({ width: 320, height: 800 });
+    await expectAccessible(page);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await tab(page);
+    await expect(dialog.getByRole("button", { name: "Cancel job" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByRole("main").getByRole("status")).toHaveText("Cancelled.");
+    await expect(preview.getByRole("cell").first()).toHaveText("Cancelled");
+    await expect(preview.getByRole("rowheader")).toBeFocused();
   });
 });

@@ -35,3 +35,10 @@ export const listJobs = (q: JobQuery, signal?: AbortSignal): Promise<JobPage> =>
 /** How many jobs `q` matches, without reading them. */
 export const countJobs = async (q: Omit<JobQuery, "page" | "limit">, signal?: AbortSignal): Promise<number> =>
   (await request<{ totalDocs: number }>("GET", path({ ...q, limit: 0 }), { signal })).totalDocs;
+
+/** Queues a failed job again; the answer is its row now. A 409 `changed_since` means what it
+ * works on moved on since it failed. */
+export const retryJob = (id: string): Promise<Job> => request<Job>("POST", `/api/admin/jobs/${encodeURIComponent(id)}/retry`);
+
+/** Cancels a queued job; the answer is its row now. */
+export const cancelJob = (id: string): Promise<Job> => request<Job>("POST", `/api/admin/jobs/${encodeURIComponent(id)}/cancel`);

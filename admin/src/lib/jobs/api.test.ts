@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { countJobs, listJobs } from "./api.ts";
-import { jobErrorText, kindLabel } from "./labels.ts";
+import { cancelJob, countJobs, listJobs, retryJob } from "./api.ts";
+import { jobErrorText, kindLabel, refusalText } from "./labels.ts";
 
 const fetchMock = vi.fn<typeof fetch>();
 const answer = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
@@ -30,4 +30,21 @@ test("an unknown kind shows its raw name, an unknown code the fallback", () => {
   expect(kindLabel("toString")).toBe("toString");
   expect(jobErrorText("lease_lost")).toBe("The server stopped while it ran.");
   expect(jobErrorText("from_a_newer_server")).toBe("It failed for a reason this admin doesn't know yet.");
+});
+
+test("retryJob and cancelJob post to the job and answer its row", async () => {
+  const row = { id: "j1", state: "queued" };
+  fetchMock.mockResolvedValueOnce(answer(row)).mockResolvedValueOnce(answer(row));
+  expect(await retryJob("j1")).toEqual(row);
+  expect(await cancelJob("j/1")).toEqual(row);
+  expect(fetchMock.mock.calls.map(([url, init]) => [String(url), init?.method])).toEqual([
+    ["/api/admin/jobs/j1/retry", "POST"],
+    ["/api/admin/jobs/j%2F1/cancel", "POST"],
+  ]);
+});
+
+test("every refusal code the server sends has a sentence; others none", () => {
+  for (const code of ["not_failed", "not_retryable", "newer_pending", "running", "not_queued", "not_cancellable"]) expect(refusalText(code)).toMatch(/^[A-Z].+\.$/);
+  expect(refusalText("from_a_newer_server")).toBeUndefined();
+  expect(refusalText("toString")).toBeUndefined();
 });
