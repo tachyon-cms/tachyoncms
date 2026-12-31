@@ -29,6 +29,14 @@ async fn a_second_server_sees_new_collections_without_a_restart(pool: PgPool) {
     panic!("server b never saw the new collection");
 }
 
+/// Whether `app` holds `slug`, as `/api/access` lists what it holds. Not asked through
+/// `/api/{slug}`, which catches up on a slug it doesn't hold.
+async fn held(app: &axum::Router, slug: &str) -> bool {
+    let res = send(app, "GET", "/api/access", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    res.json["collections"].get(slug).is_some()
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_listener_reloads_after_reconnecting(pool: PgPool) {
     let app = common::admin_app(pool.clone()).await;
@@ -50,11 +58,7 @@ async fn the_listener_reloads_after_reconnecting(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-        if send(&app, "GET", &format!("/api/{slug}"), None)
-            .await
-            .status
-            == 404
-        {
+        if !held(&app, &slug).await {
             unseen = Some(slug);
             break;
         }
@@ -82,11 +86,7 @@ async fn the_listener_reloads_after_reconnecting(pool: PgPool) {
         .unwrap();
 
     for _ in 0..100 {
-        if send(&app, "GET", &format!("/api/{slug}"), None)
-            .await
-            .status
-            == 200
-        {
+        if held(&app, &slug).await {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -610,4 +610,316 @@ async fn a_virtual_title_that_cant_reach_is_pruned(pool: PgPool) {
     let editor = common::app_as(&pool, "e@example.com", "editor").await;
     let shown = entry(&editor, "posts").await;
     assert!(!shown.to_string().contains("authorName"), "{shown}");
+}
+
+/// What a slug made from `secret`, a field with a read rule, is refused with.
+const FROM_RULED: &str = "This slug can't be made from secret, which some people can't read: \
+                          its value would show in the slug.";
+
+/// `posts`: `secret`, with `read` as its read rule when given, then `title` and a slug made
+/// `from` one of them.
+fn slugged(read: Option<Value>, from: &str) -> Value {
+    let mut secret = json!({"name": "secret", "type": "text"});
+    if let Some(read) = read {
+        secret["access"] = json!({"read": read});
+    }
+    json!({"slug": "posts", "fields": [secret, {"name": "title", "type": "text"},
+                                       {"name": "slug", "type": "slug", "from": from}]})
+}
+
+/// Sends `schema` as a create, a preview and a save of `posts` (`new` for the create alone),
+/// and checks each is refused with `FROM_RULED` at `path`.
+async fn refused_at(app: &axum::Router, schema: &Value, new: bool, path: &str) {
+    let base = "/api/admin/collections";
+    let sends: Vec<(&str, String, Value)> = match new {
+        true => vec![("POST", base.into(), schema.clone())],
+        false => vec![
+            (
+                "POST",
+                format!("{base}/posts/preview"),
+                json!({"schema": schema}),
+            ),
+            ("PUT", format!("{base}/posts"), json!({"schema": schema})),
+        ],
+    };
+    for (method, uri, body) in sends {
+        let res = send(app, method, &uri, Some(&body.to_string())).await;
+        common::assert_problem(&res, 422);
+        assert_eq!(
+            res.json["errors"],
+            json!([{"path": path, "message": FROM_RULED}]),
+            "{method} {uri}"
+        );
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_slug_from_a_ruled_field_is_refused(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let editors = json!({"role": ["editor", "admin"]});
+    // New, with any rule some callers fail.
+    for read in [editors.clone(), json!(false), json!({"signedIn": true})] {
+        refused_at(&app, &slugged(Some(read), "secret"), true, "fields.2.from").await;
+    }
+    // Inside a row, at the slug's own place.
+    let mut rowed = slugged(Some(editors.clone()), "secret");
+    rowed["fields"] = json!([{"type": "row", "fields": rowed["fields"].clone()}]);
+    refused_at(&app, &rowed, true, "fields.0.fields.2.from").await;
+    // Changed to come from the ruled field.
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        slugged(Some(editors.clone()), "title"),
+    )
+    .await;
+    refused_at(
+        &app,
+        &slugged(Some(editors), "secret"),
+        false,
+        "fields.2.from",
+    )
+    .await;
+    // A rule everyone passes hides nothing.
+    let open = json!({"schema": slugged(Some(json!(true)), "secret")});
+    ok(&app, "PUT", "/api/admin/collections/posts", open).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rule_on_a_slugs_source_is_refused(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        slugged(None, "secret"),
+    )
+    .await;
+    let ruled = slugged(Some(json!({"role": ["admin"]})), "secret");
+    refused_at(&app, &ruled, false, "fields.0.access.read").await;
+    // With the slug made from another field in the same change, the rule is fine: no
+    // document holds a slug copied from it.
+    let moved = json!({"schema": slugged(Some(json!({"role": ["admin"]})), "title")});
+    ok(&app, "PUT", "/api/admin/collections/posts", moved).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rule_on_a_slugs_source_asks_about_the_slugs_it_leaves(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        slugged(None, "secret"),
+    )
+    .await;
+    for secret in ["Top Secret Merger", "Second Deal"] {
+        ok(&app, "POST", "/api/posts", json!({"secret": secret})).await;
+    }
+    // One without a slug isn't counted.
+    ok(&app, "POST", "/api/posts", json!({"title": "no secret"})).await;
+    // Moving `from` away while adding the rule leaves the slugs already copied.
+    let moved = json!({"schema": slugged(Some(json!({"role": ["admin"]})), "title")});
+    for uri in [
+        "/api/admin/collections/posts/preview",
+        "/api/admin/collections/posts",
+    ] {
+        let method = if uri.ends_with("preview") {
+            "POST"
+        } else {
+            "PUT"
+        };
+        let res = send(&app, method, uri, Some(&moved.to_string())).await;
+        if method == "POST" {
+            assert_eq!(res.status, 200, "{}", res.json);
+            assert_eq!(res.json["needsConfirmation"], true, "{}", res.json);
+            assert_eq!(res.json["slugCopies"], json!({"secret": 2}), "{}", res.json);
+            continue;
+        }
+        common::assert_problem(&res, 409);
+        assert_eq!(res.json["code"], "confirm");
+        assert_eq!(
+            res.json["detail"],
+            "2 documents already have slugs copied from secret. The read rule doesn't change \
+             them: they stay visible to everyone who reads the slug until they're edited or \
+             cleared. This change needs confirmation. Send it again with \"confirm\": true to \
+             go ahead."
+        );
+    }
+    let mut confirmed = moved.clone();
+    confirmed["confirm"] = json!(true);
+    ok(&app, "PUT", "/api/admin/collections/posts", confirmed).await;
+    // Confirmed, the rule is in place; regenerating the slugs is the owner's to do.
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let list = ok(&anon, "GET", "/api/posts", Value::Null).await;
+    assert!(!list.to_string().contains("Top Secret"), "{list}");
+    assert!(list.to_string().contains("top-secret-merger"), "{list}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rule_added_with_a_rename_is_refused_on_the_rule(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        slugged(None, "secret"),
+    )
+    .await;
+    let mut renamed = slugged(Some(json!({"role": ["admin"]})), "hidden");
+    renamed["fields"][0]["name"] = json!("hidden");
+    let body = json!({"schema": renamed, "renames": {"secret": "hidden"}});
+    let res = send(
+        &app,
+        "PUT",
+        "/api/admin/collections/posts",
+        Some(&body.to_string()),
+    )
+    .await;
+    common::assert_problem(&res, 422);
+    assert_eq!(
+        res.json["errors"],
+        json!([{"path": "fields.0.access.read", "message": FROM_RULED.replace("secret", "hidden")}])
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn every_slug_from_a_ruled_field_is_named_at_once(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let mut two = slugged(Some(json!({"role": ["admin"]})), "secret");
+    two["fields"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "alias", "type": "slug", "from": "secret"}));
+    let res = send(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        Some(&two.to_string()),
+    )
+    .await;
+    common::assert_problem(&res, 422);
+    assert_eq!(
+        res.json["errors"],
+        json!([{"path": "fields.2.from", "message": FROM_RULED},
+               {"path": "fields.3.from", "message": FROM_RULED}])
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_slug_from_a_virtual_field_is_refused(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let authors = json!({"slug": "authors", "fields": [{"name": "name", "type": "text"}]});
+    ok(&app, "POST", "/api/admin/collections", authors).await;
+    let posts = json!({"slug": "posts", "fields": [
+        {"name": "author", "type": "relationship", "relationTo": "authors"},
+        {"name": "authorName", "type": "text", "virtual": "author.name"},
+        {"name": "slug", "type": "slug", "from": "authorName"}
+    ]});
+    let res = send(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        Some(&posts.to_string()),
+    )
+    .await;
+    common::assert_problem(&res, 422);
+    assert_eq!(
+        res.json["errors"],
+        json!([{"path": "fields.2", "message": "field `slug`: from can't name `authorName`, a \
+                virtual field: it holds no stored value to make a slug from"}])
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stored_slug_from_a_ruled_field_still_loads_and_warns(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        slugged(None, "title"),
+    )
+    .await;
+    // Stored before the refusal: written past the checks, as an older server could.
+    let stored = slugged(Some(json!({"role": ["admin"]})), "secret");
+    sqlx::query("UPDATE collections SET schema = $1 WHERE slug = 'posts'")
+        .bind(&stored)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let app = common::signed_in(app, common::ADMIN).await;
+    let all = tachyon_db::collections::list(&pool).await.unwrap();
+    assert_eq!(
+        tachyon_api::slug_source_warnings(all.iter().map(|c| &c.schema.0)),
+        [
+            "slug posts.slug is made from secret, which has a read rule: its value shows in the \
+          slug, so no slug is made from it until `from` changes"
+        ]
+    );
+    // It makes no slug from the hidden field; one sent is kept.
+    let doc = ok(&app, "POST", "/api/posts", json!({"secret": "Top Secret"})).await;
+    assert_eq!(doc.get("slug"), None, "{doc}");
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let list = ok(&anon, "GET", "/api/posts", Value::Null).await;
+    assert!(
+        !list.to_string().to_lowercase().contains("top-secret"),
+        "{list}"
+    );
+    let doc = ok(
+        &app,
+        "POST",
+        "/api/posts",
+        json!({"secret": "x", "slug": "given"}),
+    )
+    .await;
+    assert_eq!(doc["slug"], "given");
+    // Saved unchanged, it's refused at the slug; made from another field, it saves.
+    refused_at(&app, &stored, false, "fields.2.from").await;
+    let fixed = json!({"schema": slugged(Some(json!({"role": ["admin"]})), "title")});
+    ok(&app, "PUT", "/api/admin/collections/posts", fixed).await;
+    let all = tachyon_db::collections::list(&pool).await.unwrap();
+    assert!(tachyon_api::slug_source_warnings(all.iter().map(|c| &c.schema.0)).is_empty());
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_title_field_they_cant_read_titles_nothing_for_them(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let posts = json!({"slug": "posts", "admin": {"useAsTitle": "secret"}, "fields": [
+        {"name": "secret", "type": "text", "access": {"read": {"role": ["admin"]}}},
+        {"name": "title", "type": "text"},
+    ]});
+    ok(&app, "POST", "/api/admin/collections", posts).await;
+    let notes = json!({"slug": "notes", "fields": [
+        {"name": "post", "type": "relationship", "relationTo": "posts"},
+    ]});
+    ok(&app, "POST", "/api/admin/collections", notes).await;
+    let post = ok(
+        &app,
+        "POST",
+        "/api/posts",
+        json!({"secret": "BLUEFIN", "title": "t"}),
+    )
+    .await;
+    let note = ok(&app, "POST", "/api/notes", json!({"post": post["id"]})).await;
+    // The admin names a document by its useAsTitle field, read from the document as the
+    // caller reads it: an Editor is told of no such title, and is sent no value for it.
+    let editor = common::app_as(&pool, "e@example.com", "editor").await;
+    let shown = entry(&editor, "posts").await;
+    assert!(
+        shown["schema"]["admin"].get("useAsTitle").is_none(),
+        "{shown}"
+    );
+    for uri in [
+        "/api/posts".to_owned(),
+        format!("/api/notes/{}?depth=1", note["id"].as_str().unwrap()),
+    ] {
+        let read = ok(&editor, "GET", &uri, Value::Null).await;
+        assert!(!read.to_string().contains("BLUEFIN"), "{uri}: {read}");
+    }
+    assert_eq!(
+        entry(&app, "posts").await["schema"]["admin"]["useAsTitle"],
+        "secret"
+    );
 }

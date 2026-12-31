@@ -60,6 +60,8 @@ export function screenOf(expr, file) {
   if (/\/account\/(?:`|"|'|\$\/$|$)/.test(text)) return "account profile";
   // Its own kind: without the users ability it's D2's permission text, as on the users list.
   if (/\/settings\/roles\//.test(text)) return "roles";
+  // Every view (`?state=…`) is the one screen.
+  if (/\/tools\/jobs\//.test(text)) return "tools jobs";
   // Before the collections patterns: `edit/new/` is a content type called `new`, not create.
   if (/\/content-types\/edit\//.test(text)) return "builder";
   if (/\/content-types\/new\//.test(text)) return "content type create";

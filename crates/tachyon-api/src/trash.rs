@@ -7,6 +7,7 @@
 //! document they can't reach is a 404. Globals have no trash, and neither has `users` yet:
 //! restoring an account must bring back what deleting it ended (M3b-2).
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -19,18 +20,19 @@ use sqlx::PgConnection;
 use tachyon_core::auth::Action;
 use tachyon_core::query::{Cond, Filter, Op, Operand, Readable, Scalar, Target};
 use tachyon_core::select::Select;
+use tachyon_db::audit::{self, Actor, Entry};
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Document, Prepared, copy_errors};
 use tachyon_db::query::{self, ListQuery};
 use tachyon_db::versions::record_version;
-use tachyon_db::{DbError, DocCopy, End, in_tx};
+use tachyon_db::{DbError, DocCopy, End, in_tx, roll_back};
 use uuid::Uuid;
 
 use crate::access::Access;
 use crate::documents::{collection, mode_for, parse_id, respond, shaped, unique_error};
 use crate::params::{no_params, trash_one_params, trash_params};
 use crate::populate::{
-    Held, Sent, Vouched, check_links, filtered_links, link_targets, prepare, to_value,
+    Sent, Vouched, check_links, filtered_links, link_targets, prepare, to_value, unseen_fields,
     vouched_links,
 };
 use crate::{ApiError, AppState};
@@ -139,7 +141,7 @@ async fn rows(
 
 /// Takes a document out of the trash once each copy still validates against the current
 /// schema (422), links only to documents that are there and the caller may read (422 at
-/// the link), and clashes with no live document's unique value (422 at the field, Ruling
+/// the link; a link in a field the caller can't see stays as it was), and clashes with no live document's unique value (422 at the field, Ruling
 /// T5-1). With drafts, each error says which copy it's about, and both copies are checked
 /// (Ruling T8-2). It's a write (Ruling T8-1): `updatedAt` moves, and a copy validation
 /// changed is recorded as a version of its kind. Answers with the document as a write
@@ -165,8 +167,10 @@ pub async fn restore(
     drop(conn);
     let mut vouched = Vouched::new();
     let mut errors = Errors::default();
+    // A link in a field the caller can't see comes back as it was, as an update keeps
+    // what it can't see: judging it would tell them what the field holds.
     for (copy, p, _) in &stored {
-        match check_links(&state, &access, &c, p, &Held::new()).await {
+        match check_links(&state, &access, &c, p, &unseen_fields(&access, &c, p)).await {
             Ok(v) => vouched.extend(v),
             Err(e) => errors.add(&c, *copy, e)?,
         }
@@ -189,11 +193,20 @@ pub async fn restore(
             }
             let locked = stored_in(tx, &access, &c, &read, &targets, id, true).await?;
             for (copy, p, _) in &locked {
-                if let Err(e) = vouched_links(&access, &c, p, &Held::new(), &vouched) {
+                let unseen = unseen_fields(&access, &c, p);
+                if let Err(e) = vouched_links(&access, &c, p, &unseen, &vouched) {
                     errors.add(&c, *copy, e)?;
-                } else if let Err(e) =
-                    filtered_links(tx, &state, &access, &c, &p.data, Sent::All, access.linked())
-                        .await
+                } else if let Err(e) = filtered_links(
+                    tx,
+                    &state,
+                    &access,
+                    &c,
+                    &p.data,
+                    Sent::All,
+                    &unseen,
+                    access.linked(),
+                )
+                .await
                 {
                     errors.add(&c, *copy, e)?;
                 }
@@ -383,6 +396,125 @@ async fn purge_where(
         Ok(End::Commit(deleted))
     })
     .await
+}
+
+/// How many trashed documents one transaction of the system sweep purges.
+const AUTO_PURGE_BATCH: i64 = 100;
+
+/// Purges, for good, every trashed document that went to the trash more than `days` days
+/// ago, whoever deleted it, as the Trash's own purge does, in batches of
+/// `AUTO_PURGE_BATCH`, each with one audit row. A document another links to is kept and
+/// logged, and the rest go on. A collection that fails is logged and passed over until the
+/// next sweep. Returns how many went. `users` has no trash.
+pub(crate) async fn auto_purge(state: &AppState, days: i32) -> u64 {
+    let mut total = 0;
+    for c in state.schemas.all() {
+        if c.schema.slug == tachyon_db::auth::USERS {
+            continue;
+        }
+        match auto_purge_collection(state, &c, days).await {
+            Ok(n) => total += n,
+            Err(DbError::Sqlx(sqlx::Error::Database(db))) if db.is_foreign_key_violation() => {
+                let constraint = db.constraint().unwrap_or_default();
+                tracing::warn!(error = %db, constraint, collection = %c.schema.slug, "couldn't empty the trash of a collection: a row still refers to a document in it; the next sweep tries in an hour");
+            }
+            Err(error) => {
+                tracing::error!(%error, collection = %c.schema.slug, "couldn't empty the trash of a collection; the next sweep tries in an hour");
+            }
+        }
+    }
+    total
+}
+
+async fn auto_purge_collection(
+    state: &AppState,
+    c: &Collection,
+    days: i32,
+) -> Result<u64, DbError> {
+    // Passed over by every later batch, so they never hold up the rest.
+    let mut kept = HashSet::new();
+    let mut total = 0;
+    loop {
+        let batch = in_tx::<_, DbError>(&state.pool, async |tx: &mut PgConnection| {
+            let skip: Vec<Uuid> = kept.iter().copied().collect();
+            let ids =
+                query::lock_old_trash_in(tx, c.id, c.schema_version, days, AUTO_PURGE_BATCH, &skip)
+                    .await?;
+            if ids.is_empty() {
+                return Ok(End::Commit(None));
+            }
+            let count = purge_each_kept(tx, c, &ids, &mut kept).await?;
+            if count > 0 {
+                let entry = Entry {
+                    actor: Actor::System,
+                    action: "trash.auto_purged",
+                    subject: Some(("collection", c.id)),
+                    client: None,
+                    detail: json!({ "count": count }),
+                };
+                audit::write(tx, &entry).await?;
+            }
+            Ok(End::Commit(Some(count)))
+        })
+        .await?;
+        match batch {
+            Some(n) => total += n,
+            None => return Ok(total),
+        }
+    }
+}
+
+/// Purges trashed documents `ids` of `c`, locked by the caller: all at once, or, when
+/// another document links to one, one at a time, adding each refused one to `kept`.
+async fn purge_each_kept(
+    tx: &mut PgConnection,
+    c: &Collection,
+    ids: &[Uuid],
+    kept: &mut HashSet<Uuid>,
+) -> Result<u64, DbError> {
+    match purge_saved(tx, c.id, ids).await {
+        Err(e) if referred_to(&e) => {}
+        done => return done,
+    }
+    let mut count = 0;
+    for &id in ids {
+        match purge_saved(tx, c.id, &[id]).await {
+            Ok(n) => count += n,
+            Err(e) if referred_to(&e) => {
+                tracing::warn!(error = %e, collection = %c.schema.slug, document = %id, "kept a document past the trash's limit: another document still links to it");
+                kept.insert(id);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(count)
+}
+
+/// `documents::purge_in` in a savepoint, so a refusal leaves the caller's transaction open.
+async fn purge_saved(
+    conn: &mut PgConnection,
+    collection_id: Uuid,
+    ids: &[Uuid],
+) -> Result<u64, DbError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a savepoint in the caller's transaction, ended on every way out"
+    )]
+    let mut sp = sqlx::Connection::begin(&mut *conn).await?;
+    match documents::purge_in(&mut sp, collection_id, ids).await {
+        Ok(n) => {
+            sp.commit().await?;
+            Ok(n)
+        }
+        Err(e) => Err(roll_back(sp, e).await),
+    }
+}
+
+/// Whether a purge was refused because another document still links to it. Any other
+/// foreign key is a fault, which fails the batch.
+fn referred_to(e: &DbError) -> bool {
+    matches!(e, DbError::Sqlx(sqlx::Error::Database(db))
+        if db.constraint() == Some("relations_to_doc_fkey"))
 }
 
 /// Holds the next purge of document `id` open after its delete, before it commits, as

@@ -3,6 +3,7 @@ import { cleanup, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { t } from "#lib/i18n/t.ts";
 import { session, type SchemaEntry } from "#lib/session.svelte.ts";
+import { said } from "#lib/ui/announce.svelte.ts";
 import { goto } from "$app/navigation";
 import ListPage from "./collections/[slug]/+page.svelte";
 import { page } from "./test-page.svelte.ts";
@@ -238,7 +239,9 @@ test("Restore says the title is back with Edit it", async () => {
   at("?status=trash");
   render(ListPage);
   (await screen.findByRole("button", { name: "Restore Spring sale" })).click();
-  expect((await screen.findByText("“Spring sale” is back.")).closest("[role=status]")).toBeTruthy();
+  expect((await screen.findByText("“Spring sale” is back.")).closest("[role=status]")).toBeNull();
+  // Read out by the layout's region, which stays mounted.
+  await vi.waitFor(() => expect(said.text).toBe("“Spring sale” is back."));
   expect(
     screen.getByRole("link", { name: "Edit it" }).getAttribute("href"),
   ).toBe("/admin/collections/posts/s1/");
@@ -263,7 +266,8 @@ test("Delete permanently confirms one document, then deletes it", async () => {
   await vi.waitFor(() => expect(screen.queryByText("Old news")).toBeNull());
   expect(screen.queryByRole("dialog")).toBeNull();
   // Read out, as the row and the dialog are gone (D12).
-  expect((await screen.findByText("Deleted 1 post.")).closest("[role=status]")).toBeTruthy();
+  expect((await screen.findByText("Deleted 1 post.")).closest("[role=status]")).toBeNull();
+  await vi.waitFor(() => expect(said.text).toBe("Deleted 1 post."));
 });
 
 test("Empty Trash confirms with the count and reports what went", async () => {
@@ -277,7 +281,8 @@ test("Empty Trash confirms with the count and reports what went", async () => {
   });
   within(dialog).getByRole("button", { name: "Empty Trash" }).click();
   await vi.waitFor(() => expect(calls()).toContain("DELETE /api/posts/trash"));
-  expect((await screen.findByText("Deleted 2. 1 changed while emptying and was left.")).closest("[role=status]")).toBeTruthy();
+  expect((await screen.findByText("Deleted 2. 1 changed while emptying and was left.")).closest("[role=status]")).toBeNull();
+  await vi.waitFor(() => expect(said.text).toBe("Deleted 2. 1 changed while emptying and was left."));
   expect(await screen.findByText("The Trash is empty.")).toBeTruthy();
 });
 

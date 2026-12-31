@@ -511,6 +511,8 @@ async fn with_files(pool: &PgPool) -> (Router, tempfile::TempDir) {
         uploads: UploadsConfig {
             temp_dir: temp,
             storages: Arc::new(storages),
+            // Pastes reach fixture servers on 127.0.0.1 through skipSafeFetch.
+            allow_skip_safe_fetch: true,
             ..UploadsConfig::default()
         },
         ..Options::default()
@@ -518,7 +520,7 @@ async fn with_files(pool: &PgPool) -> (Router, tempfile::TempDir) {
     let app = tachyon_api::router_with(pool.clone(), options)
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     (app, base)

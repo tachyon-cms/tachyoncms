@@ -166,6 +166,8 @@ test("an account switch in another tab blocks every write here", async ({ page, 
 test("a dead session is noticed when the tab comes back into view", async ({ page, admin }) => {
   const user = await newUser(admin, "editor");
   await signIn(page, user);
+  // Nothing from the sign-in still in flight, or it could notice the dead session first.
+  await page.waitForLoadState("networkidle");
   await endOtherSessions(user.email);
   await expect(expiredDialog(page)).toBeHidden();
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));

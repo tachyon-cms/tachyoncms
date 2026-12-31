@@ -32,7 +32,7 @@ async fn admin(pool: &PgPool, on: bool) -> Router {
     let app = tachyon_api::router_with(pool.clone(), options)
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     let app = signed_in(app, ADMIN).await;
@@ -462,7 +462,8 @@ async fn setup_never_takes_a_sent_id(pool: PgPool) {
         .await
         .unwrap();
     let sent = Uuid::new_v4();
-    let body = json!({"id": sent, "email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let mut body = common::setup_json(&pool, ADMIN, PASSWORD).await;
+    body["id"] = json!(sent);
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "{}", res.json);
     let kept: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM documents WHERE id = $1)")

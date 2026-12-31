@@ -5,6 +5,7 @@
   import { t } from "#lib/i18n/t.ts";
   import { navItems } from "#lib/nav.ts";
   import { session } from "#lib/session.svelte.ts";
+  import { said } from "#lib/ui/announce.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorScreen from "#lib/ui/ErrorScreen.svelte";
   import ReSignIn from "#lib/ui/ReSignIn.svelte";
@@ -42,6 +43,10 @@
     </div>
   {/if}
 {/snippet}
+
+<!-- Always mounted, on every screen: what an info banner says is read out here. First, not
+     last: after a tall screen its box gave the window a scroll it shouldn't have. -->
+<p role="status" class="vh">{said.text}</p>
 
 {#if data.bootError}
   <ErrorScreen text={data.bootError.text} requestId={data.bootError.requestId} />
