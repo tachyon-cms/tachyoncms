@@ -151,6 +151,46 @@ async fn the_request_past_the_cap_is_503_with_headers(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_full_caps_503_answers_the_live_preview_site_across_origins(pool: PgPool) {
+    const SITE: &str = "https://site.example";
+    let d = dirs();
+    let _ = setup(&pool, &d).await;
+    let mut options = options(&d, 2, 0);
+    options.live_preview.site_url = Some(format!("{SITE}/"));
+    let (app, admin) = capped(&pool, options).await;
+    let held = vec![hold(&admin).await, hold(&admin).await];
+    let uri = format!("/api/messages/{}/live-preview", Uuid::now_v7());
+    let from = |origin: &str, method: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri.as_str())
+            .header("origin", origin)
+            .header("authorization", "Bearer tcp_nope_x")
+    };
+
+    // The site can read the 503 and how long to wait.
+    let res = send_with(&app, from(SITE, "POST"), Some(r#"{"data": {}}"#)).await;
+    assert_busy(&res);
+    assert_eq!(res.headers["access-control-allow-origin"], SITE);
+    assert_eq!(res.headers["access-control-expose-headers"], "retry-after");
+    // Its preflight costs no slot, so it's answered even at a full cap.
+    let res = send_with(&app, from(SITE, "OPTIONS"), None).await;
+    assert_eq!(res.status, 204);
+    assert_eq!(res.headers["access-control-allow-origin"], SITE);
+
+    // Another origin gets the 503 and nothing that lets its script read it.
+    for (method, body) in [("POST", Some(r#"{"data": {}}"#)), ("OPTIONS", None)] {
+        let res = send_with(&app, from("https://evil.example", method), body).await;
+        if method == "POST" {
+            assert_busy(&res);
+        }
+        assert!(res.headers.get("access-control-allow-origin").is_none());
+        assert!(res.headers.get("access-control-expose-headers").is_none());
+    }
+    finish(held).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn health_answers_at_the_cap(pool: PgPool) {
     let d = dirs();
     let _ = setup(&pool, &d).await;

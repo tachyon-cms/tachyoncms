@@ -47,22 +47,57 @@ export async function request<T>(method: string, path: string, opts: Options = {
     headers.set("content-type", "application/json");
     body = JSON.stringify(opts.json);
   }
-  let res: Response, text: string;
-  try {
-    res = await fetch(withQuery(path, opts.query), {
-      method,
-      headers,
-      body,
-      signal: opts.signal,
-      credentials: "same-origin",
-      redirect: "error",
-    });
-    text = await res.text();
-  } catch (e) {
-    if (e instanceof DOMException && e.name === "AbortError") throw e;
-    throw networkError();
+  const send = async () => {
+    try {
+      const res = await fetch(withQuery(path, opts.query), {
+        method,
+        headers,
+        body,
+        signal: opts.signal,
+        credentials: "same-origin",
+        redirect: "error",
+      });
+      return { res, text: await res.text() };
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") throw e;
+      throw networkError();
+    }
+  };
+  let { res, text } = await send();
+  // A busy or starting server says when to come back. A read is safe to send again, so it's
+  // tried once more before anyone is told; a write never is.
+  const wait = method.toUpperCase() === "GET" ? retryIn(res) : undefined;
+  if (wait !== undefined) {
+    await sleep(wait, opts.signal);
+    ({ res, text } = await send());
   }
   return answer(method, path, res.status, (n) => res.headers.get(n), text);
+}
+
+/** The longest Retry-After a read waits out by itself, in seconds. */
+const MAX_RETRY_WAIT = 5;
+
+/** A 503's Retry-After, when it's whole seconds no longer than `MAX_RETRY_WAIT`. */
+function retryIn(res: Response): number | undefined {
+  const value = res.headers.get("retry-after");
+  if (res.status !== 503 || value === null || !/^\d+$/.test(value.trim())) return undefined;
+  const seconds = Number(value);
+  return seconds <= MAX_RETRY_WAIT ? seconds : undefined;
+}
+
+function sleep(seconds: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const stop = () => {
+      clearTimeout(timer);
+      reject(new DOMException("The request was cancelled.", "AbortError"));
+    };
+    if (signal?.aborted) return stop();
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", stop);
+      resolve();
+    }, seconds * 1000);
+    signal?.addEventListener("abort", stop, { once: true });
+  });
 }
 
 function answer<T>(method: string, path: string, status: number, header: (name: string) => string | null, text: string): T {

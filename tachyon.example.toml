@@ -60,6 +60,11 @@ job_decodes = 1                 # of those, the most size jobs take; under decod
 allow_skip_safe_fetch = false   # let a collection's skipSafeFetch reach private addresses from a URL paste;
                                 # off, it's ignored and a schema setting it is refused. Development only
 
+[limits]
+send_timeout = "60s"            # a client that takes none of an answer for this long is cut off,
+                                # so it can't hold a request slot; 5s to 1h. A download that
+                                # keeps moving at any normal speed is never cut off
+
 # Where previews open: a schema's admin.preview.url and admin.livePreview.url are paths
 # on this site. One site per server. Without site_url, previews are refused.
 # [live_preview]

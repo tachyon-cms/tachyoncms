@@ -188,7 +188,7 @@ pub(crate) fn peer(parts: &Parts) -> IpAddr {
         None => {
             WARNED.call_once(|| {
                 tracing::warn!(
-                    "served without connect info, so every client shares one limit; serve with into_make_service_with_connect_info::<SocketAddr>()"
+                    "served without connect info, so every client shares one limit; serve with tachyon_api::serve, or into_make_service_with_connect_info::<SocketAddr>()"
                 );
             });
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
