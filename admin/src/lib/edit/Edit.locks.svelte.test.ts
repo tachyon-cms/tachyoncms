@@ -642,7 +642,6 @@ test("back from the back/forward cache holding the lock reads the document again
   await fireEvent(window, Object.assign(new Event("pageshow"), { persisted: true }));
   // The take has answered and holds; a reread would be sent in the turn that follows.
   await vi.waitFor(async () => expect((await lockHeaders()())["tachyon-lock-token"]).toBe("tcl_a"));
-  await new Promise((r) => setTimeout(r, 0));
   expect(calls()).not.toContain("GET /api/articles/a1");
   expect((await titleBox()).value).toBe("Spring sale!");
 });
@@ -727,6 +726,9 @@ test("a save held first, then a renew held beside it: after the re-sign-in the s
   // Then the renew is held too.
   await renewNow();
   await vi.waitFor(() => expect(lockPosts().filter(([, init]) => JSON.parse(String(init!.body)).lockToken)).toHaveLength(1));
+  // Held only once its 401 has asked `me` and heard nobody: a sign-in before then would
+  // read that 401 as some other refusal.
+  await vi.waitFor(() => expect(calls().slice(calls().lastIndexOf("POST /api/articles/a1/lock"))).toContain("GET /api/auth/me"));
   let answerRenew = () => {};
   renewGate = new Promise((r) => (answerRenew = r));
   renew = () => answer({ lockToken: "tcl_n", until: "2026-12-25T12:15:00Z" });

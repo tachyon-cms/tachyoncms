@@ -74,7 +74,7 @@ async fn router(pool: &PgPool, d: &Dirs) -> Router {
 
 async fn admin(pool: &PgPool, d: &Dirs) -> Router {
     let app = router(pool, d).await;
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     signed_in(app, ADMIN).await
@@ -602,6 +602,16 @@ fn assert_problem_raw(res: &Raw, status: u16) {
     assert_eq!(res.json()["status"], status);
 }
 
+/// `res` downloads as `name` and is sandboxed, as a page's file is on every answer.
+fn assert_download(res: &Raw, name: &str) {
+    assert_eq!(
+        res.header("content-disposition"),
+        format!("attachment; filename=\"{name}\"; filename*=UTF-8''{name}")
+    );
+    assert_eq!(res.header("content-security-policy"), "sandbox");
+    assert_eq!(res.header("x-content-type-options"), "nosniff");
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn active_content_is_sandboxed(pool: PgPool) {
     let d = dirs();
@@ -621,8 +631,7 @@ async fn active_content_is_sandboxed(pool: PgPool) {
     let res = fetch(&anon, "/api/pages/file/page.html").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.header("content-type"), "text/html");
-    assert_eq!(res.header("x-content-type-options"), "nosniff");
-    assert_eq!(res.header("content-security-policy"), "sandbox");
+    assert_download(&res, "page.html");
 
     let mut polyglot = png(2, 2);
     polyglot.extend_from_slice(b"<html><script>alert(1)</script></html>");
@@ -632,6 +641,10 @@ async fn active_content_is_sandboxed(pool: PgPool) {
     assert_eq!(res.header("content-type"), "image/png");
     assert_eq!(res.header("x-content-type-options"), "nosniff");
     assert_eq!(res.header("content-security-policy"), "");
+    assert_eq!(
+        res.header("content-disposition"),
+        "inline; filename=\"poly.png\"; filename*=UTF-8''poly.png"
+    );
 
     let svg =
         br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="1"/></svg>"#;
@@ -639,7 +652,70 @@ async fn active_content_is_sandboxed(pool: PgPool) {
     let res = fetch(&anon, "/api/images/file/logo.svg").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.header("content-type"), "image/svg+xml");
-    assert_eq!(res.header("x-content-type-options"), "nosniff");
+    assert_download(&res, "logo.svg");
+    // An `<img>` ignores the disposition: it still gets the bytes.
+    let img = fetch_with(
+        &anon,
+        "GET",
+        "/api/images/file/logo.svg",
+        &[("accept", "image/*"), ("sec-fetch-dest", "image")],
+    )
+    .await;
+    assert_eq!(img.status, 200);
+    assert!(!img.body.is_empty());
+    assert_eq!(img.body, res.body);
+}
+
+/// HTML, XHTML, XML and SVG download on every answer the route gives: whole, in part and
+/// to a `HEAD`. Text that isn't a page stays inline, still sandboxed.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn pages_download_on_every_answer(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(
+        &app,
+        "pages",
+        json!({"upload": {"mimeTypes": ["text/*", "image/svg+xml"], "allowRestrictedFileTypes": true}}),
+    )
+    .await;
+    let anon = router(&pool, &d).await;
+    let files: [(&str, &[u8]); 4] = [
+        ("page.html", b"<!DOCTYPE html><html><script>alert(1)</script></html>"),
+        (
+            "page.xhtml",
+            br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>x</p></body></html>"#,
+        ),
+        (
+            "feed.xml",
+            br#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"/>"#,
+        ),
+        (
+            "logo.svg",
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="1"/></svg>"#,
+        ),
+    ];
+    for (name, bytes) in files {
+        let doc = put(&app, "pages", bytes, name, None).await;
+        let at = format!("/api/pages/file/{name}");
+        let whole = fetch(&anon, &at).await;
+        assert_eq!(whole.status, 200, "{name}");
+        assert_eq!(whole.header("content-type"), doc["mimeType"], "{name}");
+        assert_download(&whole, name);
+        let part = fetch_with(&anon, "GET", &at, &[("range", "bytes=0-3")]).await;
+        assert_eq!(part.status, 206, "{name}");
+        assert_eq!(part.body, whole.body[..4].to_vec(), "{name}");
+        assert_download(&part, name);
+        let head = fetch_with(&anon, "HEAD", &at, &[]).await;
+        assert_eq!(head.status, 200, "{name}");
+        assert_download(&head, name);
+    }
+    put(&app, "pages", b"just text", "notes.txt", None).await;
+    let res = fetch(&anon, "/api/pages/file/notes.txt").await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        res.header("content-disposition"),
+        "inline; filename=\"notes.txt\"; filename*=UTF-8''notes.txt"
+    );
     assert_eq!(res.header("content-security-policy"), "sandbox");
 }
 
@@ -1256,6 +1332,110 @@ async fn awkward_names_round_trip(pool: PgPool) {
     );
 }
 
+/// A name with a path in it is cut to its last part: stored under the collection's own key,
+/// inside the storage root, and served by that name. The file route looks names up, so a
+/// path sent to it finds nothing.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_name_with_a_path_stays_a_name(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({})).await;
+    let anon = router(&pool, &d).await;
+    let base = d.root.parent().unwrap().to_owned();
+    let listed = || {
+        let mut names: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listed();
+    let root = std::fs::canonicalize(&d.root).unwrap();
+    for raw in [
+        "../../escape.png",
+        "..\\..\\escape.png",
+        "/etc/escape.png",
+        "images/../../../escape.png",
+        "....//escape.png",
+    ] {
+        let doc = put(&app, "images", &png(1, 1), raw, None).await;
+        let name = doc["filename"].as_str().unwrap();
+        assert!(name.starts_with("escape"), "{raw}: {name}");
+        assert!(
+            !name.contains(['/', '\\']) && !name.contains(".."),
+            "{raw}: {name}"
+        );
+        let file = held(&pool, &doc["id"], "published_file").await.unwrap();
+        let key = files::get(&pool, file).await.unwrap().key;
+        assert!(key.starts_with("images/"), "{raw}: {key}");
+        let at = std::fs::canonicalize(d.root.join(&key)).unwrap();
+        assert!(at.starts_with(&root), "{raw}: {}", at.display());
+        assert_eq!(
+            fetch(&anon, &path_of(&doc["url"])).await.status,
+            200,
+            "{raw}"
+        );
+    }
+    assert_eq!(listed(), before, "nothing written beside the stores");
+    for path in [
+        "..%2F..%2Fescape.png",
+        "..%2Fescape.png",
+        "%2e%2e%2fescape.png",
+        "..%5Cescape.png",
+    ] {
+        let res = fetch(&anon, &format!("/api/images/file/{path}")).await;
+        assert_problem_raw(&res, 404);
+    }
+}
+
+/// A name's earlier extensions mean nothing to the server: the type comes from the bytes and
+/// the restricted list reads the last extension. `shell.php.png` is a PNG and served as one;
+/// an SVG named `logo.png` is served as SVG, in a sandbox; `photo.png.php` is refused.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn double_extensions_go_by_the_bytes_and_the_last_one(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({})).await;
+    let anon = router(&pool, &d).await;
+    let doc = put(&app, "images", &png(2, 2), "shell.php.png", None).await;
+    assert_eq!(doc["mimeType"], "image/png");
+    let res = fetch(&anon, &path_of(&doc["url"])).await;
+    assert_eq!(res.header("content-type"), "image/png");
+    assert_eq!(res.header("x-content-type-options"), "nosniff");
+
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><script>alert(1)</script><rect width="1"/></svg>"#;
+    let doc = put(&app, "images", svg, "logo.png", None).await;
+    assert_eq!(doc["mimeType"], "image/svg+xml");
+    let res = fetch(&anon, &path_of(&doc["url"])).await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.header("content-type"), "image/svg+xml");
+    assert_eq!(res.header("x-content-type-options"), "nosniff");
+    assert_eq!(res.header("content-security-policy"), "sandbox");
+    assert!(!String::from_utf8_lossy(&res.body).contains("script"));
+
+    let html = b"<!DOCTYPE html><html><script>alert(1)</script></html>";
+    let res = upload(
+        &app,
+        "POST",
+        "/api/images",
+        Some(html),
+        "page.html.png",
+        None,
+    )
+    .await;
+    assert_problem(&res, 415);
+    for name in [
+        "photo.png.php",
+        "photo.png.html",
+        "photo.png.js",
+        "photo.PNG.Sh",
+    ] {
+        let res = upload(&app, "POST", "/api/images", Some(&png(2, 2)), name, None).await;
+        assert_problem(&res, 415);
+    }
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn an_empty_file_is_served(pool: PgPool) {
     let d = dirs();
@@ -1370,6 +1550,48 @@ async fn hidden_fields_hide_their_urls(pool: PgPool) {
         "private, no-store",
         "not everyone's"
     );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_virtual_url_never_spells_a_filename_they_cant_read(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    // `url` is readable, but it's built from `filename`, which only editors read.
+    let editors = json!({"read": {"role": ["admin", "editor"]}});
+    collection(
+        &app,
+        "images",
+        json!({"fields": [{"name": "filename", "type": "text", "access": editors}]}),
+    )
+    .await;
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "posts", "fields": [
+            {"name": "image", "type": "relationship", "relationTo": "images"},
+            {"name": "imageUrl", "type": "text", "virtual": "image.url"}]})),
+    )
+    .await;
+    let doc = put(&app, "images", &png(1, 1), "bluefin.png", None).await;
+    let post = ok(
+        &app,
+        "POST",
+        "/api/posts",
+        Some(json!({"image": doc["id"]})),
+    )
+    .await;
+    assert_eq!(
+        post["imageUrl"], "http://localhost:3000/api/images/file/bluefin.png",
+        "{post}"
+    );
+    // The linked document is stripped before its URL is made, so there's none to copy.
+    let viewer = as_role(&pool, &d, "viewer@example.com", "viewer").await;
+    let at = format!("/api/posts/{}", post["id"].as_str().unwrap());
+    for uri in [at.clone(), format!("{at}?depth=0"), "/api/posts".to_owned()] {
+        let read = ok(&viewer, "GET", &uri, None).await;
+        assert!(!read.to_string().contains("bluefin"), "{uri}: {read}");
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

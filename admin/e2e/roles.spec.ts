@@ -111,7 +111,7 @@ test("abilities changed under the same role show the banner at next focus", asyn
   expect((await saved).status()).toBe(200);
 
   await theirs.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  await expect(theirs.getByText("What your role can do has changed. The admin shows what you can do now.")).toBeVisible();
+  await expect(theirs.locator(".reload").getByText("What your role can do has changed. The admin shows what you can do now.")).toBeVisible();
   await expect(main(theirs).getByRole("link", { name: /^Add new/ }).first()).toBeVisible();
 });
 

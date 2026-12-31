@@ -67,6 +67,12 @@ test("a document's History and a global's History are one screen kind (D1)", () 
   expect(screenOf("`/admin/collections/${slug}/${id}/`", "")).toBe("edit screen");
 });
 
+test("Tools › Jobs is its own screen kind, whatever its view", () => {
+  expect(screenOf("`${own.base}/admin/tools/jobs/`", "")).toBe("tools jobs");
+  expect(screenOf("`${own.base}/admin/tools/jobs/?state=all`", "")).toBe("tools jobs");
+  expect(screenOf("/\\/admin\\/tools\\/jobs\\/\\?state=failed$/", "")).toBe("tools jobs");
+});
+
 test("Your account's API keys tab is its own screen kind", () => {
   expect(screenOf("/\\/admin\\/account\\/keys\\/$/", "")).toBe("account keys");
   expect(screenOf('"/admin/account/keys/"', "")).toBe("account keys");

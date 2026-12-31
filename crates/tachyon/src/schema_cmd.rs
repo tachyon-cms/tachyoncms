@@ -225,7 +225,9 @@ pub async fn run(
     }
     for s in &wanted {
         // What the API checks at save against this server's storages and limits.
-        check_upload(uploads, s).map_err(|e| anyhow!("{}: {}: {}", s.slug, e.path, e.message))?;
+        let stored = existing.iter().find(|c| c.slug == s.slug);
+        check_upload(uploads, s, stored)
+            .map_err(|e| anyhow!("{}: {}: {}", s.slug, e.path, e.message))?;
         for target in s.relation_targets() {
             let mut known = wanted.iter().chain(&existing);
             if !known.any(|o| o.slug == target && o.kind == CollectionKind::Collection) {
@@ -311,6 +313,7 @@ pub async fn run(
             renames: renames.get(&s.slug).unwrap_or(&none),
             new: is_new(&s.slug),
             version: None,
+            allow_skip_safe_fetch: uploads.allow_skip_safe_fetch,
         })
         .collect();
     let refused = |e: ChangeError| -> anyhow::Error {
@@ -401,7 +404,71 @@ mod tests {
         UploadLimits {
             storages: BTreeMap::from([("default".to_owned(), true)]),
             max_pixels: 50_000_000,
+            allow_skip_safe_fetch: false,
         }
+    }
+
+    /// `skipSafeFetch` in a schema file is refused unless `[uploads] allow_skip_safe_fetch`
+    /// is on, as the API refuses it; cleared, it applies.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn schema_apply_refuses_it_too(pool: PgPool) {
+        let file = |skip: Value| {
+            json!({"collections": [{"slug": "media", "upload": {"skipSafeFetch": skip}, "fields": []}]})
+                .to_string()
+        };
+        for skip in [json!(true), json!([{"hostname": "localhost"}])] {
+            let e = run(&pool, &limits(), &file(skip), &BTreeMap::new(), Some(false))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                format!("media: upload.skipSafeFetch: {}", tachyon_api::SKIP_REFUSED)
+            );
+        }
+        for skip in [json!(false), json!([])] {
+            run(&pool, &limits(), &file(skip), &BTreeMap::new(), Some(false))
+                .await
+                .unwrap();
+        }
+        let allowed = UploadLimits {
+            allow_skip_safe_fetch: true,
+            ..limits()
+        };
+        let out = run(
+            &pool,
+            &allowed,
+            &file(json!(true)),
+            &BTreeMap::new(),
+            Some(false),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("media"), "{out}");
+        // Stored now: the same value applies unchanged without the setting, a changed one
+        // is refused, and clearing it applies.
+        run(
+            &pool,
+            &limits(),
+            &file(json!(true)),
+            &BTreeMap::new(),
+            Some(false),
+        )
+        .await
+        .unwrap();
+        let changed = file(json!([{"hostname": "localhost"}]));
+        let e = run(&pool, &limits(), &changed, &BTreeMap::new(), Some(false))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains(tachyon_api::SKIP_REFUSED), "{e}");
+        run(
+            &pool,
+            &limits(),
+            &file(json!(false)),
+            &BTreeMap::new(),
+            Some(false),
+        )
+        .await
+        .unwrap();
     }
 
     fn posts(fields: Value) -> CollectionSchema {
@@ -641,6 +708,7 @@ mod tests {
             renames: &none,
             new: true,
             version: None,
+            allow_skip_safe_fetch: true,
         };
         let saves = [save("tags", &tags), save("notes", &notes)];
         match schema_change::preview_all(&pool, &saves).await {
@@ -937,6 +1005,35 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn schema_apply_refuses_a_slug_from_a_ruled_field(pool: PgPool) {
+        let file = |read: Value| {
+            json!({"collections": [{"slug": "posts", "fields": [
+                {"name": "secret", "type": "text", "access": {"read": read}},
+                {"name": "slug", "type": "slug", "from": "secret"}
+            ]}]})
+            .to_string()
+        };
+        let apply = |read: Value| {
+            let pool = pool.clone();
+            async move { run(&pool, &limits(), &file(read), &BTreeMap::new(), Some(false)).await }
+        };
+        let refused = "posts: fields.1.from: This slug can't be made from secret, which some \
+                       people can't read: its value would show in the slug.";
+        let err = apply(json!({"role": ["admin"]})).await.unwrap_err();
+        assert_eq!(format!("{err:#}"), refused);
+        assert!(collections::get_by_slug(&pool, "posts").await.is_err());
+        // A rule everyone passes hides nothing.
+        apply(json!(true)).await.unwrap();
+        // A rule added to the source is refused at the rule.
+        let err = apply(json!({"signedIn": true})).await.unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "posts: fields.0.access.read: This slug can't be made from secret, which some \
+             people can't read: its value would show in the slug."
+        );
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

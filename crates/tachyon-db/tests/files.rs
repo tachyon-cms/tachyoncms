@@ -492,7 +492,10 @@ async fn lookups_find_live_files_and_their_holders(pool: PgPool) {
         .unwrap();
     let mut tx = pool.begin().await.unwrap();
     let refused = files::go_live_in(&mut tx, c.id, a.id).await;
-    assert!(matches!(refused, Err(DbError::Refused(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(DbError::Refused(ref why)) if !why.contains(&a.id.to_string())),
+        "{refused:?}"
+    );
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -838,7 +841,10 @@ async fn a_file_stays_in_its_collection(pool: PgPool) {
         None,
     )
     .await;
-    assert!(matches!(refused, Err(DbError::Refused(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(DbError::Refused(ref why)) if !why.contains(&theirs.to_string())),
+        "{refused:?}"
+    );
     drop(tx);
     assert_eq!(state(&pool, theirs).await, "pending");
 }
@@ -1161,7 +1167,7 @@ async fn failed_cleanups_outlive_the_job_purge(pool: PgPool) {
         .unwrap();
         // Failed for good, longer ago than jobs are kept.
         sqlx::query(
-            "UPDATE jobs SET state = 'failed', finished_at = now() - interval '31 days',
+            "UPDATE jobs SET state = 'failed', finished_at = now() - interval '91 days',
                     attempts = CASE WHEN $2 THEN max_attempts ELSE 1 END WHERE id = $1",
         )
         .bind(id)
@@ -1188,9 +1194,13 @@ async fn failed_cleanups_outlive_the_job_purge(pool: PgPool) {
     let for_live = add(CLEANUP, json!({ "file": live.id }), true).await;
     let other = add("publish", json!({}), true).await;
     drop(conn);
-    tachyon_db::jobs::claim(&pool, std::time::Duration::from_secs(60))
-        .await
-        .unwrap();
+    tachyon_db::jobs::claim(
+        &pool,
+        std::time::Duration::from_secs(60),
+        &tachyon_db::jobs::Retention::default(),
+    )
+    .await
+    .unwrap();
     let left: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM jobs WHERE state = 'failed' ORDER BY id")
             .fetch_all(&pool)
@@ -1361,10 +1371,13 @@ async fn a_deferred_job_keeps_its_attempts_up_to_a_cap(pool: PgPool) {
             .execute(&pool)
             .await
             .unwrap();
-        let claimed = jobs::claim(&pool, lease).await.unwrap().unwrap();
+        let claimed = jobs::claim(&pool, lease, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(claimed.attempts, 1, "deferral {n} spent nothing");
         assert!(
-            jobs::defer(&pool, &claimed, std::time::Duration::ZERO, "busy")
+            jobs::defer(&pool, &claimed, std::time::Duration::ZERO, "busy", "fault")
                 .await
                 .unwrap()
         );
@@ -1374,9 +1387,12 @@ async fn a_deferred_job_keeps_its_attempts_up_to_a_cap(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    let claimed = jobs::claim(&pool, lease).await.unwrap().unwrap();
+    let claimed = jobs::claim(&pool, lease, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
-        !jobs::defer(&pool, &claimed, std::time::Duration::ZERO, "busy")
+        !jobs::defer(&pool, &claimed, std::time::Duration::ZERO, "busy", "fault")
             .await
             .unwrap(),
         "past the cap it must spend an attempt"

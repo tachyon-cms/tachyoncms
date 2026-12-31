@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM documents\n         WHERE tenant_id = $1 AND collection_id = $2 AND deleted_at IS NOT NULL\n           AND deleted_at < now() - make_interval(days => $3) AND id <> ALL($5)\n         ORDER BY id LIMIT $4 FOR UPDATE SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "documents",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int8",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "10b9972accc372b348258036c438bb0757fc4405fc0b5922cd3c26bf4b37b828"
+}
