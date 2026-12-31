@@ -1093,6 +1093,7 @@ mod tests {
             live_preview: Default::default(),
             allow_id_on_create: false,
             admin: crate::admin::AdminState::unbuilt(),
+            trash_empty_after_days: 0,
         };
         let (reached, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let held = {

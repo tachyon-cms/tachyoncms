@@ -1360,6 +1360,14 @@ pub(crate) async fn run_cleanup_sweep(state: &AppState, job: &Job) -> Result<(),
             tracing::error!(%error, "couldn't delete old wrong-password counts; the next sweep tries in an hour");
         }
     }
+    if state.trash_empty_after_days > 0 {
+        // As the config caps it: a longer limit would reach past the dates Postgres keeps.
+        let days = state.trash_empty_after_days.min(crate::TRASH_MAX_DAYS) as i32;
+        let documents = crate::trash::auto_purge(state, days).await;
+        if documents > 0 {
+            tracing::info!(documents, "purged documents past the trash's limit");
+        }
+    }
     // Walks in a transaction of their own, so one that can't be queued again never takes
     // the cleanups with it.
     let walks = in_tx::<_, DbError>(&state.pool, async |tx: &mut PgConnection| {

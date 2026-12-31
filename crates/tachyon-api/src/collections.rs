@@ -451,7 +451,12 @@ pub async fn list(
         }
         Some(shown) => shown.iter().map(shown_json).collect(),
     };
-    Ok(Json(json!({ "docs": docs })))
+    let mut out = json!({ "docs": docs });
+    // So the Trash can say when its documents go for good.
+    if state.trash_empty_after_days > 0 {
+        out["trashEmptyAfterDays"] = json!(state.trash_empty_after_days);
+    }
+    Ok(Json(out))
 }
 
 /// The storage names and upload limits the builder offers, for callers who change schemas.
@@ -1479,6 +1484,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
         let request = json!({
@@ -1543,9 +1549,15 @@ mod tests {
     async fn a_run_that_lost_its_job_cant_commit_the_change(pool: PgPool) {
         let (state, id) = queued(&pool).await;
         // Worker A claims, then stalls past its lease; worker B takes the job over.
-        let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let a = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         expire(&pool, id).await;
-        let b = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let b = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((b.id, a.attempts, b.attempts), (id, 1, 2));
 
         // A runs first, and changes nothing.
@@ -1582,9 +1594,15 @@ mod tests {
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_run_that_lost_its_lease_stops_before_the_work(pool: PgPool) {
         let (state, id) = queued(&pool).await;
-        let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let a = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         expire(&pool, id).await;
-        let b = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let b = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         // Every schema save waits on this lock, so a run that starts the change hangs here.
         let mut held = pool.begin().await.unwrap();
         sqlx::query("SELECT pg_advisory_xact_lock(7311002)")
@@ -1614,7 +1632,10 @@ mod tests {
             .await
             .unwrap();
         let (state, id) = queued(&pool).await;
-        let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let a = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         // Hold the collection's row, so A stops midway with its transaction open.
         let mut held = pool.begin().await.unwrap();
         sqlx::query("SELECT id FROM collections WHERE schema->>'slug' = 'posts' FOR UPDATE")
@@ -1629,7 +1650,10 @@ mod tests {
 
         // A's lease runs out mid-run; B takes the job over and waits on A's locks.
         expire(&pool, id).await;
-        let b = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
+        let b = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((a.attempts, b.attempts), (1, 2));
         let run_b = {
             let state = state.clone();

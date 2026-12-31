@@ -86,6 +86,8 @@ pub(crate) struct AppState {
     /// See `Options::allow_id_on_create`.
     pub allow_id_on_create: bool,
     pub admin: Arc<admin::AdminState>,
+    /// See `Options::trash_empty_after_days`.
+    pub trash_empty_after_days: u32,
     pub limits: Arc<limits::Limiter>,
 }
 
@@ -154,6 +156,9 @@ impl Default for UploadsConfig {
     }
 }
 
+/// The longest `Options::trash_empty_after_days` honoured: a hundred years.
+pub const TRASH_MAX_DAYS: u32 = 36_500;
+
 /// How long a request without a file may take, unless `Options::request_timeout` says.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -173,6 +178,9 @@ pub struct Options {
     pub allow_id_on_create: bool,
     /// The admin app's files; `Default` is those built into this binary.
     pub admin: AdminFiles,
+    /// Days a document stays in the trash before the hourly sweep purges it; 0, the
+    /// default, keeps it until someone empties the trash.
+    pub trash_empty_after_days: u32,
     /// What `/readyz` reports. `None` makes one on the pool's database, started once the
     /// router is built; the binary passes its own, which `startup::Switch::ready` starts and
     /// shutdown drains.
@@ -463,6 +471,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         admin: Arc::new(
             admin::AdminState::new(options.admin, origins).map_err(StartError::Config)?,
         ),
+        trash_empty_after_days: options.trash_empty_after_days,
         limits: limiter,
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
@@ -975,6 +984,7 @@ mod tests {
                 .allowing_skip(true),
             live_preview: Default::default(),
             allow_id_on_create: false,
+            trash_empty_after_days: 0,
             admin: crate::admin::AdminState::unbuilt(),
         };
         let fast = serve(|_| vec![response("200 OK", &["Content-Length: 2"], b"hi")]).await;

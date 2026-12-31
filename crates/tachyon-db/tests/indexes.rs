@@ -1117,6 +1117,27 @@ async fn the_failed_list_uses_jobs_failed(pool: PgPool) {
     );
 }
 
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_job_sweep_uses_jobs_finished(pool: PgPool) {
+    // The selection `jobs::claim` deletes by, as a generic plan.
+    let sql = format!(
+        "BEGIN; SET LOCAL enable_seqscan = off; EXPLAIN (GENERIC_PLAN) {} LIMIT 100; ROLLBACK",
+        tachyon_db::jobs::SWEEP_SELECT
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    let explained: Vec<String> = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| sqlx::Row::get(row, 0))
+        .collect();
+    assert!(
+        explained.iter().any(|l| l.contains("jobs_finished")),
+        "{explained:#?}"
+    );
+}
+
 /// The admin's Scheduled tab (`_status` scheduled, sorted by `_publishAt`) starts from the
 /// pending publishes' index and fetches only their documents: it never reads the whole
 /// collection, an Author's mixed list included, and never probes jobs once per row.

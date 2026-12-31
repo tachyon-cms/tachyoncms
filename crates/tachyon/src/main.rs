@@ -363,6 +363,9 @@ async fn serve(
     let uploads = config.uploads_config().map_err(anyhow::Error::msg)?;
     let live_preview = config.live_preview_config().map_err(anyhow::Error::msg)?;
     let limits = config.limits_config().map_err(anyhow::Error::msg)?;
+    let trash_empty_after_days = config
+        .trash_empty_after_days()
+        .map_err(anyhow::Error::msg)?;
     let health = tachyon_api::health::Health::new(connect.clone());
     let switch = tachyon_api::startup::Switch::new(
         health.clone(),
@@ -401,6 +404,7 @@ async fn serve(
             live_preview,
             allow_id_on_create: config.allow_id_on_create,
             admin: tachyon_api::AdminFiles::default(),
+            trash_empty_after_days,
             health: Some(health.clone()),
             limits,
         };
