@@ -352,6 +352,32 @@ pub async fn job_row(pool: &PgPool, id: Uuid) -> (String, i32, Option<Value>) {
         .unwrap()
 }
 
+/// Waits until every router's start has built the indexes lists sort on by time
+/// (`ensure_time_indexes`), so none of those builds is left waiting on a test's open
+/// transaction, holding a pool connection the test needs.
+pub async fn until_time_indexes(pool: &PgPool) {
+    let names: Vec<&str> = tachyon_db::indexes::TIME_INDEXES
+        .iter()
+        .map(|(name, _)| *name)
+        .chain([tachyon_db::indexes::JOBS_FAILED.0])
+        .collect();
+    for _ in 0..600 {
+        let built: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+             WHERE c.relname = ANY($1) AND i.indisvalid",
+        )
+        .bind(&names)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if built == names.len() as i64 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the time indexes were never built");
+}
+
 /// Waits until a session of this test's database waits on a lock in a statement whose
 /// text is `like` (a `LIKE` pattern). Only that statement: an index build at a worker's
 /// start can wait on a test's open transaction too.

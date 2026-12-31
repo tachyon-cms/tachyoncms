@@ -35,8 +35,9 @@
 //!
 //! Lock answers name a holder and times, never a value: every lock route is swept, the
 //! collection's list of locks too, and `error_paths_never_carry_the_canary` has another
-//! caller's lock refuse a take with 409 `locked` on a document holding canaries, and the
-//! list keep a lock on a document only the Admin reads from everyone else.
+//! caller's lock refuse a take with 409 `locked` on a document holding canaries, refuse
+//! writes sent with `Tachyon-If-Not-Locked` with 423 `locked`, and the list keep a lock on
+//! a document only the Admin reads from everyone else.
 //!
 //! `CANARY_DEBUG=1` prints each request with its status, to see what a sweep reached.
 //! `CANARY_PARTIAL_MIN` sets the shortest piece of a text canary reported (8).
@@ -3522,6 +3523,65 @@ async fn error_paths_never_carry_the_canary(opts: PgPoolOptions, connect: PgConn
         if read {
             let by = &list.json()["locks"][&id]["lockedBy"]["id"];
             assert_eq!(by, &json!(fx.ids["admin"]), "{:?}", list.json());
+        }
+        // Writes sent with `Tachyon-If-Not-Locked`: the 423 names the holder, and only to
+        // who may change the document. Nothing is written, so the fixtures stand.
+        let check = [("tachyon-if-not-locked", "true")];
+        let doc = format!("/api/vault/{id}");
+        let entries = json!({"documents": [{"collection": VAULT, "id": id}]});
+        let key = caller.label.contains("Key");
+        for (method, uri, body, global, publish) in [
+            (
+                Method::PATCH,
+                doc.clone(),
+                json!({"title": "late"}),
+                false,
+                false,
+            ),
+            (
+                Method::POST,
+                format!("{doc}/publish"),
+                Value::Null,
+                false,
+                true,
+            ),
+            (Method::DELETE, doc.clone(), Value::Null, false, false),
+            (
+                Method::POST,
+                "/api/publish-batch".into(),
+                entries,
+                false,
+                true,
+            ),
+            (
+                Method::PATCH,
+                format!("/api/globals/{GLOBAL}"),
+                json!({"title": "late"}),
+                true,
+                false,
+            ),
+            (
+                Method::POST,
+                format!("/api/globals/{GLOBAL}/publish"),
+                Value::Null,
+                true,
+                true,
+            ),
+        ] {
+            // A `write` key and an Author may not publish, nor an Author change the global.
+            let author = caller.label.contains("uthor");
+            let no = refused || (publish && (key || author)) || (global && author);
+            let want: &[u16] = if no { &[401, 403, 404] } else { &[423] };
+            let raw = expect(caller, method.clone(), &uri, body, &check, want, &mut log).await;
+            if !no {
+                let by = &raw.json()["lockedBy"]["id"];
+                assert_eq!(
+                    by,
+                    &json!(fx.ids["admin"]),
+                    "{method} {uri}: {:?}",
+                    raw.json()
+                );
+            }
         }
         // The global's lock given back, for the next caller.
         let token = held[1].json()["lockToken"].as_str().unwrap().to_owned();

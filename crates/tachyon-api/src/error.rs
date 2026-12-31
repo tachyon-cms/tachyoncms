@@ -4,6 +4,7 @@ use serde_json::json;
 use tachyon_core::FieldError;
 use tachyon_db::DbError;
 use tachyon_db::documents::is_missing_link;
+use uuid::Uuid;
 
 /// What a write whose `updatedAt` no longer matches the copy it writes is told: a publish's
 /// draft, or what a PATCH with `Tachyon-If-Updated-At` saves.
@@ -102,6 +103,13 @@ pub enum ApiError {
         extra: Option<(&'static str, serde_json::Value)>,
         inner: Box<ApiError>,
     },
+    /// A write with `Tachyon-If-Not-Locked` refused for this user's lock (S25), before the
+    /// handler names them with `locks::named` once its transaction is over. Answered as it
+    /// is, it names nobody.
+    Held(Uuid),
+    /// A batch publish's `Held`: each held entry's place in the list and its holder, in
+    /// list order, named with `locks::named_entries` once the transaction is over.
+    HeldIn(Vec<(usize, Uuid)>),
     /// A document-lock answer (409 `locked`, 409 `lock_taken`, 423 `locked`): `extra`'s
     /// entries sit at the top level of the body, e.g. `lockedBy`.
     Lock {
@@ -204,6 +212,21 @@ impl ApiError {
         }
     }
 
+    /// 423 `locked` for a write with `Tachyon-If-Not-Locked` (S25), with `by` as `lockedBy`:
+    /// `{id, name}`, or null when the caller may not know who holds the lock.
+    pub(crate) fn locked(by: serde_json::Value) -> Self {
+        let name = by["name"].as_str().unwrap_or("Someone else");
+        let detail = format!("{name} is editing this document.");
+        let mut extra = serde_json::Map::new();
+        extra.insert("lockedBy".into(), by);
+        Self::Lock {
+            status: StatusCode::LOCKED,
+            code: "locked",
+            detail,
+            extra,
+        }
+    }
+
     /// The status and problem+json body this error answers with.
     pub(crate) fn problem(self) -> (StatusCode, serde_json::Value) {
         match self {
@@ -211,6 +234,9 @@ impl ApiError {
                 let (status, mut body) = error.problem();
                 body["documents"] = json!(documents);
                 return (status, body);
+            }
+            Self::Held(_) | Self::HeldIn(_) => {
+                return Self::locked(serde_json::Value::Null).problem();
             }
             Self::Coded { code, extra, inner } => {
                 let (status, mut body) = inner.problem();
@@ -364,7 +390,9 @@ impl ApiError {
                 };
                 (status, title, Some(detail), None)
             }
-            Self::InBatch { .. } | Self::Coded { .. } => unreachable!("answered above"),
+            Self::InBatch { .. } | Self::Coded { .. } | Self::Held(_) | Self::HeldIn(_) => {
+                unreachable!("answered above")
+            }
             Self::Unchanged => {
                 tracing::error!("an unchanged update reached the client");
                 (

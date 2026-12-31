@@ -137,6 +137,8 @@ impl Code {
             | ApiError::CrossSite
             | ApiError::Conflict(_)
             | ApiError::Lock { .. }
+            | ApiError::Held(_)
+            | ApiError::HeldIn(_)
             | ApiError::Stale
             | ApiError::Unchanged => Self::Refused,
             ApiError::Timeout | ApiError::Unavailable(_) | ApiError::Internal(_) => Self::Fault,
