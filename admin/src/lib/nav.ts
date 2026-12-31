@@ -9,10 +9,29 @@ export const listHref = (slug: string, query: "" | `?${string}` = ""): ResolvedP
   // The pathname form, as the route id form drops the trailing slash every admin path has.
   resolve(`collections/${encodeURIComponent(slug)}/${query}`);
 
+/** A collection's Trash tab (D1). */
+export const trashHref = (slug: string): ResolvedPathname => listHref(slug, "?status=trash");
+
 /** A document's edit screen; `"new"` is the create screen. */
 export const docHref = (slug: string, id: string): ResolvedPathname => {
   if (id === "." || id === "..") throw new Error(`not a document id: ${id}`);
   return resolve(`collections/${encodeURIComponent(slug)}/${encodeURIComponent(id)}/`);
+};
+
+/** A trashed document, read only (D1). The static `trash` segment beats `[id]` in the router. */
+export const trashedHref = (slug: string, id: string): ResolvedPathname => {
+  if (id === "." || id === "..") throw new Error(`not a document id: ${id}`);
+  return resolve(`collections/${encodeURIComponent(slug)}/trash/${encodeURIComponent(id)}/`);
+};
+
+/** A document's History (D3), or a global's without `id`. */
+export const historyHref = (slug: string, id?: string): ResolvedPathname => {
+  if (id === undefined) {
+    if (slug === "." || slug === "..") throw new Error(`not a global: ${slug}`);
+    return resolve(`globals/${encodeURIComponent(slug)}/history/`);
+  }
+  if (id === "." || id === "..") throw new Error(`not a document id: ${id}`);
+  return resolve(`collections/${encodeURIComponent(slug)}/${encodeURIComponent(id)}/history/`);
 };
 
 /** A global's edit screen. */
@@ -30,6 +49,9 @@ export const accountHref = (tab?: "security" | "keys"): ResolvedPathname => (tab
 export const usersHref = (): ResolvedPathname => listHref("users");
 /** Roles (D10), under Settings. */
 export const rolesHref = (): ResolvedPathname => resolve("settings/roles/");
+
+/** Tools › Jobs (spec D2), on its Failed view with `"failed"`. */
+export const jobsHref = (view?: "failed"): ResolvedPathname => (view ? resolve("tools/jobs/?state=failed") : resolve("tools/jobs/"));
 
 /** The Content types list (D4). */
 export const typesHref = (): ResolvedPathname => resolve("content-types/");
@@ -55,7 +77,8 @@ export type NavItem = { href: ResolvedPathname; label: string; icon: string; gro
 
 /** The sidebar's collections and globals (R21): ungrouped collections in the schema list's
  * order, upload collections under "Media", each named group A-Z with its items A-Z, then
- * ungrouped globals under "Settings", then Roles there for whoever holds the users ability (D2). Left out: whatever `access` doesn't list,
+ * ungrouped globals under "Settings", then Roles there for whoever holds the users ability (D2),
+ * then Jobs under "Tools" for them too (spec D1). Left out: whatever `access` doesn't list,
  * `admin.hidden`, shared blocks and the built-in collections. Last, in a section with no
  * heading (R16), Users for whoever holds the users ability (U1) and Content types for whoever
  * holds the Schemas ability. */
@@ -64,6 +87,7 @@ export function navItems(schemas: SchemaEntry[], access: Access | null): NavItem
   const media: NavItem[] = [];
   const named: NavItem[] = [];
   const settings: NavItem[] = [];
+  const tools: NavItem[] = [];
   for (const { schema: s, builtin } of schemas) {
     const global = s.kind === "global";
     const listed = (global ? access?.globals : access?.collections)?.[s.slug];
@@ -79,13 +103,15 @@ export function navItems(schemas: SchemaEntry[], access: Access | null): NavItem
     const group = s.admin?.group;
     if (group === t("nav.settings") || (!group && global)) settings.push({ ...item, group: t("nav.settings") });
     else if (group === t("nav.media") || (!group && s.upload)) media.push({ ...item, group: t("nav.media") });
+    else if (group === t("nav.tools")) tools.push(item);
     else if (group) named.push(item);
     else top.push(item);
   }
   if (access?.users) settings.push({ href: rolesHref(), label: t("nav.roles"), icon: "key", group: t("nav.settings") });
   named.sort((a, b) => a.group!.localeCompare(b.group!) || a.label.localeCompare(b.label));
+  if (access?.users) tools.push({ href: jobsHref(), label: t("nav.jobs"), icon: "clock", group: t("nav.tools") });
   const last: NavItem[] = [];
   if (access?.users) last.push({ href: usersHref(), label: t("nav.users"), icon: "users", group: "" });
   if (access?.schemas) last.push({ href: typesHref(), label: t("nav.contentTypes"), icon: "blocks", group: "" });
-  return [...top, ...media, ...named, ...settings, ...last];
+  return [...top, ...media, ...named, ...settings, ...tools, ...last];
 }

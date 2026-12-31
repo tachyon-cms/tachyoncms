@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 
+use crate::routes::{Info, RouteInfo, Routes, Who};
 use crate::{ApiError, AppState};
 
 /// One file of the admin's build.
@@ -116,14 +116,22 @@ fn with_nonce(parts: &[Vec<u8>], nonce: &str) -> Vec<u8> {
 const PLACEHOLDER: &str = "The admin isn't in this build. Run npm --prefix admin ci && npm \
                            --prefix admin run build, then build tachyon again.";
 
+/// The admin app's routes, each with its row in the route table.
+pub(crate) fn file_routes() -> (Router<AppState>, Vec<RouteInfo>) {
+    let to_admin = || async { Redirect::temporary("/admin/") };
+    let public = Info::outside(Who::Public);
+    Routes::new()
+        .add(Method::GET, "/", to_admin, public)
+        .add(Method::GET, "/admin", to_admin, public)
+        .add(Method::GET, "/admin/", serve, public)
+        .add(Method::GET, "/admin/{*path}", serve, public)
+        .finish()
+}
+
 /// Outside the session layer: a broken cookie never turns one of these into a 401.
 pub(crate) fn routes(admin: Arc<AdminState>) -> Router<AppState> {
-    let to_admin = || async { Redirect::temporary("/admin/") };
-    Router::new()
-        .route("/", get(to_admin))
-        .route("/admin", get(to_admin))
-        .route("/admin/", get(serve))
-        .route("/admin/{*path}", get(serve))
+    file_routes()
+        .0
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
         .layer(axum::middleware::map_response_with_state(admin, headers))
 }

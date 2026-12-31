@@ -920,6 +920,66 @@ async fn a_snapshot_checks_links_and_unique_values_when_it_runs(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_failed_publish_stores_no_submitted_value(pool: PgPool) {
+    // One in a unique value that clashes, one in a value that fails validation.
+    const CANARY: &str = "canary-7f3a";
+    const TITLE: &str = "canary-title-9b2e";
+    let admin = blog(&pool).await;
+    let _worker = worker(&pool).await;
+    let create = async |body: Value| {
+        ok(&admin, "POST", "/api/posts", Some(body)).await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let twin = create(json!({"title": "Twin", "slug": CANARY})).await;
+    let bad = create(json!({"title": "Bad"})).await;
+    for id in [&twin, &bad] {
+        ok(
+            &admin,
+            "PUT",
+            &format!("/api/posts/{id}/schedule"),
+            Some(json!({"publishAt": at(1)})),
+        )
+        .await;
+    }
+    // The snapshot's title stops being text, as a write since could never leave it.
+    sqlx::query("UPDATE versions SET data = data || jsonb_build_object('title', jsonb_build_array($1::text)) WHERE document_id = $2")
+        .bind(TITLE)
+        .bind(bad.parse::<Uuid>().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let first = create(json!({"title": "First", "slug": CANARY})).await;
+    ok(&admin, "POST", &format!("/api/posts/{first}/publish"), None).await;
+    run_due(&pool).await;
+    for (id, path) in [(&twin, "slug"), (&bad, "title")] {
+        let (state, code, result, last_error): (
+            String,
+            Option<String>,
+            Option<Value>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT state, error_code, result, last_error FROM jobs WHERE document_id = $1",
+        )
+        .bind(id.parse::<Uuid>().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, "failed");
+        assert_eq!(code.as_deref(), Some("invalid"));
+        let result = result.expect("a failed publish keeps its problem");
+        assert_eq!(result["status"], 422, "{result}");
+        assert_eq!(result["problem"]["errors"][0]["path"], path, "{result}");
+        let last_error = last_error.unwrap();
+        for canary in [CANARY, TITLE] {
+            assert!(!result.to_string().contains(canary), "{result}");
+            assert!(!last_error.contains(canary), "{last_error}");
+        }
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_clash_enqueue_cant_retry_past_is_a_409(pool: PgPool) {
     let admin = blog(&pool).await;
     let id = post(&admin, "Busy").await;
@@ -1368,13 +1428,13 @@ async fn a_publish_queued_again_to_retry_stays_scheduled(pool: PgPool) {
         .unwrap();
     // As a worker would: claimed, then a fault worth trying again.
     let lease = Duration::from_secs(60);
-    let claimed = tachyon_db::jobs::claim(&pool, lease)
+    let claimed = tachyon_db::jobs::claim(&pool, lease, &tachyon_db::jobs::Retention::default())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(claimed.kind, "publish");
     assert_eq!(state(&admin, &id).await, "scheduled");
-    tachyon_db::jobs::fail(&pool, &claimed, "the database blinked", true)
+    tachyon_db::jobs::fail(&pool, &claimed, "the database blinked", "fault", true)
         .await
         .unwrap();
     let ran = jobs(&pool, &id).await;
@@ -1464,6 +1524,7 @@ async fn a_scheduled_publish_taken_over_leaves_the_job_to_the_taker(pool: PgPool
         jobs: tachyon_api::JobsConfig {
             workers: 1,
             running: running.clone(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1479,4 +1540,421 @@ async fn a_scheduled_publish_taken_over_leaves_the_job_to_the_taker(pool: PgPool
         ("running".to_owned(), attempt, None)
     );
     assert_problem(&call(&anon, "GET", &one, None).await, 404);
+}
+
+/// Signed in as a new `role` account, `email`.
+async fn as_role(pool: &PgPool, email: &str, role: &str) -> Router {
+    add_user(pool, email, role).await;
+    signed_in(tachyon_api::router(pool.clone()).await.unwrap(), email).await
+}
+
+/// `who`'s new post `title`, its ID.
+async fn post_by(who: &Router, title: &str) -> String {
+    let doc = ok(who, "POST", "/api/posts", Some(json!({"title": title}))).await;
+    doc["id"].as_str().unwrap().to_owned()
+}
+
+async fn schedule(admin: &Router, id: &str, body: Value) {
+    ok(
+        admin,
+        "PUT",
+        &format!("/api/posts/{id}/schedule"),
+        Some(body),
+    )
+    .await;
+}
+
+/// The rows of a list answer, by ID.
+fn rows(list: &Value) -> Vec<(String, Value)> {
+    list["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["id"].as_str().unwrap().to_owned(), d.clone()))
+        .collect()
+}
+
+fn row<'a>(rows: &'a [(String, Value)], id: &str) -> &'a Value {
+    &rows.iter().find(|(i, _)| i == id).expect(id).1
+}
+
+fn ids(list: &Value) -> Vec<String> {
+    rows(list).into_iter().map(|(id, _)| id).collect()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn rows_carry_their_scheduled_times(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let editor = as_role(&pool, "editor@example.com", "editor").await;
+    let [a, b, c] = [
+        post(&admin, "A").await,
+        post(&admin, "B").await,
+        post(&admin, "C").await,
+    ];
+    let (pa, pb, ub) = (at(48), at(24), at(72));
+    schedule(&admin, &a, json!({"publishAt": pa})).await;
+    schedule(&admin, &b, json!({"publishAt": pb, "unpublishAt": ub})).await;
+    let list = rows(&ok(&editor, "GET", "/api/posts?draft=true", None).await);
+    assert_eq!(row(&list, &a)["_scheduled"], json!({"publishAt": pa}));
+    assert_eq!(
+        row(&list, &b)["_scheduled"],
+        json!({"publishAt": pb, "unpublishAt": ub})
+    );
+    assert!(row(&list, &c).get("_scheduled").is_none());
+    let one = ok(&editor, "GET", &format!("/api/posts/{b}?draft=true"), None).await;
+    assert_eq!(
+        one["_scheduled"],
+        json!({"publishAt": pb, "unpublishAt": ub})
+    );
+    let one = ok(&editor, "GET", &format!("/api/posts/{c}?draft=true"), None).await;
+    assert!(one.get("_scheduled").is_none(), "{one}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn scheduled_times_show_only_where_the_draft_is_readable(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let author = as_role(&pool, "author@example.com", "author").await;
+    let editor = as_role(&pool, "editor@example.com", "editor").await;
+    let viewer = as_role(&pool, "viewer@example.com", "viewer").await;
+    let mine = post_by(&author, "Mine").await;
+    let theirs = post_by(&editor, "Theirs").await;
+    for id in [&mine, &theirs] {
+        ok(&admin, "POST", &format!("/api/posts/{id}/publish"), None).await;
+        schedule(&admin, id, json!({"unpublishAt": at(24)})).await;
+    }
+    // Theirs is published, so the author lists it as that: a fallback row.
+    let list = rows(&ok(&author, "GET", "/api/posts?draft=true", None).await);
+    assert!(row(&list, &mine).get("_scheduled").is_some());
+    assert_eq!(row(&list, &theirs)["_draftHidden"], true);
+    assert!(row(&list, &theirs).get("_scheduled").is_none());
+    // A select keeps both: neither is a field it can name.
+    let uri = "/api/posts?draft=true&select[title]=true";
+    let list = rows(&ok(&author, "GET", uri, None).await);
+    assert!(row(&list, &mine).get("_scheduled").is_some());
+    assert_eq!(row(&list, &theirs)["_draftHidden"], true);
+    assert!(row(&list, &theirs).get("_scheduled").is_none());
+    let list = rows(&ok(&author, "GET", "/api/posts", None).await);
+    assert!(row(&list, &mine).get("_scheduled").is_some());
+    assert!(row(&list, &theirs).get("_scheduled").is_none());
+    let one = ok(&author, "GET", &format!("/api/posts/{theirs}"), None).await;
+    assert!(one.get("_scheduled").is_none(), "{one}");
+
+    let list = rows(&ok(&viewer, "GET", "/api/posts", None).await);
+    assert_eq!(list.len(), 2);
+    assert!(list.iter().all(|(_, d)| d.get("_scheduled").is_none()));
+    let one = ok(&viewer, "GET", &format!("/api/posts/{mine}"), None).await;
+    assert!(one.get("_scheduled").is_none(), "{one}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn scheduled_never_rides_on_a_populated_document(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    for (slug, extra) in [
+        ("authors", json!([])),
+        (
+            "posts",
+            json!([{"name": "author", "type": "relationship", "relationTo": "authors"}]),
+        ),
+    ] {
+        let mut fields = vec![json!({"name": "name", "type": "text"})];
+        fields.extend(extra.as_array().unwrap().iter().cloned());
+        ok(
+            &admin,
+            "POST",
+            "/api/admin/collections",
+            Some(json!({"slug": slug, "versions": {"drafts": true}, "fields": fields})),
+        )
+        .await;
+    }
+    let author = ok(&admin, "POST", "/api/authors", Some(json!({"name": "A"}))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(
+        &admin,
+        "PUT",
+        &format!("/api/authors/{author}/schedule"),
+        Some(json!({"publishAt": at(5)})),
+    )
+    .await;
+    let p = ok(
+        &admin,
+        "POST",
+        "/api/posts",
+        Some(json!({"name": "P", "author": author})),
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let list = ok(&admin, "GET", "/api/posts?draft=true&depth=1", None).await;
+    let linked = &list["docs"][0]["author"];
+    assert_eq!(linked["id"], author.as_str(), "{list}");
+    assert!(linked.get("_scheduled").is_none(), "{linked}");
+    let one = ok(&admin, "GET", &format!("/api/posts/{p}?draft=true"), None).await;
+    assert!(one["author"].get("_scheduled").is_none(), "{one}");
+    let own = ok(
+        &admin,
+        "GET",
+        &format!("/api/authors/{author}?draft=true"),
+        None,
+    )
+    .await;
+    assert!(own.get("_scheduled").is_some(), "{own}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn select_never_hides_scheduled(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let id = post(&admin, "A").await;
+    let when = at(3);
+    schedule(&admin, &id, json!({"publishAt": when})).await;
+    let select = "select[title]=true";
+    let list = ok(
+        &admin,
+        "GET",
+        &format!("/api/posts?draft=true&{select}"),
+        None,
+    )
+    .await;
+    assert_eq!(list["docs"][0]["_scheduled"], json!({"publishAt": when}));
+    assert!(list["docs"][0].get("slug").is_none(), "{list}");
+    let one = ok(
+        &admin,
+        "GET",
+        &format!("/api/posts/{id}?draft=true&{select}"),
+        None,
+    )
+    .await;
+    assert_eq!(one["_scheduled"], json!({"publishAt": when}));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_at_sorts_soonest_first_unscheduled_last(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let [a, b, c] = [
+        post(&admin, "A").await,
+        post(&admin, "B").await,
+        post(&admin, "C").await,
+    ];
+    schedule(&admin, &a, json!({"publishAt": at(48)})).await;
+    schedule(&admin, &b, json!({"publishAt": at(24)})).await;
+    let up = ok(&admin, "GET", "/api/posts?draft=true&sort=_publishAt", None).await;
+    assert_eq!(ids(&up), [b.clone(), a.clone(), c.clone()]);
+    let down = ok(
+        &admin,
+        "GET",
+        "/api/posts?draft=true&sort=-_publishAt",
+        None,
+    )
+    .await;
+    assert_eq!(ids(&down), [a.clone(), b.clone(), c.clone()]);
+    // Paged by number, in the same order.
+    let second = ok(
+        &admin,
+        "GET",
+        "/api/posts?draft=true&sort=_publishAt&limit=1&page=2",
+        None,
+    )
+    .await;
+    assert_eq!(ids(&second), [a]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_at_hides_others_pending_order(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let author = as_role(&pool, "author@example.com", "author").await;
+    let editor = as_role(&pool, "editor@example.com", "editor").await;
+    let mine = post_by(&author, "Mine").await;
+    let theirs = post_by(&editor, "Theirs").await;
+    let plain = post(&admin, "Plain").await;
+    for id in [&mine, &theirs, &plain] {
+        ok(&admin, "POST", &format!("/api/posts/{id}/publish"), None).await;
+    }
+    schedule(&admin, &mine, json!({"publishAt": at(48)})).await;
+    schedule(&admin, &theirs, json!({"publishAt": at(1)})).await;
+    // Theirs sorts as unscheduled: after mine, among the rest newest first.
+    let expected = [mine.clone(), plain.clone(), theirs.clone()];
+    for uri in [
+        "/api/posts?draft=true&sort=_publishAt",
+        "/api/posts?sort=_publishAt",
+    ] {
+        assert_eq!(ids(&ok(&author, "GET", uri, None).await), expected, "{uri}");
+    }
+    // The editor reads every draft: theirs first.
+    let all = ok(&editor, "GET", "/api/posts?sort=_publishAt", None).await;
+    assert_eq!(ids(&all), [theirs, mine, plain]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_at_needs_read_drafts(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let viewer = as_role(&pool, "viewer@example.com", "viewer").await;
+    post(&admin, "A").await;
+    for sort in ["_publishAt", "-_publishAt"] {
+        let res = call(&viewer, "GET", &format!("/api/posts?sort={sort}"), None).await;
+        assert_problem(&res, 400);
+        assert_eq!(
+            res.json["detail"],
+            "sorting by `_publishAt` needs permission to read drafts"
+        );
+    }
+    // The trash never sorts by it.
+    let res = call(&admin, "GET", "/api/posts/trash?sort=_publishAt", None).await;
+    assert_problem(&res, 400);
+    assert_eq!(res.json["detail"], "sort: unknown field `_publishAt`");
+}
+
+/// `_status` filters naming `scheduled` are written apart from the others, to start from
+/// the pending publishes: every form still picks the rows whose `status` says so.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn status_filters_agree_with_each_rows_status(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let [draft, scheduled, live, live_update] = [
+        post(&admin, "Draft").await,
+        post(&admin, "Scheduled").await,
+        post(&admin, "Live").await,
+        post(&admin, "Live, update scheduled").await,
+    ];
+    for id in [&live, &live_update] {
+        ok(&admin, "POST", &format!("/api/posts/{id}/publish"), None).await;
+    }
+    for id in [&scheduled, &live_update] {
+        schedule(&admin, id, json!({"publishAt": at(5)})).await;
+    }
+    let all = rows(&ok(&admin, "GET", "/api/posts?draft=true", None).await);
+    let status = |id: &str| row(&all, id)["status"].as_str().unwrap().to_owned();
+    assert_eq!(
+        [&draft, &scheduled, &live, &live_update].map(|id| status(id)),
+        ["draft", "scheduled", "published", "published"]
+    );
+    let lists: [(&str, &[&str]); 7] = [
+        ("[equals]=scheduled", &["scheduled"]),
+        ("[equals]=draft", &["draft"]),
+        ("[not_equals]=scheduled", &["draft", "published"]),
+        ("[in]=scheduled", &["scheduled"]),
+        ("[in]=draft,scheduled", &["draft", "scheduled"]),
+        ("[in]=published,scheduled", &["published", "scheduled"]),
+        ("[in]=draft,published", &["draft", "published"]),
+    ];
+    for (cond, keep) in lists {
+        for read in ["draft=true&", ""] {
+            let uri = format!("/api/posts?{read}where[_status]{cond}");
+            let mut got = ids(&ok(&admin, "GET", &uri, None).await);
+            got.sort();
+            let listed = rows(&ok(&admin, "GET", &format!("/api/posts?{read}"), None).await);
+            let mut want: Vec<String> = (listed.iter())
+                .filter(|(_, d)| keep.contains(&d["status"].as_str().unwrap()))
+                .map(|(id, _)| id.clone())
+                .collect();
+            want.sort();
+            assert_eq!(got, want, "{uri}");
+        }
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_at_pages_by_number_only(pool: PgPool) {
+    let admin = blog(&pool).await;
+    post(&admin, "A").await;
+    post(&admin, "B").await;
+    let first = ok(&admin, "GET", "/api/posts?draft=true&limit=1", None).await;
+    let cursor = first["nextCursor"].as_str().unwrap().to_owned();
+    let res = call(
+        &admin,
+        "GET",
+        &format!("/api/posts?draft=true&sort=_publishAt&limit=1&after={cursor}"),
+        None,
+    )
+    .await;
+    assert_problem(&res, 400);
+    let page = ok(
+        &admin,
+        "GET",
+        "/api/posts?draft=true&sort=_publishAt&limit=1",
+        None,
+    )
+    .await;
+    assert_eq!(page["hasNextPage"], true);
+    assert!(page.get("nextCursor").is_none(), "{page}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn scheduled_is_read_only(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let id = post(&admin, "A").await;
+    let one = format!("/api/posts/{id}");
+    let nope = call(&admin, "PATCH", &one, Some(json!({"_nope": 1}))).await;
+    let res = call(
+        &admin,
+        "PATCH",
+        &one,
+        Some(json!({"_scheduled": {"publishAt": at(2)}})),
+    )
+    .await;
+    assert_eq!(res.status, nope.status, "{}", res.json);
+    assert_eq!(res.json["code"], nope.json["code"], "{}", res.json);
+    assert!(jobs(&pool, &id).await.is_empty());
+}
+/// A scheduled publish runs as whoever scheduled it, and judges the snapshot's links with
+/// their rights: a link to a draft never published, in a field the Editor who scheduled it
+/// can neither read nor write, goes live as it is, as their own publish would let it. The
+/// same link in a field they write but can't read is judged, and so is the hidden field
+/// when the Admin, who reads it, schedules the publish.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_scheduled_publish_judges_links_with_the_schedulers_rights(pool: PgPool) {
+    let admin = blog(&pool).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "hidden", "type": "relationship", "relationTo": "authors",
+                 "access": {"read": false}},
+                {"name": "writeOnly", "type": "relationship", "relationTo": "authors",
+                 "access": {"read": false, "update": true}}
+            ]}),
+        ),
+    )
+    .await;
+    add_user(&pool, "editor@example.com", "editor").await;
+    let editor = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "editor@example.com",
+    )
+    .await;
+    let _worker = worker(&pool).await;
+    let made = async |slug: &str, body: Value| {
+        ok(&admin, "POST", &format!("/api/{slug}"), Some(body)).await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let unpublished = made("authors", json!({"name": "D"})).await;
+    let kept = made("notes", json!({"title": "K", "hidden": unpublished})).await;
+    let judged = made("notes", json!({"title": "J", "writeOnly": unpublished})).await;
+    let by_admin = made("notes", json!({"title": "A", "hidden": unpublished})).await;
+    for (app, id) in [(&editor, &kept), (&editor, &judged), (&admin, &by_admin)] {
+        ok(
+            app,
+            "PUT",
+            &format!("/api/notes/{id}/schedule"),
+            Some(json!({"publishAt": at(1)})),
+        )
+        .await;
+    }
+    run_due(&pool).await;
+
+    assert_eq!(jobs(&pool, &kept).await, [job("publish", "done")]);
+    let note = ok(&admin, "GET", &format!("/api/notes/{kept}?depth=0"), None).await;
+    assert_eq!(note["hidden"], json!(unpublished), "{note}");
+    // The Editor's refusal is about a field they can't read, so it doesn't say why.
+    failed_with(&pool, &judged, tachyon_core::validate::HIDDEN_ERRORS).await;
+    failed_with(&pool, &by_admin, MISSING_LINK).await;
+    for id in [&judged, &by_admin] {
+        let res = call(&admin, "GET", &format!("/api/notes/{id}"), None).await;
+        assert_problem(&res, 404);
+    }
 }

@@ -56,7 +56,7 @@ async fn admin(pool: &PgPool, d: &tempfile::TempDir) -> Router {
     let app = tachyon_api::router_with(pool.clone(), options)
         .await
         .unwrap();
-    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let body = common::setup_json(pool, ADMIN, PASSWORD).await;
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     signed_in(app, ADMIN).await
@@ -1188,6 +1188,7 @@ async fn a_delete_taken_over_as_it_runs_deletes_nothing(pool: PgPool) {
         jobs: tachyon_api::JobsConfig {
             workers: 1,
             running: running.clone(),
+            ..Default::default()
         },
         ..Options::default()
     };

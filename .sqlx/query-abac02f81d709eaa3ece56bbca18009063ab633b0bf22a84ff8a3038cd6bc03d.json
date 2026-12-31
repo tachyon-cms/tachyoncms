@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO setup_tokens (hash) VALUES ($1)\n               ON CONFLICT (id) DO UPDATE SET hash = EXCLUDED.hash, created_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "abac02f81d709eaa3ece56bbca18009063ab633b0bf22a84ff8a3038cd6bc03d"
+}

@@ -41,6 +41,7 @@
   // saved. With drafts: Save draft, where the document stands, its schedule, and the publish
   // buttons D15's table gives each state. It sits in the form, so Save submits it.
   import { tick } from "svelte";
+  import type { ResolvedPathname } from "$app/types";
   import { browserZone } from "#lib/fields/dates.ts";
   import { ago } from "#lib/i18n/ago.ts";
   import { t } from "#lib/i18n/t.ts";
@@ -64,6 +65,7 @@
     ontrash,
     drafts,
     timeZone = browserZone(),
+    revisions,
   }: {
     mode: "create" | "edit";
     /** The singular label as it reads mid-sentence; a global's as written. */
@@ -81,6 +83,8 @@
     ontrash: () => void;
     drafts?: Drafts;
     timeZone?: string;
+    /** The Revisions line (D2); `count` is null while it loads. Left out, there's no line. */
+    revisions?: { count: number | null; href: ResolvedPathname };
   } = $props();
 
   // Ticks so "5m ago" keeps up while the screen stays open, and a picked time can pass.
@@ -172,8 +176,17 @@
   }
 </script>
 
+{#snippet revisionsLine()}
+  {#if revisions}
+    <p class="meta">{revisions.count === null ? t("publish.revisionsLoading") : t("publish.revisions", { count: revisions.count })} <a href={revisions.href} aria-label={t("publish.browseLabel")}>{t("publish.browse")}</a></p>
+  {/if}
+{/snippet}
+
 {#if readOnly}
-  <p class="box publish">{global ? t("publish.readOnlyGlobal", { label }) : t("publish.readOnly", { label })}</p>
+  <div class="box publish">
+    <p class="flat">{global ? t("publish.readOnlyGlobal", { label }) : t("publish.readOnly", { label })}</p>
+    {@render revisionsLine()}
+  </div>
 {:else if drafts}
   <div class="box publish drafts" role="group" aria-labelledby="publish-heading">
     <h2 id="publish-heading" tabindex="-1" bind:this={headingEl}>{t("publish.heading")}</h2>
@@ -272,6 +285,9 @@
           <button type="button" class="small" disabled={saving} onclick={drafts.onretry}>{t("autosave.retry")}</button>
         </p>
       {:else if saved}<p class="meta">{t("publish.lastSaved", { time: saved })}</p>{/if}
+      <!-- Last, as the autosave note is: the count arrives after the first save, and a line
+           above the buttons would move Publish from under a pointer pressing it. -->
+      {@render revisionsLine()}
     </div>
     {#if problem}<Banner text={problem.text} requestId={problem.requestId} />{/if}
   </div>
@@ -289,6 +305,7 @@
     {#if mayTrash && mode === "edit"}
       <button class="trash solo" type="button" disabled={saving} onclick={ontrash}>{t("publish.trash")}</button>
     {/if}
+    {@render revisionsLine()}
   </div>
 {/if}
 
@@ -303,6 +320,9 @@
   h2 {
     margin: 0 0 0.75rem;
     font-size: 1rem;
+  }
+  .flat {
+    margin: 0;
   }
   .meta {
     margin: 0.5rem 0 0;
