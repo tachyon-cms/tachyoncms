@@ -115,6 +115,30 @@ async fn a_server_behind_catches_up_and_writes(pool: PgPool) {
     assert_eq!(live["title"], "Batch", "{live}");
 }
 
+/// A collection made on one server is there on another that hasn't heard yet: its first
+/// request catches up rather than answering 404. A slug nothing holds is still a 404.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_server_behind_finds_a_collection_made_elsewhere(pool: PgPool) {
+    let a = admin_app(pool.clone()).await;
+    let b = deaf(&pool, Options::default()).await;
+    ok(&a, "POST", "/api/admin/collections", posts(&[])).await;
+    let listed = ok(&b, "GET", "/api/posts", Value::Null).await;
+    assert_eq!(listed["docs"], json!([]), "{listed}");
+
+    ok(
+        &a,
+        "POST",
+        "/api/admin/collections",
+        json!({"slug": "jots", "fields": []}),
+    )
+    .await;
+    let made = call(&b, "POST", "/api/jots", json!({})).await;
+    assert_eq!(made.status, 201, "{}", made.json);
+
+    let missing = call(&b, "GET", "/api/nothing", Value::Null).await;
+    assert_problem(&missing, 404);
+}
+
 /// A server that had heard of the change, its write caught between reading the document
 /// and writing it: nothing it holds is stale, so the caller is the one to reload.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
