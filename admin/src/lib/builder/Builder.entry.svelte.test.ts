@@ -12,6 +12,9 @@ vi.mock("$app/state", () => ({ page: { url: new URL("https://x.test/admin/conten
 // The editor view's props are what the builder holds as the stored entry and the world.
 vi.mock("./EditorView.svelte", async () => ({ default: (await import("./fixtures/ViewSpy.svelte")).default }));
 const { request } = await import("#lib/api/client.ts");
+// The component imports this on first use. Loaded here, a slow runner compiling it can't
+// outlast a findBy wait.
+await import("./ReviewDialog.svelte");
 
 const posts = (version: number, fields: { name: string; label: string }[]): SchemaEntry => ({
   id: "posts",

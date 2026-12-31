@@ -111,14 +111,14 @@ test.describe("the Trash", () => {
     await signIn(page, "editor");
     await page.goto(`/admin/collections/${slug}/${id}/`);
     await page.getByRole("button", { name: "Move to Trash" }).click();
-    await expect(page.getByText(`Moved “${title}” to the Trash.`)).toBeVisible();
+    await expect(page.getByRole("main").getByText(`Moved “${title}” to the Trash.`)).toBeVisible();
 
     await trashLink(page, 1).click();
     await expect(names(page)).toHaveText([title]);
     await expect(page.getByRole("columnheader", { name: "Deleted" })).toBeVisible();
     await expect(page.getByRole("columnheader", { name: "Status" })).toHaveCount(0);
     await page.getByRole("button", { name: `Restore ${title}`, exact: true }).click();
-    await expect(page.getByText(`“${title}” is back.`, { exact: true })).toBeVisible();
+    await expect(page.getByRole("main").getByText(`“${title}” is back.`, { exact: true })).toBeVisible();
     await expect(names(page)).toHaveCount(0);
     await expect(page.getByText("The Trash is empty.")).toBeVisible();
     await expect(trashLink(page, 0)).toBeVisible();
@@ -190,7 +190,7 @@ test.describe("the Trash", () => {
     // Said once: a reload doesn't say it again.
     await page.reload();
     await expect(page.getByLabel("Title")).toHaveValue(title);
-    await expect(page.getByText(`“${title}” is back.`, { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("main").getByText(`“${title}” is back.`, { exact: true })).toHaveCount(0);
     expect((await admin.get(`/api/${slug}/trash/${id}`)).status()).toBe(404);
   });
 
@@ -259,7 +259,7 @@ test.describe("the Trash", () => {
     await expect(names(page)).toHaveCount(5);
     await page.getByRole("button", { name: "Delete permanently One", exact: true }).click();
     await single.getByRole("button", { name: "Delete permanently" }).click();
-    await expect(page.getByText("Deleted 1 note.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("main").getByText("Deleted 1 note.", { exact: true })).toBeVisible();
     await expect(trashLink(page, 4)).toBeVisible();
     await expect(names(page)).not.toContainText(["One"]);
 
@@ -282,7 +282,7 @@ test.describe("the Trash", () => {
     await tab(page);
     await expect(empty.getByRole("button", { name: "Cancel" })).toBeFocused();
     await empty.getByRole("button", { name: "Empty Trash" }).click();
-    await expect(page.getByText("Deleted 2.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("main").getByText("Deleted 2.", { exact: true })).toBeVisible();
     await expect(page.getByText("The Trash is empty.")).toBeVisible();
     await expect(trashLink(page, 0)).toBeVisible();
     await expect(page.getByRole("button", { name: "Empty Trash" })).toHaveCount(0);
@@ -312,7 +312,7 @@ test.describe("the Trash", () => {
       .getByRole("dialog", { name: "Permanently delete all 2 documents in the Trash? This can't be undone." })
       .getByRole("button", { name: "Empty Trash" })
       .click();
-    await expect(page.getByText("Deleted 2.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("main").getByText("Deleted 2.", { exact: true })).toBeVisible();
     await expect(page.getByText("The Trash is empty.")).toBeVisible();
 
     // The Admin still finds the other person's.
@@ -334,7 +334,7 @@ test.describe("the Trash", () => {
 
     await tabTo(page, page.getByRole("button", { name: "Restore Kept", exact: true }));
     await page.keyboard.press("Enter");
-    await expect(page.getByText("“Kept” is back.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("main").getByText("“Kept” is back.", { exact: true })).toBeVisible();
     await expect(names(page)).toHaveText(["Gone"]);
 
     await tabTo(page, page.getByRole("button", { name: "Empty Trash" }));
@@ -347,7 +347,7 @@ test.describe("the Trash", () => {
     await tab(page);
     await expect(empty.getByRole("button", { name: "Empty Trash" })).toBeFocused();
     await page.keyboard.press("Enter");
-    await expect(page.getByText("Deleted 1.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("main").getByText("Deleted 1.", { exact: true })).toBeVisible();
     await expect(page.getByText("The Trash is empty.")).toBeVisible();
   });
 

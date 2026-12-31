@@ -161,10 +161,10 @@ test.describe("the list", { tag: "@cross" }, () => {
     await signIn(editor, "editor");
     await editor.goto(list);
     await editor.getByRole("button", { name: "Trash Read me" }).click();
-    await expect(editor.getByText("Moved “Read me” to the Trash.")).toBeVisible();
+    await expect(editor.getByRole("main").getByText("Moved “Read me” to the Trash.")).toBeVisible();
     await expect(titles(editor)).toHaveText(["Keep me"]);
     await editor.getByRole("button", { name: "Undo" }).click();
-    await expect(editor.getByText("“Read me” is back from the Trash.")).toBeVisible();
+    await expect(editor.getByRole("main").getByText("“Read me” is back from the Trash.")).toBeVisible();
     // Restoring counts as a change, so it's the newest again.
     await expect(titles(editor)).toHaveText(["Read me", "Keep me"]);
   });
@@ -237,12 +237,12 @@ test.describe("the list", { tag: "@cross" }, () => {
     await page.goto(`${list}?folder=nope`);
     await expect(titles(page)).toHaveText(["At the top"]);
     await page.goto(`${list}?folder=0193a5b2-7c1d-7000-8000-00000000dead`);
-    await expect(page.getByText("That folder isn’t there, or you can’t see it.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("That folder isn’t there, or you can’t see it.")).toBeVisible();
     await expect(page).not.toHaveURL(/folder=/);
     await expect(titles(page)).toHaveText(["At the top"]);
     // The notice goes with the next move.
     await page.getByRole("link", { name: "Recipes", exact: true }).click();
-    await expect(page.getByText("That folder isn’t there, or you can’t see it.")).toHaveCount(0);
+    await expect(page.getByRole("main").getByText("That folder isn’t there, or you can’t see it.")).toHaveCount(0);
 
     // A Viewer browses folders but can't make one.
     const viewer = await (await newContext()).newPage();
@@ -337,10 +337,15 @@ test.describe("the list", { tag: "@cross" }, () => {
     await loaded(100);
     expect(reads).toHaveLength(201);
 
-    // A double click reads the next page once, and appends it once.
+    // Two clicks in a row read the next page once, and append it once. Both are sent before
+    // the page can answer: a real dblclick's second click can land on the F101 row that took
+    // the button's place, if the first read came back between them.
     const errors: string[] = [];
     page.on("pageerror", (e) => errors.push(e.message));
-    await page.getByRole("button", { name: "Show 1 more folder" }).dblclick();
+    await page.getByRole("button", { name: "Show 1 more folder" }).evaluate((b: HTMLElement) => {
+      b.click();
+      b.click();
+    });
     await loaded(101);
     expect(reads.filter((u) => u.includes("sort=name"))).toHaveLength(2);
     expect(errors).toEqual([]);
@@ -373,7 +378,7 @@ test.describe("the list", { tag: "@cross" }, () => {
     await expect(titles(page)).toHaveText(["Deep"]);
     // The hidden one itself is as unknown as one that isn't there.
     await page.goto(`${list}?folder=${hidden}`);
-    await expect(page.getByText("That folder isn’t there, or you can’t see it.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("That folder isn’t there, or you can’t see it.")).toBeVisible();
     await expect(page).not.toHaveURL(/folder=/);
   });
 
@@ -415,7 +420,7 @@ test.describe("the list", { tag: "@cross" }, () => {
     await page.goto(`/admin/collections/articles/${ids[0]}/`);
     await page.getByRole("button", { name: "Move to Trash" }).click();
     await expect(page).toHaveURL(/\/admin\/collections\/articles\/$/);
-    await expect(page.getByText(`Moved “${markup}” to the Trash.`)).toBeVisible();
+    await expect(page.getByRole("main").getByText(`Moved “${markup}” to the Trash.`)).toBeVisible();
     await expect(page.locator("img[src=x]")).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });

@@ -6,6 +6,9 @@ import TypesList from "./TypesList.svelte";
 
 vi.mock("#lib/api/client.ts", async (load) => ({ ...(await load<object>()), request: vi.fn() }));
 const { request } = await import("#lib/api/client.ts");
+// The component imports this on first use. Loaded here, a slow runner compiling it can't
+// outlast a findBy wait.
+await import("./Templates.svelte");
 
 const entry = (slug: string, more: Partial<SchemaEntry> = {}, kind?: "global"): SchemaEntry => ({
   id: slug,
