@@ -1,0 +1,167 @@
+# A TachyonCMS instance for a security review, on your own machine. Start, seed and
+# reset it with reset.sh; README.md says how and why.
+#
+# Only Caddy listens on the host, and only on 127.0.0.1: https://localhost and
+# https://s3.localhost on TACHYON_REVIEW_HTTPS_PORT (443), and a redirect to them on
+# TACHYON_REVIEW_HTTP_PORT (80). Postgres and RustFS have no host port at all.
+name: tachyon-review
+
+services:
+  caddy:
+    image: caddy@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7 # 2.11.9
+    ports:
+      # The same number inside and out, so the links the CMS signs work from both sides.
+      - 127.0.0.1:${TACHYON_REVIEW_HTTPS_PORT:-443}:${TACHYON_REVIEW_HTTPS_PORT:-443}
+      - 127.0.0.1:${TACHYON_REVIEW_HTTP_PORT:-80}:${TACHYON_REVIEW_HTTP_PORT:-80}
+    environment:
+      HTTPS_PORT: ${TACHYON_REVIEW_HTTPS_PORT:-443}
+      HTTP_PORT: ${TACHYON_REVIEW_HTTP_PORT:-80}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    networks:
+      edge:
+        # The one address tachyon.toml trusts to name the client.
+        ipv4_address: 10.220.20.2
+        # The CMS reaches the bucket through Caddy, by the name in its signed links.
+        aliases: [s3.localhost]
+      store: {}
+    # S1: the CMS's /readyz, through TLS checked against the local root, so healthy
+    # means the whole path works.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null --cacert /data/caddy/pki/authorities/local/root.crt https://localhost:$${HTTPS_PORT}/readyz"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  # Copies the local CA's root (never its key) where the CMS can trust it.
+  ca:
+    image: caddy@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7 # 2.11.9
+    depends_on:
+      caddy: { condition: service_started }
+    volumes:
+      - caddy:/data:ro
+      - ca:/ca
+    network_mode: none
+    entrypoint:
+      - sh
+      - -c
+      - |
+        root=/data/caddy/pki/authorities/local/root.crt
+        for i in $$(seq 1 100); do [ -s $$root ] && break; sleep 0.2; done
+        cp $$root /ca/root.crt && chmod 644 /ca/root.crt
+
+  cms:
+    # PLACEHOLDER: no published release has the health checks yet. The digest is pinned
+    # at the first one that does. Until then, set TACHYON_IMAGE (see README.md).
+    image: ${TACHYON_IMAGE:-ghcr.io/tachyon-cms/tachyoncms@sha256:0000000000000000000000000000000000000000000000000000000000000000}
+    command: ["--config", "/etc/tachyon/tachyon.toml", "serve"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      bucket: { condition: service_completed_successfully }
+      ca: { condition: service_completed_successfully }
+    environment:
+      TACHYON_DATABASE_URL: postgres://tachyon:tachyon-review@postgres:5432/tachyon
+      TACHYON_PUBLIC_URL: https://localhost:${TACHYON_REVIEW_HTTPS_PORT:-443}
+      TACHYON_STORAGE__DEFAULT__ENDPOINT: https://s3.localhost:${TACHYON_REVIEW_HTTPS_PORT:-443}
+      # Test keys for a bucket nobody else can reach.
+      TACHYON_STORAGE__DEFAULT__ACCESS_KEY_ID: tachyon
+      TACHYON_STORAGE__DEFAULT__SECRET_ACCESS_KEY: tachyon-review-secret
+      # The image's public roots, and Caddy's local root beside them.
+      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+      SSL_CERT_DIR: /etc/tachyon/ca
+    volumes:
+      - ./tachyon.toml:/etc/tachyon/tachyon.toml:ro
+      - ca:/etc/tachyon/ca:ro
+    networks:
+      edge: {}
+      db: {}
+    # S3: `tachyon health` asks the server's own /readyz.
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/tachyon", "health"]
+      interval: 2s
+      timeout: 5s
+      start_period: 60s
+      retries: 30
+
+  postgres:
+    image: postgres@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57 # 17
+    environment:
+      POSTGRES_USER: tachyon
+      POSTGRES_PASSWORD: tachyon-review
+      POSTGRES_DB: tachyon
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    networks: [db]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "tachyon", "-d", "tachyon"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  # The image CI's storage job tests against.
+  rustfs:
+    image: rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c # 1.0.7
+    environment:
+      RUSTFS_ACCESS_KEY: tachyon
+      RUSTFS_SECRET_KEY: tachyon-review-secret
+    volumes:
+      - rustfs:/data
+    networks: [store]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:9000/health"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  # Makes the bucket (one that's already there is fine), and lets a front end on
+  # [live_preview] site_url's origin PUT client uploads into it from a browser.
+  bucket:
+    image: rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c # 1.0.7
+    depends_on:
+      rustfs: { condition: service_healthy }
+    networks: [store]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        s3() { curl -sS -o /tmp/out -w '%{http_code}' --aws-sigv4 aws:amz:us-east-1:s3 \
+          --user tachyon:tachyon-review-secret "$$@"; }
+        code=$$(s3 -X PUT http://rustfs:9000/tachyon)
+        case $$code in 200|409) ;; *) echo "bucket: $$code: $$(cat /tmp/out)"; exit 1;; esac
+        rule="<CORSRule><AllowedOrigin>http://localhost:4321</AllowedOrigin><AllowedMethod>PUT</AllowedMethod><AllowedMethod>GET</AllowedMethod><AllowedHeader>*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>600</MaxAgeSeconds></CORSRule>"
+        code=$$(s3 -X PUT -H 'Content-Type: application/xml' \
+          --data-binary "<CORSConfiguration>$$rule</CORSConfiguration>" 'http://rustfs:9000/tachyon?cors=')
+        [ "$$code" = 200 ] || { echo "bucket cors: $$code: $$(cat /tmp/out)"; exit 1; }
+
+  # reset.sh's snapshot of the bucket, run only by it (`--profile tools`).
+  tools:
+    image: postgres@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57 # 17
+    profiles: [tools]
+    network_mode: none
+    volumes:
+      - rustfs:/rustfs
+      - ./state:/state
+    entrypoint: ["sh", "-c"]
+
+networks:
+  # Caddy and the CMS. tachyon.toml trusts Caddy's fixed address alone to name the
+  # client: not the gateway (10.220.20.1, the host), not any other container. Others
+  # get addresses from ip_range, so none takes Caddy's. Change all of them, here and
+  # in tachyon.toml, if 10.220.20.0/24 is taken on your machine.
+  edge:
+    ipam:
+      config:
+        - subnet: 10.220.20.0/24
+          gateway: 10.220.20.1
+          ip_range: 10.220.20.128/25
+  store:
+    internal: true
+  db:
+    internal: true
+
+volumes:
+  caddy:
+  ca:
+  postgres:
+  rustfs:

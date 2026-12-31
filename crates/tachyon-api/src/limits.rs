@@ -159,6 +159,16 @@ const WARN_EVERY: Duration = Duration::from_secs(60);
 /// How often a limiter warns of the proxy trap, per client.
 const PROXY_WARN_EVERY: Duration = Duration::from_secs(3_600);
 
+/// How many reserve slots one client (an IPv4 address or IPv6 /64) may hold at once: enough
+/// for a browser's parallel first requests, while one address can't fill the reserve.
+const RESERVE_PER_CLIENT: usize = 8;
+
+/// The reserve when `max_in_flight` is off: what the default caps leave it.
+const RESERVE_UNCAPPED: usize = 64;
+
+/// The most credentials this server remembers as verified.
+const PROVEN_MAX: usize = 10_000;
+
 type Key = (Rule, String);
 
 /// This server's side of the rate limits. Postgres keeps the counts every server shares;
@@ -177,6 +187,11 @@ pub(crate) struct Limiter {
     warned: Mutex<Option<Instant>>,
     /// When it last warned of the proxy trap, per client.
     proxy_warned: Mutex<HashMap<String, Instant>>,
+    /// The reserve slots held, per client; gone at none.
+    reserved: Mutex<HashMap<String, usize>>,
+    /// The hashes of credentials verified on this server, each with the tick of its last
+    /// verification; at most `PROVEN_MAX`. A hint for admission only, never an answer.
+    proven: Mutex<Proven>,
     #[cfg(test)]
     hits_now: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -270,6 +285,37 @@ impl Limiter {
         }
     }
 
+    /// Whether a credential with this hash has verified on this server.
+    fn is_proven(&self, hash: &[u8; 32]) -> bool {
+        let proven = self.proven.lock().unwrap_or_else(PoisonError::into_inner);
+        proven.ticks.contains_key(hash)
+    }
+
+    /// Remembers that a credential with this hash just verified. When full, a new hash
+    /// takes the place of the one verified longest ago.
+    pub(crate) fn prove(&self, hash: [u8; 32]) {
+        let mut proven = self.proven.lock().unwrap_or_else(PoisonError::into_inner);
+        proven.tick += 1;
+        let tick = proven.tick;
+        if proven.ticks.len() >= PROVEN_MAX && !proven.ticks.contains_key(&hash) {
+            let oldest = proven
+                .ticks
+                .iter()
+                .min_by_key(|(_, t)| **t)
+                .map(|(h, _)| *h);
+            if let Some(oldest) = oldest {
+                proven.ticks.remove(&oldest);
+            }
+        }
+        proven.ticks.insert(hash, tick);
+    }
+
+    /// Forgets a credential that no longer verifies.
+    pub(crate) fn forget(&self, hash: &[u8; 32]) {
+        let mut proven = self.proven.lock().unwrap_or_else(PoisonError::into_inner);
+        proven.ticks.remove(hash);
+    }
+
     /// Warns of the proxy trap for `client`, at most once an hour each. Past `DENIED_MAX`
     /// clients warned of this hour, the rest go unwarned until some lapse.
     fn warn_proxy(&self, client: &str) {
@@ -360,6 +406,101 @@ impl Limiter {
     }
 }
 
+/// The proven set's entries and its clock, which ticks once per verification.
+#[derive(Debug, Default)]
+struct Proven {
+    ticks: HashMap<[u8; 32], u64>,
+    tick: u64,
+}
+
+/// A client's hold on a reserve slot, given back when dropped: done, failed, panicked or
+/// cancelled alike.
+struct ReserveTurn {
+    limits: Arc<Limiter>,
+    client: String,
+}
+
+impl Drop for ReserveTurn {
+    fn drop(&mut self) {
+        let mut reserved = self
+            .limits
+            .reserved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = reserved.get_mut(&self.client) {
+            *n -= 1;
+            if *n == 0 {
+                reserved.remove(&self.client);
+            }
+        }
+    }
+}
+
+/// What an unproven credential holds while it's looked up, and while a failed one is
+/// counted and answered: a slot of the anonymous share, or of the reserve with its client's
+/// turn. Both go back when it's dropped.
+pub(crate) struct Admitted {
+    _slot: OwnedSemaphorePermit,
+    _turn: Option<ReserveTurn>,
+}
+
+/// What `before_lookup` decided.
+pub(crate) enum Lookup {
+    /// Look it up, holding this (nothing when the credential is proven, or the anonymous
+    /// cap is off).
+    Go(Option<Admitted>),
+    /// Answered from memory, with no slot and no query.
+    Answered(Response),
+}
+
+/// On a request that carries a credential, before `resolve` looks it up [S7 amendment]. A
+/// credential that has verified here (`hash` in the proven set) needs nothing. Anything else
+/// is no one until it verifies: it takes a slot of the anonymous share, else one of the
+/// reserve while its client holds fewer than `RESERVE_PER_CLIENT`, else 503 from memory.
+/// `hash` is `None` for a value that can't be a credential, which is never proven.
+pub(crate) fn before_lookup(state: &AppState, parts: &Parts, hash: Option<&[u8; 32]>) -> Lookup {
+    let limits = &state.limits;
+    let (Some(anonymous), Some(reserve)) = (&limits.permits.anonymous, &limits.permits.reserve)
+    else {
+        return Lookup::Go(None);
+    };
+    if hash.is_some_and(|h| limits.is_proven(h)) {
+        return Lookup::Go(None);
+    }
+    if let Ok(slot) = anonymous.clone().try_acquire_owned() {
+        return Lookup::Go(Some(Admitted {
+            _slot: slot,
+            _turn: None,
+        }));
+    }
+    let client = Client::of(parts, state).key;
+    let slot = {
+        let mut reserved = limits
+            .reserved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let n = reserved.get(&client).copied().unwrap_or(0);
+        let slot = (n < RESERVE_PER_CLIENT)
+            .then(|| reserve.clone().try_acquire_owned().ok())
+            .flatten();
+        if slot.is_some() {
+            reserved.insert(client.clone(), n + 1);
+        }
+        slot
+    };
+    // Decided under the lock, answered outside it.
+    match slot {
+        Some(slot) => Lookup::Go(Some(Admitted {
+            _slot: slot,
+            _turn: Some(ReserveTurn {
+                limits: Arc::clone(limits),
+                client,
+            }),
+        })),
+        None => Lookup::Answered(busy()),
+    }
+}
+
 /// A key's place in line. Dropped, waiting or done, it takes the key's gate away with it
 /// when nobody else holds or waits on it.
 struct Gate<'a> {
@@ -432,6 +573,21 @@ impl Counted {
 pub(crate) struct Permits {
     pub(crate) all: Option<Arc<Semaphore>>,
     pub(crate) anonymous: Option<Arc<Semaphore>>,
+    /// For credentials not yet verified when `anonymous` is full: `reserve_size`. `None`
+    /// when `anonymous` is off, and then there's no admission step at all.
+    pub(crate) reserve: Option<Arc<Semaphore>>,
+}
+
+/// The reserve's size: half of what the anonymous share leaves of `max`, at least 1 while it
+/// leaves any, so anonymous plus reserve stays under `max` and verified callers keep the rest.
+/// `None` with the anonymous cap off.
+fn reserve_size(max: usize, anonymous: usize) -> Option<usize> {
+    match (max, anonymous) {
+        (_, 0) => None,
+        (0, _) => Some(RESERVE_UNCAPPED),
+        _ if max <= anonymous => Some(0),
+        _ => Some(((max - anonymous) / 2).max(1)),
+    }
 }
 
 impl Permits {
@@ -440,6 +596,8 @@ impl Permits {
         Self {
             all: cap(config.max_in_flight),
             anonymous: cap(config.anonymous_in_flight),
+            reserve: reserve_size(config.max_in_flight, config.anonymous_in_flight)
+                .map(|n| Arc::new(Semaphore::new(n))),
         }
     }
 }
@@ -460,7 +618,7 @@ fn busy() -> Response {
 }
 
 /// `response`, holding `permit` until its body has been sent or dropped.
-fn held(response: Response, permit: Option<OwnedSemaphorePermit>) -> Response {
+pub(crate) fn held<P: Send + Unpin + 'static>(response: Response, permit: Option<P>) -> Response {
     match permit {
         Some(permit) => response.map(|inner| {
             Body::new(HeldBody {
@@ -488,14 +646,28 @@ pub(crate) async fn in_flight(
     }
 }
 
-/// A response body that holds its request's slots until it ends, fails or is dropped
-/// [M12]: a streamed download keeps its slot for as long as it streams.
-pub(crate) struct HeldBody<B> {
-    inner: B,
-    permit: Option<OwnedSemaphorePermit>,
+/// Middleware for what `resolve` never sees, the admin's files and the 404 for no route: no
+/// caller is known there, so each takes a slot of `anonymous_in_flight` until its body ends,
+/// as `guard` gives anyone not signed in. Probes never come through here.
+pub(crate) async fn unresolved(
+    State(anonymous): State<Option<Arc<Semaphore>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    match take(anonymous.as_ref()) {
+        Ok(permit) => held(next.run(req).await, permit),
+        Err(_) => busy(),
+    }
 }
 
-impl<B: HttpBody + Unpin> HttpBody for HeldBody<B> {
+/// A response body that holds its request's slots until it ends, fails or is dropped
+/// [M12]: a streamed download keeps its slot for as long as it streams.
+pub(crate) struct HeldBody<B, P> {
+    inner: B,
+    permit: Option<P>,
+}
+
+impl<B: HttpBody + Unpin, P: Unpin> HttpBody for HeldBody<B, P> {
     type Data = B::Data;
     type Error = B::Error;
 
@@ -1027,6 +1199,58 @@ mod tests {
         assert!(limits.gates.lock().unwrap().is_empty(), "a gate was left");
     }
 
+    /// The deny cache at its edge, on a paused clock: a refusal answers from the cache to
+    /// the last nanosecond, lapses at the instant it was given, and then Postgres decides,
+    /// which still refuses: the lapse allows nothing by itself. Here, not in
+    /// `tests/limits_bypass.rs`: the cache's clock and its query count are inside.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_refusal_lapses_at_its_edge_and_postgres_decides_after(pool: PgPool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let limits = limiter(1);
+        let (rule, client) = (Rule::AnonymousWrites, "6.6.6.6");
+        assert_eq!(limits.check(&pool, rule, client).await, Verdict::Allowed);
+        assert!(matches!(
+            limits.check(&pool, rule, client).await,
+            Verdict::Refused { .. }
+        ));
+        let asked = limits.hits_total.load(SeqCst);
+        let key = (rule, client.to_owned());
+        tokio::time::pause();
+        let until = limits.denied.lock().unwrap()[&key];
+        let left = until.duration_since(Instant::now());
+        assert!(left > Duration::from_millis(1), "{left:?}");
+        tokio::time::advance(left - Duration::from_nanos(1)).await;
+        assert_eq!(limits.cached(rule, client), Some(1));
+        assert_eq!(
+            limits.check(&pool, rule, client).await,
+            Verdict::Refused { retry_after: 1 }
+        );
+        assert_eq!(
+            limits.hits_total.load(SeqCst),
+            asked,
+            "the cache asked Postgres"
+        );
+        tokio::time::advance(Duration::from_nanos(1)).await;
+        assert_eq!(Instant::now(), until);
+        // The query needs the clock running, or the paused one jumps to the bound.
+        tokio::time::resume();
+        assert!(matches!(
+            limits.check(&pool, rule, client).await,
+            Verdict::Refused { .. }
+        ));
+        assert_eq!(
+            limits.hits_total.load(SeqCst),
+            asked + 1,
+            "the lapse wasn't asked about"
+        );
+        assert!(limits.denied.lock().unwrap().contains_key(&key));
+        let hits: i32 = sqlx::query_scalar("SELECT hits FROM rate_counts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(hits, 1);
+    }
+
     /// Here, not in `tests/in_flight.rs`: no route there panics.
     #[tokio::test]
     async fn a_slot_comes_back_after_a_panic() {
@@ -1048,7 +1272,7 @@ mod tests {
             uploads: Duration::from_secs(30),
         };
         let all = Arc::new(Semaphore::new(1));
-        let app = crate::layers(routes, limits, false, None, Some(all.clone()));
+        let app = crate::layers(routes, limits, false, None, Some(all.clone()), None);
         let get = |uri| {
             let app = app.clone();
             async move {
@@ -1070,25 +1294,15 @@ mod tests {
         use tokio::sync::Notify;
         use tower::ServiceExt;
         let temp = tempfile::tempdir().unwrap();
-        let state = AppState {
-            limits: Arc::new(Limiter::new(LimitsConfig {
+        let state = app_state(
+            &pool,
+            &temp,
+            LimitsConfig {
                 anonymous_in_flight: 1,
                 ..LimitsConfig::default()
-            })),
-            pool: pool.clone(),
-            schemas: Arc::new(crate::Schemas::load(&pool).await.unwrap()),
-            auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
-            inline_rows: crate::collections::INLINE_ROWS,
-            media: Arc::new(crate::UploadsConfig {
-                temp_dir: temp.path().to_path_buf(),
-                ..crate::UploadsConfig::default()
-            }),
-            fetch: tachyon_media::fetch::SafeFetch::new(Duration::from_secs(5)).unwrap(),
-            live_preview: Default::default(),
-            allow_id_on_create: false,
-            admin: crate::admin::AdminState::unbuilt(),
-            trash_empty_after_days: 0,
-        };
+            },
+        )
+        .await;
         let (reached, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let held = {
             let (reached, go) = (reached.clone(), go.clone());
@@ -1123,5 +1337,151 @@ mod tests {
         assert_eq!(status("/readyz").await, 200);
         go.notify_one();
         assert_eq!(holding.await.unwrap(), 200);
+    }
+
+    /// An `AppState` on `pool` with `config`'s limits, its spool in `temp`.
+    async fn app_state(pool: &PgPool, temp: &tempfile::TempDir, config: LimitsConfig) -> AppState {
+        AppState {
+            limits: Arc::new(Limiter::new(config)),
+            pool: pool.clone(),
+            schemas: Arc::new(crate::Schemas::load(pool).await.unwrap()),
+            auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
+            inline_rows: crate::collections::INLINE_ROWS,
+            media: Arc::new(crate::UploadsConfig {
+                temp_dir: temp.path().to_path_buf(),
+                ..crate::UploadsConfig::default()
+            }),
+            fetch: tachyon_media::fetch::SafeFetch::new(Duration::from_secs(5)).unwrap(),
+            live_preview: Default::default(),
+            allow_id_on_create: false,
+            trash_empty_after_days: 0,
+            admin: crate::admin::AdminState::unbuilt(),
+        }
+    }
+
+    #[test]
+    fn proven_stays_under_ten_thousand_and_the_least_recent_goes_first() {
+        let limits = Limiter::default();
+        let hash = |i: usize| {
+            let mut h = [0u8; 32];
+            h[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            h
+        };
+        let len = |l: &Limiter| l.proven.lock().unwrap().ticks.len();
+        for i in 0..PROVEN_MAX {
+            limits.prove(hash(i));
+        }
+        // The first one keeps verifying, as a credential in use does; the rest never again.
+        for i in PROVEN_MAX..3 * PROVEN_MAX {
+            if i % (PROVEN_MAX / 2) == 0 {
+                // Still there since its last verification, however many came in since.
+                assert!(limits.is_proven(&hash(0)), "evicted by {i}");
+                limits.prove(hash(0));
+            }
+            limits.prove(hash(i));
+            assert!(len(&limits) <= PROVEN_MAX);
+        }
+        assert_eq!(len(&limits), PROVEN_MAX);
+        assert!(limits.is_proven(&hash(0)), "bumped, kept");
+        assert!(!limits.is_proven(&hash(1)), "never bumped, gone");
+        assert!(
+            limits.is_proven(&hash(3 * PROVEN_MAX - 1)),
+            "the newest is kept"
+        );
+        // The lowest tick goes, and nothing else.
+        let lowest = {
+            let proven = limits.proven.lock().unwrap();
+            let (h, _) = proven.ticks.iter().min_by_key(|(_, t)| **t).unwrap();
+            *h
+        };
+        limits.prove(hash(3 * PROVEN_MAX));
+        assert!(!limits.is_proven(&lowest));
+        assert_eq!(len(&limits), PROVEN_MAX);
+        assert!(limits.is_proven(&hash(0)));
+        limits.forget(&hash(0));
+        assert!(!limits.is_proven(&hash(0)));
+    }
+
+    #[test]
+    fn the_reserve_follows_the_two_caps() {
+        assert_eq!(reserve_size(512, 384), Some(64));
+        assert_eq!(reserve_size(2, 1), Some(1));
+        assert_eq!(reserve_size(3, 1), Some(1));
+        assert_eq!(reserve_size(10, 10), Some(0));
+        assert_eq!(reserve_size(0, 600), Some(64));
+        assert_eq!(reserve_size(512, 0), None);
+        assert_eq!(reserve_size(0, 0), None);
+        let caps = Permits::new(&LimitsConfig::default());
+        assert_eq!(caps.reserve.unwrap().available_permits(), 64);
+    }
+
+    /// The shapes of the flood tests in `tests/limits_bypass.rs`, with `before_lookup`
+    /// called directly: once every slot is dropped, aborted or refused, no client has a
+    /// reserve entry left.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn the_reserve_map_is_empty_when_nothing_is_held(pool: PgPool) {
+        let temp = tempfile::tempdir().unwrap();
+        let config = LimitsConfig {
+            max_in_flight: 40,
+            anonymous_in_flight: 4,
+            ..LimitsConfig::default()
+        };
+        let state = app_state(&pool, &temp, config).await;
+        let parts = |peer: [u8; 4]| {
+            let addr = std::net::SocketAddr::from((peer, 40_000));
+            let req = Request::get("/api/messages")
+                .extension(axum::extract::ConnectInfo(addr))
+                .body(())
+                .unwrap();
+            req.into_parts().0
+        };
+        let guess = crate::auth::token_hash("tcy_nope_0123456789abcdef");
+        let flood = |peer: [u8; 4], n: usize| {
+            let parts = parts(peer);
+            let mut held = Vec::new();
+            let mut busy = 0;
+            for _ in 0..n {
+                match before_lookup(&state, &parts, Some(&guess)) {
+                    Lookup::Go(Some(admitted)) => held.push(admitted),
+                    Lookup::Go(None) => panic!("a guess was proven"),
+                    Lookup::Answered(res) => {
+                        assert_eq!(res.status(), 503);
+                        busy += 1;
+                    }
+                }
+            }
+            (held, busy)
+        };
+        let reserved = || state.limits.reserved.lock().unwrap().len();
+        let a = [203, 0, 113, 1];
+        for _ in 0..3 {
+            let (held, busy) = flood(a, 30);
+            assert_eq!((held.len(), busy), (12, 18));
+            assert_eq!(reserved(), 1);
+            drop(held);
+            assert_eq!(reserved(), 0);
+        }
+        // Three others fill the reserve; the first is turned away at it.
+        let mut all = Vec::new();
+        for (n, expect) in [(2, 12), (3, 8), (4, 2)] {
+            let (held, _) = flood([203, 0, 113, n], 30);
+            assert_eq!(held.len(), expect, "address {n}");
+            all.extend(held);
+        }
+        let (held, busy) = flood(a, 30);
+        assert_eq!((held.len(), busy), (0, 30));
+        assert_eq!(reserved(), 3);
+        drop(all);
+        assert_eq!(reserved(), 0);
+        let (held, _) = flood(a, 30);
+        assert_eq!(held.len(), 12);
+        drop(held);
+        assert_eq!(reserved(), 0);
+        // A proven credential takes nothing.
+        state.limits.prove(guess);
+        assert!(matches!(
+            before_lookup(&state, &parts(a), Some(&guess)),
+            Lookup::Go(None)
+        ));
     }
 }
