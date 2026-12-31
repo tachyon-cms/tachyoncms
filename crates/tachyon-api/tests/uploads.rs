@@ -12,8 +12,8 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
 use common::{
-    ADMIN, PASSWORD, Res, add_user, assert_problem, multipart, png, send, send_body, signed_in,
-    upload,
+    ADMIN, BOUNDARY, PASSWORD, Res, add_user, assert_problem, multipart, png, send, send_body,
+    signed_in, upload,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -321,6 +321,40 @@ async fn over_the_limit_is_413(pool: PgPool) {
     )
     .await;
     assert_eq!(res.status, 201, "{}", res.json);
+}
+
+/// A file streamed without a length, as a chunked request sends it, is held to the limit as
+/// it arrives: a 413 once past it, the body left unread after that, nothing spooled and no
+/// row. A missing `Content-Length` is no way round the limit.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_streamed_upload_without_a_length_stops_at_the_limit(pool: PgPool) {
+    use futures_util::StreamExt;
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "files", json!({"upload": {"filesizeLimit": 1000}})).await;
+    let head = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\n"
+    );
+    // 64 MiB on offer, 64 KiB at a time.
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let counted = pulled.clone();
+    let chunks = futures_util::stream::iter(
+        std::iter::once(head.into_bytes()).chain(std::iter::repeat_n(vec![b'a'; 1 << 16], 1 << 10)),
+    )
+    .map(move |c| {
+        counted.fetch_add(c.len(), Ordering::SeqCst);
+        Ok::<_, std::io::Error>(c)
+    });
+    let req = Request::builder().method("POST").uri("/api/files").header(
+        "content-type",
+        format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    let res = send_body(&app, req, Body::from_stream(chunks)).await;
+    assert_problem(&res, 413);
+    let read = pulled.load(Ordering::SeqCst);
+    assert!(read < 1 << 20, "read {read} bytes past a 1000-byte limit");
+    assert!(files_in(&d.temp).is_empty(), "{:?}", files_in(&d.temp));
+    assert_eq!(file_rows(&pool).await, 0);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -1577,6 +1611,24 @@ async fn paste_url_fetches_and_stores(pool: PgPool) {
     assert_eq!(res.status, 201, "{}", res.json);
     assert_eq!(res.json["alt"], "z");
     assert!(files_in(&d.temp).is_empty());
+}
+
+/// A pasted JPEG is stripped as an uploaded one is: its GPS isn't stored.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_pasted_jpeg_keeps_no_gps(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({"upload": {"skipSafeFetch": true}})).await;
+    let jpeg = fixtures::with_exif(
+        fixtures::encoded(&fixtures::gradient(16, 8), image::ImageFormat::Jpeg),
+        fixtures::exif(None, true),
+    );
+    assert!(exif_in(&jpeg).is_some());
+    let addr = file_server("gps.jpg", jpeg).await;
+    let url = format!("http://{addr}/gps.jpg");
+    let res = call(&app, "POST", "/api/images", Some(pasted(&url, "x"))).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(exif_in(&stored(&d)), None);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
