@@ -371,6 +371,9 @@ async fn serve(
     let signals = StopSignals::new();
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(addr = %config.listen, "listening");
+    if let Some(warning) = config::database_tls_warning(&config.database_url) {
+        tracing::warn!("{warning}");
+    }
     // With the peer's address, which wrong passwords are counted against, and a cut-off
     // for a client that stalls reading an answer.
     let server = tachyon_api::serve(

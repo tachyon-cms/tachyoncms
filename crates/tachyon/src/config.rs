@@ -776,6 +776,41 @@ pub fn setup_warning(has_accounts: bool, public_url: &str, token: Option<&str>) 
     })
 }
 
+/// A warning when Postgres is across a network and `database_url` doesn't ask for a
+/// verified certificate: sqlx's default `sslmode=prefer` falls back to plain text, and
+/// `require` takes any certificate, so whoever sits between can read or change the traffic.
+/// This machine, a private address and a one-word name (a container's) are left alone.
+pub fn database_tls_warning(database_url: &str) -> Option<String> {
+    use sqlx::postgres::{PgConnectOptions, PgSslMode};
+    let options: PgConnectOptions = database_url.parse().ok()?;
+    let host = options.get_host();
+    if options.get_socket().is_some() || !crosses_a_network(host) {
+        return None;
+    }
+    match options.get_ssl_mode() {
+        PgSslMode::VerifyCa | PgSslMode::VerifyFull => None,
+        _ => Some(format!(
+            "database_url reaches Postgres at {host} without checking its certificate, so \
+             anyone on the network between can read or change what's sent, password hashes \
+             and tokens included; add sslmode=verify-full to it"
+        )),
+    }
+}
+
+fn crosses_a_network(host: &str) -> bool {
+    match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(ip) => match ip.to_canonical() {
+            std::net::IpAddr::V4(ip) => {
+                !(ip.is_loopback() || ip.is_private() || ip.is_link_local())
+            }
+            std::net::IpAddr::V6(ip) => {
+                !(ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local())
+            }
+        },
+        Err(_) => !host.eq_ignore_ascii_case("localhost") && host.contains('.'),
+    }
+}
+
 impl Config {
     /// Serving beyond this machine needs a public URL: cookie-signed writes are only accepted
     /// from it, so without one nobody could sign in from a browser.
@@ -1194,7 +1229,42 @@ impl Config {
 #[cfg(test)]
 #[allow(clippy::result_large_err)] // figment::Jail closures return figment::Error
 mod tests {
-    use super::{Adapter, Config, PgPoolOptions};
+    use super::{Adapter, Config, PgPoolOptions, database_tls_warning};
+
+    #[test]
+    fn a_remote_database_without_a_checked_certificate_is_warned_of() {
+        for url in [
+            "postgres://u:p@db.example.com/cms",
+            "postgres://u:p@db.example.com/cms?sslmode=prefer",
+            "postgres://u:p@db.example.com/cms?sslmode=require",
+            "postgres://u:p@203.0.113.9:5432/cms?sslmode=disable",
+            "postgres://u:p@[2001:db8::1]/cms?sslmode=require",
+        ] {
+            let warning = database_tls_warning(url).unwrap_or_else(|| panic!("{url}"));
+            assert!(warning.contains("add sslmode=verify-full"), "{warning}");
+            assert!(!warning.contains(":p@"), "{warning}");
+        }
+        assert!(
+            database_tls_warning("postgres://u:p@db.example.com/cms")
+                .unwrap()
+                .starts_with("database_url reaches Postgres at db.example.com without")
+        );
+        for url in [
+            "postgres://u:p@db.example.com/cms?sslmode=verify-full",
+            "postgres://u:p@db.example.com/cms?sslmode=verify-ca",
+            "postgres://u:p@localhost/cms",
+            "postgres://u:p@127.0.0.1/cms",
+            "postgres://u:p@[::1]/cms",
+            "postgres://u:p@10.0.0.5/cms",
+            "postgres://u:p@192.168.1.20/cms",
+            "postgres://u:p@[fd00::5]/cms",
+            "postgres://u:p@postgres/cms",
+            "postgres://u:p@%2Fvar%2Frun%2Fpostgresql/cms",
+            "not a url",
+        ] {
+            assert_eq!(database_tls_warning(url), None, "{url}");
+        }
+    }
     use figment::Jail;
 
     fn load(toml: &str) -> Config {
