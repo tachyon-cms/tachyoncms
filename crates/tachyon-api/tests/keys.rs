@@ -169,7 +169,7 @@ async fn expired_and_revoked_keys_are_refused(pool: PgPool) {
             .status,
         200
     );
-    sqlx::query("UPDATE api_keys SET expires_at = now() - interval '1 second'")
+    sqlx::query("UPDATE api_keys SET expires_at = now() - interval '1 hour'")
         .execute(&pool)
         .await
         .unwrap();
