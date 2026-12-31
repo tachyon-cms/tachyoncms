@@ -981,7 +981,17 @@ async fn a_key_without_the_admin_scope_never_sees_pending(pool: PgPool) {
 /// Another worker takes a change over while it waits to lock its collection: the run's
 /// rewrite rolls back with its completion, and the job is left as the taker has it.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn a_change_taken_over_as_it_saves_commits_nothing(pool: PgPool) {
+async fn a_change_taken_over_as_it_saves_commits_nothing(
+    opts: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    // Past the test pool's 5: both routers' index builds can wait on `hold` with a
+    // connection each, beside it, the run's heartbeats and change, and this test's polls.
+    let pool = opts
+        .max_connections(10)
+        .connect_with(connect)
+        .await
+        .unwrap();
     let app = admin(&pool).await;
     collection(&app, "posts", ROWS as usize + 1).await;
     let before = send(&app, "GET", "/api/admin/collections/posts", None)
