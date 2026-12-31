@@ -453,3 +453,460 @@ async fn an_own_only_draft_rule_on_the_target(pool: PgPool) {
     let res = publish(&s.editor, &post).await;
     assert_eq!(res.status, 200, "{}", res.json);
 }
+
+/// A link in a field the caller can't see is kept as it is by every write that writes a
+/// whole copy (publish, batch publish, version restore, trash restore), whatever it points
+/// at: a draft that isn't live, a document that no longer matches `filterOptions`, or one in
+/// a collection the key can't read. Judging it would tell the caller what the field holds,
+/// so twins differing only there answer alike.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_link_in_a_field_the_caller_cant_see_is_kept_by_whole_copy_writes(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let hidden = json!({"read": false});
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+                {"name": "kind", "type": "text"}
+            ]}),
+        ),
+    )
+    .await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "memos", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "hp", "type": "relationship", "relationTo": "notes", "access": hidden},
+                {"name": "hf", "type": "relationship", "relationTo": "notes", "access": hidden,
+                 "filterOptions": {"kind": {"equals": "post"}}}
+            ]}),
+        ),
+    )
+    .await;
+    let note = async |kind: &str, live: bool| {
+        let n = id_of(&ok(&admin, "POST", "/api/notes", Some(json!({"kind": kind}))).await);
+        if live {
+            ok(&admin, "POST", &format!("/api/notes/{n}/publish"), None).await;
+        }
+        n
+    };
+    let (live, draft_only, turns) = (
+        note("post", true).await,
+        note("post", false).await,
+        note("post", true).await,
+    );
+    add_user(&pool, "editor@example.com", "editor").await;
+    let editor = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "editor@example.com",
+    )
+    .await;
+    let made = ok(
+        &editor,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "k", "scopes": ["memos:write", "memos:publish"]})),
+    )
+    .await;
+    let key = with_key(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        made["key"].as_str().unwrap(),
+    );
+    let twins = [
+        json!({}),
+        json!({"hp": live}),
+        json!({"hp": draft_only}),
+        json!({"hf": turns}),
+    ];
+    for (who, app) in [("editor", &editor), ("key", &key)] {
+        let mut made = Vec::new();
+        for set in &twins {
+            let m = id_of(&ok(&admin, "POST", "/api/memos", Some(json!({"title": "M"}))).await);
+            ok(
+                &admin,
+                "PATCH",
+                &format!("/api/memos/{m}"),
+                Some(set.clone()),
+            )
+            .await;
+            ok(
+                &admin,
+                "PATCH",
+                &format!("/api/memos/{m}"),
+                Some(json!({"title": "N"})),
+            )
+            .await;
+            made.push(m);
+        }
+        // `turns` stops matching `hf`'s `filterOptions` once it was linked.
+        ok(
+            &admin,
+            "PATCH",
+            &format!("/api/notes/{turns}"),
+            Some(json!({"kind": "page"})),
+        )
+        .await;
+        ok(&admin, "POST", &format!("/api/notes/{turns}/publish"), None).await;
+        let mut answers = Vec::new();
+        for (m, set) in made.iter().zip(&twins) {
+            let one = format!("/api/memos/{m}");
+            let versions = ok(&admin, "GET", &format!("{one}/versions"), None).await;
+            let first = versions["docs"].as_array().unwrap().last().unwrap()["id"].clone();
+            let steps = [
+                call(app, "POST", &format!("{one}/publish"), None).await,
+                call(
+                    app,
+                    "POST",
+                    "/api/publish-batch",
+                    Some(json!({"documents": [{"collection": "memos", "id": m}]})),
+                )
+                .await,
+                call(
+                    app,
+                    "POST",
+                    &format!("{one}/versions/{}/restore", first.as_str().unwrap()),
+                    None,
+                )
+                .await,
+                call(app, "DELETE", &one, None).await,
+                call(app, "POST", &format!("/api/memos/trash/{m}/restore"), None).await,
+            ];
+            let statuses: Vec<u16> = steps.iter().map(|r| r.status.as_u16()).collect();
+            assert!(
+                statuses.iter().all(|s| *s < 300),
+                "{who}: {set}: {statuses:?} {}",
+                steps
+                    .iter()
+                    .map(|r| r.json.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            );
+            // Kept as it was, in the draft and in what went live.
+            for q in ["?draft=true&depth=0", "?depth=0"] {
+                let doc = ok(&admin, "GET", &format!("{one}{q}"), None).await;
+                for (k, v) in set.as_object().unwrap() {
+                    assert_eq!(&doc[k], v, "{who}: {set}: {k}{q}");
+                }
+            }
+            answers.push(statuses);
+        }
+        assert!(
+            answers.windows(2).all(|w| w[0] == w[1]),
+            "{who}: {answers:?}"
+        );
+        ok(
+            &admin,
+            "PATCH",
+            &format!("/api/notes/{turns}"),
+            Some(json!({"kind": "post"})),
+        )
+        .await;
+        ok(&admin, "POST", &format!("/api/notes/{turns}/publish"), None).await;
+    }
+}
+
+/// `notes` (drafts, a `kind`) and `memos` linking to them: `hb`, which an Editor can
+/// neither read nor write; `wf` and `wp`, which they write but can't read; `vf`, which
+/// they read; and `meta.mb`, in a group they read and write, which they can neither read
+/// nor write. `hb`, `wf`, `vf` and `meta.mb` only take a note of kind `post`. With the
+/// Editor's session and a key of theirs that reads notes, drafts too.
+async fn memos(pool: &PgPool) -> (Router, Router, Router) {
+    let admin = admin_app(pool.clone()).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+                {"name": "kind", "type": "text"}
+            ]}),
+        ),
+    )
+    .await;
+    let post = json!({"kind": {"equals": "post"}});
+    let (blind, wo) = (
+        json!({"read": false}),
+        json!({"read": false, "update": true}),
+    );
+    let link = |name: &str, access: &Value, filter: bool| {
+        let mut f = json!({"name": name, "type": "relationship", "relationTo": "notes"});
+        if !access.is_null() {
+            f["access"] = access.clone();
+        }
+        if filter {
+            f["filterOptions"] = post.clone();
+        }
+        f
+    };
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "memos", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                link("hb", &blind, true),
+                link("wf", &wo, true),
+                link("wp", &wo, false),
+                link("vf", &Value::Null, true),
+                {"name": "meta", "type": "group", "fields": [
+                    {"name": "topic", "type": "text"},
+                    link("mb", &blind, true)
+                ]}
+            ]}),
+        ),
+    )
+    .await;
+    add_user(pool, "editor@example.com", "editor").await;
+    let editor = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "editor@example.com",
+    )
+    .await;
+    let made = ok(
+        &editor,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "k", "scopes": ["memos:write", "memos:publish", "notes:read:drafts"]})),
+    )
+    .await;
+    let key = with_key(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        made["key"].as_str().unwrap(),
+    );
+    (admin, editor, key)
+}
+
+/// A note of `kind`, published when `live`.
+async fn note(admin: &Router, kind: &str, live: bool) -> String {
+    let n = id_of(&ok(admin, "POST", "/api/notes", Some(json!({"kind": kind}))).await);
+    if live {
+        ok(admin, "POST", &format!("/api/notes/{n}/publish"), None).await;
+    }
+    n
+}
+
+/// A link the caller adds to a field they write but can't read is judged when it goes
+/// live, as one in a field they read is: a draft never published, or a note whose draft
+/// matches `filterOptions` but whose live copy doesn't, is refused, by a publish and a
+/// batch publish alike. Only the field they read is named.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_link_added_to_a_write_only_field_is_judged_on_publish(pool: PgPool) {
+    let (admin, editor, key) = memos(&pool).await;
+    // Live as a page; its draft says post, which a draft save judges by.
+    let turned = note(&admin, "page", true).await;
+    ok(
+        &admin,
+        "PATCH",
+        &format!("/api/notes/{turned}"),
+        Some(json!({"kind": "post"})),
+    )
+    .await;
+    let unpublished = note(&admin, "post", false).await;
+    for (who, app) in [("editor", &editor), ("key", &key)] {
+        for (field, target) in [("wf", &turned), ("wp", &unpublished), ("vf", &turned)] {
+            let m = id_of(&ok(app, "POST", "/api/memos", Some(json!({"title": "M"}))).await);
+            let one = format!("/api/memos/{m}");
+            ok(app, "PATCH", &one, Some(json!({ field: target }))).await;
+            let single = call(app, "POST", &format!("{one}/publish"), None).await;
+            let entry = json!({"documents": [{"collection": "memos", "id": m}]});
+            let batch = call(app, "POST", "/api/publish-batch", Some(entry)).await;
+            for (how, res) in [("publish", &single), ("batch", &batch)] {
+                assert_problem(res, 422);
+                let named = res.json.to_string().contains(&format!("{field}\""));
+                assert_eq!(named, field == "vf", "{who}: {field}: {how}: {}", res.json);
+            }
+            let live = call(&admin, "GET", &format!("{one}?depth=0"), None).await;
+            assert_problem(&live, 404);
+        }
+    }
+}
+
+/// A link the caller set at create, in a field they create but can neither read nor
+/// update, is theirs: publishing judges it in full, so a draft that isn't live, or a
+/// target that no longer matches `filterOptions`, holds the publish back.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_link_set_at_create_in_a_create_only_field_is_judged_on_publish(pool: PgPool) {
+    let (admin, editor, _) = memos(&pool).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "jots", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "cf", "type": "relationship", "relationTo": "notes",
+                 "access": {"read": false, "create": true, "update": false},
+                 "filterOptions": {"kind": {"equals": "post"}}}
+            ]}),
+        ),
+    )
+    .await;
+    // Live as a page; its draft says post, which the create judges by.
+    let turned = note(&admin, "page", true).await;
+    let post = Some(json!({"kind": "post"}));
+    ok(&admin, "PATCH", &format!("/api/notes/{turned}"), post).await;
+    let unpublished = note(&admin, "post", false).await;
+    for target in [&turned, &unpublished] {
+        let body = json!({"title": "J", "cf": target});
+        let j = id_of(&ok(&editor, "POST", "/api/jots", Some(body)).await);
+        let one = format!("/api/jots/{j}");
+        let single = call(&editor, "POST", &format!("{one}/publish"), None).await;
+        let entry = json!({"documents": [{"collection": "jots", "id": j}]});
+        let batch = call(&editor, "POST", "/api/publish-batch", Some(entry)).await;
+        for (how, res) in [("publish", &single), ("batch", &batch)] {
+            assert_problem(res, 422);
+            assert!(
+                // Only the errors: a request id can end in `cf` too.
+                !res.json["errors"].to_string().contains("cf\""),
+                "{how}: {}",
+                res.json
+            );
+        }
+        let live = call(&admin, "GET", &format!("{one}?depth=0"), None).await;
+        assert_problem(&live, 404);
+    }
+}
+
+/// A guess at a link in a field the caller writes but can't read gets one answer, whether
+/// the field holds that link, another, or none: each is judged in full, the one stored
+/// too, so a target that no longer matches `filterOptions` is refused every time.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_guess_at_a_write_only_link_gets_one_answer(pool: PgPool) {
+    let (admin, editor, key) = memos(&pool).await;
+    let (guess, other) = (
+        note(&admin, "post", true).await,
+        note(&admin, "post", true).await,
+    );
+    for (who, app) in [("editor", &editor), ("key", &key)] {
+        let mut memos = Vec::new();
+        for held in [json!(guess), json!(other), Value::Null] {
+            let body = json!({"title": "M", "wf": held});
+            memos.push(id_of(&ok(&admin, "POST", "/api/memos", Some(body)).await));
+        }
+        // The guess stops matching `wf`'s filter once it's held.
+        let page = Some(json!({"kind": "page"}));
+        ok(&admin, "PATCH", &format!("/api/notes/{guess}"), page).await;
+        ok(&admin, "POST", &format!("/api/notes/{guess}/publish"), None).await;
+        let mut answers = Vec::new();
+        for m in &memos {
+            let res = call(
+                app,
+                "PATCH",
+                &format!("/api/memos/{m}"),
+                Some(json!({"wf": guess})),
+            )
+            .await;
+            let mut body = res.json.clone();
+            body.as_object_mut().map(|o| o.remove("requestId"));
+            answers.push((res.status.as_u16(), body));
+        }
+        assert_eq!(answers[0].0, 422, "{who}: {:?}", answers[0]);
+        for a in &answers[1..] {
+            assert_eq!(a, &answers[0], "{who}: a guess answered apart");
+        }
+        let post = Some(json!({"kind": "post"}));
+        ok(&admin, "PATCH", &format!("/api/notes/{guess}"), post).await;
+        ok(&admin, "POST", &format!("/api/notes/{guess}/publish"), None).await;
+    }
+}
+
+/// An update that sends a group the caller reads keeps a link already in a subfield of it
+/// they can neither read nor write, though its target no longer matches `filterOptions`:
+/// judging it would tell them what the subfield holds. Its twin without the link answers
+/// alike.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_update_keeps_a_link_in_a_subfield_the_caller_cant_see(pool: PgPool) {
+    let (admin, editor, key) = memos(&pool).await;
+    let turned = note(&admin, "post", true).await;
+    for (who, app) in [("editor", &editor), ("key", &key)] {
+        let mut twins = Vec::new();
+        for meta in [json!({"topic": "t", "mb": turned}), json!({"topic": "t"})] {
+            let body = json!({"title": "M", "meta": meta});
+            twins.push(id_of(&ok(&admin, "POST", "/api/memos", Some(body)).await));
+        }
+        let page = Some(json!({"kind": "page"}));
+        ok(&admin, "PATCH", &format!("/api/notes/{turned}"), page).await;
+        ok(
+            &admin,
+            "POST",
+            &format!("/api/notes/{turned}/publish"),
+            None,
+        )
+        .await;
+        let mut answers = Vec::new();
+        for m in &twins {
+            let one = format!("/api/memos/{m}");
+            let res = call(app, "PATCH", &one, Some(json!({"meta": {"topic": "u"}}))).await;
+            answers.push(res.status.as_u16());
+            assert_eq!(res.status, 200, "{who}: {}", res.json);
+        }
+        let kept = ok(
+            &admin,
+            "GET",
+            &format!("/api/memos/{}?draft=true&depth=0", twins[0]),
+            None,
+        )
+        .await;
+        assert_eq!(kept["meta"]["mb"], json!(turned), "{who}: {kept}");
+        let post = Some(json!({"kind": "post"}));
+        ok(&admin, "PATCH", &format!("/api/notes/{turned}"), post).await;
+        ok(
+            &admin,
+            "POST",
+            &format!("/api/notes/{turned}/publish"),
+            None,
+        )
+        .await;
+    }
+}
+
+/// What an update keeps is read under its lock: a hidden link changed after the update
+/// read the document, to one that then stops matching `filterOptions`, is kept as the
+/// locked copy holds it, not judged because the earlier read didn't hold it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_link_changed_before_the_lock_is_kept(pool: PgPool) {
+    let (admin, editor, _) = memos(&pool).await;
+    let (first, second) = (
+        note(&admin, "post", true).await,
+        note(&admin, "post", true).await,
+    );
+    let body = json!({"title": "M", "meta": {"topic": "t", "mb": first}});
+    let m = id_of(&ok(&admin, "POST", "/api/memos", Some(body)).await);
+    let one = format!("/api/memos/{m}");
+    let pause = tachyon_api::pause_next_update(m.parse().unwrap());
+    let editing = tokio::spawn({
+        let (editor, one) = (editor.clone(), one.clone());
+        async move {
+            call(
+                &editor,
+                "PATCH",
+                &one,
+                Some(json!({"meta": {"topic": "u"}})),
+            )
+            .await
+        }
+    });
+    pause.reached().await;
+    let body = json!({"meta": {"topic": "t", "mb": second}});
+    ok(&admin, "PATCH", &one, Some(body)).await;
+    let page = Some(json!({"kind": "page"}));
+    ok(&admin, "PATCH", &format!("/api/notes/{second}"), page).await;
+    ok(
+        &admin,
+        "POST",
+        &format!("/api/notes/{second}/publish"),
+        None,
+    )
+    .await;
+    pause.resume();
+    let res = editing.await.unwrap();
+    assert_eq!(res.status, 200, "{}", res.json);
+    let kept = ok(&admin, "GET", &format!("{one}?draft=true&depth=0"), None).await;
+    assert_eq!(kept["meta"]["mb"], json!(second), "{kept}");
+}

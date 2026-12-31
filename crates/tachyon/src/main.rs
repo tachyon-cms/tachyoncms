@@ -39,6 +39,13 @@ enum Command {
         #[command(subcommand)]
         command: SchemaCommand,
     },
+    /// Print a new link to the admin's setup. Only before setup.
+    ///
+    /// Running it again retires any link already printed or logged: use it when setup waits,
+    /// so the link in the server's log stops working. During a rolling upgrade of an install
+    /// that was never set up, replicas older than the setup token still accept setup without
+    /// one until they're replaced.
+    SetupToken,
     /// Keep a server's content as a folder of Markdown and JSON files. Uses TACHYON_API_KEY.
     Content {
         #[command(subcommand)]
@@ -63,9 +70,16 @@ enum UsersCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Set an account's password, end its sessions and clear its lockout. Asks for the
-    /// password on a terminal, or reads one line from stdin.
-    SetPassword { email: String },
+    /// Set an account's password, end its sessions, revoke its API keys and clear its
+    /// lockout. Asks for the password on a terminal, or reads one line from stdin.
+    SetPassword {
+        email: String,
+        /// Leave the account's API keys working. Without it they're revoked, as a password
+        /// change in the admin revokes them: a key made by whoever had the account outlives
+        /// the password otherwise.
+        #[arg(long)]
+        keep_keys: bool,
+    },
     /// Make an account an Admin.
     MakeAdmin { email: String },
 }
@@ -208,6 +222,8 @@ async fn main() -> anyhow::Result<()> {
             let running = jobs.running.clone();
             let auth = config.auth_config().map_err(anyhow::Error::msg)?;
             let public_url = auth.public_url.clone();
+            let delay = config.shutdown_delay().map_err(anyhow::Error::msg)?;
+            let health = tachyon_api::health::Health::new((*pool.connect_options()).clone());
             let options = tachyon_api::Options {
                 auth,
                 jobs,
@@ -220,23 +236,35 @@ async fn main() -> anyhow::Result<()> {
                 trash_empty_after_days: config
                     .trash_empty_after_days()
                     .map_err(anyhow::Error::msg)?,
+                health: Some(health.clone()),
+                limits: config.limits_config().map_err(anyhow::Error::msg)?,
             };
             let app = tachyon_api::router_with(pool.clone(), options).await?;
+            // Before the port opens: a stop sent once it takes connections waits for the
+            // drain rather than killing the process mid-start.
+            let signals = StopSignals::new();
             let listener = tokio::net::TcpListener::bind(config.listen).await?;
             let count = tachyon_db::auth::wipe_deleted_logins(&pool).await?;
             if count > 0 {
                 tracing::info!(count, "wiped the logins of users an older server deleted");
             }
             tracing::info!(addr = %config.listen, "listening");
+            let has_accounts = tachyon_db::auth::has_accounts(&pool).await?;
+            let token = if has_accounts {
+                None
+            } else {
+                tachyon_api::auth::setup_token::on_start(&pool).await?
+            };
+            // The only place the token is logged, and only by the server that stored it.
             if let Some(warning) =
-                config::setup_warning(tachyon_db::auth::has_accounts(&pool).await?, &public_url)
+                config::setup_warning(has_accounts, &public_url, token.as_deref())
             {
                 tracing::warn!("{warning}");
             }
             // The peer's address, which wrong passwords are counted against.
             let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
             axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown())
+                .with_graceful_shutdown(shutdown(health, delay, signals))
                 .await?;
             // Gives the job workers a while to finish what they're running; they stop with the
             // pool. Cutting one off is safe: its transaction rolls back, its lease runs out,
@@ -276,12 +304,19 @@ async fn main() -> anyhow::Result<()> {
                 }
                 users_cmd::list(&pool, role.as_deref(), json).await?;
             }
-            UsersCommand::SetPassword { email } => {
+            UsersCommand::SetPassword { email, keep_keys } => {
                 let auth = config.auth_config().map_err(anyhow::Error::msg)?;
                 let auth = tachyon_api::AuthState::new(auth).map_err(anyhow::Error::msg)?;
-                users_cmd::set_password(&pool, &auth, &email).await?;
+                users_cmd::set_password(&pool, &auth, &email, keep_keys).await?;
             }
             UsersCommand::MakeAdmin { email } => users_cmd::make_admin(&pool, &email).await?,
+        },
+        Command::SetupToken => match tachyon_api::auth::setup_token::replace(&pool).await {
+            Ok(token) => println!("{}", config::setup_link(&config.cms_url(), &token)),
+            Err(tachyon_db::DbError::Conflict(_)) => {
+                anyhow::bail!("setup is done already: sign in, or ask an Admin for an account")
+            }
+            Err(e) => return Err(e.into()),
         },
         Command::Content { .. } => unreachable!("client commands return before Config::load"),
         Command::Schema { command } => match command {
@@ -337,24 +372,64 @@ fn database_location(database_url: &str) -> String {
     format!("{host}{port}{}", url.path().trim_end_matches('/'))
 }
 
-async fn shutdown() {
-    let ctrl_c = async {
+/// Waits for SIGTERM or Ctrl+C, then fails readiness and keeps serving for `delay`, so a
+/// load balancer stops sending requests before graceful shutdown stops taking them. A
+/// second signal ends the delay at once.
+async fn shutdown(
+    health: std::sync::Arc<tachyon_api::health::Health>,
+    delay: Duration,
+    mut signals: StopSignals,
+) {
+    signals.next().await;
+    health.drain();
+    if delay.is_zero() {
+        return;
+    }
+    tracing::info!(
+        ?delay,
+        "draining: readiness fails; still serving until the delay ends"
+    );
+    tokio::select! {
+        () = tokio::time::sleep(delay) => {}
+        () = signals.next() => {
+            tracing::info!("a second stop signal: stopping now, without the rest of the delay");
+        }
+    }
+}
+
+/// SIGTERM and Ctrl+C, listened for once, so a second one sent straight after the first
+/// isn't lost between two waits.
+struct StopSignals {
+    #[cfg(unix)]
+    term: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    int: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                term: signal(SignalKind::terminate()).expect("install SIGTERM handler"),
+                int: signal(SignalKind::interrupt()).expect("install Ctrl+C handler"),
+            }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.int.recv() => {}
+        }
+        #[cfg(not(unix))]
         tokio::signal::ctrl_c()
             .await
             .expect("install Ctrl+C handler");
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("install SIGTERM handler")
-            .recv()
-            .await;
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        () = ctrl_c => {}
-        () = terminate => {}
     }
 }
 

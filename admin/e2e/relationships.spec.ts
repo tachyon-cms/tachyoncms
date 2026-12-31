@@ -14,10 +14,15 @@ async function make(api: APIRequestContext, slug: string, data: Record<string, u
 const topic = (api: APIRequestContext, name = uniqueTitle("Topic")) => make(api, "topics", { name });
 const stored = async (api: APIRequestContext, slug: string, id: string, draft = false) =>
   (await (await api.get(`/api/${slug}/${id}?depth=0${draft ? "&draft=true" : ""}`)).json()) as Doc;
-// The email is the account's, not a profile field, so it can't be filtered on.
+// The email is the account's, not a profile field, so it can't be filtered on. Page by page:
+// every test adds people, so late in a run the seeded ones are past the first hundred.
 async function userId(api: APIRequestContext, email: string): Promise<string> {
-  const { docs } = (await (await api.get("/api/users?limit=100&depth=0")).json()) as { docs: Doc[] };
-  return docs.find((d) => d.email === email)!.id;
+  for (let page = 1; ; page++) {
+    const { docs, hasNextPage } = (await (await api.get(`/api/users?limit=100&depth=0&page=${page}`)).json()) as { docs: Doc[]; hasNextPage: boolean };
+    const found = docs.find((d) => d.email === email);
+    if (found) return found.id;
+    if (!hasNextPage) throw new Error(`no user ${email}`);
+  }
 }
 
 const combo = (scope: Page | Locator, name: string) => scope.getByRole("combobox", { name, exact: true });

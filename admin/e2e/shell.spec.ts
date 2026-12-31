@@ -41,7 +41,8 @@ test.describe("the shell", { tag: "@cross" }, () => {
     await expect(sidebar(page)).toBeHidden();
     await page.getByRole("button", { name: "Menu" }).click();
     await expect(sidebar(page)).toBeVisible();
-    await expect(sidebar(page).getByRole("link", { name: "Products" })).toBeVisible();
+    // The seeded Products: create-delete.spec and keyboard.spec make other types named so.
+    await expect(sidebar(page).locator('a[href$="collections/products/"]')).toHaveText("Products");
     await expectAccessible(page);
     await page.keyboard.press("Escape");
     await expect(sidebar(page)).toBeHidden();
@@ -94,13 +95,20 @@ test.describe("the shell", { tag: "@cross" }, () => {
       if (/^\/api\/[^/]+$/.test(url.pathname) && url.searchParams.has("limit")) asked.add(url.pathname);
     });
     await signIn(page, "editor");
-    // Six ungrouped, then Media, then Shop's first by name; Shop's Products only in the sidebar.
+    // The first 8 sidebar collections, in its order: on the seeded install six ungrouped, then
+    // Media, then Shop's first by name, with Shop's Products only in the sidebar. A type
+    // another test has made shows here too, so the 8 are read from the sidebar.
     await expect(glance(page).getByRole("listitem")).toHaveCount(8);
-    await expect(sidebar(page).getByRole("link", { name: "Products" })).toBeVisible();
+    await expect(sidebar(page).locator('a[href$="collections/products/"]')).toHaveText("Products");
     await expect(sidebar(page).getByRole("link", { name: "Redirects" })).toHaveCount(0);
+    const listed = await sidebar(page)
+      .locator('a[href*="collections/"]')
+      .evaluateAll((links) => links.map((a) => new URL((a as HTMLAnchorElement).href).pathname.match(/^\/admin\/collections\/([^/]+)\/$/)?.[1]));
+    const first = listed.filter((slug): slug is string => !!slug && slug !== "users").slice(0, 8);
+    expect(first).toHaveLength(8);
     await expect.poll(() => asked.size).toBe(8);
+    expect([...asked].sort()).toEqual(first.map((slug) => `/api/${slug}`).sort());
     expect(asked).not.toContain("/api/products");
-    expect(asked).toContain("/api/orders");
   });
 
   test("a 404 for a sidebar collection shows the content-model banner", async ({ page }) => {
@@ -137,7 +145,7 @@ test.describe("the shell", { tag: "@cross" }, () => {
     const own = await ownInstall();
     try {
       const anon = await request.newContext({ baseURL: own.base, ignoreHTTPSErrors: true, extraHTTPHeaders: { origin: own.base } });
-      const made = await anon.post("/api/setup", { data: { ...ADMIN, password: PASSWORD } });
+      const made = await anon.post("/api/setup", { data: { ...ADMIN, password: PASSWORD, token: own.setupToken } });
       expect(made.status(), await made.text()).toBe(201);
       await anon.dispose();
       const admin = await apiAs(ADMIN.email, PASSWORD, own.base);
@@ -164,7 +172,7 @@ test.describe("the shell", { tag: "@cross" }, () => {
     const own = await ownInstall();
     try {
       const anon = await request.newContext({ baseURL: own.base, ignoreHTTPSErrors: true, extraHTTPHeaders: { origin: own.base } });
-      const made = await anon.post("/api/setup", { data: { ...ADMIN, password: PASSWORD } });
+      const made = await anon.post("/api/setup", { data: { ...ADMIN, password: PASSWORD, token: own.setupToken } });
       expect(made.status(), await made.text()).toBe(201);
       await anon.dispose();
       const admin = await apiAs(ADMIN.email, PASSWORD, own.base);
