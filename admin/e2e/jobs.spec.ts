@@ -1,0 +1,76 @@
+import { request } from "@playwright/test";
+import { ADMIN, PASSWORD, expect, expectAccessible, ownInstall, signIn, tab, test } from "./fixtures.ts";
+import { seedFailedJob } from "./jobs.ts";
+
+// Tools › Jobs (spec D2, D5) on an install of its own: the jobs list is install-wide, so the
+// shared install's other tests would change its rows and counts under it.
+test.describe("Tools › Jobs", { tag: "@cross" }, () => {
+  let own: Awaited<ReturnType<typeof ownInstall>> | undefined;
+  let base = "";
+
+  test.beforeAll(async () => {
+    own = await ownInstall();
+    base = own.base;
+    const api = await request.newContext({ ignoreHTTPSErrors: true });
+    const made = await api.post(`${base}/api/setup`, { data: { ...ADMIN, password: PASSWORD, token: own.setupToken }, headers: { origin: base } });
+    expect(made.status(), await made.text()).toBe(201);
+    await api.dispose();
+    // A job whose server stopped mid-run on its second of five attempts, two hours ago.
+    seedFailedJob(own.db, { kind: "image_sizes", errorCode: "lease_lost", attempts: 2, maxAttempts: 5, finishedAgo: "2 hours", createdBy: ADMIN.email });
+  });
+  test.afterAll(async () => {
+    await own?.stop();
+  });
+
+  const killed = (page: import("@playwright/test").Page) =>
+    page.getByRole("table", { name: "Failed jobs" }).getByRole("row").filter({ has: page.getByRole("rowheader", { name: /^Image sizes/ }) });
+
+  test("a killed job shows as failed with its attempts", async ({ page }) => {
+    await signIn(page, { email: ADMIN.email }, base);
+    await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Jobs" }).click();
+    // Something failed this week, so it opens on Failed.
+    await expect(page).toHaveURL(`${base}/admin/tools/jobs/`);
+    await expect(page.getByRole("link", { name: "Failed (1)" })).toHaveAttribute("aria-current", "page");
+    const row = killed(page);
+    await expect(row.getByRole("cell")).toHaveText(["Failed", /^Failed 2\s?h/, "2 of 5", ADMIN.email]);
+    await expectAccessible(page);
+  });
+
+  test("Tools › Jobs at 320 px", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 800 });
+    await signIn(page, { email: ADMIN.email }, base);
+    await page.goto(`${base}/admin/tools/jobs/`);
+    await expect(killed(page)).toBeVisible();
+    // Rows stack: neither the page nor the table's own scrolling box scrolls sideways (WCAG
+    // 1.4.10). A header hidden by clip-path alone still widens the box.
+    const wide = (el: Element) => ({ scroll: el.scrollWidth, client: el.clientWidth });
+    const pageBox = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth }));
+    expect(pageBox.scroll).toBeLessThanOrEqual(pageBox.client);
+    const tableBox = await page.getByRole("region", { name: "Failed jobs" }).evaluate(wide);
+    expect(tableBox.scroll).toBeLessThanOrEqual(tableBox.client);
+    await expectAccessible(page);
+  });
+
+  test("filter Failed and open Details by keyboard", async ({ page }) => {
+    await signIn(page, { email: ADMIN.email }, base);
+    await page.goto(`${base}/admin/tools/jobs/?state=all`);
+    await expect(page.getByRole("table", { name: "All jobs" })).toBeVisible();
+    const failed = page.getByRole("link", { name: "Failed (1)" });
+    // From the All link, a few stops on. All counts the server's own jobs too (its sweeps).
+    await page.getByRole("link", { name: /^All \(\d+\)$/ }).focus();
+    for (let i = 0; i < 5 && !(await failed.evaluate((a) => a === document.activeElement)); i++) await tab(page);
+    await expect(failed).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(`${base}/admin/tools/jobs/?state=failed`);
+    const details = killed(page).getByRole("button", { name: /^Details/ });
+    for (let i = 0; i < 10 && !(await details.evaluate((b) => b === document.activeElement)); i++) await tab(page);
+    await expect(details).toBeFocused();
+    await expect(details).toHaveAttribute("aria-expanded", "false");
+    await page.keyboard.press("Enter");
+    await expect(details).toHaveAttribute("aria-expanded", "true");
+    const panel = page.locator(`#${await details.getAttribute("aria-controls")}`);
+    await expect(panel).toContainText("The server stopped while it ran.");
+    await expect(panel).toContainText("Gave up after attempt 2.");
+    await expectAccessible(page);
+  });
+});
