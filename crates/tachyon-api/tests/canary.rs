@@ -3427,7 +3427,7 @@ async fn error_paths_never_carry_the_canary(opts: PgPoolOptions, connect: PgConn
             // Both fail on the hidden `secret`: a snapshot that isn't text, and a clash.
             assert_eq!(error["code"], "invalid", "{error}");
             if caller.label == "Curator" {
-                assert_eq!(error["problem"]["hiddenErrors"], 1, "{error}");
+                assert_eq!(error["problem"]["hiddenErrors"], true, "{error}");
                 assert_eq!(error["problem"]["errors"], json!([]), "{error}");
                 assert!(!error.to_string().contains("secret"), "{error}");
             }
