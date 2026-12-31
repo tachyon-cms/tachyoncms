@@ -3,6 +3,7 @@
 mod client;
 mod config;
 mod content;
+mod health_cmd;
 mod schema_cmd;
 mod users_cmd;
 
@@ -39,6 +40,16 @@ enum Command {
     Schema {
         #[command(subcommand)]
         command: SchemaCommand,
+    },
+    /// Ask a running server if it is ready (or, with --live, alive). Exits 0 if so. Never
+    /// touches the database.
+    Health {
+        /// The server's address. Default: listen from TACHYON_LISTEN or the config file.
+        #[arg(long)]
+        url: Option<String>,
+        /// Check /healthz instead of /readyz.
+        #[arg(long)]
+        live: bool,
     },
     /// Print a new link to the admin's setup. Only before setup.
     ///
@@ -159,6 +170,23 @@ async fn main() -> anyhow::Result<()> {
         };
         std::process::exit(exit as i32);
     }
+    if let Command::Health { url, live } = &cli.command {
+        let url = match url {
+            Some(u) => u.clone(),
+            None => match health_cmd::default_url(
+                std::env::var("TACHYON_LISTEN").ok().as_deref(),
+                cli.config.as_deref(),
+                Path::new("tachyon.toml"),
+            ) {
+                Ok(u) => u,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            },
+        };
+        std::process::exit(health_cmd::run(&url, *live).await);
+    }
     let config = Config::load(cli.config.as_deref())?;
     // A missing schema file or a bad --rename should say so at once, not after the database
     // answers.
@@ -208,6 +236,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Serve => unreachable!("served above"),
         Command::Migrate => {}
+        Command::Health { .. } => unreachable!("health returns before Config::load"),
         Command::Users { command } => match command {
             UsersCommand::List { role, json } => {
                 // A typo mustn't read as "nobody has this role". Custom roles live in the
