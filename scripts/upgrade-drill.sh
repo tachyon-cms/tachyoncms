@@ -102,7 +102,12 @@ upgrade)
 roundtrip)
   fresh seeded
   serve seeded "$WORK/seeded"
-  TACHYON_URL=$URL SEED_SITE_URL=$SITE_URL "$ROOT/security/test-instance/seed.sh" >"$WORK/creds.json"
+  # A fresh server asks for the setup token it prints once; the binary mints another.
+  TOKEN=$(env TACHYON_DATABASE_URL="$PG_URL/seeded" TACHYON_PUBLIC_URL="$URL" "$BIN" setup-token |
+    sed -n 's/.*#token=//p' | head -n1)
+  [ -n "$TOKEN" ] || { echo "upgrade-drill: tachyon setup-token printed no token" >&2; exit 1; }
+  TACHYON_URL=$URL SEED_SITE_URL=$SITE_URL SEED_SETUP_TOKEN=$TOKEN \
+    "$ROOT/security/test-instance/seed.sh" >"$WORK/creds.json"
   CREDS="$WORK/creds.json" DB=seeded PUBLIC_URL=$URL \
     TAG=current IMAGE="$BIN" "$ROOT/scripts/record-expect.sh" >"$WORK/expect.json"
   # Stopped first, so nothing writes while the dump runs.
