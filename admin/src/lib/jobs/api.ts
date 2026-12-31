@@ -3,8 +3,8 @@ import type { JobState } from "#lib/api/jobs.ts";
 
 export type { JobState };
 /** A kept refusal as the viewer may see it (spec S8): field errors on fields they can't read
- * are left out and counted in `hiddenErrors`. */
-export type JobProblem = { type?: string; title?: string; status?: number; code?: string; errors?: { path: string; message: string }[]; hiddenErrors?: number };
+ * are left out, and `hiddenErrors` says some were without saying how many. */
+export type JobProblem = { type?: string; title?: string; status?: number; code?: string; errors?: { path: string; message: string }[]; hiddenErrors?: true };
 /** One row of `GET /api/admin/jobs` (spec S9). */
 export type Job = {
   id: string;

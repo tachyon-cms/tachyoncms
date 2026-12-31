@@ -49,7 +49,7 @@
         {#each problem.errors as e, i (i)}<li>{t("jobs.fieldError", { path: e.path, message: e.message })}</li>{/each}
       </ul>
     {/if}
-    {#if problem?.hiddenErrors}<p>{t("jobs.hiddenErrors", { count: problem.hiddenErrors })}</p>{/if}
+    {#if problem?.hiddenErrors}<p>{t("jobs.hiddenErrors")}</p>{/if}
     <!-- A deferral gives its attempt back: attempts 0 means nothing has failed yet. -->
     {#if job.state === "queued"}
       <p>{job.attempts > 0 ? t("jobs.attempt.retry", { attempts: job.attempts, time: at(job.runAt) }) : t("jobs.attempt.waiting", { time: at(job.runAt) })}</p>

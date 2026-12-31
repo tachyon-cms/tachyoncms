@@ -33,7 +33,7 @@ const failedPublish = job({
   attempts: 2,
   error: {
     code: "invalid",
-    problem: { title: "Validation failed", status: 422, code: "invalid", errors: [{ path: "title", message: "is required" }], hiddenErrors: 1 },
+    problem: { title: "Validation failed", status: 422, code: "invalid", errors: [{ path: "title", message: "is required" }], hiddenErrors: true },
   },
   canRetry: true,
 });
@@ -122,7 +122,7 @@ test("Details shows the error text, field errors and the hidden count", async ()
   const panel = document.getElementById(details.getAttribute("aria-controls")!)!;
   expect(panel.textContent).toContain("What it was changing didn't pass its checks when it ran.");
   expect(within(panel).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["title: is required"]);
-  expect(panel.textContent).toContain("1 more problem is in a field you can't see.");
+  expect(panel.textContent).toContain("It also failed on fields you can't see.");
   expect(panel.textContent).toContain("Gave up after attempt 2.");
   await fireEvent.click(details);
   expect(details.getAttribute("aria-expanded")).toBe("false");
