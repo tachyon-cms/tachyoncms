@@ -1116,7 +1116,12 @@ async fn a_share_mint_inserts_only_past_every_guard(pool: PgPool) {
         ("share", None, None, Some("for the freelancer"))
     );
     assert_eq!(row.4, expires_at);
-    let left = (expires_at - time::OffsetDateTime::now_utc()).whole_seconds();
+    // Against the database's clock, which set it: a host clock a second off moves the window.
+    let now: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let left = (expires_at - now).whole_seconds();
     assert!((890..=900).contains(&left), "{left}");
     let made = share_count(&pool).await;
     assert_eq!(made, 1);
