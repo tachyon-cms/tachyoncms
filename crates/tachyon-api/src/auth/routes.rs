@@ -347,7 +347,14 @@ async fn logout(State(state): State<AppState>, principal: Principal) -> Result<R
         identity, session, ..
     } = &principal
     else {
-        return Err(ApiError::Unauthorized("Sign in first.".into()));
+        // As the other session-only routes refuse: a key is someone, just not a session.
+        return Err(match principal {
+            Principal::Anonymous => ApiError::Unauthorized("Sign in first.".into()),
+            Principal::Preview { .. } => super::principal::preview_refused(),
+            Principal::Key { .. } | Principal::User { .. } => ApiError::Forbidden(
+                "Sign out from a signed-in session, not with an API key.".into(),
+            ),
+        });
     };
     auth::revoke_session(&state.pool, identity.user_id, *session).await?;
     let mut response = StatusCode::NO_CONTENT.into_response();

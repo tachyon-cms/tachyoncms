@@ -402,6 +402,15 @@ pub(crate) async fn cors(
     if !live {
         return next.run(req).await;
     }
+    cors_any(State(site), req, next).await
+}
+
+/// `cors` for any route: the startup answer has no matched route to ask.
+pub(crate) async fn cors_any(
+    State(site): State<Option<HeaderValue>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let allowed = site.filter(|s| req.headers().get(ORIGIN) == Some(s));
     let mut response = match &allowed {
         // `Access-Control-Request-Method` isn't checked: the answer grants only POST, and a
@@ -426,7 +435,8 @@ pub(crate) async fn cors(
     headers.append(VARY, HeaderValue::from_static("origin"));
     if let Some(origin) = allowed {
         headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
-        // So the site's script can read how long a 429 or a full cap's 503 asks it to wait.
+        // So the site's script can read how long a 429 or a 503 (a full cap's, or a server
+        // still starting) asks it to wait.
         headers.insert(
             ACCESS_CONTROL_EXPOSE_HEADERS,
             HeaderValue::from_static("retry-after"),
