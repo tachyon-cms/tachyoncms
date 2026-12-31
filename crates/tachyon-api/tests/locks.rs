@@ -258,7 +258,7 @@ async fn two_concurrent_first_takes_give_one_lock(pool: PgPool) {
 async fn a_lapsed_lock_is_absent(pool: PgPool) {
     let p = posts(&pool).await;
     token(&lock(&p.editor, "POST", &p.uri, Some(json!({})), None).await);
-    sqlx::query("UPDATE doc_locks SET expires_at = now() - interval '1 second'")
+    sqlx::query("UPDATE doc_locks SET expires_at = now() - interval '1 hour'")
         .execute(&pool)
         .await
         .unwrap();
@@ -766,7 +766,7 @@ fn no_token(res: &Res, tokens: &[&str]) {
 }
 
 async fn lapse(pool: &PgPool) {
-    sqlx::query("UPDATE doc_locks SET expires_at = now() - interval '1 second'")
+    sqlx::query("UPDATE doc_locks SET expires_at = now() - interval '1 hour'")
         .execute(pool)
         .await
         .unwrap();

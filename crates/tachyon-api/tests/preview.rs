@@ -822,7 +822,7 @@ async fn a_preview_tokens_refusals_look_like_a_missing_document(pool: PgPool) {
     // `a_read_token_reads_its_draft_and_nothing_else`.
 
     // An unknown or expired token stays 401.
-    sqlx::query("UPDATE preview_tokens SET expires_at = now() - interval '1 second'")
+    sqlx::query("UPDATE preview_tokens SET expires_at = now() - interval '1 hour'")
         .execute(&pool)
         .await
         .unwrap();
@@ -878,7 +878,7 @@ async fn a_preview_token_ends_with_its_time_and_its_session(pool: PgPool) {
 
     // Expired.
     sqlx::query(
-        "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE prefix = $1",
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 hour' WHERE prefix = $1",
     )
     .bind(prefix)
     .execute(&pool)

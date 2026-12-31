@@ -1139,7 +1139,7 @@ async fn the_sweep_deletes_ended_sessions(pool: PgPool) {
     let _first = signed_in(app.clone(), ADMIN).await;
     let _second = signed_in(app, ADMIN).await;
     sqlx::query(
-        "UPDATE sessions SET expires_at = now() - interval '1 second'
+        "UPDATE sessions SET expires_at = now() - interval '1 hour'
          WHERE id = (SELECT id FROM sessions ORDER BY id LIMIT 1)",
     )
     .execute(&pool)

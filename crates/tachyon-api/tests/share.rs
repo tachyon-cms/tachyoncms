@@ -461,7 +461,7 @@ async fn sharing_refuses_what_it_cant_share(pool: PgPool) {
     .await
     .unwrap();
     sqlx::query(
-        "UPDATE preview_tokens SET expires_at = now() - interval '1 second'
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 hour'
          WHERE prefix = 'fill1'",
     )
     .execute(&pool)
@@ -895,7 +895,7 @@ async fn a_link_ends_with_its_minters_rights(pool: PgPool) {
 
     // Its own end.
     let (_, holder) = fresh().await;
-    sqlx::query("UPDATE preview_tokens SET expires_at = now() - interval '1 second'")
+    sqlx::query("UPDATE preview_tokens SET expires_at = now() - interval '1 hour'")
         .execute(&pool)
         .await
         .unwrap();
@@ -1012,7 +1012,7 @@ async fn a_key_minted_link_reads_no_more_than_the_key(pool: PgPool) {
     let (key, token) = keyed(json!(["posts:share"])).await;
     let holder = as_link(&admin, &token, &["1"]);
     ok(&holder, "GET", &read, None).await;
-    sqlx::query("UPDATE api_keys SET expires_at = now() - interval '1 second' WHERE id = $1")
+    sqlx::query("UPDATE api_keys SET expires_at = now() - interval '1 hour' WHERE id = $1")
         .bind(key.parse::<Uuid>().unwrap())
         .execute(&pool)
         .await
@@ -1850,7 +1850,7 @@ async fn a_documents_list_pages_and_drops_ended_links(pool: PgPool) {
 
     // Expired: unlisted, then deleted.
     sqlx::query(
-        "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE id = $1::uuid",
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 hour' WHERE id = $1::uuid",
     )
     .bind(&made[0])
     .execute(&pool)
@@ -2061,7 +2061,7 @@ async fn your_own_links_are_listed_across_documents(pool: PgPool) {
 
     // Expired: unlisted.
     sqlx::query(
-        "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE id = $1::uuid",
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 hour' WHERE id = $1::uuid",
     )
     .bind(&lh)
     .execute(&pool)
