@@ -19,7 +19,7 @@ use object_store::signer::{HeaderValue, Method, SignedUrlOptions, Signer};
 use object_store::{
     Attribute, Attributes, GetOptions, GetRange, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt,
 };
-use tachyon_core::uploads::{content_disposition, essence, sandboxed};
+use tachyon_core::uploads::{content_disposition, sandboxed};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 use uuid::Uuid;
@@ -628,6 +628,19 @@ impl Storage {
         }
     }
 
+    /// Whether the object at `key` is already stored with the disposition `put_file` gives
+    /// a file of type `mime` now, read from its first byte. An empty object can't be read
+    /// so, and is an error: stored again, it costs nothing.
+    pub async fn stored_as(&self, key: &str, mime: &str) -> Result<bool, StorageError> {
+        let want = attributes(&self.key(key)?, mime);
+        let got = self.get_range(key, Some(0..1)).await?;
+        let disposition = |a: &Attributes| {
+            a.get(&Attribute::ContentDisposition)
+                .map(|v| v.as_ref().to_owned())
+        };
+        Ok(disposition(&got.attributes) == disposition(&want))
+    }
+
     /// `key`, or the bytes of it in `range`.
     pub async fn get_range(
         &self,
@@ -1164,13 +1177,12 @@ fn checked(key: &str) -> Result<Key, StorageError> {
 }
 
 /// What a bucket serves object `key` of type `mime` with. A bucket's own URL carries none
-/// of the file route's sandbox, so whatever the route sandboxes is a download there, but a
-/// stored SVG, which was sanitised.
+/// of the file route's sandbox, so whatever the route sandboxes is a download there, a
+/// sanitised SVG too, as the file route serves it.
 fn attributes(key: &Key, mime: &str) -> Attributes {
     let mut a = Attributes::new();
     a.insert(Attribute::ContentType, mime.to_owned().into());
-    let svg = essence(mime) == "image/svg+xml";
-    if sandboxed(mime) && !svg {
+    if sandboxed(mime) {
         let name = key.filename().unwrap_or_default();
         a.insert(
             Attribute::ContentDisposition,
@@ -1491,20 +1503,21 @@ mod tests {
                 .get(&Attribute::ContentDisposition)
                 .map(|v| v.as_ref().to_owned())
         };
-        for mime in ["text/xml", "text/html", "application/xml", "text/plain"] {
+        for mime in [
+            "text/xml",
+            "text/html",
+            "application/xml",
+            "text/plain",
+            "image/svg+xml",
+            "image/svg+xml; charset=utf-8",
+        ] {
             assert_eq!(
                 disposition(mime).as_deref(),
                 Some("attachment; filename=\"a b.xml\"; filename*=UTF-8''a%20b.xml"),
                 "{mime}"
             );
         }
-        for mime in [
-            "image/svg+xml",
-            "image/svg+xml; charset=utf-8",
-            "image/png",
-            "video/mp4",
-            "application/pdf",
-        ] {
+        for mime in ["image/png", "video/mp4", "application/pdf"] {
             assert_eq!(disposition(mime), None, "{mime}");
         }
         let types = attributes(&key, "text/xml");

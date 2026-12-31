@@ -21,6 +21,7 @@ use tokio::time::Instant;
 use crate::auth::client::Client;
 use crate::auth::principal::Principal;
 use crate::error::ProblemCode;
+use crate::routes::{LimitRule, RouteInfo};
 use crate::{ApiError, AppState};
 
 /// At most `limit` hits in any `window`, counted as a sliding window.
@@ -377,15 +378,6 @@ impl Drop for Gate<'_> {
     }
 }
 
-/// Writes `anonymous_writes` never counts, by route [M3]: login has its lockout; logout
-/// and setup would be counted twice. Live preview needs none: a valid populate token isn't
-/// anonymous, and a bad one is a credential failure.
-pub(crate) const EXEMPT: &[(Method, &str)] = &[
-    (Method::POST, "/api/auth/login"),
-    (Method::POST, "/api/auth/logout"),
-    (Method::POST, "/api/setup"),
-];
-
 /// Who a request is counted against, and whether it springs the proxy trap: it came from a
 /// peer outside `trusted_proxies` that sent the configured `client_ip_header` [M10].
 struct Counted {
@@ -530,7 +522,7 @@ impl<B: HttpBody + Unpin> HttpBody for HeldBody<B> {
 /// Middleware, directly inside `principal::resolve`. For a caller who isn't signed in: a
 /// refusal still live in the deny cache first, so the client hears its real wait; then
 /// `anonymous_in_flight`; then the count of an anonymous write, before the body is read, or
-/// of a failed setup (`setup_done`), on the way out.
+/// of a failed setup (`setup_done`, or a wrong `setup_token`), on the way out.
 pub(crate) async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
     // Signed-in callers are never counted per address.
     let anonymous = matches!(
@@ -549,9 +541,10 @@ pub(crate) async fn guard(State(state): State<AppState>, req: Request, next: Nex
             Method::POST | Method::PUT | Method::PATCH | Method::DELETE
         )
         && req.uri().path().starts_with("/api/")
-        && !EXEMPT
-            .iter()
-            .any(|(m, p)| m == method && route.as_deref() == Some(*p));
+        && !req
+            .extensions()
+            .get::<RouteInfo>()
+            .is_some_and(|r| r.limit == LimitRule::Exempt);
     // Probes are anonymous; a full cap mustn't fail them (P1).
     let probe = matches!(req.uri().path(), "/healthz" | "/readyz");
     let (parts, body) = req.into_parts();
@@ -602,7 +595,8 @@ async fn count(
     }
     let response = next.run(req).await;
     let code = response.extensions().get::<ProblemCode>().map(|c| c.0);
-    if code != Some("setup_done") {
+    // A wrong token is a guess, as a wrong password is; a 422 is the caller's typo.
+    if !matches!(code, Some("setup_done" | "setup_token")) {
         return response;
     }
     counted.failed(state, response).await

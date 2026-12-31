@@ -296,6 +296,12 @@ fn settable_only(e: figment::Error) -> figment::Error {
             {
                 *expected = &STORAGE_KEYS;
             }
+            // Someone following the README has only seen the variable, not the key.
+            if matches!(&e.kind, figment::error::Kind::MissingField(f) if f == "database_url")
+                && e.path.is_empty()
+            {
+                return figment::Error::from(NO_DATABASE_URL.to_owned());
+            }
             e
         })
         .collect();
@@ -314,6 +320,11 @@ fn is_credential_var(key: &str) -> bool {
     let key = key.strip_suffix("_file").unwrap_or(&key);
     key.starts_with("storage__") && CREDENTIALS.iter().any(|c| key.ends_with(&format!("__{c}")))
 }
+
+/// What a server with no database address says.
+const NO_DATABASE_URL: &str = "no database address: set TACHYON_DATABASE_URL (or \
+     TACHYON_DATABASE_URL_FILE), or database_url in the config file, to a URL such as \
+     postgres://tachyon:secret@localhost:5432/tachyon";
 
 /// What `FileEnv` calls itself in errors.
 const FILE_ENV: &str = "`TACHYON_*_FILE` secret file(s)";
@@ -1252,7 +1263,7 @@ impl Config {
             .extract()
             .map_err(|e| settable_only(redact_secret_files(e)))?;
         if config.database_url.trim().is_empty() {
-            return Err("database_url is empty".to_owned().into());
+            return Err(NO_DATABASE_URL.to_owned().into());
         }
         match config.database_pool {
             n if n < MIN_POOL => {
@@ -2068,9 +2079,29 @@ mod tests {
         Jail::expect_with(|jail| {
             // Clearing the whole environment would race with tests that need DATABASE_URL.
             jail.set_env("TACHYON_DATABASE_URL", "");
-            assert!(Config::load(None).is_err());
+            let empty = Config::load(None).unwrap_err().to_string();
+            assert!(empty.contains("set TACHYON_DATABASE_URL"), "{empty}");
             Ok(())
         });
+    }
+
+    #[test]
+    fn a_missing_database_url_names_the_variable() {
+        // What figment reports with no database address anywhere. Not made by unsetting
+        // the variable, which would race tests that need it.
+        let missing =
+            figment::Error::from(figment::error::Kind::MissingField("database_url".into()));
+        let said = super::settable_only(missing).to_string();
+        assert!(said.contains("set TACHYON_DATABASE_URL"), "{said}");
+        assert!(!said.contains("missing field"), "{said}");
+        // A missing field elsewhere is left as figment says it.
+        let other = figment::Error::from(figment::error::Kind::MissingField("bucket".into()))
+            .with_path("storage.media");
+        assert!(
+            super::settable_only(other)
+                .to_string()
+                .contains("missing field")
+        );
     }
 
     /// The client commands' variables share the `TACHYON_` prefix; the server never reads them.
