@@ -5,6 +5,7 @@
   import { t } from "#lib/i18n/t.ts";
   import { navItems } from "#lib/nav.ts";
   import { session } from "#lib/session.svelte.ts";
+  import { said } from "#lib/ui/announce.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorScreen from "#lib/ui/ErrorScreen.svelte";
   import ReSignIn from "#lib/ui/ReSignIn.svelte";
@@ -58,6 +59,9 @@
   {@render reload()}
   {@render children()}
 {/if}
+
+<!-- Always mounted, on every screen: what an info banner says is read out here. -->
+<p role="status" class="vh">{said.text}</p>
 
 {#if session.expired && session.me}
   <ReSignIn />
