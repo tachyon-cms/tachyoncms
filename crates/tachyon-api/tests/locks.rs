@@ -120,6 +120,8 @@ async fn posts_with(pool: &PgPool, schemas: &[Value]) -> Posts {
     let id = id_of(&ok(&admin, "POST", "/api/posts", Some(json!({"title": "Hi"}))).await);
     let (editor, editor_id) = editor_named(pool, "editor").await;
     let (editor2, editor2_id) = editor_named(pool, "editor2").await;
+    // Each router's start builds them, and a build waits on any open transaction.
+    common::until_time_indexes(pool).await;
     Posts {
         admin,
         editor,
