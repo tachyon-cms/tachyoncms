@@ -34,6 +34,7 @@ tachyon-media.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 time.workspace = true
+tower.workspace = true
 tower-http.workspace = true
 url.workspace = true
 tracing.workspace = true
