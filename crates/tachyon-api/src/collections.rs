@@ -1527,22 +1527,25 @@ mod tests {
             .unwrap();
     }
 
-    /// Waits until `n` of this database's sessions are waiting on a lock.
-    async fn waiting(pool: &PgPool, n: i64) {
+    /// Waits until a session of this database waits on a lock in `statement`. Only that
+    /// one: the router's index builds wait on a test's open transaction too.
+    async fn waiting(pool: &PgPool, statement: &str) {
         for _ in 0..200 {
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity
-                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'
+                   AND query = $1)",
             )
+            .bind(statement)
             .fetch_one(pool)
             .await
             .unwrap();
-            if waiting >= n {
+            if waiting {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        panic!("{n} sessions never waited on a lock");
+        panic!("nothing waited on a lock in `{statement}`");
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -1646,7 +1649,7 @@ mod tests {
             let (state, a) = (state.clone(), a.clone());
             tokio::spawn(async move { run_job(&state, &a).await })
         };
-        waiting(&pool, 1).await;
+        waiting(&pool, "SELECT id FROM collections WHERE id = $1 FOR UPDATE").await;
 
         // A's lease runs out mid-run; B takes the job over and waits on A's locks.
         expire(&pool, id).await;
@@ -1659,7 +1662,7 @@ mod tests {
             let state = state.clone();
             tokio::spawn(async move { run_job(&state, &b).await })
         };
-        waiting(&pool, 2).await;
+        waiting(&pool, "SELECT pg_advisory_xact_lock(7311002)").await;
 
         held.rollback().await.unwrap();
         let ran_a = run_a.await.unwrap();
