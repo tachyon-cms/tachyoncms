@@ -4693,3 +4693,65 @@ async fn profile_rules_hold_on_routes_across_collections(pool: PgPool) {
     assert_eq!(res.status, 200, "{}", res.json);
     assert_eq!(res.json["docs"][0]["name"], "Red", "{}", res.json);
 }
+
+/// The unique clash (threat model E3-4, accepted as A18), shown to someone who can't read
+/// the document holding the value: their write is refused as a duplicate, and the refusal
+/// names only their own field, nothing of the document that holds it. A value nobody holds
+/// is accepted, so the 422 is the one bit and all of it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_unique_clash_with_a_document_the_caller_cant_read_says_only_that_it_clashes(
+    pool: PgPool,
+) {
+    let admin = admin_app(pool.clone()).await;
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "tickets", "access": {"read": {"stage": "published"}}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "stage", "type": "select", "options": ["draft", "published"]},
+            {"name": "code", "type": "text", "unique": true}
+        ]}),
+    )
+    .await;
+    let held = create(
+        &admin,
+        "/api/tickets",
+        json!({"title": "Held back", "stage": "draft", "code": "K-77"}),
+    )
+    .await;
+    let author = app_as(&pool, "author@example.com", "author").await;
+    let url = format!("/api/tickets/{}", id(&held));
+    assert_eq!(
+        get(&author, &url).await.status,
+        404,
+        "the Author can't read it"
+    );
+    let listed = get(&author, "/api/tickets?where[code][equals]=K-77").await;
+    assert_eq!(listed.status, 200, "{}", listed.json);
+    assert_eq!(listed.json["docs"], json!([]), "{}", listed.json);
+
+    let mine = json!({"title": "Mine", "stage": "published", "code": "K-77"});
+    let clash = send(&author, "POST", "/api/tickets", Some(&mine.to_string())).await;
+    assert_problem(&clash, 422);
+    assert_eq!(
+        clash.json["errors"],
+        json!([{"path": "code", "message": "must be unique; another document already uses this value"}]),
+        "{}",
+        clash.json
+    );
+    let text = clash.json.to_string();
+    for theirs in [id(&held).as_str(), "Held back", "draft"] {
+        assert!(!text.contains(theirs), "the refusal shows {theirs}: {text}");
+    }
+
+    let free = json!({"title": "Mine", "stage": "published", "code": "K-78"});
+    let made = create(&author, "/api/tickets", free).await;
+    let res = patch(
+        &author,
+        &format!("/api/tickets/{}", id(&made)),
+        json!({"code": "K-77"}),
+    )
+    .await;
+    assert_problem(&res, 422);
+    assert_eq!(res.json["errors"], clash.json["errors"], "{}", res.json);
+}
