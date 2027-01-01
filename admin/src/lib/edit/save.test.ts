@@ -437,12 +437,12 @@ test("an image edit is a JSON PATCH with uploadEdits and the unsaved changes, wa
 });
 
 test("every edit-screen write carries the lock headers", async () => {
-  lock.headers = { "tachyon-if-not-locked": "true", "tachyon-lock-token": "tcl_a" };
+  lock.headers = { "tachyon-if-not-locked": "true", "tachyon-lock-token": "tck_a" };
   const has = (init: RequestInit | undefined) => {
     const h = new Headers(init?.headers);
     return [h.get("tachyon-if-not-locked"), h.get("tachyon-lock-token")];
   };
-  const both = ["true", "tcl_a"];
+  const both = ["true", "tck_a"];
   const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit", () => session.schemas);
   form.values.title = "New";
   fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "New", updatedAt: T1 }));
