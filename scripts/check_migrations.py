@@ -17,8 +17,8 @@ import re
 import sys
 from pathlib import Path
 
-# The newest migration in a release (v0.6.0). Those before it ran on databases already.
-CUTOFF = "20261214000000"
+# The newest migration in a release (v0.7.0). Those before it ran on databases already.
+CUTOFF = "20261227000000"
 
 INDEX = re.compile(
     r"\bcreate\s+(?:unique\s+)?index\s+(concurrently\s+)?(?:if\s+not\s+exists\s+)?"
