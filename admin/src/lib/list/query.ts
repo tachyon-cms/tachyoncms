@@ -105,7 +105,8 @@ export function forSchema(
   return {
     ...state,
     limit: state.limit && pageSizes(schema).limits.includes(state.limit) ? state.limit : undefined,
-    sort: field && sortable(schema, field, status) && readable(field) ? state.sort : undefined,
+    // `_publishAt` is no field: the server's own order, open to whoever reads drafts (S27).
+    sort: field && sortable(schema, field, status) && (field === "_publishAt" ? canReadDrafts : readable(field)) ? state.sort : undefined,
     status,
     folder: status !== "trash" && foldersOn(schema, readable) ? state.folder : undefined,
     where: toWhere(fromWhere(state.where, filterableFields(schema, readable)).rows),
@@ -134,6 +135,11 @@ export function searchFields(schema: Schema): string[] {
  * forgets the Trash. */
 export const countKey = (q: Query & Pick<ListState, "status">): string =>
   `${q.status === "trash" ? "trash:" : ""}${encodeQuery({ where: q.where, draft: q.draft })}`;
+
+/** The order a tab lists in until a header is chosen: newest deleted in the Trash, soonest
+ * to go live on the Scheduled tab (D11), else the last changed first. */
+export const defaultSort = (status: ListState["status"]): string =>
+  status === "trash" ? "-deletedAt" : status === "scheduled" ? "_publishAt" : "-updatedAt";
 
 /** Where the list reads from: the Trash has its own route. */
 export const listPath = (slug: string, s: ListState) => (s.status === "trash" ? `/api/${slug}/trash` : `/api/${slug}`);
@@ -171,7 +177,7 @@ export function listQuery(
     page: state.page,
     limit: state.limit ?? pageSizes(schema).defaultLimit,
     count: countKey({ where, draft, status: state.status }) !== counted || undefined,
-    sort: state.sort ?? (trash ? "-deletedAt" : "-updatedAt"),
+    sort: state.sort ?? defaultSort(state.status),
     draft,
     where,
     // A thumbnail is worked out from the filename, the type and the sizes, so a library

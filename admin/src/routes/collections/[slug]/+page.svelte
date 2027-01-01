@@ -13,12 +13,12 @@
   import Cell from "#lib/list/Cell.svelte";
   import Filter from "#lib/list/Filter.svelte";
   import { afterRefusal, describe, filterableFields, fromWhere, toWhere, type Row } from "#lib/list/filters.ts";
-  import { BUILT_INS, columnsFor, fieldOf, sortable } from "#lib/list/columns.ts";
+  import { BUILT_INS, columnsFor, fieldOf, scheduledColumns, sortable } from "#lib/list/columns.ts";
   import Folders from "#lib/list/Folders.svelte";
   import { conditional, may, pickable, rowAccess } from "#lib/list/access.ts";
   import type { DocAccess } from "#lib/edit/save.ts";
   import { FOLDERS, folderWhere, limited, newOnes, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
-  import { countKey, foldersOn, forSchema, searches, listPath, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
+  import { countKey, defaultSort, foldersOn, forSchema, searches, listPath, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
   import Library from "#lib/media/Library.svelte";
   import { processing, uploadOf } from "#lib/media/upload.ts";
   import Uploads from "#lib/media/Uploads.svelte";
@@ -62,6 +62,8 @@
     updatedAt: t("list.column.updatedAt"),
     filename: t("list.column.filename"),
     status: t("list.column.status"),
+    "_scheduled.publishAt": t("list.column.publishes"),
+    "_scheduled.unpublishAt": t("list.column.unpublishes"),
   };
   const tabNames: Record<string, string> = {
     all: t("list.tab.all"),
@@ -130,7 +132,7 @@
   // U2: email and role come with every row the server lists; they aren't fields, so neither sorts nor filters.
   const account = (c: string) => users && (c === "email" || c === "role");
   // The Trash shows when each went in place of a status (D8).
-  const columns = $derived(
+  const shownColumns = $derived(
     schema
       ? [
           ...(users ? usersColumns(columnsFor(schema), title!) : columnsFor(schema)).filter((c) => (account(c) || readable(c)) && !(inTrash && c === "status")),
@@ -138,6 +140,12 @@
         ]
       : [],
   );
+  // The Scheduled tab says when each goes live, and comes down, just after the title (D11).
+  const columns = $derived.by(() => {
+    if (list.status !== "scheduled") return shownColumns;
+    const at = title && shownColumns.includes(title) ? shownColumns.indexOf(title) + 1 : 1;
+    return [...shownColumns.slice(0, at), ...scheduledColumns(rows?.docs ?? []), ...shownColumns.slice(at)];
+  });
   // The title links to the edit screen; without a title column, the first column does.
   const linkColumn = $derived(title && columns.includes(title) ? title : columns[0]);
   const searchable = $derived(schema ? searchFields(schema).filter(readable) : []);
@@ -566,10 +574,12 @@
   function header(c: string): Column {
     const field = schema && fieldOf(schema, c);
     const text = c === "deletedAt" ? t("trash.column.deleted") : c === "email" && users ? t("users.column.email") : c === "role" && users ? t("users.column.role") : field ? fieldLabel(field) : (builtIn[c] ?? c);
-    if (!schema || account(c) || !sortable(schema, c, list.status)) return { key: c, label: text };
-    const now = list.sort ?? (inTrash ? "-deletedAt" : "-updatedAt");
-    const sort = now === c ? "ascending" : now === `-${c}` ? "descending" : undefined;
-    return { key: c, label: text, sort, href: go({ sort: sort === "ascending" ? `-${c}` : c, page: 1 }) };
+    // Publishes sorts by the server's own `_publishAt` (S27).
+    const by = c === "_scheduled.publishAt" ? "_publishAt" : c;
+    if (!schema || account(c) || !sortable(schema, by, list.status)) return { key: c, label: text };
+    const now = list.sort ?? defaultSort(list.status);
+    const sort = now === by ? "ascending" : now === `-${by}` ? "descending" : undefined;
+    return { key: c, label: text, sort, href: go({ sort: sort === "ascending" ? `-${by}` : by, page: 1 }) };
   }
 
   function search(e: SubmitEvent) {
@@ -1011,6 +1021,9 @@
                 </td>
               {:else if c === "deletedAt" && typeof doc.deletedAt === "string"}
                 <td class="cell"><time datetime={doc.deletedAt} title={zonedTime(doc.deletedAt, browserZone())}>{ago(doc.deletedAt)}</time></td>
+              {:else if c.startsWith("_scheduled.")}
+                {@const at = (doc._scheduled as Record<string, string> | undefined)?.[c.slice("_scheduled.".length)]}
+                <td class="cell">{#if at}<time datetime={at} title={ago(at)}>{zonedTime(at, browserZone())}</time>{/if}</td>
               {:else}
                 <td class="cell">{#if c === "role" && users}{staff?.name(doc.role)}{:else}<Cell {schema} column={c} {doc} />{/if}</td>
               {/if}
