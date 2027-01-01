@@ -606,6 +606,40 @@ test("a row's Trash asks not to land on a post someone is editing, and says who 
   expect(new Headers(del[1]?.headers).get("tachyon-if-not-locked")).toBe("true");
 });
 
+test("a media tile's Trash asks the same, and says who is editing it", async () => {
+  as(true);
+  withLocks({});
+  session.schemas[0]!.schema.upload = {};
+  const files = [{ id: "theirs", filename: "theirs.png", updatedAt: "2026-12-14T09:00:00.000Z" }];
+  vi.mocked(fetch).mockImplementation(async (url, init) =>
+    init?.method === "DELETE"
+      ? new Response(JSON.stringify({ title: "Locked", status: 423, code: "locked", detail: "Ana is editing this document.", lockedBy: { id: "u2", name: "Ana" } }), {
+          status: 423,
+          headers: { "content-type": "application/problem+json" },
+        })
+      : String(url) === "/api/posts/locks"
+        ? answer({ locks: {} })
+        : answer({ docs: files, totalDocs: 1 }),
+  );
+  render(ListPage);
+  const tile = within((await screen.findByRole("link", { name: /theirs\.png/ })).closest("li")!);
+  tile.getByRole("button", { name: /Trash/ }).click();
+  expect(await screen.findByText("Ana is editing it.")).toBeTruthy();
+  const del = vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === "DELETE")!;
+  expect(String(del[0])).toBe("/api/posts/theirs");
+  expect(new Headers(del[1]?.headers).get("tachyon-if-not-locked")).toBe("true");
+});
+
+test("a user's own Delete sends no lock header: users have no locks [B3]", async () => {
+  deletingAs(() => new Response(null, { status: 204 }));
+  render(ListPage);
+  (await (await row("Ann")).findByRole("button", { name: "Delete Ann" })).click();
+  within(await screen.findByRole("dialog", { name: "Delete Ann?" })).getByRole("button", { name: "Delete Ann" }).click();
+  await vi.waitFor(() => expect(deletes()).toEqual(["/api/users/u2"]));
+  const del = vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === "DELETE")!;
+  expect(new Headers(del[1]?.headers).has("tachyon-if-not-locked")).toBe(false);
+});
+
 test("no /locks request without update, on users or with locking off", async () => {
   as(false);
   withLocks({});

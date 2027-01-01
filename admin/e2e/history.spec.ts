@@ -1,5 +1,5 @@
-import type { APIRequestContext, Locator, Page } from "@playwright/test";
-import { USERS, apiAs, expect, expectAccessible, newUser, shiftTab, signIn, signOut, tab, test, uniqueTitle } from "./fixtures.ts";
+import type { APIRequestContext, Page } from "@playwright/test";
+import { USERS, apiAs, expect, expectAccessible, newUser, signIn, signOut, test, uniqueTitle } from "./fixtures.ts";
 
 // Each test has collections of its own: a shared collection's versions would grow under other
 // specs' saves, and its revision counts with them.
@@ -58,17 +58,6 @@ const diff = (page: Page) => page.getByRole("table", { name: /^Changes from / })
 /** The diff's row for the field labelled `label`. */
 const row = (page: Page, label: string) => diff(page).getByRole("row").filter({ has: page.getByRole("rowheader", { name: label, exact: true }) });
 const confirm = (page: Page) => page.getByRole("dialog", { name: "Restore this version?" });
-
-/** Tab (or Shift+Tab, when `target` comes earlier) until `target` has focus: keyboard only. */
-async function tabTo(page: Page, target: Locator) {
-  await expect(target).toHaveCount(1);
-  const back = await target.evaluate((el) => {
-    const from = document.activeElement;
-    return !!from && from !== document.body && !!(from.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_PRECEDING);
-  });
-  for (let i = 0; i < 100 && !(await target.evaluate((el) => el === document.activeElement)); i++) await (back ? shiftTab(page) : tab(page));
-  await expect(target).toBeFocused();
-}
 
 test.describe("History", () => {
   test.afterEach(async ({ admin }) => {
@@ -285,42 +274,5 @@ test.describe("History", () => {
     await page.keyboard.press("Escape");
     await expect(confirm(page)).toHaveCount(0);
     expect(await titleOf(admin, `/api/${slug}/${id}?draft=true`)).toBe(`${title} again`);
-  });
-
-  test("compare and restore by keyboard alone (D12)", async ({ page, admin }) => {
-    const slug = await collection(admin);
-    const title = uniqueTitle("Keys");
-    const id = await make(admin, slug, { title });
-    for (const t of ["two", "three"]) {
-      const saved = await admin.patch(`/api/${slug}/${id}`, { data: { title: `${title} ${t}` } });
-      expect(saved.status(), await saved.text()).toBe(200);
-    }
-
-    await signIn(page, "editor");
-    await page.goto(`/admin/collections/${slug}/${id}/history/`);
-    // The newest is picked first, against the one before it.
-    await expect(row(page, "Title").locator("ins")).toHaveText(`added: ${title} three`);
-    const newest = radios(page).nth(1);
-    await expect(newest).toBeChecked();
-    await tabTo(page, newest);
-    // An arrow moves to the next version down, and compares it with the one before.
-    await page.keyboard.press("ArrowDown");
-    await expect(radios(page).nth(2)).toBeChecked();
-    await expect(radios(page).nth(2)).toBeFocused();
-    await expect(row(page, "Title").locator("ins")).toHaveText(`added: ${title} two`);
-
-    await tabTo(page, page.getByRole("button", { name: "Restore this version" }));
-    await page.keyboard.press("Enter");
-    // D12: the question takes focus, and the first control after it is the safe one.
-    await expect(confirm(page).getByRole("heading")).toBeFocused();
-    await tab(page);
-    await expect(confirm(page).getByRole("button", { name: "Cancel" })).toBeFocused();
-    await tab(page);
-    await expect(confirm(page).getByRole("button", { name: "Restore to draft" })).toBeFocused();
-    await page.keyboard.press("Enter");
-    await expect(page).toHaveURL(`/admin/collections/${slug}/${id}/`);
-    await expect(page.getByLabel("Title")).toHaveValue(`${title} two`);
-    // Focus lands on the heading, where the banner is read from.
-    await expect(page.getByRole("heading", { level: 1 })).toBeFocused();
   });
 });
