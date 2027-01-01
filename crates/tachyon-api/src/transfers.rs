@@ -604,3 +604,31 @@ pub(crate) async fn remove(state: &AppState, id: Uuid) -> Result<bool, ApiError>
     })
     .await
 }
+
+/// Transfers one sweep run deletes at most; the next run, an hour on, takes the rest.
+const SWEPT_PER_RUN: i64 = 100;
+
+/// Deletes up to `SWEPT_PER_RUN` transfers past `expires_at`, with their ledgers and
+/// files, as `remove` does: on the hourly cleanup sweep, as the Trash's limit is. One that
+/// fails is logged and tried again next run. Returns how many went.
+pub(crate) async fn sweep(state: &AppState) -> usize {
+    let expired = match transfers::expired(&state.pool, SWEPT_PER_RUN).await {
+        Ok(expired) => expired,
+        Err(error) => {
+            tracing::error!(%error, "couldn't list expired transfers; the next sweep tries in an hour");
+            return 0;
+        }
+    };
+    let mut gone = 0;
+    for t in expired {
+        match remove(state, t.id).await {
+            Ok(true) => gone += 1,
+            // Started running since it was listed: it expires again once it finishes.
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(?error, transfer = %t.id, "couldn't delete an expired transfer; the next sweep tries in an hour");
+            }
+        }
+    }
+    gone
+}

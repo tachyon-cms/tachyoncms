@@ -1327,9 +1327,9 @@ async fn complete(state: &AppState, job: &Job, forget: Option<Uuid>) -> Result<(
 
 /// Queues the next sweep, then each failed cleanup still worth trying and each failed size
 /// walk still its collection's latest, and deletes sessions that have ended, preview
-/// tokens that have expired and wrong-password counts that have run out. The next run
-/// is queued first, in its own transaction, so it's there whatever happens to this one's
-/// work, which is safe to repeat.
+/// tokens that have expired, wrong-password counts that have run out and transfers past
+/// their `[import] keep_days`. The next run is queued first, in its own transaction, so
+/// it's there whatever happens to this one's work, which is safe to repeat.
 pub(crate) async fn run_cleanup_sweep(state: &AppState, job: &Job) -> Result<(), JobError> {
     let done = in_tx::<_, JobError>(&state.pool, async |tx: &mut PgConnection| {
         if !jobs::complete_in(tx, job).await.map_err(retry)? {
@@ -1376,6 +1376,10 @@ pub(crate) async fn run_cleanup_sweep(state: &AppState, job: &Job) -> Result<(),
         if documents > 0 {
             tracing::info!(documents, "purged documents past the trash's limit");
         }
+    }
+    let transfers = crate::transfers::sweep(state).await;
+    if transfers > 0 {
+        tracing::info!(transfers, "deleted transfers past their keep_days");
     }
     // Walks in a transaction of their own, so one that can't be queued again never takes
     // the cleanups with it.

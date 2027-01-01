@@ -44,6 +44,15 @@ impl Site {
 }
 
 async fn site_with(pool: &PgPool, import: ImportConfig) -> Site {
+    let options = Options {
+        import,
+        ..Options::default()
+    };
+    site_opts(pool, options).await
+}
+
+/// `site` on `options`, its files and spools put in a directory of its own.
+async fn site_opts(pool: &PgPool, options: Options) -> Site {
     let dir = tempfile::tempdir().unwrap();
     let spool = dir.path().join("spool");
     std::fs::create_dir_all(&spool).unwrap();
@@ -57,8 +66,7 @@ async fn site_with(pool: &PgPool, import: ImportConfig) -> Site {
             storages: Arc::new(Storages::open(&configs).unwrap()),
             ..UploadsConfig::default()
         },
-        import,
-        ..Options::default()
+        ..options
     };
     let raw = tachyon_api::router_with(pool.clone(), options)
         .await
@@ -657,4 +665,64 @@ async fn a_running_transfer_cannot_be_deleted(pool: PgPool) {
         assert_eq!(res.json["code"], "running");
         assert!(site.stored(&id).exists());
     }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_sweep_removes_expired_transfers_and_files(pool: PgPool) {
+    let running = tachyon_api::RunningJobs::default();
+    let options = Options {
+        jobs: tachyon_api::JobsConfig {
+            workers: 1,
+            running: running.clone(),
+            ..Default::default()
+        },
+        ..Options::default()
+    };
+    let site = site_opts(&pool, options).await;
+    let old = uploaded(&site.admin).await;
+    let young = uploaded(&site.admin).await;
+    let busy = uploaded(&site.admin).await;
+    for (id, state) in [(&old, "uploaded"), (&busy, "running")] {
+        sqlx::query("UPDATE transfers SET expires_at = now() - interval '1 minute', state = $2 WHERE id = $1")
+            .bind(id.parse::<Uuid>().unwrap())
+            .bind(state)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    // The hourly sweep, due now, run to its end.
+    let sweep: Uuid = sqlx::query_scalar(
+        "UPDATE jobs SET run_at = now() WHERE kind = 'file_cleanup_sweep' AND state = 'queued'
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for _ in 0..600 {
+        let (state, ..) = common::job_row(&pool, sweep).await;
+        if state == "done" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    common::until_runs_end(&running).await;
+    let get = async |id: &str| {
+        call(
+            &site.admin,
+            "GET",
+            &format!("/api/admin/transfers/{id}"),
+            None,
+        )
+        .await
+    };
+    assert_problem(&get(&old).await, 404);
+    assert!(!site.stored(&old).exists(), "its file went with it");
+    assert_eq!(get(&young).await.status, 200, "within keep_days, it's kept");
+    assert!(site.stored(&young).exists());
+    assert_eq!(
+        get(&busy).await.status,
+        200,
+        "a running one waits until it finishes"
+    );
+    assert!(site.stored(&busy).exists());
 }
