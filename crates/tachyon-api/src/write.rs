@@ -43,7 +43,7 @@ use crate::versions::{self, Doc, PublishBody};
 use crate::{ApiError, AppState, Limit, folders, locks};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Who writes, and to which server.
 pub(crate) struct WriteCtx<'a> {
