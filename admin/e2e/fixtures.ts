@@ -1,5 +1,5 @@
 import AxeBuilder from "@axe-core/playwright";
-import { test as base, expect, request as newRequest } from "@playwright/test";
+import { test as base, errors, expect, request as newRequest } from "@playwright/test";
 import type { APIRequestContext, BrowserContext, BrowserContextOptions, Page } from "@playwright/test";
 import { BASE, freePort, startServer } from "./server.ts";
 import { startProxy } from "./tls-proxy.ts";
@@ -144,6 +144,37 @@ function watchMade(context: BrowserContext) {
   });
 }
 
+/** How long a first visit may go without committing before it's made again. A first visit
+ * commits in well under a second, even on a busy runner. */
+const STALL_MS = 10_000;
+
+/** WebKit on Linux sometimes never commits a navigation that switches browsing context group
+ * (https://bugs.webkit.org/show_bug.cgi?id=327297), and a new page's first visit to the admin
+ * always switches: about:blank has no Cross-Origin-Opener-Policy and the admin sends one. The
+ * page stays on about:blank, with no response, until the test times out: about 1 first visit
+ * in 500 under load. So a first visit that hasn't committed in STALL_MS is made again, once;
+ * the second commits. Later visits stay in the admin's group: the suite opens nothing else. */
+function revisitStalledFirstVisits(context: BrowserContext) {
+  if (context.browser()?.browserType().name() !== "webkit") return;
+  context.on("page", (page) => {
+    const goto = page.goto.bind(page);
+    page.goto = async (url, options) => {
+      if (page.url() !== "about:blank" || options?.timeout !== undefined) return goto(url, options);
+      let response;
+      try {
+        response = await goto(url, { ...options, waitUntil: "commit", timeout: STALL_MS });
+      } catch (e) {
+        if (!(e instanceof errors.TimeoutError) || page.url() !== "about:blank") throw e;
+        console.warn(`WebKit left ${url} uncommitted after ${STALL_MS}ms (WebKit bug 327297); visiting again`);
+        return goto(url, options);
+      }
+      const until = options?.waitUntil ?? "load";
+      if (until !== "commit") await page.waitForLoadState(until);
+      return response;
+    };
+  });
+}
+
 type Fixtures = {
   /** Another browser context like the test's own, its CSP watched too; closed afterwards. */
   newContext: (opts?: BrowserContextOptions) => Promise<BrowserContext>;
@@ -180,6 +211,7 @@ export const test = base.extend<Fixtures & { csp: string[] }, WorkerFixtures>({
   context: async ({ context, csp }, use) => {
     await watchCsp(context, csp);
     watchMade(context);
+    revisitStalledFirstVisits(context);
     await use(context);
   },
   // A route handler still running when the test ends (a list that keeps polling, say) meets a
@@ -199,6 +231,7 @@ export const test = base.extend<Fixtures & { csp: string[] }, WorkerFixtures>({
       const context = await browser.newContext({ ...contextOptions, ...project, ...opts });
       await watchCsp(context, csp);
       watchMade(context);
+      revisitStalledFirstVisits(context);
       opened.push(context);
       return context;
     });
