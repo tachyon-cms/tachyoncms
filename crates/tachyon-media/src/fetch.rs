@@ -152,9 +152,11 @@ impl SafeFetch {
     }
 
     /// Fetches `url` into a new spool file in `dir`, as `to_spool` does, but with every
-    /// hop's host checked against `allow` (exact hosts, read without ASCII case; `www.` isn't
-    /// implied) in place of a collection's `pasteURL`, and every hop through the guard:
-    /// `skipSafeFetch` never applies.
+    /// hop's host checked against `allow` (exact hosts, compared ignoring ASCII case; `www.`
+    /// isn't implied; the port isn't part of the list) in place of a collection's
+    /// `pasteURL`, and every hop through the guard:
+    /// `skipSafeFetch` never applies. Entries must be in `Url::host_str` form: punycode for
+    /// an internationalised host, so `bücher.test` never matches `xn--bcher-kva.test`.
     pub async fn fetch_listed(
         &self,
         url: &Url,
@@ -279,7 +281,7 @@ fn listed(url: &Url, allow: &[String]) -> Result<(), FetchError> {
     let host = checked(url)?;
     // `url` holds a domain in lowercase, punycoded; an address as it's written in a URL.
     let name = url.host_str().unwrap_or_default();
-    if !allow.iter().any(|a| a.to_ascii_lowercase() == name) {
+    if !allow.iter().any(|a| a.eq_ignore_ascii_case(name)) {
         return Err(FetchError::Refused(OFF_LIST.into()));
     }
     if private_literal(&host) {
@@ -827,6 +829,7 @@ mod tests {
         .await;
         let on = crate::fixtures::serve(move |path| match path {
             "/off" => redirect(&format!("http://off.test:{}/", off.port())),
+            "/private" => redirect("http://10.0.0.5/"),
             "/on" => redirect("/file"),
             _ => ok(b"listed"),
         })
@@ -848,6 +851,19 @@ mod tests {
             hits.load(std::sync::atomic::Ordering::Relaxed),
             0,
             "the unlisted hop was never sent"
+        );
+        // A listed private address is refused on its hop, the list notwithstanding.
+        let allow = vec!["on.test".to_owned(), "10.0.0.5".to_owned()];
+        let (out, _dir) = listed(
+            &format!("http://on.test:{}/private", on.port()),
+            &allow,
+            100,
+        )
+        .await;
+        assert!(
+            matches!(&out, Err(FetchError::Refused(m)) if m == PRIVATE),
+            "{:?}",
+            out.err()
         );
     }
 
