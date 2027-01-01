@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { sizeOf } from "#lib/schema/width.ts";
   import { place } from "#lib/form/errors.ts";
   import { t } from "#lib/i18n/t.ts";
   import Fields from "./Fields.svelte";
@@ -47,7 +48,7 @@
   }
 </script>
 
-<div class="tabs" style:max-width={adminOf(field).width}>
+<div class="tabs" style:max-width={sizeOf(adminOf(field).width)}>
   <div role="tablist">
     {#each tabs as tab, i (i)}
       <button
