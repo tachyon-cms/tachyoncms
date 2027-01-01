@@ -10,7 +10,9 @@ use serde::Deserialize;
 use sqlx::postgres::PgPoolOptions;
 use tachyon_api::auth::AuthConfig;
 use tachyon_api::auth::client::{ClientIpHeader, IpNet};
-use tachyon_api::{JobsConfig, LimitsConfig, LivePreviewConfig, UploadLimits, UploadsConfig};
+use tachyon_api::{
+    ImportConfig, JobsConfig, LimitsConfig, LivePreviewConfig, UploadLimits, UploadsConfig,
+};
 use tachyon_db::files::PENDING_GRACE;
 use tachyon_db::jobs::Retention;
 use tachyon_media::storage::{Adapter, SignedDownloads, StorageConfig, Storages, credential_var};
@@ -57,6 +59,8 @@ pub struct Config {
     pub limits: LimitsSettings,
     #[serde(default)]
     pub server: ServerSettings,
+    #[serde(default)]
+    pub import: ImportSettings,
 }
 
 /// `[server]` in the config file (or `TACHYON_SERVER__*` in the environment).
@@ -166,6 +170,49 @@ impl Default for LimitsSettings {
             max_in_flight: 512,
             anonymous_in_flight: 384,
             send_timeout: "60s".into(),
+        }
+    }
+}
+
+/// `[import]` in the config file (or `TACHYON_IMPORT__*` in the environment).
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImportSettings {
+    /// An uploaded source file, and a gzipped one once uncompressed: `1GB`.
+    pub max_file_size: String,
+    pub max_rows: u64,
+    /// One CSV row, JSON object or WXR item, its body aside: `1MiB`.
+    pub max_row_bytes: String,
+    /// Rows written per transaction, 50 to 500.
+    pub batch_rows: usize,
+    pub inline_rows: usize,
+    pub atomic_rows: usize,
+    pub planned_entries: usize,
+    pub media_concurrency: usize,
+    pub max_media_bytes: String,
+    pub max_media_files: u64,
+    /// Days a transfer and its file are kept after it finishes, 1 to 3650.
+    pub keep_days: i64,
+    /// The `[storage.<name>]` transfer files go to; `default` unless set.
+    pub storage: Option<String>,
+}
+
+impl Default for ImportSettings {
+    fn default() -> Self {
+        let d = tachyon_api::ImportConfig::default();
+        Self {
+            max_file_size: "1GB".into(),
+            max_rows: d.max_rows,
+            max_row_bytes: "1MiB".into(),
+            batch_rows: d.batch_rows,
+            inline_rows: d.inline_rows,
+            atomic_rows: d.atomic_rows,
+            planned_entries: d.planned_entries,
+            media_concurrency: d.media_concurrency,
+            max_media_bytes: "20GB".into(),
+            max_media_files: d.max_media_files,
+            keep_days: d.keep_days,
+            storage: None,
         }
     }
 }
@@ -862,6 +909,7 @@ impl Config {
         self.schema_inline_rows()?;
         self.job_retention()?;
         self.limits_config()?;
+        self.import_config()?;
         Ok(())
     }
 
@@ -1229,6 +1277,59 @@ impl Config {
             send_timeout,
             // A slow count is refused after this; tests and embedders default to longer.
             check_bound: std::time::Duration::from_secs(1),
+        })
+    }
+
+    /// `[import]`, checked: each size readable, `batch_rows` 50 to 500, every count at least
+    /// 1 and `keep_days` 1 to 3650. Whether `storage` names a storage is checked at startup,
+    /// with the storages.
+    pub fn import_config(&self) -> Result<ImportConfig, String> {
+        let i = &self.import;
+        let size = |key: &str, text: &str| {
+            byte_size(text).ok_or_else(|| {
+                format!(
+                    "import.{key}: `{text}` isn't a size; use a number and B, KB, MB, GB, KiB, MiB or GiB, like 1GB"
+                )
+            })
+        };
+        if !ImportConfig::BATCH_ROWS.contains(&i.batch_rows) {
+            return Err(format!(
+                "import.batch_rows is {}; it has to be 50 to 500",
+                i.batch_rows
+            ));
+        }
+        if !(1..=ImportConfig::MAX_KEEP_DAYS).contains(&i.keep_days) {
+            return Err(format!(
+                "import.keep_days is {}; it has to be 1 to {}",
+                i.keep_days,
+                ImportConfig::MAX_KEEP_DAYS
+            ));
+        }
+        for (key, n) in [
+            ("max_rows", i.max_rows),
+            ("inline_rows", i.inline_rows as u64),
+            ("atomic_rows", i.atomic_rows as u64),
+            ("planned_entries", i.planned_entries as u64),
+            ("media_concurrency", i.media_concurrency as u64),
+            ("max_media_files", i.max_media_files),
+        ] {
+            if n < 1 {
+                return Err(format!("import.{key} is 0; it has to be at least 1"));
+            }
+        }
+        Ok(ImportConfig {
+            max_file_size: size("max_file_size", &i.max_file_size)?,
+            max_rows: i.max_rows,
+            max_row_bytes: size("max_row_bytes", &i.max_row_bytes)?,
+            batch_rows: i.batch_rows,
+            inline_rows: i.inline_rows,
+            atomic_rows: i.atomic_rows,
+            planned_entries: i.planned_entries,
+            media_concurrency: i.media_concurrency,
+            max_media_bytes: size("max_media_bytes", &i.max_media_bytes)?,
+            max_media_files: i.max_media_files,
+            keep_days: i.keep_days,
+            storage: i.storage.clone(),
         })
     }
 
@@ -1847,7 +1948,7 @@ mod tests {
             let err = Config::load(None).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, trash, storage, live_preview, limits, server"
+                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, trash, storage, live_preview, limits, server, import"
             );
             // A variable that isn't a setting, such as one for another tool, is left alone.
             jail.create_file(
@@ -1925,6 +2026,48 @@ mod tests {
             jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
             jail.create_file("tachyon.toml", "[trash]\nempty_after_days = -1\n")?;
             assert!(Config::load(None).is_err(), "a negative limit is refused");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn import_settings_default_and_parse() {
+        assert_eq!(
+            load("").import_config(),
+            Ok(tachyon_api::ImportConfig::default())
+        );
+        let i = load("[import]\nmax_file_size = \"2GB\"\nkeep_days = 30\nstorage = \"s3\"")
+            .import_config()
+            .unwrap();
+        assert_eq!(i.max_file_size, 2_000_000_000);
+        assert_eq!((i.keep_days, i.storage.as_deref()), (30, Some("s3")));
+        for (toml, message) in [
+            (
+                "batch_rows = 20",
+                "import.batch_rows is 20; it has to be 50 to 500",
+            ),
+            (
+                "keep_days = 0",
+                "import.keep_days is 0; it has to be 1 to 3650",
+            ),
+            (
+                "max_rows = 0",
+                "import.max_rows is 0; it has to be at least 1",
+            ),
+            (
+                "max_file_size = \"lots\"",
+                "import.max_file_size: `lots` isn't a size; use a number and B, KB, MB, GB, KiB, MiB or GiB, like 1GB",
+            ),
+        ] {
+            let got = load(&format!("[import]\n{toml}")).import_config();
+            assert_eq!(got, Err(message.into()), "{toml}");
+        }
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            jail.set_env("TACHYON_IMPORT__BATCH_ROWS", "200");
+            assert_eq!(Config::load(None)?.import.batch_rows, 200);
+            jail.create_file("tachyon.toml", "[import]\nbatch_size = 100\n")?;
+            assert!(Config::load(None).is_err(), "an unknown key is refused");
             Ok(())
         });
     }

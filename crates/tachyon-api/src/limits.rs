@@ -1355,6 +1355,7 @@ mod tests {
             live_preview: Default::default(),
             allow_id_on_create: false,
             trash_empty_after_days: 0,
+            import: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         }
     }

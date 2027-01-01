@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE transfers SET state = $3 WHERE tenant_id = $1 AND id = $2 AND state = ANY($4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c9022e066d3d9afcc00e766be5715d48160858333b15ca4366b73bc26ddea19c"
+}

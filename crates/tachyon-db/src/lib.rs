@@ -12,6 +12,7 @@ pub mod locks;
 pub mod query;
 pub mod rates;
 pub mod schema_change;
+pub mod transfers;
 pub mod tx;
 pub mod versions;
 

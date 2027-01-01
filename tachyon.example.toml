@@ -65,6 +65,21 @@ send_timeout = "60s"            # a client that takes none of an answer for this
                                 # so it can't hold a request slot; 5s to 1h. A download that
                                 # keeps moving at any normal speed is never cut off
 
+# Imports and exports: what one may take, and how long its file is kept.
+# [import]
+# max_file_size = "1GB"          # an uploaded file, and a .gz once uncompressed; sent within [uploads] timeout
+# max_rows = 1_000_000
+# max_row_bytes = "1MiB"         # one CSV row, JSON object or WordPress item, its body aside
+# batch_rows = 100               # rows written per transaction; 50 to 500
+# inline_rows = 500              # a one-shot import this small answers with its report
+# atomic_rows = 5_000            # the most rows an all-or-nothing import takes
+# planned_entries = 2_000_000
+# media_concurrency = 4          # files fetched at once by one WordPress import
+# max_media_bytes = "20GB"
+# max_media_files = 100_000
+# keep_days = 7                  # a transfer and its file go this long after it finishes; 1 to 3650
+# storage = "default"            # a [storage.<name>] without public_url: transfer files are private
+
 # Where previews open: a schema's admin.preview.url and admin.livePreview.url are paths
 # on this site. One site per server. Without site_url, previews are refused.
 # [live_preview]

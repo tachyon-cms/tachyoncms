@@ -29,6 +29,7 @@ mod schemas;
 mod serve;
 mod share;
 pub mod startup;
+mod transfers;
 mod trash;
 mod uploads;
 mod versions;
@@ -93,6 +94,8 @@ pub(crate) struct AppState {
     /// See `Options::trash_empty_after_days`.
     pub trash_empty_after_days: u32,
     pub limits: Arc<limits::Limiter>,
+    #[expect(dead_code, reason = "read by the transfer routes, next")]
+    pub import: Arc<ImportConfig>,
 }
 
 /// `[uploads]` and the `[storage.*]` they go to.
@@ -160,6 +163,63 @@ impl Default for UploadsConfig {
     }
 }
 
+/// `[import]`: what one import or export may take, and where their files are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportConfig {
+    /// Bytes of an uploaded source file, and of a gzipped one once uncompressed.
+    pub max_file_size: u64,
+    pub max_rows: u64,
+    /// Bytes of one CSV row, JSON object or WXR item's fields other than its body.
+    pub max_row_bytes: u64,
+    /// Rows written per transaction, 50 to 500.
+    pub batch_rows: usize,
+    /// The most rows a one-shot import answers inline, its report and all.
+    pub inline_rows: usize,
+    /// The most rows an all-or-nothing import takes.
+    pub atomic_rows: usize,
+    /// Entries of one import's planned set and id map.
+    pub planned_entries: usize,
+    pub media_concurrency: usize,
+    pub max_media_bytes: u64,
+    pub max_media_files: u64,
+    /// Days a transfer and its file are kept after it finishes, or after its upload if it
+    /// never runs.
+    pub keep_days: i64,
+    /// The storage transfer files go to; `None` is `default`.
+    pub storage: Option<String>,
+}
+
+impl ImportConfig {
+    /// The rows a batch may hold (B2).
+    pub const BATCH_ROWS: std::ops::RangeInclusive<usize> = 50..=500;
+    /// The longest `keep_days` honoured: ten years.
+    pub const MAX_KEEP_DAYS: i64 = 3_650;
+
+    /// The storage transfer files go to.
+    pub fn storage_name(&self) -> &str {
+        self.storage.as_deref().unwrap_or("default")
+    }
+}
+
+impl Default for ImportConfig {
+    fn default() -> Self {
+        Self {
+            max_file_size: 1_000_000_000,
+            max_rows: 1_000_000,
+            max_row_bytes: 1 << 20,
+            batch_rows: 100,
+            inline_rows: 500,
+            atomic_rows: 5_000,
+            planned_entries: 2_000_000,
+            media_concurrency: 4,
+            max_media_bytes: 20_000_000_000,
+            max_media_files: 100_000,
+            keep_days: 7,
+            storage: None,
+        }
+    }
+}
+
 /// The longest `Options::trash_empty_after_days` honoured: a hundred years.
 pub const TRASH_MAX_DAYS: u32 = 36_500;
 
@@ -191,6 +251,7 @@ pub struct Options {
     pub health: Option<Arc<health::Health>>,
     /// Rate and in-flight limits; `Default` is the production limits.
     pub limits: LimitsConfig,
+    pub import: ImportConfig,
 }
 
 /// Why the API couldn't start.
@@ -241,6 +302,8 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .await
         .map_err(StartError::Config)?;
     uploads::size_decodes(&options.uploads);
+    transfers::check_config(&options.import, &options.uploads.storages)
+        .map_err(StartError::Config)?;
     // A process killed mid-upload leaves its spools behind: none is live this much later.
     let (spools, age) = (
         options.uploads.temp_dir.clone(),
@@ -332,6 +395,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         ),
         trash_empty_after_days: options.trash_empty_after_days,
         limits: limiter,
+        import: Arc::new(options.import),
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
@@ -948,6 +1012,7 @@ mod tests {
             live_preview: Default::default(),
             allow_id_on_create: false,
             trash_empty_after_days: 0,
+            import: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let fast = serve(|_| vec![response("200 OK", &["Content-Length: 2"], b"hi")]).await;
