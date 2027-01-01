@@ -331,12 +331,15 @@ pub async fn delete_in(tx: &mut PgConnection, id: Uuid) -> Result<Option<Transfe
 }
 
 /// The keys of transfer `id`'s staged media, as `(storage, key)`.
-pub async fn media_keys(pool: &PgPool, id: Uuid) -> Result<Vec<(String, String)>, DbError> {
+pub async fn media_keys_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+) -> Result<Vec<(String, String)>, DbError> {
     let rows = sqlx::query!(
         "SELECT storage, key FROM transfer_media WHERE transfer_id = $1 ORDER BY wp_id",
         id
     )
-    .fetch_all(pool)
+    .fetch_all(tx)
     .await?;
     Ok(rows.into_iter().map(|r| (r.storage, r.key)).collect())
 }

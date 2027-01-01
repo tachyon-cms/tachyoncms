@@ -597,6 +597,8 @@ struct Fx {
     versions: HashMap<String, Vec<String>>,
     /// Failed jobs.
     jobs: Vec<String>,
+    /// Transfers: a CSV the Admin uploaded into `vault`.
+    transfers: Vec<String>,
     /// Every account's ID by name, and a session cookie of each.
     ids: HashMap<&'static str, Uuid>,
     cookies: HashMap<&'static str, String>,
@@ -671,6 +673,23 @@ impl Fx {
 
     async fn ok(&self, method: Method, uri: &str, body: Value) -> Value {
         self.w.site.ok(method, uri, body).await
+    }
+
+    /// A transfer `writer` uploads into `vault`: its route's sample CSV.
+    async fn transfer(&self, writer: &str) -> String {
+        let sample = route_table()
+            .into_iter()
+            .find(|r| r.method == Method::POST && r.path == "/api/admin/transfers")
+            .and_then(|r| r.sample.body)
+            .unwrap();
+        let uri = format!("/api/admin/transfers?collection={VAULT}");
+        let (status, json) = self
+            .w
+            .site
+            .send(&Method::POST, &uri, Some(sample), Some(writer))
+            .await;
+        assert_eq!(status, 201, "a transfer: {json}");
+        id_of(&json)
     }
 
     async fn ok_as(&self, who: &str, method: Method, uri: &str, body: Value) -> Value {
@@ -1432,6 +1451,7 @@ async fn fixtures(pool: PgPool) -> Fx {
         filename: String::new(),
         versions: HashMap::new(),
         jobs: Vec::new(),
+        transfers: Vec::new(),
         ids,
         cookies,
         callers: Vec::new(),
@@ -1449,6 +1469,10 @@ async fn fixtures(pool: PgPool) -> Fx {
         )
         .await;
     }
+
+    let admin = fx.w.site.admin.clone();
+    let transfer = fx.transfer(&admin).await;
+    fx.transfers.push(transfer);
 
     // The upload, its hidden field set when it's made.
     let payload = json!({"alt": "shown", "secret": fx.plant("media")});
@@ -2128,6 +2152,18 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
             .map(|j| format!("/api/admin/jobs/{j}"))
             .collect()),
         "/api/users" => get(with("/api/users", &["", "depth=5", "limit=100"])),
+        "/api/admin/transfers" => get(with(
+            "/api/admin/transfers",
+            &["", "collection=vault", "kind=import&limit=1"],
+        )),
+        "/api/admin/transfers/{id}"
+        | "/api/admin/transfers/{id}/rows"
+        | "/api/admin/transfers/{id}/report.csv"
+        | "/api/admin/transfers/{id}/file" => get(fx
+            .transfers
+            .iter()
+            .map(|t| row.path.replace("{id}", t))
+            .collect()),
         "/api/users/{id}" => get(fx
             .ids
             .values()
@@ -2433,6 +2469,10 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
         ("DELETE", "/api/auth/shares/{share}") => {
             let share = fx.w.share(user, VAULT, Some(mine)).await;
             send(&format!("/api/auth/shares/{share}"), Value::Null, log).await;
+        }
+        ("DELETE", "/api/admin/transfers/{id}") => {
+            let t = fx.transfer(w).await;
+            send(&format!("/api/admin/transfers/{t}"), Value::Null, log).await;
         }
         // A CSV upload into a collection every caller may read: its preview is the file.
         ("POST", "/api/admin/transfers") => {

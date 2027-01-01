@@ -1,24 +1,36 @@
 //! Transfers (S2): a source file uploaded for import, or a file an export made, with its
 //! record and ledger (`tachyon_db::transfers`), under `/api/admin/transfers`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{Query, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
+use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt as _;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
 use tachyon_core::FieldError;
 use tachyon_core::auth::Action;
-use tachyon_db::DEFAULT_TENANT;
-use tachyon_db::transfers::{self, NewTransfer};
+use tachyon_core::uploads::content_disposition;
+use tachyon_db::transfers::{self, LedgerRow, ListFilter, NewTransfer, Transfer};
+use tachyon_db::{DEFAULT_TENANT, End, in_tx};
 use tachyon_media::storage::{Storage, StorageError, Storages};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::access::{Access, Reach};
 use crate::auth::principal::Principal;
+use crate::export::escape_cell;
 use crate::import::read::{self, Format};
+use crate::names::{Named, names};
 use crate::uploads::{Incoming, UploadBody};
 use crate::{ApiError, AppState, ImportConfig};
 
@@ -188,4 +200,407 @@ fn storage(state: &AppState) -> Result<Arc<Storage>, ApiError> {
         )));
     }
     Ok(storage.clone())
+}
+
+/// Transfer `id`, if the caller may see it: its creator or an Admin, and for a key only
+/// with its scope on the transfer's collection (`write` for an import, `read` for an
+/// export, `admin` for one with no collection, or whose collection is gone) [M16]. To
+/// anyone else it's missing, as one that isn't there.
+async fn visible(state: &AppState, access: &Access, id: &str) -> Result<Transfer, ApiError> {
+    let Some(user) = access.user_id() else {
+        return Err(ApiError::Unauthorized("Sign in first.".into()));
+    };
+    let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
+    let t = transfers::get(&state.pool, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if (t.created_by == user || access.caller().admin) && key_reaches(state, access, &t) {
+        Ok(t)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+/// Whether a key's scopes reach transfer `t` (see `visible`); anyone else's do.
+fn key_reaches(state: &AppState, access: &Access, t: &Transfer) -> bool {
+    let action = match t.kind.as_str() {
+        "export" => Action::Read,
+        _ => Action::Create,
+    };
+    match t.collection_id.and_then(|id| state.schemas.get_by_id(id)) {
+        Some(c) => access.scope(action, &c.schema.slug).is_ok(),
+        None => access.scope(Action::Schemas, "").is_ok(),
+    }
+}
+
+/// A transfer as the routes answer it, `names` naming its creator.
+fn transfer_json(state: &AppState, t: &Transfer, names: &HashMap<Uuid, Named>) -> Value {
+    let at = |t: Option<OffsetDateTime>| t.and_then(|t| t.format(&Rfc3339).ok());
+    let collection = t
+        .collection_id
+        .and_then(|id| state.schemas.get_by_id(id))
+        .map(|c| c.schema.slug.clone());
+    let mut progress = match &t.progress {
+        Value::Object(p) => p.clone(),
+        _ => Map::new(),
+    };
+    progress.insert("size".into(), t.size.into());
+    json!({
+        "id": t.id,
+        "kind": t.kind,
+        "format": t.format,
+        "collection": collection,
+        "state": t.state,
+        "filename": t.filename,
+        "size": t.size,
+        "options": t.options,
+        "plan": t.plan,
+        "counts": t.counts,
+        "progress": progress,
+        "createdBy": t.created_by,
+        "createdByName": names.get(&t.created_by).and_then(|n| n.name.clone()),
+        "createdAt": at(Some(t.created_at)),
+        "startedAt": at(t.started_at),
+        "finishedAt": at(t.finished_at),
+        "expiresAt": at(t.expires_at),
+    })
+}
+
+fn page_of(page: Option<i64>, limit: Option<i64>, most: i64) -> Result<(i64, i64), ApiError> {
+    let page = page.unwrap_or(1);
+    let limit = limit.unwrap_or(most);
+    if page < 1 {
+        return Err(ApiError::BadRequest("`page` starts at 1".into()));
+    }
+    if !(1..=most).contains(&limit) {
+        return Err(ApiError::BadRequest(format!("`limit` is 1 to {most}")));
+    }
+    Ok((page, limit))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    kind: Option<String>,
+    state: Option<String>,
+    collection: Option<String>,
+    page: Option<i64>,
+    limit: Option<i64>,
+}
+
+/// `GET /api/admin/transfers?kind&state&collection&page&limit`: the caller's transfers,
+/// newest first (an Admin's: everyone's), each with its creator's name; a key's only where
+/// its scopes reach (`visible`).
+pub async fn list(
+    State(state): State<AppState>,
+    access: Access,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(user) = access.user_id() else {
+        return Err(ApiError::Unauthorized("Sign in first.".into()));
+    };
+    let Query(q) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    let (page, limit) = page_of(q.page, q.limit, 100)?;
+    let all = state.schemas.all();
+    let reached = |action| {
+        all.iter()
+            .filter(|c| access.scope(action, &c.schema.slug).is_ok())
+            .map(|c| c.id)
+            .collect()
+    };
+    let filter = ListFilter {
+        created_by: (!access.caller().admin).then_some(user),
+        kind: q.kind,
+        state: q.state,
+        // One that doesn't exist matches nothing.
+        collection_id: q
+            .collection
+            .map(|slug| state.schemas.get(&slug).map_or(Uuid::nil(), |c| c.id)),
+        scoped: access.scope(Action::Schemas, "").is_err(),
+        imports: reached(Action::Create),
+        exports: reached(Action::Read),
+    };
+    let (rows, total) = transfers::list(&state.pool, &filter, page, limit).await?;
+    let creators: Vec<Uuid> = rows.iter().map(|t| t.created_by).collect();
+    let names = names(&state, &access, &creators).await?;
+    let docs: Vec<Value> = rows
+        .iter()
+        .map(|t| transfer_json(&state, t, &names))
+        .collect();
+    let more = (page - 1) * limit + (rows.len() as i64) < total;
+    Ok(Json(json!({
+        "docs": docs,
+        "totalDocs": total,
+        "page": page,
+        "limit": limit,
+        "hasNextPage": more,
+    })))
+}
+
+/// `GET /api/admin/transfers/{id}`.
+pub async fn get_one(
+    State(state): State<AppState>,
+    access: Access,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let t = visible(&state, &access, &id).await?;
+    let names = names(&state, &access, &[t.created_by]).await?;
+    Ok(Json(transfer_json(&state, &t, &names)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RowsQuery {
+    outcome: Option<String>,
+    pass: Option<String>,
+    page: Option<i64>,
+    limit: Option<i64>,
+}
+
+/// The pass a transfer's rows are read from unless `pass` names one: its dry run's until it
+/// runs for real.
+fn pass_of(t: &Transfer, pass: Option<String>) -> Result<String, ApiError> {
+    match pass.as_deref() {
+        Some("dry" | "real") => Ok(pass.unwrap_or_default()),
+        Some(_) => Err(ApiError::BadRequest("`pass` is `dry` or `real`".into())),
+        None if matches!(t.state.as_str(), "uploaded" | "dry_running" | "reviewed") => {
+            Ok("dry".into())
+        }
+        None => Ok("real".into()),
+    }
+}
+
+/// The most of a message a report carries: a cell value quoted in it is cut to this.
+const MESSAGE_CHARS: usize = 200;
+
+fn cut(s: &str) -> String {
+    s.chars().take(MESSAGE_CHARS).collect()
+}
+
+/// A ledger row's notes with each message cut to `MESSAGE_CHARS`.
+fn notes_cut(notes: &Option<Value>) -> Option<Value> {
+    let mut notes = notes.clone()?;
+    for note in notes.as_array_mut().into_iter().flatten() {
+        if let Some(Value::String(m)) = note.get_mut("message") {
+            *m = cut(m);
+        }
+    }
+    Some(notes)
+}
+
+/// `GET /api/admin/transfers/{id}/rows?outcome&pass&page&limit`: ledger rows in source
+/// order, at most 100 a page.
+pub async fn rows(
+    State(state): State<AppState>,
+    access: Access,
+    Path(id): Path<String>,
+    query: Result<Query<RowsQuery>, QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let t = visible(&state, &access, &id).await?;
+    let Query(q) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    let (page, limit) = page_of(q.page, q.limit, 100)?;
+    let pass = pass_of(&t, q.pass)?;
+    let (rows, total) =
+        transfers::rows(&state.pool, t.id, &pass, q.outcome.as_deref(), page, limit).await?;
+    let docs: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "phase": r.phase,
+                "seq": r.seq,
+                "line": r.line,
+                "key": r.source_key,
+                "outcome": r.outcome,
+                "collection": r.collection_id
+                    .and_then(|id| state.schemas.get_by_id(id))
+                    .map(|c| c.schema.slug.clone()),
+                "document": r.document_id,
+                "notes": notes_cut(&r.notes),
+            })
+        })
+        .collect();
+    let more = (page - 1) * limit + (rows.len() as i64) < total;
+    Ok(Json(json!({
+        "docs": docs,
+        "totalDocs": total,
+        "page": page,
+        "limit": limit,
+        "hasNextPage": more,
+    })))
+}
+
+/// Ledger rows a report reads at a time.
+const REPORT_PAGE: i64 = 1_000;
+
+/// `rows` as report lines: `line,key,outcome,document,field,message`, one per error a row
+/// has (one with no field and message when it has none), every text through
+/// `escape_cell` so a spreadsheet runs none as a formula.
+fn report_lines(rows: &[LedgerRow]) -> Result<Vec<u8>, csv::Error> {
+    let mut out = csv::Writer::from_writer(Vec::new());
+    for r in rows {
+        let (line, document) = (
+            r.line.map(|l| l.to_string()).unwrap_or_default(),
+            r.document_id.map(|d| d.to_string()).unwrap_or_default(),
+        );
+        let key = r.source_key.as_deref().unwrap_or_default();
+        let errors: Vec<(String, String)> = r
+            .notes
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|n| {
+                let message = n.get("message")?.as_str()?;
+                let path = n.get("path").and_then(Value::as_str).unwrap_or_default();
+                Some((path.to_owned(), cut(message)))
+            })
+            .collect();
+        let errors = match errors.is_empty() {
+            true => vec![(String::new(), String::new())],
+            false => errors,
+        };
+        for (field, message) in &errors {
+            out.write_record([
+                line.as_str(),
+                &escape_cell(key),
+                &escape_cell(&r.outcome),
+                &document,
+                &escape_cell(field),
+                &escape_cell(message),
+            ])?;
+        }
+    }
+    out.into_inner().map_err(|e| e.into_error().into())
+}
+
+/// `GET /api/admin/transfers/{id}/report.csv?outcome&pass`: the ledger as CSV, streamed a
+/// page at a time. A read that fails midway cuts the answer off, so a partial report never
+/// passes for a whole one.
+pub async fn report(
+    State(state): State<AppState>,
+    access: Access,
+    Path(id): Path<String>,
+    query: Result<Query<RowsQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let t = visible(&state, &access, &id).await?;
+    let Query(q) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    let pass = pass_of(&t, q.pass)?;
+    let header = Bytes::from_static(b"line,key,outcome,document,field,message\r\n");
+    let pages = futures_util::stream::try_unfold(Some(1), move |page| {
+        let (state, pass, outcome) = (state.clone(), pass.clone(), q.outcome.clone());
+        async move {
+            let Some(page) = page else {
+                return Ok(None);
+            };
+            let (rows, _) = transfers::rows(
+                &state.pool,
+                t.id,
+                &pass,
+                outcome.as_deref(),
+                page,
+                REPORT_PAGE,
+            )
+            .await
+            .map_err(std::io::Error::other)?;
+            let next = (rows.len() as i64 == REPORT_PAGE).then_some(page + 1);
+            let bytes = report_lines(&rows).map_err(std::io::Error::other)?;
+            Ok::<_, std::io::Error>(Some((Bytes::from(bytes), next)))
+        }
+    });
+    let body = futures_util::stream::once(async { Ok(header) }).chain(pages);
+    let name = format!("{}-report.csv", t.id);
+    Ok((
+        [
+            (CONTENT_TYPE, "text/csv; charset=utf-8".to_owned()),
+            (
+                CONTENT_DISPOSITION,
+                content_disposition("attachment", &name),
+            ),
+            (CACHE_CONTROL, "private, no-store".to_owned()),
+        ],
+        Body::from_stream(body),
+    )
+        .into_response())
+}
+
+/// `GET /api/admin/transfers/{id}/file`: the stored file, as a download.
+pub async fn file(
+    State(state): State<AppState>,
+    access: Access,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let t = visible(&state, &access, &id).await?;
+    let storage = state.media.storages.get(&t.storage).ok_or_else(|| {
+        ApiError::Unavailable(format!("storage `{}` isn't configured", t.storage))
+    })?;
+    let got = match storage.get_range(&t.key, None).await {
+        Ok(got) => got,
+        Err(e) if e.is_not_found() => return Err(ApiError::NotFound),
+        Err(e) => return Err(ApiError::Unavailable(format!("can't read a transfer: {e}"))),
+    };
+    Ok((
+        [
+            (CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (
+                CONTENT_DISPOSITION,
+                content_disposition("attachment", &t.filename),
+            ),
+            (CACHE_CONTROL, "private, no-store".to_owned()),
+            (CONTENT_LENGTH, t.size.to_string()),
+        ],
+        Body::from_stream(got.into_stream()),
+    )
+        .into_response())
+}
+
+/// `DELETE /api/admin/transfers/{id}`: the transfer, its ledger and its files. One running
+/// (or dry-running) is a 409 `running`: cancel it first.
+pub async fn delete(
+    State(state): State<AppState>,
+    access: Access,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let t = visible(&state, &access, &id).await?;
+    match remove(&state, t.id).await? {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(running()),
+    }
+}
+
+fn running() -> ApiError {
+    ApiError::Conflict("This transfer is running; cancel it first.".into()).coded("running")
+}
+
+/// The longest one storage delete may hold the transfer's row.
+const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Deletes transfer `id`, its ledger and its files, the record only once its files are
+/// gone: the row stays locked while they're deleted, and a storage that fails rolls it back,
+/// so no file outlives its record. False when it's running (or dry-running); true when
+/// it's gone, already gone included. A file on a storage no longer configured is left, and
+/// said.
+pub(crate) async fn remove(state: &AppState, id: Uuid) -> Result<bool, ApiError> {
+    in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+        let mut keys = transfers::media_keys_in(tx, id).await?;
+        let Some(t) = transfers::delete_in(tx, id).await? else {
+            let exists = transfers::get(&state.pool, id).await?.is_some();
+            return Ok(End::Rollback(!exists));
+        };
+        keys.push((t.storage.clone(), t.key.clone()));
+        for (name, key) in &keys {
+            let Some(storage) = state.media.storages.get(name) else {
+                tracing::warn!(storage = %name, key, "a transfer's file is on a storage that's no longer configured; it's left there");
+                continue;
+            };
+            match tokio::time::timeout(DELETE_TIMEOUT, storage.delete(key)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return Err(ApiError::Unavailable(format!("can't delete a transfer's file: {e}")));
+                }
+                Err(_) => {
+                    return Err(ApiError::Unavailable("deleting a transfer's file timed out".into()));
+                }
+            }
+        }
+        Ok(End::Commit(true))
+    })
+    .await
 }

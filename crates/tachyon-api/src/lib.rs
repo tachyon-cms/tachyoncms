@@ -6,6 +6,7 @@ pub mod auth;
 mod collections;
 mod documents;
 mod error;
+mod export;
 mod files;
 mod folders;
 mod globals;
@@ -470,6 +471,12 @@ fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
         .add(M::POST, "/api/admin/jobs/{id}/retry", jobs_api::retry, Info::write(Who::Users).docs().needs(&[FailedJob]))
         .add(M::POST, "/api/admin/jobs/{id}/cancel", jobs_api::cancel, Info::write(Who::Users).docs().needs(&[QueuedJob]))
         .add(M::GET, "/api/admin/uploads", collections::upload_limits, Info::read(Who::Schemas))
+        .add(M::GET, "/api/admin/transfers", transfers::list, Info::read(Who::SignedIn))
+        .add(M::GET, "/api/admin/transfers/{id}", transfers::get_one, Info::read(Who::SignedIn).needs(&[Transfer]))
+        .add(M::DELETE, "/api/admin/transfers/{id}", transfers::delete, Info::write(Who::SignedIn).needs(&[Transfer]))
+        .add(M::GET, "/api/admin/transfers/{id}/rows", transfers::rows, Info::read(Who::SignedIn).needs(&[Transfer]))
+        .add(M::GET, "/api/admin/transfers/{id}/report.csv", transfers::report, Info::read(Who::SignedIn).needs(&[Transfer]))
+        .add(M::GET, "/api/admin/transfers/{id}/file", transfers::file, Info::read(Who::SignedIn).needs(&[Transfer]))
         .add(M::POST, "/api/admin/transfers", transfers::upload, Info::write(Who::SignedIn).needs(&[Collection]).query("collection={collection}").body(TRANSFER))
         .add(M::GET, "/api/access", access::report, Info::read(Who::Rules))
         .add(M::GET, "/api/globals/{slug}", globals::get, Info::read(Who::Rules).docs().needs(&[Global]))

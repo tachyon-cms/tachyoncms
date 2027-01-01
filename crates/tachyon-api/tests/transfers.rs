@@ -379,3 +379,282 @@ async fn a_public_storage_keeps_no_transfers(pool: PgPool) {
         "import.storage is `nowhere`, which isn't a configured storage"
     );
 }
+
+/// What `uri` answers, as raw bytes with its headers.
+async fn raw(app: &Router, uri: &str) -> (u16, axum::http::HeaderMap, Vec<u8>) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let req = Request::get(uri).body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let (status, headers) = (res.status().as_u16(), res.headers().clone());
+    let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, headers, bytes)
+}
+
+async fn uploaded(app: &Router) -> String {
+    let res = upload(app, "collection=posts", "p.csv", CSV).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    res.json["id"].as_str().unwrap().to_owned()
+}
+
+/// Every route of one transfer.
+fn routes_of(id: &str) -> Vec<(&'static str, String)> {
+    let at = format!("/api/admin/transfers/{id}");
+    vec![
+        ("GET", at.clone()),
+        ("GET", format!("{at}/rows")),
+        ("GET", format!("{at}/report.csv")),
+        ("GET", format!("{at}/file")),
+        ("DELETE", at),
+    ]
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn another_editors_transfer_is_404(pool: PgPool) {
+    let site = site(&pool).await;
+    let ed = site.as_role("ed@example.com", "editor").await;
+    let other = site.as_role("other@example.com", "editor").await;
+    let id = uploaded(&ed).await;
+    for (method, uri) in routes_of(&id) {
+        assert_problem(&call(&other, method, &uri, None).await, 404);
+    }
+    let list = ok(&other, "GET", "/api/admin/transfers", None).await;
+    assert_eq!(list["totalDocs"], 0);
+    let mine = ok(&ed, "GET", &format!("/api/admin/transfers/{id}"), None).await;
+    assert_eq!(mine["state"], "uploaded");
+    assert_eq!(mine["collection"], "posts");
+    assert_eq!(mine["progress"]["size"], CSV.len());
+    assert_problem(
+        &call(&ed, "GET", "/api/admin/transfers/not-an-id", None).await,
+        404,
+    );
+    let (status, headers, bytes) = raw(&ed, &format!("/api/admin/transfers/{id}/file")).await;
+    assert_eq!(status, 200);
+    assert_eq!(bytes, CSV);
+    let disposition = headers["content-disposition"].to_str().unwrap();
+    assert!(
+        disposition.starts_with("attachment; filename=\"p.csv\""),
+        "{disposition}"
+    );
+    assert_eq!(headers["cache-control"], "private, no-store");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_admin_lists_everyones_with_names(pool: PgPool) {
+    let site = site(&pool).await;
+    let ed = site.as_role("ed@example.com", "editor").await;
+    let theirs = uploaded(&ed).await;
+    let mine = uploaded(&site.admin).await;
+    let list = ok(&site.admin, "GET", "/api/admin/transfers", None).await;
+    assert_eq!(list["totalDocs"], 2);
+    let docs = list["docs"].as_array().unwrap();
+    assert_eq!(docs[0]["id"], mine.as_str(), "newest first");
+    assert_eq!(docs[1]["id"], theirs.as_str());
+    assert_eq!(docs[1]["createdByName"], "editor");
+    assert_eq!(docs[0]["createdByName"], "Ada");
+    let page = ok(
+        &site.admin,
+        "GET",
+        "/api/admin/transfers?limit=1&page=2",
+        None,
+    )
+    .await;
+    assert_eq!(page["docs"][0]["id"], theirs.as_str());
+    assert_eq!(page["hasNextPage"], false);
+    let list = ok(&ed, "GET", "/api/admin/transfers", None).await;
+    assert_eq!(list["totalDocs"], 1);
+    let none = ok(&site.admin, "GET", "/api/admin/transfers?state=done", None).await;
+    assert_eq!(none["totalDocs"], 0);
+    let none = ok(
+        &site.admin,
+        "GET",
+        "/api/admin/transfers?collection=nowhere",
+        None,
+    )
+    .await;
+    assert_eq!(none["totalDocs"], 0);
+    assert_problem(
+        &call(&site.admin, "GET", "/api/admin/transfers?limit=101", None).await,
+        400,
+    );
+    assert_problem(
+        &call(&site.raw, "GET", "/api/admin/transfers", None).await,
+        401,
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_without_the_collection_scope_cannot_read_a_transfer(pool: PgPool) {
+    let site = site(&pool).await;
+    let id = uploaded(&site.admin).await;
+    let key = async |scopes: Value| {
+        let body = json!({"name": "k", "scopes": scopes});
+        let res = ok(&site.admin, "POST", "/api/auth/keys", Some(body)).await;
+        common::with_key(site.raw.clone(), res["key"].as_str().unwrap())
+    };
+    let reader = key(json!(["posts:read"])).await;
+    for (method, uri) in routes_of(&id) {
+        assert_problem(&call(&reader, method, &uri, None).await, 404);
+    }
+    let list = ok(&reader, "GET", "/api/admin/transfers", None).await;
+    assert_eq!(list["totalDocs"], 0);
+    let writer = key(json!(["posts:write"])).await;
+    ok(&writer, "GET", &format!("/api/admin/transfers/{id}"), None).await;
+    let list = ok(&writer, "GET", "/api/admin/transfers", None).await;
+    assert_eq!(list["totalDocs"], 1);
+    // And it may upload there, but not a WordPress export: that takes `admin`.
+    assert_eq!(
+        upload(&writer, "collection=posts", "p.csv", CSV)
+            .await
+            .status,
+        201
+    );
+    assert_problem(
+        &upload(&reader, "collection=posts", "p.csv", CSV).await,
+        403,
+    );
+    assert_problem(&upload(&writer, "", "site.xml", b"<rss>").await, 403);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn report_csv_escapes_formula_cells(pool: PgPool) {
+    use tachyon_db::transfers::{LedgerRow, insert_rows_in};
+    let site = site(&pool).await;
+    let id = uploaded(&site.admin).await;
+    let uuid: Uuid = id.parse().unwrap();
+    let long = "x".repeat(300);
+    let rows = [
+        LedgerRow {
+            phase: "write".into(),
+            seq: 0,
+            line: Some(2),
+            source_key: Some("=HYPERLINK(1)".into()),
+            outcome: "failed".into(),
+            collection_id: None,
+            document_id: None,
+            notes: Some(json!([
+                {"path": "title", "message": "=cmd", "code": "x"},
+                {"path": "price", "message": long, "code": "y"},
+            ])),
+        },
+        LedgerRow {
+            phase: "write".into(),
+            seq: 1,
+            line: Some(3),
+            source_key: Some("b".into()),
+            outcome: "created".into(),
+            collection_id: None,
+            document_id: Some(uuid),
+            notes: None,
+        },
+    ];
+    let mut conn = pool.acquire().await.unwrap();
+    insert_rows_in(&mut conn, uuid, "dry", &rows).await.unwrap();
+    let (status, headers, bytes) = raw(
+        &site.admin,
+        &format!("/api/admin/transfers/{id}/report.csv"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(headers["content-type"], "text/csv; charset=utf-8");
+    let text = String::from_utf8(bytes).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "line,key,outcome,document,field,message");
+    assert_eq!(lines[1], "2,'=HYPERLINK(1),failed,,title,'=cmd");
+    assert_eq!(
+        lines[2],
+        format!("2,'=HYPERLINK(1),failed,,price,{}", "x".repeat(200))
+    );
+    assert_eq!(lines[3], format!("3,b,created,{id},,"));
+    let failed = ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}/rows?outcome=failed"),
+        None,
+    )
+    .await;
+    assert_eq!(failed["totalDocs"], 1);
+    assert_eq!(failed["docs"][0]["notes"][1]["message"], "x".repeat(200));
+    let real = ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}/rows?pass=real"),
+        None,
+    )
+    .await;
+    assert_eq!(real["totalDocs"], 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn delete_removes_record_rows_and_file(pool: PgPool) {
+    use tachyon_db::transfers::{LedgerRow, insert_rows_in};
+    let site = site(&pool).await;
+    let id = uploaded(&site.admin).await;
+    let uuid: Uuid = id.parse().unwrap();
+    let row = LedgerRow {
+        phase: "write".into(),
+        seq: 0,
+        line: Some(2),
+        source_key: None,
+        outcome: "created".into(),
+        collection_id: None,
+        document_id: None,
+        notes: None,
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    insert_rows_in(&mut conn, uuid, "real", &[row])
+        .await
+        .unwrap();
+    drop(conn);
+    assert!(site.stored(&id).exists());
+    let res = call(
+        &site.admin,
+        "DELETE",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    assert!(!site.stored(&id).exists());
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM transfers) + (SELECT count(*) FROM transfer_rows)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+    assert_problem(
+        &call(
+            &site.admin,
+            "GET",
+            &format!("/api/admin/transfers/{id}"),
+            None,
+        )
+        .await,
+        404,
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_running_transfer_cannot_be_deleted(pool: PgPool) {
+    let site = site(&pool).await;
+    let id = uploaded(&site.admin).await;
+    for state in ["running", "dry_running"] {
+        sqlx::query("UPDATE transfers SET state = $2 WHERE id = $1")
+            .bind(id.parse::<Uuid>().unwrap())
+            .bind(state)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let res = call(
+            &site.admin,
+            "DELETE",
+            &format!("/api/admin/transfers/{id}"),
+            None,
+        )
+        .await;
+        assert_problem(&res, 409);
+        assert_eq!(res.json["code"], "running");
+        assert!(site.stored(&id).exists());
+    }
+}

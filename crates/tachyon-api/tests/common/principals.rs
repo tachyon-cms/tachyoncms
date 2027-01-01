@@ -1370,6 +1370,17 @@ fn content(info: &RouteInfo, p: &P, caller: &Caller) -> Option<u16> {
                 refuse
             }
         }
+        // A transfer is its creator's and the Admins' (the row's is made by `doc_writer`),
+        // and a key's only with its scope on the transfer's collection: `write` for an
+        // import (`transfers::visible`). To anyone else it's missing.
+        (_, path) if path.starts_with("/api/admin/transfers/{id}") => {
+            let admin = matches!(caller, Caller::Session("admin") | Caller::Key(_, "admin"));
+            if (admin || p.owns_docs()) && scoped(Create) {
+                ok
+            } else {
+                404
+            }
+        }
         ("POST", "/api/upload-instructions" | "/api/{collection}/upload-instructions") => {
             match (caller, caller.grant(Create)) {
                 // Instructions are for someone signed in, whatever the rules say.
@@ -1817,7 +1828,13 @@ pub const SUCCESS: &[(&str, &str, u16)] = &[
     ("POST", "/api/admin/jobs/{id}/retry", 200),
     ("POST", "/api/admin/jobs/{id}/cancel", 200),
     ("GET", "/api/admin/uploads", 200),
+    ("GET", "/api/admin/transfers", 200),
     ("POST", "/api/admin/transfers", 201),
+    ("GET", "/api/admin/transfers/{id}", 200),
+    ("DELETE", "/api/admin/transfers/{id}", 204),
+    ("GET", "/api/admin/transfers/{id}/rows", 200),
+    ("GET", "/api/admin/transfers/{id}/report.csv", 200),
+    ("GET", "/api/admin/transfers/{id}/file", 200),
     ("GET", "/api/globals/{slug}", 200),
     ("PATCH", "/api/globals/{slug}", 200),
     ("POST", "/api/globals/{slug}/publish", 200),
