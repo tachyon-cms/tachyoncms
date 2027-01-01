@@ -1,6 +1,6 @@
 {
   "name": "@tachyoncms/live-preview-react",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "React hook and component for TachyonCMS live preview.",
   "license": "MIT",
   "repository": {
@@ -27,7 +27,7 @@
   ],
   "sideEffects": false,
   "dependencies": {
-    "@tachyoncms/live-preview": "^0.1.0"
+    "@tachyoncms/live-preview": "^0.2.0"
   },
   "peerDependencies": {
     "react": ">=18"

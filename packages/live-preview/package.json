@@ -1,6 +1,6 @@
 {
   "name": "@tachyoncms/live-preview",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Show a TachyonCMS document's unsaved changes on your site as they are typed.",
   "license": "MIT",
   "repository": {
