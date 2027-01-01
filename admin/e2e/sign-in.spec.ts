@@ -59,4 +59,14 @@ test.describe("sign-in", { tag: "@cross" }, () => {
       expect(nonces[0], path).not.toBe(nonces[1]);
     }
   });
+
+  test("a first visit WebKit never commits is made again", async ({ page, browserName }) => {
+    test.skip(browserName !== "webkit", "only WebKit stalls a first visit (see revisitStalledFirstVisits)");
+    let visits = 0;
+    // The first request gets no answer, as in a stalled switch of browsing context group.
+    await page.route("**/admin/sign-in/", (route) => (++visits === 1 ? undefined : route.continue()));
+    await page.goto("/admin/sign-in/");
+    await expect(page.getByLabel("Email")).toBeVisible();
+    expect(visits).toBe(2);
+  });
 });
