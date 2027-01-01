@@ -454,11 +454,16 @@ test.describe("a value never runs as markup", () => {
     await signIn(page, "admin");
     await page.goto("/admin/settings/roles/");
     await expect(page.getByRole("main").getByText("W".repeat(40), { exact: false }).first()).toBeVisible();
-    // A table wider than its box scrolls, and a scroll box is a Tab stop in Firefox.
+    // A table wider than its box scrolls, and its box is then a Tab stop.
     const wide = await page.getByRole("main").locator("table").evaluateAll((tables) =>
       tables.map((t) => t.parentElement!).filter((box) => box.scrollWidth > box.clientWidth).length,
     );
     expect(wide, "a roles table scrolls sideways").toBe(0);
+    // A box that doesn't scroll is no Tab stop; at 320 px the table scrolls, and its box is one.
+    const custom = page.getByRole("region", { name: "Custom" });
+    await expect(custom).not.toHaveAttribute("tabindex");
+    await page.setViewportSize({ width: 320, height: 720 });
+    await expect(custom).toHaveAttribute("tabindex", "0");
   });
 
   test("a field width the server would refuse adds nothing to the style", async ({ page, admin }) => {
