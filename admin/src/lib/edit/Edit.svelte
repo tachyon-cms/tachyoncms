@@ -708,8 +708,12 @@
         const doc = await readDoc(target, drafts && can(slug, "readDrafts"));
         const now = accountOf(doc);
         if (users && loaded && (now.email !== loaded.email || now.role !== loaded.role)) {
-          loaded = now;
-          changes = changes.password === undefined ? {} : { password: changes.password };
+          const password = changes.password;
+          // Nothing typed in the profile: it's read again too, so the heading and the notes name
+          // them as stored. Typing stays, and the next save asks whose profile changes stay.
+          if (form?.dirty) loaded = now;
+          else reload(doc);
+          changes = password === undefined ? {} : { password };
           throw moved;
         }
         return doc;
