@@ -54,6 +54,18 @@ async fn admin(state: &AppState) -> Access {
 
 /// A new account with a built-in `role`, signed in, as the write core sees them.
 async fn user(state: &AppState, email: &str, role: &str) -> Access {
+    fresh(state, &principal(state, email, role).await).await
+}
+
+/// `p` as a new request sees them: nothing read yet, so not yet on drafts.
+async fn fresh(state: &AppState, p: &Principal) -> Access {
+    Access::new(state, p.clone(), Reach::Everything)
+        .await
+        .unwrap()
+}
+
+/// A new account with a built-in `role`, signed in.
+async fn principal(state: &AppState, email: &str, role: &str) -> Principal {
     let users = ensure_users_collection(&state.pool).await.unwrap();
     let new = NewAccount {
         email,
@@ -65,7 +77,7 @@ async fn user(state: &AppState, email: &str, role: &str) -> Access {
         .await
         .unwrap();
     let abilities = builtin_roles().into_iter().find(|r| r.0 == role).unwrap().2;
-    let principal = Principal::User {
+    Principal::User {
         identity: Identity {
             user_id: me,
             role: role.into(),
@@ -73,10 +85,7 @@ async fn user(state: &AppState, email: &str, role: &str) -> Access {
         },
         session: Uuid::now_v7(),
         cookie: false,
-    };
-    Access::new(state, principal, Reach::Everything)
-        .await
-        .unwrap()
+    }
 }
 
 /// A 3×2 PNG spooled under `dir`, as a file part arrives.
@@ -1025,10 +1034,8 @@ async fn publish_in_judges_read_and_publish_rules_on_uncommitted_rows(pool: PgPo
             "fields": [{"name": "title", "type": "text"}]})],
     )
     .await;
-    let (ada, eve) = (
-        admin(&state).await,
-        user(&state, "eve@example.com", "editor").await,
-    );
+    let eve_p = principal(&state, "eve@example.com", "editor").await;
+    let (ada, eve) = (admin(&state).await, fresh(&state, &eve_p).await);
     // A request publishes, then another changes the draft, as by hand.
     let amy = user(&state, "amy@example.com", "admin").await;
     let as_ada = WriteCtx {
@@ -1058,6 +1065,20 @@ async fn publish_in_judges_read_and_publish_rules_on_uncommitted_rows(pool: PgPo
         forbidden(publish(tx, &as_eve, &posts, held).await);
         let live = publish(tx, &as_eve, &posts, open).await?;
         assert_eq!(live.data.0["title"], json!("open"));
+        // The same, each on a request of its own, as by hand.
+        let one = fresh(&state, &eve_p).await;
+        let by_hand = WriteCtx {
+            state: &state,
+            access: &one,
+        };
+        let got = publish(tx, &by_hand, &posts, hidden).await;
+        assert!(matches!(got, Err(ApiError::NotFound)), "{:?}", got.err());
+        let one = fresh(&state, &eve_p).await;
+        let by_hand = WriteCtx {
+            state: &state,
+            access: &one,
+        };
+        forbidden(publish(tx, &by_hand, &posts, held).await);
         Ok(End::Rollback(()))
     })
     .await
@@ -1081,10 +1102,8 @@ async fn publish_in_names_only_fields_the_caller_can_read(pool: PgPool) {
         ],
     )
     .await;
-    let (ada, eve) = (
-        admin(&state).await,
-        user(&state, "eve@example.com", "editor").await,
-    );
+    let eve_p = principal(&state, "eve@example.com", "editor").await;
+    let (ada, eve) = (admin(&state).await, fresh(&state, &eve_p).await);
     // A request publishes, then another changes the draft, as by hand.
     let amy = user(&state, "amy@example.com", "admin").await;
     let as_ada = WriteCtx {
@@ -1124,8 +1143,21 @@ async fn publish_in_names_only_fields_the_caller_can_read(pool: PgPool) {
             panic!("expected onlyFields' refusal, got {got:?}");
         };
         assert_eq!((fields, hidden), (vec![], true));
-        // Naming it too changes nothing for her.
-        let got = publish_in(tx, &as_eve, &posts, id, only(&["summary", "secret"]), &opts).await;
+        // Naming it too changes nothing for her, on a request of her own too.
+        let one = fresh(&state, &eve_p).await;
+        let by_hand = WriteCtx {
+            state: &state,
+            access: &one,
+        };
+        let got = publish_in(
+            tx,
+            &by_hand,
+            &posts,
+            id,
+            only(&["summary", "secret"]),
+            &opts,
+        )
+        .await;
         assert!(
             matches!(got, Err(ApiError::OutsideFields { hidden: true, .. })),
             "{got:?}"
@@ -1231,4 +1263,130 @@ async fn publish_in_refuses_while_someone_else_holds_the_lock(pool: PgPool) {
     );
     unchecked.unwrap();
     assert_eq!(count(&pool).await, 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_in_reads_links_as_live_after_the_caller_wrote_a_draft(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(
+        &pool,
+        dir.path(),
+        &[
+            json!({"slug": "teams", "versions": {"drafts": true},
+                "fields": [{"name": "label", "type": "text"}]}),
+            json!({"slug": "authors", "fields": [
+                {"name": "name", "type": "text"},
+                {"name": "team", "type": "relationship", "relationTo": "teams"}
+            ]}),
+            json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "author", "type": "relationship", "relationTo": "authors",
+                 "filterOptions": {"team.label": {"equals": "active"}}}
+            ]}),
+        ],
+    )
+    .await;
+    let ada_p = principal(&state, "ada@example.com", "admin").await;
+    let ada = fresh(&state, &ada_p).await;
+    let ctx = WriteCtx {
+        state: &state,
+        access: &ada,
+    };
+    let (teams, authors, posts) = (
+        collection(&state, "teams"),
+        collection(&state, "authors"),
+        collection(&state, "posts"),
+    );
+    let patch = WriteOpts::new(DocCopy::Draft);
+    in_tx::<_, ApiError>(&pool, async |tx| {
+        // Live as "retired"; only its draft is "active".
+        let team = draft(tx, &ctx, &teams, json!({"label": "retired"})).await?;
+        publish(tx, &ctx, &teams, team).await?;
+        let body = Input::Json(json!({"label": "active"}));
+        update_in(tx, &ctx, &teams, team, body, &patch).await?;
+        let author = draft(tx, &ctx, &authors, json!({"name": "A", "team": team})).await?;
+        let post = draft(tx, &ctx, &posts, json!({"title": "t", "author": author})).await?;
+        // Ada's request is on drafts now; a publish still judges the team as live.
+        let got = publish(tx, &ctx, &posts, post).await;
+        let Err(ApiError::Validation(errors)) = got else {
+            panic!("expected a 422, got {got:?}");
+        };
+        assert_eq!(errors[0].path, "author");
+        // As the handler, on a request of its own: the same.
+        let bob = fresh(&state, &ada_p).await;
+        let by_hand = WriteCtx {
+            state: &state,
+            access: &bob,
+        };
+        let got = publish(tx, &by_hand, &posts, post).await;
+        assert!(matches!(got, Err(ApiError::Validation(_))), "{got:?}");
+        // The publish's read through the filter left that request as it was: it may still
+        // write a draft.
+        let body = Input::Json(json!({"title": "u"}));
+        let changed = update_in(tx, &by_hand, &posts, post, body, &patch).await?;
+        assert!(matches!(changed, Updated::Changed(_)));
+        Ok(End::Rollback(()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(count(&pool).await, 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_in_judges_an_uncommitted_global(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(
+        &pool,
+        dir.path(),
+        &[
+            json!({"slug": "site", "kind": "global", "versions": {"drafts": true},
+            "access": {"read": {"title": {"not_equals": "hidden"}}},
+            "fields": [{"name": "title", "type": "text"}]}),
+        ],
+    )
+    .await;
+    let ada_p = principal(&state, "ada@example.com", "admin").await;
+    let eve_p = principal(&state, "eve@example.com", "editor").await;
+    let site = collection(&state, "site");
+    let live = in_tx::<_, ApiError>(&pool, async |tx| {
+        // Never saved: not there, for either.
+        for p in [&ada_p, &eve_p] {
+            let who = fresh(&state, p).await;
+            let ctx = WriteCtx {
+                state: &state,
+                access: &who,
+            };
+            let got = publish(tx, &ctx, &site, site.id).await;
+            assert!(matches!(got, Err(ApiError::NotFound)), "{:?}", got.err());
+        }
+        // A draft saved in this transaction, hidden from the Editor: a global's existence
+        // isn't secret, so it's a 403, not a 404.
+        let data = json!({"title": "hidden"}).as_object().unwrap().clone();
+        let (id, version) = (Some(site.id), site.schema_version);
+        let prepared = Prepared::plain(data);
+        documents::insert_in(tx, site.id, version, id, DocCopy::Draft, &prepared, None).await?;
+        let eve = fresh(&state, &eve_p).await;
+        let as_eve = WriteCtx {
+            state: &state,
+            access: &eve,
+        };
+        forbidden(publish(tx, &as_eve, &site, site.id).await);
+        let ada = fresh(&state, &ada_p).await;
+        let as_ada = WriteCtx {
+            state: &state,
+            access: &ada,
+        };
+        publish(tx, &as_ada, &site, site.id).await?;
+        let live = documents::get(&mut *tx, site.id, site.id, DocCopy::Published).await?;
+        Ok(End::Rollback(live.data.0))
+    })
+    .await
+    .unwrap();
+    assert_eq!(live["title"], json!("hidden"));
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM documents WHERE collection_id = $1")
+        .bind(site.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "rolled back, nothing exists");
 }

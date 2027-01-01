@@ -440,6 +440,20 @@ impl Access {
         }
     }
 
+    /// The same caller on a request that doesn't work on drafts, as every publish request
+    /// is: links read as what's published. For a publish inside a caller's transaction
+    /// whose `Access` has written a draft already.
+    pub(crate) fn published_twin(&self) -> Access {
+        Access {
+            principal: self.principal.clone(),
+            user: self.user.clone(),
+            schemas: self.schemas.clone(),
+            drafts: OnceLock::from(false),
+            linked: OnceLock::new(),
+            visible: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// Whether the caller may read every document of `c`: its read is an unconditional
     /// `Allow`, not a filter.
     pub(crate) fn reads_every_document(&self, c: &Collection) -> bool {

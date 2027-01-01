@@ -56,9 +56,11 @@ pub(crate) struct WriteCtx<'a> {
 /// and a publish the published copy, and neither reads it.
 pub(crate) struct WriteOpts {
     pub copy: DocCopy,
-    /// An update that would change nothing writes nothing (`?skipUnchanged=true`).
+    /// An update that would change nothing writes nothing (`?skipUnchanged=true`). A
+    /// publish ignores it: its body's `skipUnchanged` decides.
     pub skip_unchanged: bool,
-    /// The `updatedAt` the caller last saw: an update of a copy changed since is stale.
+    /// The `updatedAt` the caller last saw: an update of a copy changed since is stale. A
+    /// publish ignores it: its body's `updatedAt` decides.
     pub seen: Option<OffsetDateTime>,
     #[expect(dead_code, reason = "the WordPress import reads it")]
     pub owner: Option<Uuid>,
@@ -383,7 +385,9 @@ pub(crate) async fn commit_create(
 
 /// A create of JSON `input`, both halves on `conn`: a caller's transaction sees it, and it
 /// sees what that transaction wrote. A file needs storing between the halves, outside any
-/// transaction, so `Input::Upload` is refused here as a bug.
+/// transaction, so `Input::Upload` is refused here as a bug. The document returned is
+/// unpruned, with every hidden field: it's never shown to the caller's user without
+/// pruning, as the handler's answer prunes it.
 #[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn create_in(
     conn: &mut PgConnection,
@@ -859,7 +863,10 @@ pub(crate) async fn commit_update(
 /// An update of document `id` with JSON `input`, both halves on `conn`: a caller's
 /// transaction sees it, and it sees what that transaction wrote. A file, sent or made by
 /// an image edit, needs storing between the halves, outside any transaction, so it's
-/// refused here as a bug, in a dry run too.
+/// refused here as a bug, in a dry run too. A held lock is `ApiError::Held`, unnamed, for
+/// the caller to name with `locks::named`. The document returned, changed or not, is
+/// unpruned, with every hidden field: it's never shown to the caller's user without
+/// pruning, as the handler's answer prunes it.
 #[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn update_in(
     conn: &mut PgConnection,
@@ -963,6 +970,17 @@ pub(crate) async fn commit_publish(
 /// A publish of document `id`'s draft as `body` asks, both halves on `conn`: a caller's
 /// transaction sees it, and it sees what that transaction wrote, a draft created or links'
 /// targets published earlier in it included.
+///
+/// It judges as a publish request does, on a request that doesn't work on drafts, even
+/// when `ctx`'s `Access` has written a draft: links through a `filterOptions` filter read
+/// what's live, and that `Access` is left as it was.
+///
+/// Of `opts` it reads only `lock`: `body` carries `updatedAt` and `skipUnchanged`, so a
+/// re-run that should leave an unchanged document alone sets `skip_unchanged` there.
+/// A held lock is `ApiError::Held`, unnamed: the caller names it with `locks::named`, as
+/// the handler does. The document returned is unpruned, with every hidden field (the whole
+/// live copy when `skipUnchanged` finds nothing to publish): it's never shown to the
+/// caller's user without pruning, as the handler's answer prunes it.
 #[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn publish_in(
     conn: &mut PgConnection,
@@ -972,6 +990,11 @@ pub(crate) async fn publish_in(
     body: PublishBody,
     opts: &WriteOpts,
 ) -> Result<Document, ApiError> {
-    let ready = prepare_publish(Some(&mut *conn), ctx, c, id, opts).await?;
-    commit_publish(conn, ctx, ready, PublishBody::checked(Ok(body))).await
+    let twin = ctx.access.published_twin();
+    let ctx = WriteCtx {
+        state: ctx.state,
+        access: &twin,
+    };
+    let ready = prepare_publish(Some(&mut *conn), &ctx, c, id, opts).await?;
+    commit_publish(conn, &ctx, ready, PublishBody::checked(Ok(body))).await
 }
