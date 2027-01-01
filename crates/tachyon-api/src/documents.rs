@@ -14,7 +14,7 @@ use tachyon_core::access::{Caller, field_allows};
 use tachyon_core::auth::Action;
 use tachyon_core::query::ValueKind;
 use tachyon_core::select::{Select, project};
-use tachyon_core::validate::{Mode, fill_caller};
+use tachyon_core::validate::Mode;
 use tachyon_core::{CollectionKind, Field, FieldError, adopt_ids, merged};
 use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
@@ -37,14 +37,15 @@ use crate::params::{
 };
 use crate::populate::{
     Budget, Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown,
-    link_ids, link_targets, or_smaller, populate, prepare, prepare_kept, to_value, vouched_links,
+    link_ids, link_targets, or_smaller, populate, prepare_kept, to_value, vouched_links,
 };
 use crate::uploads::{
     UploadBody, edit_of, edited, file_limit, file_writes, focal_moved, focal_of, or_give_up,
-    persist, require_file, scope_of, server_fields, settle_server_set, take_edits,
-    taken_or_abandoned, with_fields,
+    persist, scope_of, server_fields, settle_server_set, take_edits, taken_or_abandoned,
+    with_fields,
 };
 use crate::versions::Doc;
+use crate::write::{self, WriteCtx, WriteOpts, Written};
 use crate::{ApiError, AppState};
 
 /// A collection (not a global) by slug, from the in-memory cache.
@@ -368,124 +369,32 @@ pub async fn create(
     let copy = access.write_copy(&c)?;
     // Read only now, so a caller who may not create never gets a byte spooled.
     let body = UploadBody::read(req, file_limit(&state, &c), &state.media.temp_dir).await?;
-    let (body, file) = match body {
-        UploadBody::Json(v) => (v, None),
-        UploadBody::Upload { payload, file } => (payload, Some(file)),
+    let ctx = WriteCtx {
+        state: &state,
+        access: &access,
     };
-    let mut body = body;
-    let sent = sent_id(&state, &mut body)?;
-    let hide = |e, body: &Value| access.hide(&c, e, Some(&merged(c.schema.data(), body, None)));
-    let mut body = settle_server_set(&c, &body, None).map_err(|e| hide(e, &body))?;
-    folders::normalise(&c, &mut body);
-    let moves = folders::moves(&c, &body);
-    require_file(&c, file.is_some())?;
-    from_markdown(&state, &access, &c, &mut body, None).await?;
-    access.writes(&c, &body, Action::Create, None)?;
-    // Only once the client's own fields pass, so a `$user.id` field is never theirs to send.
-    fill_caller(c.schema.data(), &mut body, access.user_id());
-    if file.is_some() {
-        unknown_first(&access, &c, &body, None)?;
-    }
-    let targets = link_targets(&state, &c).await?;
-    // Checked as the document will be, with the server-set fields `fields` (the file's).
-    let judge = |fields: Option<&Map<String, Value>>| {
-        // The file is written too: field rules on what it sets apply to it.
-        access.writes(&c, &file_writes(fields, None), Action::Create, None)?;
-        let input = with_fields(&body, fields);
-        access
-            .validate(&c, mode_for(copy), &input, None)
-            .map_err(ApiError::Validation)
-            .and_then(|data| prepare(&targets, &c, data, None))
-            .map_err(|e| hide(e, &input))
-    };
-    // A URL is fetched only for a write that could pass: judged first without what its file
-    // sets, which no other field's rules depend on, and again with it below.
-    // So a paste faulty both in its file and elsewhere is told the other fault first.
-    if let Some(f) = &file
-        && f.pasted(c.schema.upload.as_ref())?
-    {
-        // Every file sets these, whatever its bytes: their field rules refuse it unfetched.
-        let sets = json!({"filename": "", "mimeType": "", "filesize": 0});
-        access.writes(&c, &sets, Action::Create, None)?;
-        check_links(&state, &access, &c, &judge(None)?, &Held::new()).await?;
-    }
+    let opts = WriteOpts::new(copy);
+    // Read through the pool, so no connection is held while a file is fetched or decoded.
+    let judged = write::judge_create(None, &ctx, &c, body, &opts).await?;
     // Decoded only once the write is allowed.
-    let checked = match (&c.schema.upload, file) {
-        (Some(u), Some(file)) => Some((u, file.checked(&state, &access, &c, u, None).await?)),
-        _ => None,
-    };
+    let checked = judged.checked(&ctx).await?;
     // A file a client put in storage, claimed above, is given up if the write is refused.
-    let claimed = checked.as_ref().and_then(|(_, f)| f.claimed());
+    let claimed = checked.claimed();
     let written = async {
-        // Judged with what the file sets before anything is stored.
-        let would = checked.as_ref().map(|(u, f)| server_fields(u, f, &f.name));
-        let mut prepared = judge(would.as_ref())?;
-        check_links(&state, &access, &c, &prepared, &Held::new()).await?;
-        // A taken id is refused before a file is stored for it; checked again below.
-        if let Some(id) = sent
-            && checked.is_some()
-        {
-            let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
-            documents::check_client_id_in(&mut conn, id).await?;
-        }
-        let stored = match &checked {
-            Some((u, f)) => {
-                let (scope, focal) = (scope_of(u, &prepared.data), focal_of(&prepared.data));
-                Some(persist(&state, &c, u, f, &scope, focal, None).await?)
-            }
-            None => None,
-        };
-        if let Some(s) = &stored {
-            prepared.data.extend(s.fields.clone());
-            prepared.file = FileChange::Set(s.file.id);
-        }
-        let by = access.actor(Action::Create, &c).map(|a| a.id);
+        let ready = checked.ready(None, &ctx).await?;
+        let stored = ready.persist(&ctx).await?;
         taken_or_abandoned(
             &state,
             stored.as_ref(),
             in_tx(&state.pool, async |tx| {
-                if moves {
-                    folders::lock(tx).await?;
-                }
-                if let Some(id) = sent {
-                    documents::check_client_id_in(tx, id).await?;
-                    paused("create", id).await;
-                }
-                let doc =
-                    documents::insert_in(tx, c.id, c.schema_version, sent, copy, &prepared, by)
-                        .await
-                        .map_err(documents::clash_is_taken)
-                        .map_err(|e| access.hide(&c, unique_error(&c, e.into()), None))?;
-                if let Some(id) = sent {
-                    documents::claim_client_id_in(tx, id).await?;
-                }
-                if moves {
-                    folders::check_place(tx, doc.id).await?;
-                }
-                folders::check_filed(tx, &c, doc.id, copy, None, doc.data.0.get("folder")).await?;
-                filtered_links(
-                    tx,
-                    &state,
-                    &access,
-                    &c,
-                    &doc.data.0,
-                    Sent::All,
-                    &Held::new(),
-                    access.linked(),
-                )
-                .await?;
-                record(tx, &c, &doc, copy, by, false).await?;
-                let sizes = match &stored {
-                    Some(s) => queue_sizes(tx, &c, s.file.id).await?,
-                    None => None,
-                };
-                Ok(End::Commit((doc, sizes)))
+                let written = write::commit_create(tx, &ctx, ready, stored.as_ref()).await?;
+                Ok(End::Commit(written))
             }),
         )
         .await
     }
     .await;
-    let (doc, sizes) = or_give_up(&state, claimed, written).await?;
+    let Written { doc, sizes } = or_give_up(&state, claimed, written).await?;
     let doc = waited(&state, &c, doc, copy, sizes.filter(|_| wait), deadline).await;
     Ok((
         StatusCode::CREATED,
@@ -828,12 +737,12 @@ pub async fn update(
         .map_err(|e| access.hide(&c, e, Some(&merged(c.schema.data(), &sent, Some(&stored)))))?;
     // What the caller can't read of the texts their Markdown replaces stays: field rules
     // judge the rest, and it goes back in once the write validates.
-    let unseen = from_markdown(&state, &access, &c, &mut patch, Some(&stored)).await?;
+    let unseen = from_markdown(None, &state, &access, &c, &mut patch, Some(&stored)).await?;
     access.writes(&c, &patch, Action::Update, Some(&unseen.seen(&c, &stored)))?;
     if file.is_some() || edit.is_some() {
         unknown_first(&access, &c, &patch, Some(&stored))?;
     }
-    let targets = link_targets(&state, &c).await?;
+    let targets = link_targets(None, &state, &c).await?;
     // A file part or an image edit is always written, and so is a field the caller can't
     // read: a no-op would tell them whether what they sent is what's stored.
     let skip = skip_unchanged && file.is_none() && edit.is_none() && access.reads_all(&c, &patch);
@@ -887,7 +796,7 @@ pub async fn update(
     {
         let (dry, own) = apply(&stored, None)?;
         let own = own.as_ref().unwrap_or(&dry);
-        check_links(&state, &access, &c, own, &link_ids(&c, &stored)).await?;
+        check_links(None, &state, &access, &c, own, &link_ids(&c, &stored)).await?;
     }
     // Decoded only once the write is allowed. An edit makes its new file as a replacement
     // would arrive, and goes the same way from here.
@@ -908,7 +817,7 @@ pub async fn update(
         // locked one, in case it changed in between.
         let (dry, own) = apply(&stored, would.as_ref())?;
         let own = own.as_ref().unwrap_or(&dry);
-        let vouched = check_links(&state, &access, &c, own, &link_ids(&c, &stored)).await?;
+        let vouched = check_links(None, &state, &access, &c, own, &link_ids(&c, &stored)).await?;
         let saved = match &checked {
             Some((u, f)) => {
                 let (scope, focal) = (scope_of(u, &dry.data), focal_of(&dry.data));
@@ -1170,7 +1079,7 @@ pub async fn delete(
 
 /// A 422 for a key in `input` naming no field, given before a file is looked at: `writes`
 /// refuses a hidden key there, judged as unknown, so a key that is unknown answers alike.
-fn unknown_first(
+pub(crate) fn unknown_first(
     access: &Access,
     c: &Collection,
     input: &Value,

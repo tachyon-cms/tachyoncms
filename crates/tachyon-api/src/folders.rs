@@ -100,7 +100,7 @@ pub(crate) async fn delete_moving(
     let mut targets = HashMap::new();
     for dc in state.schemas.all() {
         if dc.schema.folders || dc.is_folders() {
-            targets.insert(dc.id, link_targets(state, &dc).await?);
+            targets.insert(dc.id, link_targets(None, state, &dc).await?);
         }
     }
     in_tx::<_, ApiError>(&state.pool, async |tx| {

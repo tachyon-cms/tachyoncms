@@ -1597,7 +1597,7 @@ fn many_matching(
 /// `slugs`, by slug. Two settles that a slug is ambiguous, so no more are looked for, and
 /// only IDs come back.
 pub async fn by_slug(
-    pool: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     collection_id: Uuid,
     field: &str,
     slugs: &[String],
@@ -1624,7 +1624,7 @@ pub async fn by_slug(
         qb.push(")");
     }
     qb.push(") LIMIT 2) m");
-    let rows: Vec<(String, Uuid)> = qb.build_query_as().fetch_all(pool).await?;
+    let rows: Vec<(String, Uuid)> = qb.build_query_as().fetch_all(db).await?;
     let mut out: HashMap<String, std::collections::HashSet<Uuid>> = HashMap::new();
     for (slug, id) in rows {
         out.entry(slug).or_default().insert(id);

@@ -167,11 +167,11 @@ pub async fn update(
     // A global's ID is its collection's, saved or not, and its `createdAt` isn't compared:
     // a hidden global and one never saved answer the same.
     read_back(&c, &mut patch, c.id, None, &access.caller())?;
-    let unseen = from_markdown(&state, &access, &c, &mut patch, stored.as_ref()).await?;
+    let unseen = from_markdown(None, &state, &access, &c, &mut patch, stored.as_ref()).await?;
     // A field the caller can't read is always written: a no-op would tell them whether what
     // they sent is what's stored.
     let skip = skip && access.reads_all(&c, &patch);
-    let targets = link_targets(&state, &c).await?;
+    let targets = link_targets(None, &state, &c).await?;
     // Which fields the patch writes depends on the block rows it replaces, so it's checked
     // against what's stored (nothing, before the first save) each time it's applied.
     let nothing = Map::new();
@@ -200,7 +200,7 @@ pub async fn update(
     // against the one the write locks.
     let (dry, own) = apply(stored.as_ref())?;
     let own = own.as_ref().unwrap_or(&dry);
-    let vouched = check_links(&state, &access, &c, own, &before(stored.as_ref())).await?;
+    let vouched = check_links(None, &state, &access, &c, own, &before(stored.as_ref())).await?;
     // How an update round ended: what's left after its transaction decides the answer.
     enum Round {
         Saved(Document),

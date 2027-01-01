@@ -218,7 +218,7 @@ async fn put_schedule(
     // Rights before the body, so a caller who may not schedule hears that first.
     let guard = access.publish_guard(&state.pool, c, d.id).await?;
     let (publish, unpublish) = sides(&json_body(body)?)?;
-    let targets = link_targets(state, c).await?;
+    let targets = link_targets(None, state, c).await?;
     let done = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
         // Locked as a publish locks it, so the rights are judged on the draft snapshotted, and
         // a trash waits for this to commit, then cancels what it queued.
@@ -437,7 +437,7 @@ async fn snapshot(
         Err(e) => return Err(db(e)),
     };
     let data = v.data.unwrap_or_default();
-    let targets = link_targets(state, c).await.map_err(why)?;
+    let targets = link_targets(None, state, c).await.map_err(why)?;
     // Published as a publish now would publish it: what the snapshot carries is spared.
     let anyone = |_: &str, _: &serde_json::Map<String, Value>| true;
     let fields = c.schema.data();
