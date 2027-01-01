@@ -23,7 +23,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::auth::principal::Principal;
-use crate::import::batch::{BatchEnd, PreparedRow, Run, prepare_rows, write_batch};
+use crate::import::batch::{
+    Atomic, BatchEnd, PreparedRow, Run, prepare_rows, write_atomic, write_batch,
+};
 use crate::import::map::{Mapping, OFFSETLESS, Options, mapping};
 use crate::import::read::{Format, ReadError, SourceRow};
 use crate::jobs::{Code, JobError, LEASE, keep_leased};
@@ -122,6 +124,8 @@ pub(crate) async fn run(state: &AppState, job: &Job) -> Result<(), JobError> {
 enum Stopped {
     Lost,
     Paused,
+    /// An all-or-nothing run wrote nothing: this many rows were refused.
+    Refused(usize),
 }
 
 /// Runs transfer `id`'s `pass` as `attempt`, ending the transfer: reviewed, done, paused or
@@ -152,9 +156,16 @@ async fn go(state: &AppState, id: Uuid, attempt: i32, pass: Pass) -> Result<(), 
         Err(Setup::Fail(message)) => return fail(message, None).await,
         Err(Setup::Job(e)) => return Err(e),
     };
-    match read_and_write(state, &t, &prepared).await? {
-        Ok(Ok(())) => {}
+    let stopped_at = match read_and_write(state, &t, &prepared).await? {
+        Ok(Ok(stopped_at)) => stopped_at,
         Ok(Err(Stopped::Lost)) => return Ok(()),
+        Ok(Err(Stopped::Refused(n))) => {
+            return fail(
+                format!("Nothing was written: {n} of the rows were refused."),
+                None,
+            )
+            .await;
+        }
         Ok(Err(Stopped::Paused)) => {
             transfers::finish(
                 &state.pool,
@@ -169,10 +180,10 @@ async fn go(state: &AppState, id: Uuid, attempt: i32, pass: Pass) -> Result<(), 
             return Ok(());
         }
         Err(ReadError::Fatal { line, message }) => return fail(message, Some(line)).await,
-    }
+    };
     let plan = match pass {
         Pass::Real => None,
-        Pass::Dry => Some(dry_plan(state, id, &prepared).await?),
+        Pass::Dry => Some(dry_plan(state, id, &prepared, stopped_at).await?),
     };
     let to = match pass {
         Pass::Dry => "reviewed",
@@ -409,12 +420,14 @@ pub(crate) async fn stored_columns(
 }
 
 /// Reads the source and writes it a batch at a time from the run's cursor, until the end,
-/// a fatal read error (the outer `Err`'s inner one), or a stop.
+/// a fatal read error (the outer `Err`'s inner one), or a stop; at the end, the row from
+/// which a dry run's checks between rows stopped, if they did. An all-or-nothing import
+/// takes at most `atomic_rows` rows (P12), and its real run writes them all at once.
 async fn read_and_write(
     state: &AppState,
     t: &Transfer,
     p: &Prepared,
-) -> Result<Result<Result<(), Stopped>, ReadError>, JobError> {
+) -> Result<Result<Result<Option<u32>, Stopped>, ReadError>, JobError> {
     let cfg = state.import.clone();
     let cursor = t
         .progress
@@ -438,6 +451,8 @@ async fn read_and_write(
     });
     let mut seen = plan::SeenKeys::default();
     let mut planned = plan::Planned::default();
+    let atomic = p.run.options.atomic;
+    let mut all: Vec<SourceRow> = Vec::new();
     let outcome = loop {
         let mut batch: Vec<SourceRow> = Vec::new();
         let started = tokio::time::Instant::now();
@@ -446,6 +461,14 @@ async fn read_and_write(
         while batch.len() < state.import.batch_rows {
             let left = BATCH_READING.saturating_sub(started.elapsed());
             match tokio::time::timeout(left, rx.recv()).await {
+                Ok(Some(Ok(row))) if atomic && row.seq as usize > state.import.atomic_rows => {
+                    let n = state.import.atomic_rows;
+                    fatal = Some(ReadError::Fatal {
+                        line: row.line,
+                        message: format!("An all-or-nothing import takes at most {n} rows."),
+                    });
+                    break;
+                }
                 Ok(Some(Ok(row))) => {
                     read = read.max(u64::from(row.seq));
                     if u64::from(row.seq) > cursor {
@@ -463,6 +486,9 @@ async fn read_and_write(
                 Err(_) if batch.is_empty() => {}
                 Err(_) => break,
             }
+        }
+        if atomic && p.run.pass == Pass::Real {
+            all.append(&mut batch);
         }
         if !batch.is_empty() {
             let rows: Vec<PreparedRow> = prepare_rows(&p.run, batch, &mut seen);
@@ -482,8 +508,24 @@ async fn read_and_write(
         if let Some(e) = fatal {
             break Err(e);
         }
+        if ended && !all.is_empty() {
+            let rows = prepare_rows(&p.run, std::mem::take(&mut all), &mut seen);
+            let progress = json!({
+                "pass": p.run.pass.as_str(),
+                "phase": "write",
+                "cursors": {"write": read},
+                "read": read,
+                "bytesRead": bytes.load(Ordering::Relaxed),
+            });
+            break Ok(match write_atomic(&p.run, rows, &progress).await? {
+                Atomic::Written => Ok(None),
+                Atomic::Stop => Err(Stopped::Lost),
+                Atomic::Paused => Err(Stopped::Paused),
+                Atomic::Refused(n) => Err(Stopped::Refused(n)),
+            });
+        }
         if ended {
-            break Ok(Ok(()));
+            break Ok(Ok(planned.stopped_at));
         }
     };
     drop(rx);
@@ -493,7 +535,12 @@ async fn read_and_write(
 
 /// A finished dry run's plan: what it was judged against, its counts and the first
 /// problems, and its notes.
-async fn dry_plan(state: &AppState, id: Uuid, p: &Prepared) -> Result<Value, JobError> {
+async fn dry_plan(
+    state: &AppState,
+    id: Uuid,
+    p: &Prepared,
+    stopped_at: Option<u32>,
+) -> Result<Value, JobError> {
     let t = transfers::get(&state.pool, id).await?.ok_or_else(|| {
         JobError::permanent(Code::Fault, "the transfer went while its dry run ended")
     })?;
@@ -515,7 +562,11 @@ async fn dry_plan(state: &AppState, id: Uuid, p: &Prepared) -> Result<Value, Job
     let mut plan = p.plan.clone();
     plan["counts"] = t.counts.clone();
     plan["problems"] = Value::Array(problems);
-    plan["notes"] = json!(p.run.mapping.notes);
+    let mut notes = p.run.mapping.notes.clone();
+    if let Some(n) = stopped_at {
+        notes.push(format!("Checks between rows stopped at row {n}."));
+    }
+    plan["notes"] = json!(notes);
     plan["offsetless"] = json!(offsetless);
     plan["columns"] = json!(mapped(&p.run.mapping));
     Ok(plan)

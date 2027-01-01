@@ -21,17 +21,86 @@ thread_local! {
     static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// What a dry run plans to write, across its batches, each of which rolls back [M3]: the
-/// id each planned document would get, by match key or slug.
+/// What a dry run plans to write, across its batches, each of which rolls back [M3]: per
+/// collection, each unique field's values, and the id each planned document would get by
+/// match key or slug. At most `cap` entries in all (B5: memory only); past it nothing more
+/// is added, and `stopped_at` says from which row.
 #[derive(Debug, Default)]
 pub(crate) struct Planned {
-    ids: HashMap<(Uuid, String), Uuid>,
+    uniques: HashMap<(Uuid, String), HashSet<String>>,
+    pub(crate) ids: HashMap<(Uuid, String), Uuid>,
+    /// The ids the map hands out, which only the rolled-back batches wrote.
+    planned: HashSet<Uuid>,
+    entries: usize,
+    pub(crate) stopped_at: Option<u32>,
 }
 
 impl Planned {
+    /// Notes row `seq`, planned as document `id` of `c` with `body` and match key `key`:
+    /// its unique values, and its key and slug as ways to find `id`. Nothing once past
+    /// `cap`, which sets `stopped_at`.
+    pub(crate) fn note(
+        &mut self,
+        c: &Collection,
+        seq: u32,
+        body: &Value,
+        key: Option<&str>,
+        id: Uuid,
+        cap: usize,
+    ) {
+        if self.stopped_at.is_some() {
+            return;
+        }
+        let mut adds: Vec<(Option<String>, String)> = Vec::new();
+        for f in data_fields(&c.schema.fields).iter().filter(|f| f.unique) {
+            if let Some(v) = body.get(&f.name).and_then(key_of) {
+                adds.push((Some(f.name.clone()), v));
+            }
+        }
+        let slug = c
+            .schema
+            .slug_field()
+            .and_then(|f| body.get(&f.name))
+            .and_then(key_of);
+        adds.extend(
+            key.map(str::to_owned)
+                .into_iter()
+                .chain(slug)
+                .map(|k| (None, k)),
+        );
+        if self.entries + adds.len() > cap {
+            self.stopped_at = Some(seq);
+            return;
+        }
+        self.entries += adds.len();
+        self.planned.insert(id);
+        for (field, v) in adds {
+            match field {
+                Some(f) => {
+                    self.uniques.entry((c.id, f)).or_default().insert(v);
+                }
+                None => {
+                    self.ids.insert((c.id, v), id);
+                }
+            }
+        }
+    }
+
+    /// Whether a row planned earlier holds `value` in `c`'s unique field `field`.
+    pub(crate) fn clash(&self, c: &Collection, field: &str, value: &str) -> bool {
+        self.uniques
+            .get(&(c.id, field.to_owned()))
+            .is_some_and(|v| v.contains(value))
+    }
+
     /// The id a row planned earlier in collection `c` under match key or slug `key` gets.
     pub(crate) fn id_for(&self, c: &Collection, key: &str) -> Option<Uuid> {
         self.ids.get(&(c.id, key.to_owned())).copied()
+    }
+
+    /// Whether `id` is one only a rolled-back batch wrote.
+    pub(crate) fn is_planned(&self, id: Uuid) -> bool {
+        self.planned.contains(&id)
     }
 }
 
@@ -171,7 +240,7 @@ pub(crate) async fn matches(
 /// Each link in `obj` (a top-level field or one in a group), by field path and where it
 /// links, with the value to resolve: `f` sees each string given in it, in a list too, or
 /// an object's `value`, with the collection it links to when that's known.
-fn each_link(
+pub(crate) fn each_link(
     fields: &[Field],
     obj: &mut Map<String, Value>,
     prefix: &str,
@@ -386,6 +455,38 @@ mod tests {
         let mut full = SeenKeys::default();
         assert_eq!(full.see("x", 1, 0), None);
         assert_eq!(full.see("x", 2, 0), None, "past its cap it notes nothing");
+    }
+
+    #[test]
+    fn the_planned_set_stops_at_its_cap() {
+        let c = schema(json!({"slug": "pages", "fields": [
+            {"name": "slug", "type": "slug", "unique": true},
+            {"name": "sku", "type": "text", "unique": true},
+        ]}));
+        let mut p = Planned::default();
+        let one = Uuid::now_v7();
+        p.note(
+            &c,
+            1,
+            &json!({"slug": "a", "sku": "S1"}),
+            Some("S1"),
+            one,
+            6,
+        );
+        assert!(p.clash(&c, "slug", "a") && p.clash(&c, "sku", "S1"));
+        assert!(!p.clash(&c, "slug", "b"));
+        assert_eq!(p.id_for(&c, "a"), Some(one), "by slug");
+        assert!(p.is_planned(one));
+        p.note(
+            &c,
+            2,
+            &json!({"slug": "b", "sku": "S2"}),
+            Some("S2"),
+            Uuid::now_v7(),
+            6,
+        );
+        assert_eq!(p.stopped_at, Some(2), "four more entries pass six");
+        assert!(!p.clash(&c, "slug", "b"));
     }
 
     #[test]

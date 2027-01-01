@@ -508,3 +508,133 @@ async fn rows_run_with_the_importers_rights(pool: PgPool) {
     let message = rows[1]["notes"][0]["message"].as_str().unwrap();
     assert!(message.contains("`cost`"), "{rows:?}");
 }
+
+/// A collection without drafts whose `slug` is unique, with a `parent` link to itself.
+async fn pages(site: &Site) {
+    let schema = json!({"slug": "pages", "fields": [
+        {"name": "title", "type": "text"},
+        {"name": "slug", "type": "slug", "unique": true},
+        {"name": "parent", "type": "relationship", "relationTo": "pages"}
+    ]});
+    ok(&site.admin, "POST", "/api/admin/collections", Some(schema)).await;
+    common::run_due(&site.pool).await;
+}
+
+fn batched() -> ImportConfig {
+    ImportConfig {
+        batch_rows: 50,
+        ..ImportConfig::default()
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_dry_run_sees_two_rows_with_one_slug_across_batches(pool: PgPool) {
+    let site = site_with(&pool, batched()).await;
+    pages(&site).await;
+    let mut file = "title,slug\n".to_owned();
+    for i in 1..=260 {
+        let slug = if i == 250 {
+            "page-5".to_owned()
+        } else {
+            format!("page-{i}")
+        };
+        file.push_str(&format!("Page {i},{slug}\n"));
+    }
+    let options = json!({"collection": "pages", "mode": "create"});
+    let id = import(&site, &site.admin, file.as_bytes(), &options, false).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(
+        t["plan"]["counts"],
+        json!({"would_create": 259, "failed": 1}),
+        "{t}"
+    );
+    let problems = t["plan"]["problems"].as_array().unwrap();
+    assert_eq!(problems[0]["line"], 251, "row 250, under its header");
+    assert_eq!(problems[0]["notes"][0]["path"], "slug");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_dry_run_link_to_an_earlier_batchs_row_passes(pool: PgPool) {
+    let site = site_with(&pool, batched()).await;
+    pages(&site).await;
+    let mut file = "title,slug,parent\n".to_owned();
+    for i in 1..=60 {
+        let parent = if i == 60 { "page-1" } else { "" };
+        file.push_str(&format!("Page {i},page-{i},{parent}\n"));
+    }
+    let options = json!({"collection": "pages", "mode": "create"});
+    let id = import(&site, &site.admin, file.as_bytes(), &options, true).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["plan"]["counts"], json!({"would_create": 60}), "{t}");
+    assert_eq!(
+        t["counts"],
+        json!({"created": 60}),
+        "and the real run agrees: {t}"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn past_planned_entries_the_review_says_where_checks_stopped(pool: PgPool) {
+    let cfg = ImportConfig {
+        planned_entries: 10,
+        ..batched()
+    };
+    let site = site_with(&pool, cfg).await;
+    pages(&site).await;
+    let mut file = "title,slug\n".to_owned();
+    for i in 1..=60 {
+        file.push_str(&format!("Page {i},page-{i}\n"));
+    }
+    let options = json!({"collection": "pages", "mode": "create"});
+    let id = import(&site, &site.admin, file.as_bytes(), &options, false).await;
+    let t = transfer(&site.admin, &id).await;
+    let notes = t["plan"]["notes"].to_string();
+    assert!(notes.contains("Checks between rows stopped at row"), "{t}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn atomic_writes_nothing_on_one_bad_row_and_lists_every_failure(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let mut rows: Vec<String> = (1..=10).map(|i| format!("S-{i},Thing {i},{i}")).collect();
+    for i in [2, 5, 8] {
+        rows[i] = format!("S-{},Thing,lots", i + 1);
+    }
+    let file = csv_of(&rows.iter().map(String::as_str).collect::<Vec<_>>());
+    let options = json!({"collection": "products", "mode": "create", "atomic": true});
+    let id = upload(&site.admin, "products", "p.csv", &file).await;
+    assert_eq!(dry_run(&site.admin, &id, &options).await.status, 202);
+    common::run_due(&pool).await;
+    assert_eq!(run(&site.admin, &id).await.status, 202);
+    common::run_due(&pool).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "failed", "{t}");
+    assert_eq!(documents(&pool).await, 0, "nothing written");
+    let failed: Vec<Value> = ledger(&site.admin, &id, "real")
+        .await
+        .into_iter()
+        .filter(|r| r["outcome"] == "failed")
+        .collect();
+    let lines: Vec<i64> = failed.iter().map(|r| r["line"].as_i64().unwrap()).collect();
+    assert_eq!(lines, vec![4, 7, 10], "every failure, not only the first");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn atomic_past_atomic_rows_is_refused(pool: PgPool) {
+    let cfg = ImportConfig {
+        atomic_rows: 5,
+        ..ImportConfig::default()
+    };
+    let site = site_with(&pool, cfg).await;
+    products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create", "atomic": true});
+    let id = upload(&site.admin, "products", "p.csv", &ten()).await;
+    assert_eq!(dry_run(&site.admin, &id, &options).await.status, 202);
+    common::run_due(&pool).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "failed", "{t}");
+    assert_eq!(
+        t["plan"]["error"]["message"],
+        "An all-or-nothing import takes at most 5 rows."
+    );
+}

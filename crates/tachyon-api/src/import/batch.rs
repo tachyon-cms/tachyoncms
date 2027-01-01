@@ -101,6 +101,8 @@ struct Done {
     outcome: &'static str,
     document: Option<Uuid>,
     notes: Vec<Value>,
+    /// The id a dry run's row got in its rolled-back batch, for later batches to plan by.
+    planned: Option<Uuid>,
 }
 
 /// Why a row didn't write: the row's own refusal, or something that ends the attempt.
@@ -211,6 +213,7 @@ pub(crate) async fn write_batch(
     planned: &mut Planned,
 ) -> Result<BatchEnd, JobError> {
     let state = &run.state;
+    let dry = run.pass == Pass::Dry;
     let now = state.schemas.get(&run.c.schema.slug);
     if now.is_none_or(|c| c.schema_version != run.c.schema_version) {
         return Ok(BatchEnd::Paused);
@@ -241,7 +244,7 @@ pub(crate) async fn write_batch(
         }
         let mut done = Vec::with_capacity(rows.len());
         for row in &rows {
-            match apply(tx, run, &access, row).await {
+            match apply(tx, run, &access, row, planned, dry).await {
                 Ok(d) => done.push(d),
                 Err(Fail::Row(..)) => return Ok(End::Rollback(First::Replay)),
                 Err(Fail::Lock) => return Ok(End::Rollback(First::Lock)),
@@ -259,10 +262,141 @@ pub(crate) async fn write_batch(
     match first {
         First::Stop => Ok(BatchEnd::Stop),
         First::Paused => Ok(BatchEnd::Paused),
-        First::Done(done) if run.pass == Pass::Dry => dry_record(run, progress, &done).await,
+        First::Done(done) if dry => {
+            note_planned(run, planned, &rows, &done);
+            dry_record(run, progress, &done).await
+        }
         First::Done(_) => Ok(BatchEnd::Committed),
-        First::Replay => replay(run, &access, &rows, progress, REPLAY_ROWS).await,
-        First::Lock => replay(run, &access, &rows, progress, 1).await,
+        First::Replay => replay(run, &access, &rows, progress, REPLAY_ROWS, planned).await,
+        First::Lock => replay(run, &access, &rows, progress, 1, planned).await,
+    }
+}
+
+/// How an all-or-nothing import's real run ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Atomic {
+    Written,
+    Stop,
+    Paused,
+    /// Nothing written: this many rows were refused, each in the ledger.
+    Refused(usize),
+}
+
+/// Writes every row of an all-or-nothing import in one fenced transaction with no
+/// savepoints [M7]. On the first refused row it rolls back, then checks every row as a dry
+/// batch would, so the ledger names each failure (the rest `skipped`, since none was
+/// written).
+pub(crate) async fn write_atomic(
+    run: &Run,
+    mut rows: Vec<PreparedRow>,
+    progress: &Value,
+) -> Result<Atomic, JobError> {
+    let state = &run.state;
+    let access = Access::new(state, run.principal.clone(), Reach::Everything)
+        .await
+        .map_err(|e| JobError::retry(Code::Fault, format!("{e:?}")))?;
+    let planned = Planned::default();
+    let lock = || {
+        JobError::retry(
+            Code::Busy,
+            "a row waited too long on a lock held by another write",
+        )
+    };
+    let out = in_tx::<_, JobError>(&state.pool, async |tx: &mut PgConnection| {
+        if !fence(tx, run, progress, &json!({})).await? {
+            return Ok(End::Rollback(Some(Atomic::Stop)));
+        }
+        lock_timeout(tx).await?;
+        paused("batch", run.transfer).await;
+        match lookups(tx, run, &access, &mut rows, &planned).await {
+            Ok(()) => {}
+            Err(Fail::Lock) => return Err(lock()),
+            Err(Fail::Paused) => return Ok(End::Rollback(Some(Atomic::Paused))),
+            Err(Fail::Fault(e)) => return Err(e),
+            Err(Fail::Row(e, _)) => return Err(JobError::retry(Code::of(&e), format!("{e:?}"))),
+        }
+        let mut done = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match apply(tx, run, &access, row, &planned, false).await {
+                Ok(d) if d.outcome == "failed" => return Ok(End::Rollback(None)),
+                Ok(d) => done.push(d),
+                Err(Fail::Row(..)) => return Ok(End::Rollback(None)),
+                Err(Fail::Lock) => return Err(lock()),
+                Err(Fail::Paused) => return Ok(End::Rollback(Some(Atomic::Paused))),
+                Err(Fail::Fault(e)) => return Err(e),
+            }
+        }
+        record(tx, run, progress, &done).await?;
+        Ok(End::Commit(Some(Atomic::Written)))
+    })
+    .await?;
+    if let Some(end) = out {
+        return Ok(end);
+    }
+    // Every row checked as a dry batch checks it, nothing kept.
+    let mut done = Vec::with_capacity(rows.len());
+    for part in rows.chunks(REPLAY_ROWS) {
+        let checked = in_tx::<_, JobError>(&state.pool, async |tx: &mut PgConnection| {
+            if !fence(tx, run, progress, &json!({})).await? {
+                return Ok(End::Rollback(None));
+            }
+            lock_timeout(tx).await?;
+            let mut out = Vec::with_capacity(part.len());
+            for row in part {
+                let applied = tachyon_db::tx::savepoint(tx, async |tx| {
+                    apply(tx, run, &access, row, &planned, true)
+                        .await
+                        .map_err(Saved::Fail)
+                })
+                .await;
+                out.push(match applied {
+                    Ok(d) if d.outcome == "failed" => d,
+                    Ok(_) => Done {
+                        outcome: "skipped",
+                        ..failed(row, Vec::new())
+                    },
+                    Err(Saved::Fail(Fail::Row(e, id))) => {
+                        failed(row, row_notes(run, &access, e, id).await?)
+                    }
+                    Err(Saved::Fail(Fail::Lock)) => return Err(lock()),
+                    Err(Saved::Fail(Fail::Paused)) => return Ok(End::Rollback(None)),
+                    Err(Saved::Fail(Fail::Fault(e))) => return Err(e),
+                    Err(Saved::Db(e)) => return Err(e.into()),
+                });
+            }
+            Ok(End::Rollback(Some(out)))
+        })
+        .await?;
+        match checked {
+            Some(out) => done.extend(out),
+            None => return Ok(Atomic::Stop),
+        }
+    }
+    let refused = done.iter().filter(|d| d.outcome == "failed").count();
+    let recorded = in_tx::<_, JobError>(&state.pool, async |tx: &mut PgConnection| {
+        if !fence(tx, run, progress, &counts(&done)).await? {
+            return Ok(End::Rollback(false));
+        }
+        transfers::insert_rows_in(tx, run.transfer, "real", &ledger(run, &done)).await?;
+        Ok(End::Commit(true))
+    })
+    .await?;
+    Ok(match recorded {
+        true => Atomic::Refused(refused),
+        false => Atomic::Stop,
+    })
+}
+
+/// Notes in `planned` each row of `rows` a dry batch would have written [M3].
+fn note_planned(run: &Run, planned: &mut Planned, rows: &[PreparedRow], done: &[Done]) {
+    let cap = run.state.import.planned_entries;
+    for d in done {
+        let (Some(id), Some(row)) = (d.planned, rows.iter().find(|r| r.seq == d.seq)) else {
+            continue;
+        };
+        if let Ok(body) = &row.body {
+            planned.note(&run.c, d.seq, body, row.key.as_deref(), id, cap);
+        }
     }
 }
 
@@ -275,8 +409,10 @@ async fn replay(
     rows: &[PreparedRow],
     progress: &Value,
     chunk: usize,
+    planned: &mut Planned,
 ) -> Result<BatchEnd, JobError> {
     let state = &run.state;
+    let dry = run.pass == Pass::Dry;
     for (i, part) in rows.chunks(chunk).enumerate() {
         let mut progress = progress.clone();
         if let Some(last) = part.last() {
@@ -296,7 +432,9 @@ async fn replay(
             let mut done = Vec::with_capacity(part.len());
             for row in part {
                 let applied = tachyon_db::tx::savepoint(tx, async |tx| {
-                    apply(tx, run, access, row).await.map_err(Saved::Fail)
+                    apply(tx, run, access, row, planned, dry)
+                        .await
+                        .map_err(Saved::Fail)
                 })
                 .await;
                 match applied {
@@ -312,7 +450,7 @@ async fn replay(
             }
             #[cfg(test)]
             note_subxacts(tx).await;
-            if run.pass == Pass::Dry {
+            if dry {
                 return Ok(End::Rollback(Chunk::Done(done)));
             }
             record(tx, run, &progress, &done).await?;
@@ -324,7 +462,7 @@ async fn replay(
             Chunk::Paused => return Ok(BatchEnd::Paused),
             Chunk::Lock if chunk > 1 => {
                 let rest = &rows[i * chunk..];
-                return Box::pin(replay(run, access, rest, &progress, 1)).await;
+                return Box::pin(replay(run, access, rest, &progress, 1, planned)).await;
             }
             Chunk::Lock => {
                 return Err(JobError::retry(
@@ -332,7 +470,8 @@ async fn replay(
                     "a row waited too long on a lock held by another write",
                 ));
             }
-            Chunk::Done(done) if run.pass == Pass::Dry => {
+            Chunk::Done(done) if dry => {
+                note_planned(run, planned, part, &done);
                 if dry_record(run, &progress, &done).await? == BatchEnd::Stop {
                     return Ok(BatchEnd::Stop);
                 }
@@ -467,6 +606,7 @@ fn failed(row: &PreparedRow, notes: Vec<Value>) -> Done {
         outcome: "failed",
         document: None,
         notes,
+        planned: None,
     }
 }
 
@@ -582,10 +722,27 @@ async fn lookups(
     let mut back = bodies.into_iter().zip(errors);
     for row in rows.iter_mut() {
         let Ok(body) = &mut row.body else { continue };
-        let Some((resolved, errors)) = back.next() else {
+        let Some((resolved, mut errors)) = back.next() else {
             break;
         };
         *body = resolved;
+        // What an earlier, rolled-back batch planned: a unique value it took is taken, as
+        // the database would say, where the database would judge it (what's published).
+        let published = !c.schema.drafts() || (o.publish && row.publish);
+        if run.pass == Pass::Dry && published {
+            for f in tachyon_core::data_fields(&c.schema.fields)
+                .iter()
+                .filter(|f| f.unique)
+            {
+                let taken = body.get(&f.name).and_then(key_of);
+                if taken.is_some_and(|v| planned.clash(c, &f.name, &v)) {
+                    errors.push(FieldError {
+                        path: f.name.clone(),
+                        message: "must be unique; another document already uses this value".into(),
+                    });
+                }
+            }
+        }
         if !errors.is_empty() {
             row.body = Err(errors
                 .into_iter()
@@ -606,9 +763,10 @@ async fn apply(
     run: &Run,
     access: &Access,
     row: &PreparedRow,
+    planned: &Planned,
+    dry: bool,
 ) -> Result<Done, Fail> {
     let c = &run.c;
-    let dry = run.pass == Pass::Dry;
     let mut done = Done {
         seq: row.seq,
         line: row.line,
@@ -616,8 +774,10 @@ async fn apply(
         outcome: "failed",
         document: None,
         notes: row.notes.clone(),
+        planned: None,
     };
     let body = match &row.body {
+        Ok(body) if dry => without_planned(&c.schema.fields, body.clone(), planned),
         Ok(body) => body.clone(),
         Err(errors) => {
             done.notes = cell_notes(run, access, errors);
@@ -689,7 +849,47 @@ async fn apply(
         (o, _) => o,
     };
     done.document = (!dry || outcome != "created").then_some(id);
+    done.planned = dry.then_some(id);
     Ok(done)
+}
+
+/// `body` without its links to documents only a rolled-back batch wrote: the dry run has
+/// judged those against its plan [M3], and the write core can't find them.
+/// shortcut: a required link to a planned document then reads as missing in a collection
+/// without drafts; judge links against the plan inside the write core if that's reported.
+fn without_planned(fields: &[tachyon_core::Field], mut body: Value, planned: &Planned) -> Value {
+    fn strip(
+        fields: &[tachyon_core::Field],
+        obj: &mut serde_json::Map<String, Value>,
+        planned: &Planned,
+    ) {
+        let is_planned = |v: &Value| {
+            let id = v.get("value").unwrap_or(v).as_str();
+            id.and_then(|s| s.parse::<Uuid>().ok())
+                .is_some_and(|id| planned.is_planned(id))
+        };
+        for f in tachyon_core::data_fields(fields).iter() {
+            let gone = match (&f.kind, obj.get_mut(&f.name)) {
+                (tachyon_core::FieldKind::Group { fields }, Some(Value::Object(inner))) => {
+                    strip(fields, inner, planned);
+                    false
+                }
+                (kind, Some(Value::Array(list))) if kind.link().is_some() => {
+                    list.retain(|v| !is_planned(v));
+                    false
+                }
+                (kind, Some(v)) => kind.link().is_some() && is_planned(v),
+                (_, None) => false,
+            };
+            if gone {
+                obj.remove(&f.name);
+            }
+        }
+    }
+    if let Value::Object(obj) = &mut body {
+        strip(fields, obj, planned);
+    }
+    body
 }
 
 #[cfg(test)]
