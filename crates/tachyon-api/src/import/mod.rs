@@ -204,6 +204,11 @@ async fn go(state: &AppState, id: Uuid, attempt: i32, pass: Pass) -> Result<(), 
         Pass::Real => None,
         Pass::Dry => Some(dry_plan(state, id, &prepared, stopped_at).await?),
     };
+    if pass == Pass::Dry {
+        // What a dry run costs [M19]: every row written and rolled back.
+        let rows = plan.as_ref().and_then(|p| p.get("counts")).cloned();
+        tracing::info!(transfer = %id, ?rows, "a dry run wrote and rolled back each row of its file");
+    }
     let to = match pass {
         Pass::Dry => "reviewed",
         Pass::Real => "done",
