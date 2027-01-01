@@ -93,6 +93,11 @@
     border-bottom: 1px solid var(--c-line);
     vertical-align: top;
   }
+  /* A long unbroken value (a name, an email, a pasted string) wraps instead of widening the
+     table past the screen, which would make the table a scroll box focus can land in. */
+  tbody :global(:is(th, td)) {
+    overflow-wrap: anywhere;
+  }
   .lead {
     width: 1.5rem;
   }

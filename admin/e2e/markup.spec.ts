@@ -446,6 +446,21 @@ test.describe("a value never runs as markup", () => {
 
   // The server refuses any `admin.width` but a size (above), and the admin keeps only a size
   // too: it writes the width into a style attribute, where anything else would add declarations.
+  test("a long unbroken name wraps, so the roles table never scrolls sideways", { tag: "@cross" }, async ({ page, admin }) => {
+    const role = `wide_${id()}`;
+    const made = await admin.post("/api/admin/roles", { data: { slug: role, name: "W".repeat(200), abilities: { content: "all", schemas: false, users: false } } });
+    expect(made.status(), await made.text()).toBe(201);
+    gone.push(`/api/admin/roles/${role}`);
+    await signIn(page, "admin");
+    await page.goto("/admin/settings/roles/");
+    await expect(page.getByRole("main").getByText("W".repeat(40), { exact: false }).first()).toBeVisible();
+    // A table wider than its box scrolls, and a scroll box is a Tab stop in Firefox.
+    const wide = await page.getByRole("main").locator("table").evaluateAll((tables) =>
+      tables.map((t) => t.parentElement!).filter((box) => box.scrollWidth > box.clientWidth).length,
+    );
+    expect(wide, "a roles table scrolls sideways").toBe(0);
+  });
+
   test("a field width the server would refuse adds nothing to the style", async ({ page, admin }) => {
     const seen: Seen = { dialogs: [] };
     await watch(page.context(), seen);
