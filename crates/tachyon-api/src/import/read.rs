@@ -261,6 +261,428 @@ fn json_preview(read: impl Read, format: Format) -> Result<Value, ApiError> {
     Ok(json!({"columns": columns, "rows": objects}))
 }
 
+/// One row of a source, as read: its position among the rows (from 1), the line it
+/// starts on as a person sees it in the file (a JSON array's element index, from 1), and
+/// its cells.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SourceRow {
+    pub seq: u32,
+    pub line: u32,
+    pub cells: RowCells,
+}
+
+/// A row's cells: a CSV row's `(header, cell)` pairs in the header's order, a JSON object,
+/// or why the row can't be read (invalid UTF-8, too large, not an object), which is that
+/// row's error alone.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RowCells {
+    Csv(Vec<(String, String)>),
+    Json(Map<String, Value>),
+    Bad(String),
+}
+
+/// A source that can't be read on: the rows before it stand, nothing after it is read.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ReadError {
+    Fatal { line: u32, message: String },
+}
+
+/// The rows of `src`, one at a time, never more than one row (at most `max_row_bytes`)
+/// held: a CSV with `delimiter` and a header row, a JSON array element by element, or
+/// NDJSON line by line. A row past `max_row_bytes` is scanned to its end, unkept, and is
+/// that row's error; past `max_rows` rows the read is fatal.
+#[cfg_attr(not(test), expect(dead_code, reason = "the import job reads it"))]
+pub(crate) fn rows<R: BufRead>(
+    src: R,
+    format: Format,
+    delimiter: u8,
+    limits: &crate::ImportConfig,
+) -> impl Iterator<Item = Result<SourceRow, ReadError>> + use<R> {
+    Rows {
+        scan: Scan {
+            src,
+            line: 1,
+            cap: usize::try_from(limits.max_row_bytes).unwrap_or(usize::MAX),
+        },
+        format,
+        delimiter,
+        max_rows: limits.max_rows,
+        seq: 0,
+        headers: None,
+        started: false,
+        closed: false,
+        done: false,
+    }
+}
+
+/// One row's bytes as scanned: kept up to the cap, and whether it went past it.
+struct Piece {
+    bytes: Vec<u8>,
+    line: u32,
+    over: bool,
+}
+
+/// The bytes of a source, a row at a time, with the physical line it's on.
+struct Scan<R> {
+    src: R,
+    line: u32,
+    cap: usize,
+}
+
+/// What ends a JSON array's element.
+#[derive(PartialEq)]
+enum Ends {
+    Comma,
+    Close,
+}
+
+impl<R: BufRead> Scan<R> {
+    /// Skips a UTF-8 byte order mark at the very start.
+    fn skip_bom(&mut self) -> std::io::Result<()> {
+        if self.src.fill_buf()?.starts_with(UTF8_BOM) {
+            self.src.consume(UTF8_BOM.len());
+        }
+        Ok(())
+    }
+
+    fn keep(piece: &mut Piece, bytes: &[u8], cap: usize) {
+        if piece.over {
+            return;
+        }
+        match piece.bytes.len() + bytes.len() > cap {
+            true => {
+                piece.over = true;
+                piece.bytes = Vec::new();
+            }
+            false => piece.bytes.extend_from_slice(bytes),
+        }
+    }
+
+    /// The next line-ended record, `None` at the end: with `quoted`, a newline inside
+    /// double quotes doesn't end it (CSV); the newline isn't kept.
+    fn record(&mut self, quoted: bool) -> std::io::Result<Option<Piece>> {
+        let mut piece = Piece {
+            bytes: Vec::new(),
+            line: self.line,
+            over: false,
+        };
+        let mut in_quotes = false;
+        let mut any = false;
+        loop {
+            let buf = self.src.fill_buf()?;
+            if buf.is_empty() {
+                return Ok(any.then_some(piece));
+            }
+            any = true;
+            let mut used = buf.len();
+            let mut ended = false;
+            for (i, &b) in buf.iter().enumerate() {
+                if quoted && b == b'"' {
+                    in_quotes = !in_quotes;
+                }
+                if b == b'\n' {
+                    self.line += 1;
+                    if !in_quotes {
+                        used = i + 1;
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            let kept = if ended {
+                &buf[..used - 1]
+            } else {
+                &buf[..used]
+            };
+            Self::keep(&mut piece, kept, self.cap);
+            self.src.consume(used);
+            if ended {
+                return Ok(Some(piece));
+            }
+        }
+    }
+
+    /// Skips whitespace; the next byte, not consumed, `None` at the end.
+    fn next_byte(&mut self) -> std::io::Result<Option<u8>> {
+        loop {
+            let buf = self.src.fill_buf()?;
+            let Some(&b) = buf.first() else {
+                return Ok(None);
+            };
+            if !b.is_ascii_whitespace() {
+                return Ok(Some(b));
+            }
+            if b == b'\n' {
+                self.line += 1;
+            }
+            self.src.consume(1);
+        }
+    }
+
+    /// The next element of a JSON array, the array's `[` already read, and what ended it:
+    /// `None` at the end of the input, before the array closed.
+    fn element(&mut self) -> std::io::Result<Option<(Piece, Ends)>> {
+        let mut piece = Piece {
+            bytes: Vec::new(),
+            line: self.line,
+            over: false,
+        };
+        let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+        loop {
+            let buf = self.src.fill_buf()?;
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            let mut end = None;
+            for (i, &b) in buf.iter().enumerate() {
+                if b == b'\n' {
+                    self.line += 1;
+                }
+                if in_str {
+                    match b {
+                        _ if esc => esc = false,
+                        b'\\' => esc = true,
+                        b'"' => in_str = false,
+                        _ => {}
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_str = true,
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' if depth > 0 => depth -= 1,
+                    b']' => {
+                        end = Some((i, Ends::Close));
+                        break;
+                    }
+                    b',' if depth == 0 => {
+                        end = Some((i, Ends::Comma));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            match end {
+                Some((i, ends)) => {
+                    Self::keep(&mut piece, &buf[..i], self.cap);
+                    self.src.consume(i + 1);
+                    return Ok(Some((piece, ends)));
+                }
+                None => {
+                    let n = buf.len();
+                    Self::keep(&mut piece, &buf[..n], self.cap);
+                    self.src.consume(n);
+                }
+            }
+        }
+    }
+}
+
+struct Rows<R> {
+    scan: Scan<R>,
+    format: Format,
+    delimiter: u8,
+    max_rows: u64,
+    seq: u32,
+    /// A CSV's header, once read; `None` for a column whose header is empty.
+    headers: Option<Vec<Option<String>>>,
+    started: bool,
+    /// A JSON array's `]` is read.
+    closed: bool,
+    done: bool,
+}
+
+fn fatal(line: u32, message: impl Into<String>) -> ReadError {
+    ReadError::Fatal {
+        line,
+        message: message.into(),
+    }
+}
+
+fn unreadable(line: u32, e: &std::io::Error) -> ReadError {
+    fatal(line, format!("The file can't be read past here: {e}"))
+}
+
+/// A CSV record's cells, as bytes.
+fn split_csv(bytes: &[u8], delimiter: u8) -> Vec<Vec<u8>> {
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .delimiter(delimiter)
+        .buffer_capacity(bytes.len().clamp(64, 64 * 1024))
+        .from_reader(bytes);
+    let mut record = csv::ByteRecord::new();
+    match reader.read_byte_record(&mut record) {
+        Ok(true) => record.iter().map(<[u8]>::to_vec).collect(),
+        // Reading bytes in memory fails on nothing but UTF-8, which isn't asked for.
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a record holds nothing: an empty line, or a lone `\r`.
+fn blank(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| *b == b'\r')
+}
+
+impl<R: BufRead> Rows<R> {
+    fn next_row(&mut self) -> Result<Option<SourceRow>, ReadError> {
+        if !self.started {
+            self.started = true;
+            let line = self.scan.line;
+            self.scan.skip_bom().map_err(|e| unreadable(line, &e))?;
+            if self.format == Format::Json {
+                match self.scan.next_byte().map_err(|e| unreadable(line, &e))? {
+                    Some(b'[') => self.scan.src.consume(1),
+                    _ => return Err(fatal(1, "A JSON file holds one array of objects.")),
+                }
+                if self.scan.next_byte().map_err(|e| unreadable(line, &e))? == Some(b']') {
+                    return Ok(None);
+                }
+            }
+        }
+        let piece = match self.format {
+            Format::Csv => self.csv_piece()?,
+            Format::Ndjson => self.ndjson_piece()?,
+            Format::Json => self.json_piece()?,
+            Format::Wxr => return Err(fatal(1, "A WordPress export isn't read as rows.")),
+        };
+        let Some(piece) = piece else {
+            return Ok(None);
+        };
+        let line = match self.format {
+            Format::Json => self.seq + 1,
+            _ => piece.line,
+        };
+        if u64::from(self.seq) >= self.max_rows {
+            let n = self.max_rows;
+            return Err(fatal(line, format!("This file has more than {n} rows.")));
+        }
+        self.seq += 1;
+        let cells = match piece.over {
+            true => RowCells::Bad(format!("This row is larger than {} bytes.", self.scan.cap)),
+            false => self.cells(&piece.bytes),
+        };
+        Ok(Some(SourceRow {
+            seq: self.seq,
+            line,
+            cells,
+        }))
+    }
+
+    fn csv_piece(&mut self) -> Result<Option<Piece>, ReadError> {
+        loop {
+            let line = self.scan.line;
+            let Some(piece) = self.scan.record(true).map_err(|e| unreadable(line, &e))? else {
+                return Ok(None);
+            };
+            if !piece.over && blank(&piece.bytes) {
+                continue;
+            }
+            if self.headers.is_some() {
+                return Ok(Some(piece));
+            }
+            if piece.over {
+                return Err(fatal(piece.line, "The header row is too large."));
+            }
+            let mut headers: Vec<Option<String>> = Vec::new();
+            for cell in split_csv(&piece.bytes, self.delimiter) {
+                let Ok(name) = String::from_utf8(cell) else {
+                    return Err(fatal(piece.line, "The header row isn't UTF-8."));
+                };
+                let name = (!name.is_empty()).then_some(name);
+                if let Some(n) = &name
+                    && headers.iter().flatten().any(|h| h == n)
+                {
+                    return Err(fatal(piece.line, format!("Column \"{n}\" appears twice.")));
+                }
+                headers.push(name);
+            }
+            self.headers = Some(headers);
+        }
+    }
+
+    fn ndjson_piece(&mut self) -> Result<Option<Piece>, ReadError> {
+        loop {
+            let line = self.scan.line;
+            let Some(piece) = self.scan.record(false).map_err(|e| unreadable(line, &e))? else {
+                return Ok(None);
+            };
+            if piece.over || !piece.bytes.iter().all(u8::is_ascii_whitespace) {
+                return Ok(Some(piece));
+            }
+        }
+    }
+
+    fn json_piece(&mut self) -> Result<Option<Piece>, ReadError> {
+        if self.closed {
+            return Ok(None);
+        }
+        let line = self.scan.line;
+        match self.scan.element().map_err(|e| unreadable(line, &e))? {
+            None => Err(fatal(self.seq + 1, "The JSON array isn't closed.")),
+            Some((piece, ends)) => {
+                self.closed = ends == Ends::Close;
+                Ok(Some(piece))
+            }
+        }
+    }
+
+    fn cells(&self, bytes: &[u8]) -> RowCells {
+        match self.format {
+            Format::Csv => self.csv_cells(bytes),
+            _ => match serde_json::from_slice::<Value>(bytes) {
+                Ok(Value::Object(m)) => RowCells::Json(m),
+                Ok(_) => RowCells::Bad("This row isn't a JSON object.".into()),
+                Err(e) => RowCells::Bad(format!("This row isn't JSON: {e}")),
+            },
+        }
+    }
+
+    fn csv_cells(&self, bytes: &[u8]) -> RowCells {
+        let headers = self.headers.as_deref().unwrap_or_default();
+        let cells = split_csv(bytes, self.delimiter);
+        let mut out = Vec::with_capacity(cells.len());
+        for (i, cell) in cells.into_iter().enumerate() {
+            let Ok(cell) = String::from_utf8(cell) else {
+                return RowCells::Bad(format!("Cell {} isn't valid UTF-8.", i + 1));
+            };
+            match headers.get(i) {
+                Some(Some(h)) => out.push((h.clone(), cell)),
+                Some(None) => {}
+                None if cell.is_empty() => {}
+                None => {
+                    return RowCells::Bad(format!(
+                        "This row has more cells than the header has columns ({}).",
+                        headers.len()
+                    ));
+                }
+            }
+        }
+        RowCells::Csv(out)
+    }
+}
+
+impl<R: BufRead> Iterator for Rows<R> {
+    type Item = Result<SourceRow, ReadError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.next_row() {
+            Ok(Some(row)) => Some(Ok(row)),
+            Ok(None) => {
+                self.done = true;
+                None
+            }
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -350,5 +772,225 @@ mod tests {
         );
         let p = preview_of(many.as_bytes(), Format::Json);
         assert_eq!(p["columns"].as_array().unwrap().len(), 100);
+    }
+
+    fn all(
+        bytes: &[u8],
+        f: Format,
+        d: u8,
+        cfg: &crate::ImportConfig,
+    ) -> Vec<Result<SourceRow, ReadError>> {
+        rows(std::io::Cursor::new(bytes.to_vec()), f, d, cfg).collect()
+    }
+
+    fn csv_cells(pairs: &[(&str, &str)]) -> RowCells {
+        RowCells::Csv(
+            pairs
+                .iter()
+                .map(|(h, c)| ((*h).into(), (*c).into()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn excel_semicolon_crlf_file_reports_true_lines() {
+        let file = b"\xef\xbb\xbftitle;price\r\n\"a\r\nb\";\"1.234,50\"\r\nc;2\r\n";
+        let got = all(file, Format::Csv, b';', &Default::default());
+        assert_eq!(
+            got,
+            vec![
+                Ok(SourceRow {
+                    seq: 1,
+                    line: 2,
+                    cells: csv_cells(&[("title", "a\r\nb"), ("price", "1.234,50")])
+                }),
+                Ok(SourceRow {
+                    seq: 2,
+                    line: 4,
+                    cells: csv_cells(&[("title", "c"), ("price", "2")])
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_headers_are_fatal() {
+        let got = all(
+            b"title,Title,title\nx,y,z\n",
+            Format::Csv,
+            b',',
+            &Default::default(),
+        );
+        assert_eq!(
+            got,
+            vec![Err(ReadError::Fatal {
+                line: 1,
+                message: "Column \"title\" appears twice.".into()
+            })]
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_is_that_rows_error_only() {
+        let got = all(
+            b"title\none\n\xff\xfe\nthree\n",
+            Format::Csv,
+            b',',
+            &Default::default(),
+        );
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(
+            got[0].as_ref().unwrap().cells,
+            csv_cells(&[("title", "one")])
+        );
+        let bad = got[1].as_ref().unwrap();
+        assert_eq!((bad.seq, bad.line), (2, 3));
+        assert!(
+            matches!(&bad.cells, RowCells::Bad(m) if m.contains("UTF-8")),
+            "{bad:?}"
+        );
+        assert_eq!(
+            got[2].as_ref().unwrap().cells,
+            csv_cells(&[("title", "three")])
+        );
+    }
+
+    #[test]
+    fn a_row_past_max_row_bytes_is_that_rows_error_only() {
+        let cfg = crate::ImportConfig {
+            max_row_bytes: 64,
+            ..Default::default()
+        };
+        let big = "x".repeat(200);
+        let file = format!("title\none\n\"{big}\n{big}\"\nthree\n");
+        let got = all(file.as_bytes(), Format::Csv, b',', &cfg);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(
+            matches!(&got[1].as_ref().unwrap().cells, RowCells::Bad(m) if m.contains("64 bytes"))
+        );
+        let three = got[2].as_ref().unwrap();
+        assert_eq!((three.seq, three.line), (3, 5));
+        let json = format!("[{{\"a\":1}},{{\"a\":\"{big}\"}},{{\"a\":3}}]");
+        let got = all(json.as_bytes(), Format::Json, b',', &cfg);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(matches!(&got[1].as_ref().unwrap().cells, RowCells::Bad(_)));
+        assert_eq!(got[2].as_ref().unwrap().line, 3);
+    }
+
+    /// Reads as `inner` does, panicking if ever asked for more than 64 KiB at once.
+    struct Sipping<R>(R);
+
+    impl<R: Read> Read for Sipping<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(
+                buf.len() <= 64 * 1024,
+                "asked for {} bytes at once",
+                buf.len()
+            );
+            self.0.read(buf)
+        }
+    }
+
+    /// A JSON array of `n` objects, generated as it's read.
+    struct Generated {
+        n: usize,
+        at: usize,
+        pending: Vec<u8>,
+    }
+
+    impl Read for Generated {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            while self.pending.len() < buf.len() && self.at <= self.n {
+                let piece = match self.at {
+                    0 => "[".to_owned(),
+                    i if i == self.n => format!("{{\"i\":{i},\"pad\":\"{}\"}}]", "p".repeat(80)),
+                    i => format!("{{\"i\":{i},\"pad\":\"{}\"}},", "p".repeat(80)),
+                };
+                self.pending.extend_from_slice(piece.as_bytes());
+                self.at += 1;
+            }
+            let n = buf.len().min(self.pending.len());
+            buf[..n].copy_from_slice(&self.pending[..n]);
+            self.pending.drain(..n);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_json_array_streams_without_reading_it_whole() {
+        // About 50 MB.
+        let n = 500_000;
+        let src = BufReader::new(Sipping(Generated {
+            n,
+            at: 0,
+            pending: Vec::new(),
+        }));
+        let mut count = 0u32;
+        for row in rows(src, Format::Json, b',', &Default::default()) {
+            let row = row.unwrap();
+            count += 1;
+            assert_eq!(row.line, count);
+            assert!(matches!(row.cells, RowCells::Json(_)));
+        }
+        assert_eq!(count as usize, n);
+    }
+
+    #[test]
+    fn ndjson_non_objects_are_row_errors() {
+        let got = all(
+            b"{\"a\":1}\n\n[1,2]\n\"x\"\n{\"a\":2}\n{oops\n",
+            Format::Ndjson,
+            b',',
+            &Default::default(),
+        );
+        let lines: Vec<(u32, bool)> = got
+            .iter()
+            .map(|r| r.as_ref().unwrap())
+            .map(|r| (r.line, matches!(r.cells, RowCells::Bad(_))))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![(1, false), (3, true), (4, true), (5, false), (6, true)]
+        );
+        let got = all(
+            b"[{\"a\":1}, 5, {\"a\":2}]",
+            Format::Json,
+            b',',
+            &Default::default(),
+        );
+        assert!(
+            matches!(&got[1].as_ref().unwrap().cells, RowCells::Bad(m) if m.contains("object"))
+        );
+        assert_eq!(got.len(), 3);
+    }
+
+    #[test]
+    fn max_rows_is_fatal_with_a_line() {
+        let cfg = crate::ImportConfig {
+            max_rows: 2,
+            ..Default::default()
+        };
+        let got = all(b"t\na\nb\nc\nd\n", Format::Csv, b',', &cfg);
+        assert_eq!(got.len(), 3);
+        assert_eq!(
+            got[2],
+            Err(ReadError::Fatal {
+                line: 4,
+                message: "This file has more than 2 rows.".into()
+            })
+        );
+        let got = all(b"[{}, {}, {}]", Format::Json, b',', &cfg);
+        assert_eq!(
+            got[2],
+            Err(ReadError::Fatal {
+                line: 3,
+                message: "This file has more than 2 rows.".into()
+            })
+        );
+        let got = all(b"[{}, {}", Format::Json, b',', &Default::default());
+        assert!(
+            matches!(got.last(), Some(Err(ReadError::Fatal { .. }))),
+            "an unclosed array: {got:?}"
+        );
     }
 }
