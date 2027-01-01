@@ -4135,3 +4135,98 @@ fn the_matcher_finds_a_canary_however_its_carried() {
     );
     assert!(all(other.as_bytes()).iter().all(|(place, ..)| place == "y"));
 }
+
+/// A transfer carries its creator's data: its file, its name and its ledger (a row's source
+/// key and message quote the file). With canaries in each, the Admin's transfer is read by
+/// every swept caller on every route that shows any of it, and the list: only the Admin,
+/// its creator, sees them; everyone else is refused or finds it missing, and never sees
+/// one. Steps 7 and 8 revisit this when row messages quote cells and exports carry
+/// documents.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_transfer_shows_its_data_to_its_creator_alone(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let fx = fixtures(common::heavy(opts, connect).await).await;
+    let (file, name) = (fx.plant("transfer-file"), fx.plant("transfer-name"));
+    let (key, message) = (fx.plant("transfer-key"), fx.plant("transfer-message"));
+    let csv = format!("title\r\n{file}\r\n");
+    let body = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}.csv\"\r\n\r\n{csv}\r\n--b--\r\n"
+    );
+    let uri = format!("/api/admin/transfers?collection={VAULT}");
+    let admin = fx.w.site.admin.clone();
+    let (status, json) =
+        fx.w.site
+            .send(&Method::POST, &uri, Some(&body), Some(&admin))
+            .await;
+    assert_eq!(status, 201, "{json}");
+    let id = id_of(&json);
+    let row = tachyon_db::transfers::LedgerRow {
+        phase: "write".into(),
+        seq: 0,
+        line: Some(2),
+        source_key: Some(key),
+        outcome: "failed".into(),
+        collection_id: None,
+        document_id: None,
+        notes: Some(json!([{"path": "title", "message": message, "code": "x"}])),
+    };
+    let mut conn = fx.w.pool().acquire().await.unwrap();
+    tachyon_db::transfers::insert_rows_in(&mut conn, id.parse().unwrap(), "dry", &[row])
+        .await
+        .unwrap();
+    drop(conn);
+
+    let mut labels: Vec<&str> = VIEWERS.to_vec();
+    labels.extend(CURATORS);
+    labels.extend(AUTHORS);
+    let mut callers = pick(&fx, &labels);
+    callers.push(admin_caller(&fx));
+    let at = format!("/api/admin/transfers/{id}");
+    let uris = [
+        at.clone(),
+        format!("{at}/rows"),
+        format!("{at}/report.csv"),
+        format!("{at}/file"),
+    ];
+    let mut log = Log::default();
+    for caller in &callers {
+        let admin = caller.sees == Sees::Admin;
+        for uri in &uris {
+            let raw = fx
+                .check(caller, Method::GET, uri, None, &[], &mut log)
+                .await;
+            let want: &[u16] = if admin { &[200] } else { &[401, 403, 404] };
+            assert!(
+                want.contains(&raw.status.as_u16()),
+                "GET {uri} as {}: {}",
+                caller.label,
+                raw.status
+            );
+        }
+        let raw = fx
+            .check(
+                caller,
+                Method::GET,
+                "/api/admin/transfers",
+                None,
+                &[],
+                &mut log,
+            )
+            .await;
+        let listed = raw.json()["docs"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|t| t["id"] == id.as_str()));
+        assert_eq!(listed, admin, "the list as {}", caller.label);
+    }
+    log.assert_clean("a transfer's data");
+    for place in [
+        "transfer-file",
+        "transfer-name",
+        "transfer-key",
+        "transfer-message",
+    ] {
+        assert!(log.saw("Admin", place), "the Admin never saw {place}");
+    }
+}
