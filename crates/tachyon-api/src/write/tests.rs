@@ -213,6 +213,7 @@ async fn a_dry_create_stores_no_file(pool: PgPool) {
         .await
         .unwrap();
     drop(conn);
+    assert!(ready.claimed().is_none(), "a spooled file isn't claimed");
     let stored = ready.persist(&ctx).await.unwrap();
     assert!(stored.is_none(), "a dry run stores nothing");
     taken_or_abandoned(
@@ -232,4 +233,112 @@ async fn a_dry_create_stores_no_file(pool: PgPool) {
     assert_eq!(files, 0, "no file row");
     let stored = std::fs::read_dir(dir.path().join("store")).unwrap().count();
     assert_eq!(stored, 0, "nothing in storage");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_dry_create_claims_no_client_file(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(
+        &pool,
+        dir.path(),
+        &[json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]})],
+    )
+    .await;
+    let access = admin(&state).await;
+    let ctx = WriteCtx {
+        state: &state,
+        access: &access,
+    };
+    let media = collection(&state, "media");
+    // A file issued to Ada and put by her client, waiting to be claimed.
+    let new = tachyon_db::files::NewFile {
+        collection_id: media.id,
+        storage: "default",
+        filename: "a.png",
+        scope: "",
+        mime_type: "image/png",
+        filesize: 10,
+        width: None,
+        height: None,
+        focal: (50.0, 50.0),
+        blurhash: None,
+        sha256: None,
+        stored_sha256: None,
+        issued_to: Some((access.user_id().unwrap(), None)),
+        document: None,
+    };
+    let staging = tachyon_media::storage::staging_key();
+    let issued = tachyon_db::files::issue(&pool, &new, &staging, |id, name| {
+        tachyon_media::storage::object_key(None, "media", id, name).map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap();
+    let tachyon_db::files::Issued::Reserved(file) = issued else {
+        panic!("not issued");
+    };
+    let put = dir.path().join("put.png");
+    std::fs::write(&put, b"0123456789").unwrap();
+    let storage = state.media.storages.get("default").unwrap();
+    storage.put_file(&staging, &put, "image/png").await.unwrap();
+    let input = Input::Upload {
+        payload: json!({"alt": "a"}),
+        file: Incoming::Client(
+            crate::uploads::ClientFile {
+                filename: file.filename.clone(),
+            },
+            None,
+        ),
+    };
+    let opts = WriteOpts {
+        dry: true,
+        ..WriteOpts::new(DocCopy::Published)
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let ready = prepare_create(&mut conn, &ctx, &media, input, &opts).await;
+    assert!(ready.is_ok(), "judged without its file");
+    let after = tachyon_db::files::get(&pool, file.id).await.unwrap();
+    assert_eq!(after.state, file.state, "still waiting to be claimed");
+    assert!(
+        storage.head(&staging).await.is_ok(),
+        "what the client put is still there"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_dry_create_fetches_no_pasted_url(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(
+        &pool,
+        dir.path(),
+        &[json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]})],
+    )
+    .await;
+    let access = admin(&state).await;
+    let ctx = WriteCtx {
+        state: &state,
+        access: &access,
+    };
+    let media = collection(&state, "media");
+    // A loopback address: a fetch is refused, so passing shows none was tried.
+    let input = Input::Upload {
+        payload: json!({"alt": "a"}),
+        file: Incoming::Url("http://127.0.0.1:1/a.png".into(), None),
+    };
+    let dry = WriteOpts {
+        dry: true,
+        ..WriteOpts::new(DocCopy::Published)
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        prepare_create(&mut conn, &ctx, &media, input, &dry)
+            .await
+            .is_ok()
+    );
+    let input = Input::Upload {
+        payload: json!({"alt": "a"}),
+        file: Incoming::Url("http://127.0.0.1:1/a.png".into(), None),
+    };
+    let real = WriteOpts::new(DocCopy::Published);
+    let fetched = prepare_create(&mut conn, &ctx, &media, input, &real).await;
+    assert!(fetched.is_err(), "a real run fetches it, and is refused");
 }

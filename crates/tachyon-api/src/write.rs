@@ -16,9 +16,9 @@ use uuid::Uuid;
 use tachyon_core::auth::Action;
 use tachyon_core::merged;
 use tachyon_core::validate::fill_caller;
-use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Document, FileChange, Prepared};
+use tachyon_db::{DbError, DocCopy};
 
 use crate::access::Access;
 use crate::documents::{mode_for, paused, record, sent_id, unique_error, unknown_first};
@@ -45,19 +45,21 @@ pub(crate) struct WriteCtx<'a> {
 
 /// How a write is made. `copy` is the copy it writes, as `Access::write_copy` decides, so
 /// there's no default for it.
-#[expect(
-    dead_code,
-    reason = "the update and import paths read the rest as they land"
-)]
 pub(crate) struct WriteOpts {
     pub copy: DocCopy,
+    #[expect(dead_code, reason = "the update path reads it")]
     pub skip_unchanged: bool,
+    #[expect(dead_code, reason = "the update path reads it")]
     pub seen: Option<OffsetDateTime>,
+    #[expect(dead_code, reason = "the WordPress import reads it")]
     pub owner: Option<Uuid>,
+    #[expect(dead_code, reason = "the import reads it")]
     pub transfer: Option<Uuid>,
-    /// Stores no file.
+    /// Stores no file, and neither fetches a pasted URL nor claims a client's file.
     pub dry: bool,
+    #[expect(dead_code, reason = "the update path reads it")]
     pub lock: Option<LockCheck>,
+    #[expect(dead_code, reason = "the import reads it")]
     pub client_id: Option<Uuid>,
 }
 
@@ -112,9 +114,13 @@ pub(crate) struct Written {
 }
 
 /// Every read and check a create makes, through `conn`: nothing written, no file stored.
-/// A file a client put in storage, claimed here, is given up if this refuses. The handler
-/// runs the same steps with a connection for each side of the file, so none is held while
-/// it's fetched or decoded, and gives a claimed file up if the write then fails.
+/// A file a client put in storage, claimed here, is given up if this refuses; after it
+/// returns, the caller gives it up (`CreateReady::claimed`) if the write fails.
+///
+/// `conn` is held while a file is fetched, claimed or decoded, and a claim opens a second
+/// pool connection of its own. So a caller with files (the handler, and the import's media)
+/// runs the three steps itself, `judge_create`, `CreateJudged::checked` and
+/// `CreateChecked::ready`, holding no connection across the middle one.
 #[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn prepare_create(
     conn: &mut PgConnection,
@@ -123,19 +129,20 @@ pub(crate) async fn prepare_create(
     input: Input,
     opts: &WriteOpts,
 ) -> Result<CreateReady, ApiError> {
-    let checked = judge_create(conn, ctx, c, input, opts)
+    let checked = judge_create(Some(&mut *conn), ctx, c, input, opts)
         .await?
         .checked(ctx)
         .await?;
     let claimed = checked.claimed();
-    let ready = checked.ready(conn, ctx).await;
+    let ready = checked.ready(Some(conn), ctx).await;
     or_give_up(ctx.state, claimed, ready).await
 }
 
 /// `prepare_create` up to its file: the body settled, its Markdown turned into links, its
-/// field rules and the checks a paste gets before it's fetched.
+/// field rules and the checks a paste gets before it's fetched. Reads through `conn`, or
+/// the pool when `None`.
 pub(crate) async fn judge_create(
-    conn: &mut PgConnection,
+    mut conn: Option<&mut PgConnection>,
     ctx: &WriteCtx<'_>,
     c: &Arc<Collection>,
     input: Input,
@@ -153,14 +160,14 @@ pub(crate) async fn judge_create(
     folders::normalise(c, &mut body);
     let moves = folders::moves(c, &body);
     require_file(c, file.is_some())?;
-    from_markdown(Some(&mut *conn), state, access, c, &mut body, None).await?;
+    from_markdown(conn.as_deref_mut(), state, access, c, &mut body, None).await?;
     access.writes(c, &body, Action::Create, None)?;
     // Only once the client's own fields pass, so a `$user.id` field is never theirs to send.
     fill_caller(c.schema.data(), &mut body, access.user_id());
     if file.is_some() {
         unknown_first(access, c, &body, None)?;
     }
-    let targets = link_targets(Some(&mut *conn), state, c).await?;
+    let targets = link_targets(conn.as_deref_mut(), state, c).await?;
     let judged = CreateJudged {
         c: c.clone(),
         copy: opts.copy,
@@ -181,7 +188,7 @@ pub(crate) async fn judge_create(
         let sets = json!({"filename": "", "mimeType": "", "filesize": 0});
         access.writes(c, &sets, Action::Create, None)?;
         let prepared = judged.judge(access, None)?;
-        check_links(Some(&mut *conn), state, access, c, &prepared, &Held::new()).await?;
+        check_links(conn, state, access, c, &prepared, &Held::new()).await?;
     }
     Ok(judged)
 }
@@ -207,9 +214,15 @@ impl CreateJudged {
     }
 
     /// Its file checked and decoded, once the write is allowed; reads no connection of the
-    /// caller's, so none is held while a URL is fetched or an image decoded.
+    /// caller's, so none is held while a URL is fetched or an image decoded. A dry run
+    /// fetches no URL and claims no client's file, which a claim would use up: it's judged
+    /// without what the file sets, as a paste is before its fetch. A spooled file is checked.
     pub(crate) async fn checked(mut self, ctx: &WriteCtx<'_>) -> Result<CreateChecked, ApiError> {
-        let checked = match (&self.c.schema.upload, self.file.take()) {
+        let file = self
+            .file
+            .take()
+            .filter(|f| !self.dry || matches!(f, Incoming::Spooled(_)));
+        let checked = match (&self.c.schema.upload, file) {
             (Some(u), Some(file)) => Some(
                 file.checked(ctx.state, ctx.access, &self.c, u, None)
                     .await?,
@@ -229,11 +242,11 @@ impl CreateChecked {
         self.checked.as_ref().and_then(Checked::claimed)
     }
 
-    /// The rest of `prepare_create`, through `conn`: judged with what the file sets, its
-    /// links checked, a taken id refused before a file is stored for it.
+    /// The rest of `prepare_create`, through `conn` (the pool when `None`): judged with what
+    /// the file sets, its links checked, a taken id refused before a file is stored for it.
     pub(crate) async fn ready(
         self,
-        conn: &mut PgConnection,
+        mut conn: Option<&mut PgConnection>,
         ctx: &WriteCtx<'_>,
     ) -> Result<CreateReady, ApiError> {
         let WriteCtx { state, access } = *ctx;
@@ -245,12 +258,26 @@ impl CreateChecked {
             _ => None,
         };
         let prepared = judged.judge(access, would.as_ref())?;
-        check_links(Some(&mut *conn), state, access, c, &prepared, &Held::new()).await?;
+        check_links(
+            conn.as_deref_mut(),
+            state,
+            access,
+            c,
+            &prepared,
+            &Held::new(),
+        )
+        .await?;
         // A taken id is refused before a file is stored for it; checked again below.
         if let Some(id) = judged.sent
             && checked.is_some()
         {
-            documents::check_client_id_in(conn, id).await?;
+            match conn {
+                Some(conn) => documents::check_client_id_in(conn, id).await?,
+                None => {
+                    let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
+                    documents::check_client_id_in(&mut conn, id).await?;
+                }
+            }
         }
         Ok(CreateReady {
             judged,
@@ -261,6 +288,13 @@ impl CreateChecked {
 }
 
 impl CreateReady {
+    /// The file a client put in storage, claimed while preparing, for the caller to give up
+    /// (`uploads::or_give_up`) if the write fails after.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
+    pub(crate) fn claimed(&self) -> Option<Uuid> {
+        self.checked.as_ref().and_then(Checked::claimed)
+    }
+
     /// Its file stored, outside any transaction: none without one, or for a dry run. The
     /// caller gives it up if the write doesn't commit (`uploads::taken_or_abandoned`).
     pub(crate) async fn persist(&self, ctx: &WriteCtx<'_>) -> Result<Option<Stored>, ApiError> {

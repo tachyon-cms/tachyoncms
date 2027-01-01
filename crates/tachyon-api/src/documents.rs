@@ -374,21 +374,14 @@ pub async fn create(
         access: &access,
     };
     let opts = WriteOpts::new(copy);
-    // A connection for the reads on each side of the file, none held while it's fetched or
-    // decoded.
-    let judged = {
-        let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
-        write::judge_create(&mut conn, &ctx, &c, body, &opts).await?
-    };
+    // Read through the pool, so no connection is held while a file is fetched or decoded.
+    let judged = write::judge_create(None, &ctx, &c, body, &opts).await?;
     // Decoded only once the write is allowed.
     let checked = judged.checked(&ctx).await?;
     // A file a client put in storage, claimed above, is given up if the write is refused.
     let claimed = checked.claimed();
     let written = async {
-        let ready = {
-            let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
-            checked.ready(&mut conn, &ctx).await?
-        };
+        let ready = checked.ready(None, &ctx).await?;
         let stored = ready.persist(&ctx).await?;
         taken_or_abandoned(
             &state,
