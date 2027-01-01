@@ -110,6 +110,64 @@ fn open(path: &Path, gzip: bool) -> Result<Box<dyn Read>, ApiError> {
     })
 }
 
+/// Counts the bytes read through it, into a counter another thread may read.
+struct Counted<R> {
+    inner: R,
+    read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// Refuses to read past `cap` bytes: a gzipped source past the decompressed limit.
+struct Capped<R> {
+    inner: R,
+    left: u64,
+    cap: u64,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.left = self.left.checked_sub(n as u64).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "the file is larger than {} bytes once uncompressed",
+                self.cap
+            ))
+        })?;
+        Ok(n)
+    }
+}
+
+/// The stored source at `path` to read rows from: uncompressed when `gzip`, and then
+/// refused past `cap` bytes, as the upload checked, so a file swapped in storage can't grow
+/// past it. `read` counts the bytes read from the file itself, for progress.
+pub(crate) fn source(
+    path: &Path,
+    gzip: bool,
+    cap: u64,
+    read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) -> Result<impl BufRead + Send + use<>, ApiError> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| ApiError::Internal(format!("can't read a spooled import: {e}")))?;
+    let counted = BufReader::new(Counted { inner: file, read });
+    let plain: Box<dyn Read + Send> = match gzip {
+        true => Box::new(MultiGzDecoder::new(counted)),
+        false => Box::new(counted),
+    };
+    Ok(BufReader::new(Capped {
+        inner: plain,
+        left: cap,
+        cap,
+    }))
+}
+
 /// Reads a gzipped file through to its end, refusing it once it passes `cap` bytes
 /// uncompressed (a decompression bomb) or turns out not to be gzip after all.
 pub(crate) fn check_gzip(path: &Path, cap: u64) -> Result<(), ApiError> {
@@ -291,7 +349,6 @@ pub(crate) enum ReadError {
 /// held: a CSV with `delimiter` and a header row, a JSON array element by element, or
 /// NDJSON line by line. A row past `max_row_bytes` is scanned to its end, unkept, and is
 /// that row's error; past `max_rows` rows the read is fatal.
-#[cfg_attr(not(test), expect(dead_code, reason = "the import job reads it"))]
 pub(crate) fn rows<R: BufRead>(
     src: R,
     format: Format,
@@ -962,6 +1019,28 @@ mod tests {
             matches!(&got[1].as_ref().unwrap().cells, RowCells::Bad(m) if m.contains("object"))
         );
         assert_eq!(got.len(), 3);
+    }
+
+    #[test]
+    fn a_gzipped_source_stops_at_its_cap() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let plain = "title\n".to_owned() + &"row\n".repeat(1000);
+        file.write_all(&gz(plain.as_bytes())).unwrap();
+        let read = std::sync::Arc::default();
+        let src = source(file.path(), true, 100, read).unwrap();
+        let got: Vec<_> = rows(src, Format::Csv, b',', &Default::default()).collect();
+        assert!(
+            matches!(got.last(), Some(Err(ReadError::Fatal { message, .. })) if message.contains("100 bytes")),
+            "{:?}",
+            got.last()
+        );
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let src = source(file.path(), true, 1 << 20, read.clone()).unwrap();
+        assert_eq!(
+            rows(src, Format::Csv, b',', &Default::default()).count(),
+            1000
+        );
+        assert!(read.load(std::sync::atomic::Ordering::Relaxed) > 0);
     }
 
     #[test]

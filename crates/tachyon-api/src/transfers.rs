@@ -29,7 +29,10 @@ use uuid::Uuid;
 use crate::access::{Access, Reach};
 use crate::auth::principal::Principal;
 use crate::export::escape_cell;
+use crate::import::map::{Options, mapping};
+use crate::import::plan::check_options;
 use crate::import::read::{self, Format};
+use crate::import::{self, Pass};
 use crate::names::{Named, names};
 use crate::uploads::{Incoming, UploadBody};
 use crate::{ApiError, AppState, ImportConfig};
@@ -610,6 +613,164 @@ pub async fn delete(
         true => Ok(StatusCode::NO_CONTENT),
         false => Err(running()),
     }
+}
+
+/// 409 `changed`: what a run would do is no longer what its dry run checked.
+fn changed(message: &str) -> ApiError {
+    ApiError::Conflict(message.into()).coded("changed")
+}
+
+/// `POST /api/admin/transfers/{id}/dry-run` with the import's options: checks them against
+/// the collection and the file's columns, keeps them, and queues the dry run, whose batches
+/// write through the write core as the transfer's creator and always roll back [M16].
+/// Answers 202 `{transfer}`.
+pub async fn dry_run(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let caller = principal.identity().map(|i| i.user_id);
+    let (t, access) = visible(&state, principal, &id).await?;
+    if t.kind != "import" || t.format == Format::Wxr.as_str() {
+        return Err(ApiError::BadRequest(
+            "Only a CSV or JSON import has a dry run here.".into(),
+        ));
+    }
+    let options: Options = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::BadRequest(format!("The options can't be read: {e}")))?;
+    if options
+        .delimiter
+        .is_some_and(|d| !matches!(d, ',' | ';' | '\t'))
+    {
+        return Err(ApiError::BadRequest(
+            "`delimiter` is `,`, `;` or a tab.".into(),
+        ));
+    }
+    let c = crate::documents::collection(&state, &options.collection)?;
+    if t.collection_id != Some(c.id) {
+        return Err(ApiError::Validation(vec![FieldError {
+            path: "collection".into(),
+            message: "This file was uploaded for another collection.".into(),
+        }]));
+    }
+    check_options(&c, &options).map_err(ApiError::Validation)?;
+    let columns = import::stored_columns(&state, &t).await?;
+    let m = mapping(&c, &columns, &options.map, state.allow_id_on_create)
+        .map_err(ApiError::Validation)?;
+    if let Some(f) = &options.match_field
+        && !m
+            .columns
+            .iter()
+            .any(|(_, p)| p.as_ref().is_some_and(|p| p.dotted() == *f))
+    {
+        return Err(ApiError::Validation(vec![FieldError {
+            path: "matchField".into(),
+            message: format!("No column goes to {f}, so rows can't be matched."),
+        }]));
+    }
+    let stored = serde_json::to_value(&options).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let plan = import::schema_versions(&c);
+    let by = caller.unwrap_or(t.created_by);
+    let key = access.key_id();
+    let started = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+        if !transfers::begin_dry_in(tx, t.id, &stored, &plan).await? {
+            return Ok(End::Rollback(false));
+        }
+        import::queue(tx, &t, Pass::Dry, by, key).await?;
+        Ok(End::Commit(true))
+    })
+    .await?;
+    if !started {
+        return Err(match t.state.as_str() {
+            "running" | "dry_running" => running(),
+            _ => ApiError::Conflict("This import has run; resume it instead.".into()).coded("ran"),
+        });
+    }
+    accepted(&state, &access, t.id).await
+}
+
+/// 202 `{transfer}` with transfer `id` as it is now.
+async fn accepted(
+    state: &AppState,
+    access: &Access,
+    id: Uuid,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let t = transfers::get(&state.pool, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let names = names(state, access, &[t.created_by]).await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"transfer": transfer_json(state, &t, &names)})),
+    ))
+}
+
+/// `POST /api/admin/transfers/{id}/run`: runs the reviewed dry run's options for real. A
+/// body, if sent, must be those options. 409 `changed` when they differ, when the
+/// collection's schema changed since the dry run, or when no finished dry run stands (one
+/// cancelled, say): dry-run again [M5, M16]. Answers 202 `{transfer}`.
+pub async fn run(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let caller = principal.identity().map(|i| i.user_id);
+    let (t, access) = visible(&state, principal, &id).await?;
+    let stored: Option<Options> = t
+        .options
+        .clone()
+        .and_then(|o| serde_json::from_value(o).ok());
+    if !body.trim_ascii().is_empty() {
+        let sent: Options = serde_json::from_slice(&body)
+            .map_err(|e| ApiError::BadRequest(format!("The options can't be read: {e}")))?;
+        if stored.as_ref() != Some(&sent) {
+            return Err(changed(
+                "These aren't the options the dry run checked. Dry-run again.",
+            ));
+        }
+    }
+    match t.state.as_str() {
+        "reviewed" => {}
+        "running" | "dry_running" => return Err(running()),
+        "done" => return Err(ApiError::Conflict("This import is done.".into()).coded("done")),
+        _ if t.progress.get("pass").and_then(Value::as_str) == Some("real") => {
+            return Err(
+                ApiError::Conflict("This import has run; resume it instead.".into()).coded("ran"),
+            );
+        }
+        _ => {
+            return Err(changed(
+                "There's no finished dry run to run. Dry-run again.",
+            ));
+        }
+    }
+    let c = t.collection_id.and_then(|id| state.schemas.get_by_id(id));
+    let plan = t.plan.clone().unwrap_or_default();
+    if c.as_deref()
+        .is_none_or(|c| import::schema_changed(c, &plan))
+    {
+        return Err(changed(
+            "The collection changed since the dry run. Dry-run again.",
+        ));
+    }
+    let by = caller.unwrap_or(t.created_by);
+    let key = access.key_id();
+    let started = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+        if !transfers::begin_real_in(tx, t.id).await? {
+            return Ok(End::Rollback(false));
+        }
+        import::queue(tx, &t, Pass::Real, by, key).await?;
+        Ok(End::Commit(true))
+    })
+    .await?;
+    if !started {
+        return Err(changed(
+            "There's no finished dry run to run. Dry-run again.",
+        ));
+    }
+    accepted(&state, &access, t.id).await
 }
 
 fn running() -> ApiError {

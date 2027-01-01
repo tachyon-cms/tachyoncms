@@ -105,9 +105,14 @@ pub(crate) struct Mapping {
     pub notes: Vec<PlanNote>,
 }
 
-/// Fields a source can't set: the server sets them. An upload's file fields included.
+/// Fields a source can't set: the server sets them. An upload's file fields included, and
+/// its focal point: moving it edits the image, which needs its file made outside any
+/// transaction, so an import leaves it to the admin (and a re-imported export, which has
+/// the column, still goes through).
 fn server_set(c: &Collection, name: &str) -> bool {
-    let upload = c.schema.upload.is_some() && tachyon_core::uploads::SERVER_SET.contains(&name);
+    let file = ["focalX", "focalY", tachyon_core::uploads::UPLOAD_EDITS];
+    let upload = c.schema.upload.is_some()
+        && (tachyon_core::uploads::SERVER_SET.contains(&name) || file.contains(&name));
     upload || matches!(name, "createdAt" | "updatedAt" | "status")
 }
 
@@ -532,8 +537,11 @@ mod tests {
     use crate::import::read::{RowCells, SourceRow};
 
     fn collection(fields: Value) -> Collection {
-        let schema = serde_json::from_value(json!({"slug": "products", "fields": fields}))
-            .expect("a schema");
+        collection_with(json!({"slug": "products", "fields": fields}))
+    }
+
+    fn collection_with(schema: Value) -> Collection {
+        let schema = serde_json::from_value(schema).expect("a schema");
         Collection {
             id: Uuid::now_v7(),
             schema: Json(schema),
@@ -671,6 +679,32 @@ mod tests {
             json!({"id": "x", "title": "t"}),
             "id stays for the match, nothing else server-set"
         );
+    }
+
+    #[test]
+    fn an_image_edit_column_is_ignored_with_a_note() {
+        let media = collection_with(
+            json!({"slug": "media", "upload": {"focalPoint": true}, "fields": [{"name": "alt", "type": "text"}]}),
+        );
+        let m = mapping(
+            &media,
+            &cols(&["id", "alt", "focalX", "focalY", "filename"]),
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+        for c in ["focalX", "focalY", "filename"] {
+            assert_eq!(target(&m, c), None, "{c}");
+        }
+        assert!(
+            m.notes
+                .iter()
+                .any(|n| n.contains("focalX") && n.contains("filename")),
+            "{:?}",
+            m.notes
+        );
+        let map = BTreeMap::from([("x".to_owned(), Some("focalX".to_owned()))]);
+        assert!(mapping(&media, &cols(&["x"]), &map, false).is_err());
     }
 
     #[test]

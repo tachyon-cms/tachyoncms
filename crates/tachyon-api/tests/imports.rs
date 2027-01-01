@@ -1,0 +1,510 @@
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::Request;
+use common::{ADMIN, PASSWORD, Res, add_user, send, send_body, signed_in};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tachyon_api::{ImportConfig, JobsConfig, Options, UploadsConfig};
+use tachyon_media::storage::{StorageConfig, Storages};
+use uuid::Uuid;
+
+/// A server with one job worker, whose files and spools sit in a directory of its own, set
+/// up with its Admin.
+struct Site {
+    raw: Router,
+    admin: Router,
+    pool: PgPool,
+    _dir: tempfile::TempDir,
+}
+
+impl Site {
+    async fn as_role(&self, email: &str, role: &str) -> Router {
+        add_user(&self.pool, email, role).await;
+        signed_in(self.raw.clone(), email).await
+    }
+}
+
+async fn site_with(pool: &PgPool, import: ImportConfig) -> Site {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    std::fs::create_dir_all(&spool).unwrap();
+    let configs = BTreeMap::from([(
+        "default".to_owned(),
+        StorageConfig::local(dir.path().join("store")),
+    )]);
+    let options = Options {
+        import,
+        jobs: JobsConfig {
+            workers: 1,
+            ..Default::default()
+        },
+        uploads: UploadsConfig {
+            temp_dir: spool,
+            storages: Arc::new(Storages::open(&configs).unwrap()),
+            ..UploadsConfig::default()
+        },
+        ..Options::default()
+    };
+    let raw = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    common::until_time_indexes(pool).await;
+    let body = common::setup_json(pool, ADMIN, PASSWORD).await;
+    let res = send(&raw, "POST", "/api/setup", Some(&body.to_string())).await;
+    assert_eq!(res.status, 201, "setup: {}", res.json);
+    let admin = signed_in(raw.clone(), ADMIN).await;
+    Site {
+        raw,
+        admin,
+        pool: pool.clone(),
+        _dir: dir,
+    }
+}
+
+async fn site(pool: &PgPool) -> Site {
+    site_with(pool, ImportConfig::default()).await
+}
+
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> Res {
+    send(app, method, uri, body.map(|b| b.to_string()).as_deref()).await
+}
+
+async fn ok(app: &Router, method: &str, uri: &str, body: Option<Value>) -> Value {
+    let res = call(app, method, uri, body).await;
+    assert!(res.status.is_success(), "{method} {uri}: {}", res.json);
+    res.json
+}
+
+/// A collection of products with drafts: a unique `sku`, a `title`, a `price`, and the
+/// fields `extra` lists. Drafts may share a unique value; what's published can't.
+async fn products(site: &Site, extra: Value) -> Value {
+    products_in(site, true, extra).await
+}
+
+/// `products`, with drafts or without.
+async fn products_in(site: &Site, drafts: bool, extra: Value) -> Value {
+    let mut fields = vec![
+        json!({"name": "sku", "type": "text", "unique": true}),
+        json!({"name": "title", "type": "text"}),
+        json!({"name": "price", "type": "number", "label": "Price"}),
+    ];
+    if let Value::Array(more) = extra {
+        fields.extend(more);
+    }
+    let mut schema = json!({"slug": "products", "fields": fields});
+    if drafts {
+        schema["versions"] = json!({"drafts": true});
+    }
+    ok(
+        &site.admin,
+        "POST",
+        "/api/admin/collections",
+        Some(schema.clone()),
+    )
+    .await;
+    schema
+}
+
+/// Uploads `bytes` as `name` for an import into `collection`; the transfer's id.
+async fn upload(app: &Router, collection: &str, name: &str, bytes: &[u8]) -> String {
+    let (kind, body) = common::multipart(Some(bytes), name, None);
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/admin/transfers?collection={collection}"))
+        .header("content-type", kind);
+    let res = send_body(app, req, Body::from(body)).await;
+    assert_eq!(res.status, 201, "upload: {}", res.json);
+    res.json["id"].as_str().unwrap().to_owned()
+}
+
+async fn dry_run(app: &Router, id: &str, options: &Value) -> Res {
+    call(
+        app,
+        "POST",
+        &format!("/api/admin/transfers/{id}/dry-run"),
+        Some(options.clone()),
+    )
+    .await
+}
+
+async fn run(app: &Router, id: &str) -> Res {
+    call(app, "POST", &format!("/api/admin/transfers/{id}/run"), None).await
+}
+
+async fn transfer(app: &Router, id: &str) -> Value {
+    ok(app, "GET", &format!("/api/admin/transfers/{id}"), None).await
+}
+
+async fn ledger(app: &Router, id: &str, pass: &str) -> Vec<Value> {
+    let j = ok(
+        app,
+        "GET",
+        &format!("/api/admin/transfers/{id}/rows?pass={pass}&limit=100"),
+        None,
+    )
+    .await;
+    j["docs"].as_array().unwrap().clone()
+}
+
+/// Uploads, dry-runs and (with `real`) runs `bytes` with `options`, waiting each out; the
+/// transfer's id.
+async fn import(site: &Site, app: &Router, bytes: &[u8], options: &Value, real: bool) -> String {
+    let id = upload(app, options["collection"].as_str().unwrap(), "p.csv", bytes).await;
+    let res = dry_run(app, &id, options).await;
+    assert_eq!(res.status, 202, "dry run: {}", res.json);
+    common::run_due(&site.pool).await;
+    let t = transfer(app, &id).await;
+    assert_eq!(t["state"], "reviewed", "{t}");
+    if real {
+        let res = run(app, &id).await;
+        assert_eq!(res.status, 202, "run: {}", res.json);
+        common::run_due(&site.pool).await;
+        let t = transfer(app, &id).await;
+        assert_eq!(t["state"], "done", "{t}");
+    }
+    id
+}
+
+async fn count(pool: &PgPool, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+async fn documents(pool: &PgPool) -> i64 {
+    count(pool, "SELECT count(*) FROM documents d JOIN collections c ON c.id = d.collection_id WHERE c.slug = 'products'").await
+}
+
+async fn versions(pool: &PgPool) -> i64 {
+    count(pool, "SELECT count(*) FROM versions").await
+}
+
+fn csv_of(rows: &[&str]) -> Vec<u8> {
+    let mut out = "sku,title,Price\n".to_owned();
+    for r in rows {
+        out.push_str(r);
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+fn ten() -> Vec<u8> {
+    let rows: Vec<String> = (1..=10).map(|i| format!("S-{i},Thing {i},{i}.5")).collect();
+    csv_of(&rows.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_csv_imports_and_reports_bad_rows_by_line(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let mut rows: Vec<String> = (1..=10).map(|i| format!("S-{i},Thing {i},{i}")).collect();
+    rows[3] = "S-4,Thing 4,1.234,50".into();
+    rows[6] = "S-7,Thing 7,lots".into();
+    let file = "sku,title,Price\n".to_owned()
+        + &rows.join("\n").replace("1.234,50", "\"1.234,50\"")
+        + "\n";
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &site.admin, file.as_bytes(), &options, true).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["counts"], json!({"created": 8, "failed": 2}), "{t}");
+    assert_eq!(documents(&pool).await, 8);
+    let failed: Vec<Value> = ledger(&site.admin, &id, "real")
+        .await
+        .into_iter()
+        .filter(|r| r["outcome"] == "failed")
+        .collect();
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0]["line"], 5, "the header is line 1");
+    assert_eq!(
+        failed[0]["notes"][0]["path"], "Price",
+        "the column, not the field"
+    );
+    assert!(
+        failed[0]["notes"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("1.234,50")
+    );
+    assert_eq!(failed[1]["line"], 8);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_dry_run_writes_nothing_and_matches_the_real_run(pool: PgPool) {
+    let site = site(&pool).await;
+    products_in(&site, false, json!([])).await;
+    let mut file = ten();
+    file.extend_from_slice(b"S-1,Again,1\n");
+    let options = json!({"collection": "products", "mode": "create"});
+    let jobs = "SELECT count(*) FROM jobs WHERE kind <> 'import'";
+    let before = (
+        documents(&pool).await,
+        versions(&pool).await,
+        count(&pool, jobs).await,
+    );
+    let id = import(&site, &site.admin, &file, &options, false).await;
+    let after = (
+        documents(&pool).await,
+        versions(&pool).await,
+        count(&pool, jobs).await,
+    );
+    assert_eq!(before, after, "the dry run wrote nothing");
+    let t = transfer(&site.admin, &id).await;
+    let dry = t["plan"]["counts"].clone();
+    assert_eq!(dry["would_create"], 10, "{t}");
+    assert_eq!(dry["failed"], 1, "the second S-1 clashes: {t}");
+    let res = run(&site.admin, &id).await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    common::run_due(&pool).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["counts"]["created"], dry["would_create"]);
+    assert_eq!(t["counts"]["failed"], dry["failed"]);
+    assert!(
+        ledger(&site.admin, &id, "dry").await.is_empty(),
+        "the run took the dry rows away"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_second_identical_run_records_no_versions(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let mut rows: Vec<String> = (1..=10)
+        .map(|i| format!("S-{i},Thing {i},{i},published"))
+        .collect();
+    let header = "sku,title,Price,_status\n";
+    let file = |rows: &[String]| (header.to_owned() + &rows.join("\n") + "\n").into_bytes();
+    let options =
+        json!({"collection": "products", "mode": "upsert", "matchField": "sku", "publish": true});
+    let first = import(&site, &site.admin, &file(&rows), &options, true).await;
+    let t = transfer(&site.admin, &first).await;
+    assert_eq!(t["counts"], json!({"created": 10}), "{t}");
+    let published = count(&pool, "SELECT count(*) FROM documents d JOIN collections c ON c.id = d.collection_id WHERE c.slug = 'products' AND d.published IS NOT NULL").await;
+    assert_eq!(published, 10, "each row published");
+    let kept = versions(&pool).await;
+    let second = import(&site, &site.admin, &file(&rows), &options, true).await;
+    let t = transfer(&site.admin, &second).await;
+    assert_eq!(t["counts"], json!({"unchanged": 10}), "{t}");
+    assert_eq!(
+        versions(&pool).await,
+        kept,
+        "no version for a row that changed nothing"
+    );
+    // Three rows fixed: only they change.
+    for i in [2, 5, 8] {
+        rows[i] = format!("S-{},Better {},{},published", i + 1, i + 1, i + 1);
+    }
+    let third = import(&site, &site.admin, &file(&rows), &options, true).await;
+    let t = transfer(&site.admin, &third).await;
+    assert_eq!(t["counts"], json!({"unchanged": 7, "updated": 3}), "{t}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn run_with_other_options_than_the_dry_run_is_409_changed(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &site.admin, &ten(), &options, false).await;
+    let other = json!({"collection": "products", "mode": "upsert", "matchField": "sku"});
+    let res = call(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/run"),
+        Some(other),
+    )
+    .await;
+    assert_eq!(res.status, 409, "{}", res.json);
+    assert_eq!(res.json["code"], "changed");
+    let res = call(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/run"),
+        Some(options),
+    )
+    .await;
+    assert_eq!(res.status, 202, "the same options run: {}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_schema_change_after_the_dry_run_is_409_changed(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut schema = products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &site.admin, &ten(), &options, false).await;
+    schema["fields"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "colour", "type": "text"}));
+    ok(
+        &site.admin,
+        "PUT",
+        "/api/admin/collections/products",
+        Some(json!({"schema": schema})),
+    )
+    .await;
+    common::run_due(&pool).await;
+    let res = run(&site.admin, &id).await;
+    assert_eq!(res.status, 409, "{}", res.json);
+    assert_eq!(res.json["code"], "changed");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stale_run_stops_at_its_fence(pool: PgPool) {
+    let cfg = ImportConfig {
+        batch_rows: 50,
+        ..ImportConfig::default()
+    };
+    let site = site_with(&pool, cfg).await;
+    products(&site, json!([])).await;
+    let rows: Vec<String> = (1..=120).map(|i| format!("S-{i},Thing {i},{i}")).collect();
+    let file = csv_of(&rows.iter().map(String::as_str).collect::<Vec<_>>());
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &site.admin, &file, &options, false).await;
+    let transfer_id: Uuid = id.parse().unwrap();
+    let pause = tachyon_api::pause_next_batch(transfer_id);
+    let res = run(&site.admin, &id).await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'import'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pause.reached().await;
+    // Another run takes the transfer over, waiting on the fence the paused batch holds.
+    let taker = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            sqlx::query("UPDATE transfers SET attempt = attempt + 1 WHERE id = $1")
+                .bind(transfer_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        })
+    };
+    common::until_lock_wait(&pool, "%attempt = attempt + 1%").await;
+    pause.resume();
+    taker.await.unwrap();
+    common::run_due(&pool).await;
+    assert_eq!(
+        documents(&pool).await,
+        50,
+        "the batch that held the fence, and no later one"
+    );
+    assert_eq!(ledger(&site.admin, &id, "real").await.len(), 50);
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM jobs WHERE kind = 'import' ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "done", "its job ended");
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(
+        t["state"], "running",
+        "the run that took it over owns it: {t}"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_deadlock_replays_row_by_row(pool: PgPool) {
+    let site = site(&pool).await;
+    ok(
+        &site.admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "brands", "fields": [
+        {"name": "name", "type": "text"}, {"name": "slug", "type": "slug"}]})),
+    )
+    .await;
+    products(
+        &site,
+        json!([{"name": "brand", "type": "relationship", "relationTo": "brands"}]),
+    )
+    .await;
+    let brand = ok(
+        &site.admin,
+        "POST",
+        "/api/brands",
+        Some(json!({"name": "Acme", "slug": "acme"})),
+    )
+    .await;
+    let brand_id: Uuid = brand["id"].as_str().unwrap().parse().unwrap();
+    let file = b"sku,title,brand\nS-1,One,acme\nS-2,Two,acme\n";
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &site.admin, file, &options, false).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["plan"]["counts"], json!({"would_create": 2}), "{t}");
+    // An editor's write holds the brand while the batch wants it.
+    let mut editor = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *editor).await.unwrap();
+    sqlx::query("SELECT id FROM documents WHERE id = $1 FOR UPDATE")
+        .bind(brand_id)
+        .execute(&mut *editor)
+        .await
+        .unwrap();
+    let res = run(&site.admin, &id).await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'import'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The batch waits, gives up after its lock timeout, and replays row by row, waiting again.
+    common::until_lock_wait(&pool, "%SHARE%").await;
+    until_no_lock_wait(&pool).await;
+    common::until_lock_wait(&pool, "%SHARE%").await;
+    sqlx::query("ROLLBACK").execute(&mut *editor).await.unwrap();
+    common::run_due(&pool).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "done", "{t}");
+    assert_eq!(t["counts"], json!({"created": 2}), "{t}");
+}
+
+/// Waits until no session of this test's database waits on a lock.
+async fn until_no_lock_wait(pool: &PgPool) {
+    for _ in 0..600 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if !waiting {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("a lock wait never ended");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_rows_need_the_publish_right(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let author = site.as_role("author@example.com", "author").await;
+    let file = b"sku,title,_status\nS-1,One,published\n";
+    let options = json!({"collection": "products", "mode": "create", "publish": true});
+    let id = import(&site, &author, file, &options, true).await;
+    let rows = ledger(&author, &id, "real").await;
+    assert_eq!(rows[0]["outcome"], "created", "{rows:?}");
+    assert!(rows[0]["notes"].to_string().contains("draft"), "{rows:?}");
+    let published = count(&pool, "SELECT count(*) FROM documents d JOIN collections c ON c.id = d.collection_id WHERE c.slug = 'products' AND d.published IS NOT NULL").await;
+    assert_eq!(published, 0, "left as a draft");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn rows_run_with_the_importers_rights(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([{"name": "cost", "type": "number", "access": {"create": {"role": ["admin"]}, "update": {"role": ["admin"]}}}])).await;
+    let author = site.as_role("author@example.com", "author").await;
+    let file = b"sku,title,cost\nS-1,One,\nS-2,Two,5\n";
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &author, file, &options, true).await;
+    let t = transfer(&author, &id).await;
+    assert_eq!(t["counts"], json!({"created": 1, "failed": 1}), "{t}");
+    let rows = ledger(&author, &id, "real").await;
+    assert_eq!(rows[1]["outcome"], "failed");
+    let message = rows[1]["notes"][0]["message"].as_str().unwrap();
+    assert!(message.contains("`cost`"), "{rows:?}");
+}

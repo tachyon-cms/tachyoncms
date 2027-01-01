@@ -161,8 +161,9 @@ impl From<DbError> for ApiError {
             .coded("stale"),
             DbError::SchemaChanged(id) => Self::SchemaChanged(id),
             // Two writes that met each other's locks: Postgres undid one, which may run again.
+            // A lock waited on past `lock_timeout` is the same, where a write set one.
             DbError::Sqlx(sqlx::Error::Database(e))
-                if matches!(e.code().as_deref(), Some("40P01" | "40001")) =>
+                if matches!(e.code().as_deref(), Some("40P01" | "40001" | "55P03")) =>
             {
                 Self::Conflict(TRY_AGAIN.into())
             }

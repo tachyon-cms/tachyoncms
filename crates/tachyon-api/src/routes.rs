@@ -120,6 +120,8 @@ pub enum Need {
     /// A transfer of the caller's (the Admin's for a caller who may not make one), its CSV
     /// uploaded into the row's collection, for `{id}`.
     Transfer,
+    /// The transfer's dry run has finished, with options that create in its collection.
+    Reviewed,
 }
 
 /// A request that gets past a route's validation once its `needs` exist, as

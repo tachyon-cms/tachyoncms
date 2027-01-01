@@ -60,6 +60,8 @@ pub use collections::{SKIP_REFUSED, check_upload};
 #[doc(hidden)]
 pub use documents::{Pause, pause_next_create, pause_next_update};
 pub use error::ApiError;
+#[doc(hidden)]
+pub use import::batch::pause_next_batch;
 pub use jobs::{JobsConfig, RunningJobs};
 pub use limits::{LimitsConfig, Rate, parse_rate};
 #[doc(hidden)]
@@ -477,6 +479,8 @@ fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
         .add(M::GET, "/api/admin/transfers/{id}/rows", transfers::rows, Info::read(Who::SignedIn).needs(&[Transfer]))
         .add(M::GET, "/api/admin/transfers/{id}/report.csv", transfers::report, Info::read(Who::SignedIn).needs(&[Transfer]))
         .add(M::GET, "/api/admin/transfers/{id}/file", transfers::file, Info::read(Who::SignedIn).needs(&[Transfer]))
+        .add(M::POST, "/api/admin/transfers/{id}/dry-run", transfers::dry_run, Info::write(Who::SignedIn).needs(&[Transfer]).body(r#"{"collection": "{collection}", "mode": "create"}"#))
+        .add(M::POST, "/api/admin/transfers/{id}/run", transfers::run, Info::write(Who::SignedIn).needs(&[Transfer, Reviewed]))
         .add(M::POST, "/api/admin/transfers", transfers::upload, Info::write(Who::SignedIn).needs(&[Collection]).query("collection={collection}").body(TRANSFER))
         .add(M::GET, "/api/access", access::report, Info::read(Who::Rules))
         .add(M::GET, "/api/globals/{slug}", globals::get, Info::read(Who::Rules).docs().needs(&[Global]))

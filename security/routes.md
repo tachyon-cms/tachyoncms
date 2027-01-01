@@ -44,6 +44,8 @@ While it migrates at startup, the server answers every other path with a 503 fro
 | GET | `/api/admin/transfers/{id}/rows` | SignedIn | CredentialOnly | no | Transfer |
 | GET | `/api/admin/transfers/{id}/report.csv` | SignedIn | CredentialOnly | no | Transfer |
 | GET | `/api/admin/transfers/{id}/file` | SignedIn | CredentialOnly | no | Transfer |
+| POST | `/api/admin/transfers/{id}/dry-run` | SignedIn | AnonymousWrites | no | Transfer |
+| POST | `/api/admin/transfers/{id}/run` | SignedIn | AnonymousWrites | no | Transfer, Reviewed |
 | POST | `/api/admin/transfers` | SignedIn | AnonymousWrites | no | Collection |
 | GET | `/api/access` | Rules | CredentialOnly | no |  |
 | GET | `/api/globals/{slug}` | Rules | CredentialOnly | yes | Global |

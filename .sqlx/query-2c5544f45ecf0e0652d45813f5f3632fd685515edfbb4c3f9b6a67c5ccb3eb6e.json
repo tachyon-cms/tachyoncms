@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM transfer_rows, jsonb_array_elements(notes) AS n\n           WHERE transfer_id = $1 AND pass = 'dry' AND n ->> 'code' = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2c5544f45ecf0e0652d45813f5f3632fd685515edfbb4c3f9b6a67c5ccb3eb6e"
+}

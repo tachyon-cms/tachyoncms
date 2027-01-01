@@ -1835,6 +1835,8 @@ pub const SUCCESS: &[(&str, &str, u16)] = &[
     ("GET", "/api/admin/transfers/{id}/rows", 200),
     ("GET", "/api/admin/transfers/{id}/report.csv", 200),
     ("GET", "/api/admin/transfers/{id}/file", 200),
+    ("POST", "/api/admin/transfers/{id}/dry-run", 202),
+    ("POST", "/api/admin/transfers/{id}/run", 202),
     ("GET", "/api/globals/{slug}", 200),
     ("PATCH", "/api/globals/{slug}", 200),
     ("POST", "/api/globals/{slug}/publish", 200),

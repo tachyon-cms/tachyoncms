@@ -1,6 +1,5 @@
 //! The plan of an import: its options checked, rows matched to documents under the
 //! importer's read rules, and links given by slug turned into ids.
-#![cfg_attr(not(test), expect(dead_code, reason = "the import job reads it"))]
 
 use std::collections::{HashMap, HashSet};
 

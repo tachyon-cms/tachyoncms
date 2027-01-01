@@ -218,8 +218,9 @@ pub async fn set_state_in(
 }
 
 /// A batch's fence [M5]: sets `progress` and adds `counts_delta`'s numbers to `counts`, only
-/// while `attempt` is the stored one, taking the transfer's row lock. False means another run
-/// owns the transfer: the caller rolls back and stops.
+/// while `attempt` is the stored one and the transfer is running (or dry-running), taking
+/// the transfer's row lock. False means another run owns the transfer, or it was cancelled:
+/// the caller rolls back and stops.
 pub async fn fence_in(
     tx: &mut PgConnection,
     id: Uuid,
@@ -234,6 +235,7 @@ pub async fn fence_in(
                                                   + (d.value #>> '{}')::bigint)
                    FROM jsonb_each($5) AS d), '{}')
            WHERE tenant_id = $1 AND id = $2 AND attempt = $3
+             AND state IN ('dry_running', 'running')
            RETURNING id"#,
         DEFAULT_TENANT,
         id,
@@ -409,4 +411,137 @@ pub async fn expired(pool: &PgPool, limit: i64) -> Result<Vec<Transfer>, DbError
     )
     .fetch_all(pool)
     .await?)
+}
+
+/// Starts transfer `id`'s dry run with `options` and `plan` (what it's judged against),
+/// from `uploaded`, `reviewed`, or a dry run that failed or was cancelled: never once a real
+/// run has begun. Its counts, progress and dry ledger start afresh; its attempt moves on, so
+/// a run of an earlier dry run still going is fenced out; it doesn't expire while it runs.
+/// False when it can't start.
+pub async fn begin_dry_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    options: &Value,
+    plan: &Value,
+) -> Result<bool, DbError> {
+    let started = sqlx::query!(
+        r#"UPDATE transfers SET state = 'dry_running', options = $3, plan = $4, counts = '{}',
+               progress = '{"pass": "dry"}', attempt = attempt + 1, started_at = now(),
+               finished_at = NULL, expires_at = NULL
+           WHERE tenant_id = $1 AND id = $2
+             AND (state IN ('uploaded', 'reviewed')
+                  OR (state IN ('failed', 'cancelled')
+                      AND progress ->> 'pass' IS DISTINCT FROM 'real'))"#,
+        DEFAULT_TENANT,
+        id,
+        options,
+        plan,
+    )
+    .execute(&mut *tx)
+    .await?;
+    if started.rows_affected() == 0 {
+        return Ok(false);
+    }
+    delete_rows_in(tx, id, "dry").await?;
+    Ok(true)
+}
+
+/// Starts transfer `id`'s real run, from `reviewed` only: its dry ledger goes, its counts
+/// and progress start afresh, its attempt moves on, and it doesn't expire while it runs.
+/// False when it isn't reviewed.
+pub async fn begin_real_in(tx: &mut PgConnection, id: Uuid) -> Result<bool, DbError> {
+    let started = sqlx::query!(
+        r#"UPDATE transfers SET state = 'running', counts = '{}', progress = '{"pass": "real"}',
+               attempt = attempt + 1, started_at = now(), finished_at = NULL, expires_at = NULL
+           WHERE tenant_id = $1 AND id = $2 AND state = 'reviewed'"#,
+        DEFAULT_TENANT,
+        id,
+    )
+    .execute(&mut *tx)
+    .await?;
+    if started.rows_affected() == 0 {
+        return Ok(false);
+    }
+    delete_rows_in(tx, id, "dry").await?;
+    Ok(true)
+}
+
+/// Notes `job` as the job running transfer `id`.
+pub async fn set_job_in(tx: &mut PgConnection, id: Uuid, job: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE transfers SET job_id = $3 WHERE tenant_id = $1 AND id = $2",
+        DEFAULT_TENANT,
+        id,
+        job,
+    )
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// A run taking transfer `id` over while it's in `state`: its attempt moves on, fencing out
+/// any run before it, and it doesn't expire while it runs. The run's attempt, or `None` when
+/// it isn't in `state` (cancelled, say, or gone).
+pub async fn take_over(pool: &PgPool, id: Uuid, state: &str) -> Result<Option<i32>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "UPDATE transfers SET attempt = attempt + 1, expires_at = NULL
+         WHERE tenant_id = $1 AND id = $2 AND state = $3
+         RETURNING attempt",
+        DEFAULT_TENANT,
+        id,
+        state,
+    )
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Ends run `attempt` of transfer `id`, moving it from `from` to `to` with `plan` when
+/// given: finished now and kept `keep_days` from now, except `paused`, which is mid-flow and
+/// doesn't expire. False when the run no longer owns it.
+pub async fn finish(
+    pool: &PgPool,
+    id: Uuid,
+    attempt: i32,
+    from: &str,
+    to: &str,
+    plan: Option<&Value>,
+    keep_days: i32,
+) -> Result<bool, DbError> {
+    let done = sqlx::query!(
+        r#"UPDATE transfers SET state = $5, plan = COALESCE($6, plan),
+               finished_at = CASE WHEN $5 = 'paused' THEN NULL ELSE now() END,
+               expires_at = CASE WHEN $5 = 'paused' THEN NULL
+                                 ELSE now() + make_interval(days => $7) END
+           WHERE tenant_id = $1 AND id = $2 AND attempt = $3 AND state = $4"#,
+        DEFAULT_TENANT,
+        id,
+        attempt,
+        from,
+        to,
+        plan,
+        keep_days,
+    )
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Fails every transfer left running (or dry-running) whose job is no longer queued or
+/// running: its worker died on its last attempt, say. Kept `keep_days` from now, and
+/// resumable. How many.
+pub async fn recover_stuck(pool: &PgPool, keep_days: i32) -> Result<u64, DbError> {
+    let done = sqlx::query!(
+        r#"UPDATE transfers t SET state = 'failed', finished_at = now(),
+               expires_at = now() + make_interval(days => $2),
+               plan = COALESCE(plan, '{}') || jsonb_build_object('error', jsonb_build_object(
+                   'message', 'The run stopped before it finished.'))
+           WHERE tenant_id = $1 AND state IN ('dry_running', 'running')
+             AND NOT EXISTS (SELECT 1 FROM jobs j
+                             WHERE j.id = t.job_id AND j.state IN ('queued', 'running'))"#,
+        DEFAULT_TENANT,
+        keep_days,
+    )
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected())
 }

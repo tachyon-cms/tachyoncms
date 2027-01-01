@@ -39,7 +39,7 @@ fn row(phase: &str, seq: i32) -> LedgerRow {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_fence_with_a_stale_attempt_updates_nothing(pool: PgPool) {
     let id = transfer(&pool, Uuid::now_v7()).await;
-    sqlx::query("UPDATE transfers SET attempt = 2 WHERE id = $1")
+    sqlx::query("UPDATE transfers SET attempt = 2, state = 'running' WHERE id = $1")
         .bind(id)
         .execute(&pool)
         .await
@@ -63,6 +63,12 @@ async fn a_fence_with_a_stale_attempt_updates_nothing(pool: PgPool) {
     let t = transfers::get(&pool, id).await.unwrap().unwrap();
     assert_eq!(t.progress["cursors"]["write"], 20);
     assert_eq!(t.counts, json!({"created": 4}), "counts add up");
+    sqlx::query("UPDATE transfers SET state = 'cancelled' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!fence(2, 30).await, "a cancelled transfer is fenced out");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

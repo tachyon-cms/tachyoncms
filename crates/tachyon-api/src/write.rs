@@ -64,7 +64,6 @@ pub(crate) struct WriteOpts {
     pub seen: Option<OffsetDateTime>,
     #[expect(dead_code, reason = "the WordPress import reads it")]
     pub owner: Option<Uuid>,
-    #[expect(dead_code, reason = "the import reads it")]
     pub transfer: Option<Uuid>,
     /// Stores no file, and neither fetches a pasted URL nor claims a client's file.
     pub dry: bool,
@@ -136,7 +135,6 @@ pub(crate) struct Written {
 /// pool connection of its own. So a caller with files (the handler, and the import's media)
 /// runs the three steps itself, `judge_create`, `CreateJudged::checked` and
 /// `CreateChecked::ready`, holding no connection across the middle one.
-#[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn prepare_create(
     conn: &mut PgConnection,
     ctx: &WriteCtx<'_>,
@@ -388,7 +386,6 @@ pub(crate) async fn commit_create(
 /// transaction, so `Input::Upload` is refused here as a bug. The document returned is
 /// unpruned, with every hidden field: it's never shown to the caller's user without
 /// pruning, as the handler's answer prunes it.
-#[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn create_in(
     conn: &mut PgConnection,
     ctx: &WriteCtx<'_>,
@@ -867,7 +864,6 @@ pub(crate) async fn commit_update(
 /// the caller to name with `locks::named`. The document returned, changed or not, is
 /// unpruned, with every hidden field: it's never shown to the caller's user without
 /// pruning, as the handler's answer prunes it.
-#[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn update_in(
     conn: &mut PgConnection,
     ctx: &WriteCtx<'_>,
@@ -981,7 +977,6 @@ pub(crate) async fn commit_publish(
 /// the handler does. The document returned is unpruned, with every hidden field (the whole
 /// live copy when `skipUnchanged` finds nothing to publish): it's never shown to the
 /// caller's user without pruning, as the handler's answer prunes it.
-#[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn publish_in(
     conn: &mut PgConnection,
     ctx: &WriteCtx<'_>,

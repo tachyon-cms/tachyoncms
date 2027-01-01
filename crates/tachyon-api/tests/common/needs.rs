@@ -235,6 +235,17 @@ impl Site {
             .to_owned()
     }
 
+    /// Puts transfer `id` in `state` with `options`, as a run would have left it.
+    pub async fn transfer_state(&self, id: &str, state: &str, options: &Value) {
+        sqlx::query("UPDATE transfers SET state = $2, options = $3, plan = '{}' WHERE id = $1")
+            .bind(id.parse::<uuid::Uuid>().unwrap())
+            .bind(state)
+            .bind(options)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
     pub async fn job(&self, kind: &str, state: &str) -> String {
         let job = NewJob {
             kind,
@@ -443,6 +454,12 @@ impl Site {
                 .await;
             assert_eq!(status, 201, "a transfer: {json}");
             made.transfer = json["id"].as_str().map(str::to_owned);
+        }
+        if has(Need::Reviewed) {
+            let options =
+                json!({"collection": made.collection.as_ref().unwrap(), "mode": "create"});
+            self.transfer_state(made.transfer.as_deref().unwrap(), "reviewed", &options)
+                .await;
         }
         made
     }

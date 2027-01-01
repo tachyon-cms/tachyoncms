@@ -2474,6 +2474,19 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
             let t = fx.transfer(w).await;
             send(&format!("/api/admin/transfers/{t}"), Value::Null, log).await;
         }
+        // A dry run and a run of the Admin's transfer: each answers only the transfer, and
+        // to anyone else it's missing. No worker runs them.
+        ("POST", "/api/admin/transfers/{id}/dry-run") => {
+            for t in &fx.transfers {
+                let body = json!({"collection": VAULT, "mode": "create"});
+                send(&format!("/api/admin/transfers/{t}/dry-run"), body, log).await;
+            }
+        }
+        ("POST", "/api/admin/transfers/{id}/run") => {
+            for t in &fx.transfers {
+                send(&format!("/api/admin/transfers/{t}/run"), Value::Null, log).await;
+            }
+        }
         // A CSV upload into a collection every caller may read: its preview is the file.
         ("POST", "/api/admin/transfers") => {
             let uri = format!("/api/admin/transfers?collection={VAULT}");

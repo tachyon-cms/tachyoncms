@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE transfers SET state = $5, plan = COALESCE($6, plan),\n               finished_at = CASE WHEN $5 = 'paused' THEN NULL ELSE now() END,\n               expires_at = CASE WHEN $5 = 'paused' THEN NULL\n                                 ELSE now() + make_interval(days => $7) END\n           WHERE tenant_id = $1 AND id = $2 AND attempt = $3 AND state = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "312aac82bcc8e57c9184e294d5368fe9380d5e7d4dbac68ecc0b4c4bc47b91ad"
+}
