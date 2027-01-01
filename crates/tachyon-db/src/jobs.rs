@@ -512,6 +512,27 @@ pub async fn defer(
     Ok(done.rows_affected() == 1)
 }
 
+/// Queues `job` again, due after `after`, for a wait of unknown length (an import waiting
+/// its turn): the attempt this run took is given back and the deferral count isn't
+/// touched, so however often it waits, a budget meant for faults isn't spent on it. False,
+/// and nothing done, when this run no longer holds the job. After `true` the caller must
+/// stop: the next claim carries the same `attempts`, so this run's fence would match it.
+/// Only for long runs, before any `complete_in`: it runs on the pool, and would wait on the
+/// row lock a run that called `complete_in` holds.
+pub async fn postpone(pool: &PgPool, job: &Job, after: Duration) -> Result<bool, DbError> {
+    let done = sqlx::query!(
+        r#"UPDATE jobs SET state = 'queued', attempts = attempts - 1, locked_until = NULL,
+               run_at = now() + make_interval(secs => $3)
+           WHERE id = $1 AND attempts = $2 AND state = 'running'"#,
+        job.id,
+        job.attempts,
+        after.as_secs_f64(),
+    )
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
 /// `document_id`'s queued and running jobs, soonest first.
 pub async fn pending<'e>(
     conn: impl sqlx::PgExecutor<'e>,
