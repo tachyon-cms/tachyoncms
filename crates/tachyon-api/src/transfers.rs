@@ -21,7 +21,7 @@ use tachyon_core::auth::Action;
 use tachyon_core::uploads::content_disposition;
 use tachyon_db::transfers::{self, LedgerRow, ListFilter, NewTransfer, Transfer};
 use tachyon_db::{DEFAULT_TENANT, End, in_tx};
-use tachyon_media::storage::{Storage, StorageError, Storages};
+use tachyon_media::storage::{Storage, Storages};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -147,11 +147,6 @@ pub async fn upload(
         .map_err(|e| ApiError::Internal(format!("a preview failed: {e}")))??;
     let id = Uuid::now_v7();
     let key = format!("_transfers/{DEFAULT_TENANT}/{id}");
-    let internal = |e: StorageError| ApiError::Internal(format!("can't store a transfer: {e}"));
-    let size = storage
-        .put_file(&key, spool.file.path(), "application/octet-stream")
-        .await
-        .map_err(internal)?;
     let sha256 = spool
         .sha256
         .as_deref()
@@ -161,6 +156,7 @@ pub async fn upload(
         "" => "upload",
         name => name,
     };
+    let size = spool.len;
     let new = NewTransfer {
         id,
         kind: "import",
@@ -175,11 +171,19 @@ pub async fn upload(
         key_id: access.key_id(),
         keep_days: i32::try_from(state.import.keep_days).unwrap_or(i32::MAX),
     };
-    if let Err(e) = transfers::insert(&state.pool, &new).await {
-        if let Err(error) = storage.delete(&key).await {
-            tracing::warn!(%error, key, "couldn't delete the file of a transfer that wasn't recorded");
+    // Recorded before it's stored: a request cut off in between leaves a record the sweep
+    // deletes, file and all, where the other way round would leave a file nothing names.
+    transfers::insert(&state.pool, &new).await?;
+    if let Err(e) = storage
+        .put_file(&key, spool.file.path(), "application/octet-stream")
+        .await
+    {
+        if let Err(error) = remove(&state, id).await {
+            tracing::warn!(?error, transfer = %id, "couldn't delete a transfer whose file wasn't stored; the sweep will");
         }
-        return Err(e.into());
+        return Err(ApiError::Unavailable(format!(
+            "can't store a transfer: {e}"
+        )));
     }
     let answer = json!({"id": id, "format": format.as_str(), "size": size, "preview": preview});
     Ok((StatusCode::CREATED, Json(answer)))

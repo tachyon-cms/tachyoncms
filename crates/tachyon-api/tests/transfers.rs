@@ -726,3 +726,20 @@ async fn the_sweep_removes_expired_transfers_and_files(pool: PgPool) {
     );
     assert!(site.stored(&busy).exists());
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_file_that_cant_be_stored_leaves_no_transfer(pool: PgPool) {
+    use std::os::unix::fs::PermissionsExt;
+    let site = site(&pool).await;
+    let store = site.dir.path().join("store");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let res = upload(&site.admin, "collection=posts", "p.csv", CSV).await;
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_problem(&res, 503);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM transfers")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(spooled(&site), 0);
+}
