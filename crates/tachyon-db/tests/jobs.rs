@@ -927,3 +927,108 @@ async fn a_failed_cleanup_with_objects_left_is_kept(pool: PgPool) {
     assert!(exists(&pool, spent).await, "the only record of the objects");
     assert!(!exists(&pool, retryable).await && !exists(&pool, other).await);
 }
+
+/// `job`'s attempts, deferral count, state and seconds until it's due.
+async fn wait_state(pool: &PgPool, id: Uuid) -> (i32, Option<i32>, String, f64) {
+    sqlx::query_as(
+        "SELECT attempts, (payload->>'deferred')::int, state,
+                extract(epoch FROM run_at - now())::float8
+         FROM jobs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn postpone_requeues_without_spending(pool: PgPool) {
+    let id = add(&pool, &job(now(&pool).await, None)).await;
+    let claimed = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
+    // One deferral on record first, so leaving the count alone is visible.
+    assert!(
+        jobs::defer(&pool, &claimed, Duration::ZERO, "held", "busy")
+            .await
+            .unwrap()
+    );
+    due_now(&pool, id).await;
+    let claimed = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.attempts, 1);
+    assert!(
+        jobs::postpone(&pool, &claimed, Duration::from_secs(30))
+            .await
+            .unwrap()
+    );
+    let (attempts, deferred, state, due_in) = wait_state(&pool, id).await;
+    assert_eq!((attempts, deferred, state.as_str()), (0, Some(1), "queued"));
+    assert!((29.0..=31.0).contains(&due_in), "due in {due_in} s");
+    let locked: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT locked_until FROM jobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(locked, None, "the lease is cleared");
+    assert!(
+        jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .is_none(),
+        "not due yet"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn postpone_a_hundred_times_never_fails_the_job(pool: PgPool) {
+    let id = add(&pool, &job(now(&pool).await, None)).await;
+    for _ in 0..100 {
+        let claimed = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+            .await
+            .unwrap()
+            .expect("still claimable");
+        assert_eq!(claimed.attempts, 1);
+        assert!(
+            jobs::postpone(&pool, &claimed, Duration::ZERO)
+                .await
+                .unwrap()
+        );
+        due_now(&pool, id).await;
+    }
+    let (attempts, deferred, state, _) = wait_state(&pool, id).await;
+    assert_eq!((attempts, deferred, state.as_str()), (0, None, "queued"));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stale_run_cannot_postpone(pool: PgPool) {
+    let id = add(&pool, &job(now(&pool).await, None)).await;
+    let a = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
+    expire(&pool, id).await;
+    let b = jobs::claim(&pool, LEASE, &jobs::Retention::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let before = wait_state(&pool, id).await;
+    assert!(
+        !jobs::postpone(&pool, &a, Duration::from_secs(30))
+            .await
+            .unwrap()
+    );
+    let after = wait_state(&pool, id).await;
+    assert_eq!(
+        (after.0, after.1, after.2.as_str()),
+        (b.attempts, before.1, "running")
+    );
+    assert!(
+        jobs::heartbeat(&pool, &b, LEASE).await.unwrap(),
+        "B still holds it"
+    );
+}
