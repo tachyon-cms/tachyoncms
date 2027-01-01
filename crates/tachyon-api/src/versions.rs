@@ -44,6 +44,7 @@ use crate::populate::{
 };
 use crate::schedule::{PUBLISH, UNPUBLISH, dedupe_key};
 use crate::uploads::{file_writes, keep_server_set};
+use crate::write::{self, WriteCtx, WriteOpts};
 use crate::{ApiError, AppState};
 
 /// The document a route names: one of a collection, or a global's own.
@@ -110,11 +111,11 @@ const MAX_ONLY_FIELDS: usize = 1000;
 /// is left as it is.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PublishBody {
-    updated_at: Option<String>,
-    only_fields: Option<Vec<String>>,
+pub(crate) struct PublishBody {
+    pub(crate) updated_at: Option<String>,
+    pub(crate) only_fields: Option<Vec<String>>,
     #[serde(default)]
-    skip_unchanged: bool,
+    pub(crate) skip_unchanged: bool,
 }
 
 impl PublishBody {
@@ -127,7 +128,7 @@ impl PublishBody {
     }
 
     /// `body` as parsed, refused as a publish refuses it, with its `updatedAt` read.
-    fn checked(body: serde_json::Result<Self>) -> Result<Checked, ApiError> {
+    pub(crate) fn checked(body: serde_json::Result<Self>) -> Result<Checked, ApiError> {
         let body = body.map_err(|e| ApiError::BadRequest(format!("body: {e}")))?;
         if body
             .only_fields
@@ -151,11 +152,11 @@ impl PublishBody {
 }
 
 /// A publish body that passed its checks, with its `updatedAt` read.
-type Checked = (Option<OffsetDateTime>, PublishBody);
+pub(crate) type Checked = (Option<OffsetDateTime>, PublishBody);
 
 /// A draft as `lock_with_time_in` locked it: its data, `updatedAt` and creator, and
 /// whether its file differs from the published copy's.
-type Locked = (Map<String, Value>, OffsetDateTime, Option<Uuid>, bool);
+pub(crate) type Locked = (Map<String, Value>, OffsetDateTime, Option<Uuid>, bool);
 
 /// Publishes the draft: it must pass full validation, and link only to documents that are
 /// published and that the caller may read.
@@ -175,30 +176,20 @@ async fn publish_doc(
     // After the scope, so a key without it hears 403 whatever header it sent.
     let check = lock_check(headers)?;
     no_params(raw.as_deref())?;
-    let guard = access.publish_guard(&state.pool, c, d.id).await?;
-    let targets = link_targets(None, state, c).await?;
+    let ctx = WriteCtx { state, access };
+    let opts = WriteOpts {
+        lock: check,
+        ..WriteOpts::new(DocCopy::Published)
+    };
+    let ready = write::prepare_publish(None, &ctx, c, d.id, &opts).await?;
     // Read now, not under the lock; refused only once the lock says they may publish it,
     // so whoever may not is refused whatever they sent.
     let body = PublishBody::read(&body);
     paused("publish", d.id).await;
     let doc = in_tx::<_, ApiError>(&state.pool, async |tx| {
-        let locked = lock(tx, &d, &guard).await?;
-        // Before the body is judged, on purpose: the lock has judged their rights first.
-        refuse_if_held(tx, check.as_ref(), &d).await?;
-        let body = body?;
-        if let Some(p) = judged(tx, access, &d, &body, &locked).await? {
-            // Nothing to write, but what's live is what they meant: a scheduled publish of an
-            // older snapshot would replace it.
-            jobs::cancel(tx, &dedupe_key(PUBLISH, d.id)).await?;
-            return Ok(End::Commit(p));
-        }
-        let draft = &locked.0;
-        let prepared = validated(access, &targets, c, draft)?;
-        published_links(tx, state, access, c, &prepared)
-            .await
-            .map_err(|e| access.hide(c, e, Some(draft)))?;
-        let doc = published(tx, access, &d, &prepared).await?;
-        Ok(End::Commit(doc))
+        Ok(End::Commit(
+            write::commit_publish(tx, &ctx, ready, body).await?,
+        ))
     })
     .await;
     let doc = named(state, access, &d, doc).await?;
@@ -206,7 +197,11 @@ async fn publish_doc(
 }
 
 /// Locks the draft of `d` for publishing, as `guard` (from `publish_guard`) allows.
-async fn lock(tx: &mut sqlx::PgConnection, d: &Doc, guard: &Readable) -> Result<Locked, ApiError> {
+pub(crate) async fn lock(
+    tx: &mut sqlx::PgConnection,
+    d: &Doc,
+    guard: &Readable,
+) -> Result<Locked, ApiError> {
     Ok(documents::lock_with_time_in(
         tx,
         d.c.id,
@@ -221,7 +216,7 @@ async fn lock(tx: &mut sqlx::PgConnection, d: &Doc, guard: &Readable) -> Result<
 
 /// Judges a locked draft of `d` against what the publish asked: its `updatedAt`, then
 /// its `onlyFields`. The published copy when `skipUnchanged` finds nothing to publish.
-async fn judged(
+pub(crate) async fn judged(
     tx: &mut sqlx::PgConnection,
     access: &Access,
     d: &Doc,
@@ -284,7 +279,7 @@ async fn judged(
 }
 
 /// The locked `draft` of `c`, validated in full and ready to publish.
-fn validated(
+pub(crate) fn validated(
     access: &Access,
     targets: &LinkTargets,
     c: &Collection,
@@ -299,7 +294,7 @@ fn validated(
 
 /// Writes `prepared` as the published copy of `d`, and cancels a scheduled publish, which
 /// would put back an older snapshot. A scheduled unpublish stays: it's when this expires.
-async fn published(
+pub(crate) async fn published(
     tx: &mut sqlx::PgConnection,
     access: &Access,
     d: &Doc,
@@ -583,7 +578,7 @@ pub async fn publish_batch(
     for (i, e) in entries.into_iter().enumerate() {
         let rights = async {
             let d = in_collection(&state, &access, Action::Publish, &e.collection, &e.id)?;
-            let guard = access.publish_guard(&state.pool, &d.c, d.id).await?;
+            let guard = access.publish_guard(&state.pool, None, &d.c, d.id).await?;
             let targets = link_targets(None, &state, &d.c).await?;
             Ok::<_, ApiError>((d, guard, targets))
         };
@@ -704,7 +699,7 @@ async fn unpublish_doc(
     // After the scope, so a key without it hears 403 whatever header it sent.
     let check = lock_check(headers)?;
     no_params(raw.as_deref())?;
-    let guard = access.publish_guard(&state.pool, c, d.id).await?;
+    let guard = access.publish_guard(&state.pool, None, c, d.id).await?;
     // The answer is the draft, its links read as a draft's are.
     let copy = access.write_copy(c)?;
     let doc = in_tx::<_, ApiError>(&state.pool, async |tx| {

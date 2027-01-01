@@ -822,3 +822,413 @@ async fn update_in_replaces_markdown_over_a_link_written_earlier_in_the_transact
     assert!(body.contains("no link now"), "{body}");
     assert_eq!(count(&pool).await, 0);
 }
+
+/// A draft of `c` that `create_in` wrote in `tx`, as `ctx`'s caller, with the copy the
+/// create handler asks `write_copy` for, which makes theirs a request on drafts.
+async fn draft(
+    tx: &mut PgConnection,
+    ctx: &WriteCtx<'_>,
+    c: &Arc<Collection>,
+    body: Value,
+) -> Result<Uuid, ApiError> {
+    let opts = WriteOpts::new(ctx.access.write_copy(c)?);
+    Ok(create_in(tx, ctx, c, Input::Json(body), &opts)
+        .await?
+        .doc
+        .id)
+}
+
+/// A publish of `id` with no body, as the handler's is without one.
+async fn publish(
+    tx: &mut PgConnection,
+    ctx: &WriteCtx<'_>,
+    c: &Arc<Collection>,
+    id: Uuid,
+) -> Result<Document, ApiError> {
+    let opts = WriteOpts::new(DocCopy::Published);
+    publish_in(tx, ctx, c, id, PublishBody::default(), &opts).await
+}
+
+/// The versions of `id` by kind, oldest first, as `tx` sees them.
+async fn kinds(tx: &mut PgConnection, id: Uuid) -> Result<Vec<String>, ApiError> {
+    Ok(sqlx::query_scalar(
+        "SELECT kind FROM versions WHERE document_id = $1 ORDER BY created_at, id",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(DbError::from)?)
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn create_then_publish_in_one_transaction_publishes(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(
+        &pool,
+        dir.path(),
+        &[json!({"slug": "posts", "versions": {"drafts": true},
+            "fields": [{"name": "title", "type": "text", "required": true}]})],
+    )
+    .await;
+    let access = admin(&state).await;
+    let ctx = WriteCtx {
+        state: &state,
+        access: &access,
+    };
+    let posts = collection(&state, "posts");
+    let (live, kinds) = in_tx::<_, ApiError>(&pool, async |tx| {
+        let id = draft(tx, &ctx, &posts, json!({"title": "t"})).await?;
+        publish(tx, &ctx, &posts, id).await?;
+        let live = documents::get(&mut *tx, posts.id, id, DocCopy::Published).await?;
+        Ok(End::Rollback((live.data.0, kinds(tx, id).await?)))
+    })
+    .await
+    .unwrap();
+    assert_eq!(live["title"], json!("t"), "the draft's data went live");
+    assert_eq!(kinds, ["draft", "published"]);
+    assert_eq!(count(&pool).await, 0, "rolled back, nothing exists");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_in_refusing_full_validation_fails_the_unit(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(
+        &pool,
+        dir.path(),
+        &[json!({"slug": "posts", "versions": {"drafts": true},
+        "fields": [
+            {"name": "title", "type": "text", "required": true},
+            {"name": "summary", "type": "text"}
+        ]})],
+    )
+    .await;
+    let access = admin(&state).await;
+    let ctx = WriteCtx {
+        state: &state,
+        access: &access,
+    };
+    let posts = collection(&state, "posts");
+    // A draft may miss a required field; a publish may not, so the whole unit fails.
+    let got = in_tx::<(), ApiError>(&pool, async |tx| {
+        let id = draft(tx, &ctx, &posts, json!({"summary": "s"})).await?;
+        publish(tx, &ctx, &posts, id).await?;
+        Ok(End::Commit(()))
+    })
+    .await;
+    let Err(ApiError::Validation(errors)) = got else {
+        panic!("expected a 422, got {got:?}");
+    };
+    assert_eq!(errors[0].path, "title");
+    assert_eq!(count(&pool).await, 0, "rolled back, nothing exists");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_in_links_to_a_target_published_earlier_in_the_transaction(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(
+        &pool,
+        dir.path(),
+        &[
+            json!({"slug": "authors", "versions": {"drafts": true},
+                "fields": [{"name": "name", "type": "text"}]}),
+            json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "author", "type": "relationship", "relationTo": "authors"}
+            ]}),
+        ],
+    )
+    .await;
+    let access = admin(&state).await;
+    let ctx = WriteCtx {
+        state: &state,
+        access: &access,
+    };
+    let (authors, posts) = (collection(&state, "authors"), collection(&state, "posts"));
+    let (ann, refused, linked) = in_tx::<_, ApiError>(&pool, async |tx| {
+        let ann = draft(tx, &ctx, &authors, json!({"name": "Ann"})).await?;
+        let post = draft(tx, &ctx, &posts, json!({"title": "t", "author": ann})).await?;
+        // Its target only a draft: refused, and the transaction, with no SQL error, goes on.
+        let refused = publish(tx, &ctx, &posts, post).await;
+        publish(tx, &ctx, &authors, ann).await?;
+        let linked = publish(tx, &ctx, &posts, post).await?;
+        Ok(End::Rollback((
+            ann,
+            refused,
+            linked.data.0["author"].clone(),
+        )))
+    })
+    .await
+    .unwrap();
+    let Err(ApiError::Validation(errors)) = refused else {
+        panic!("expected a 422, got {refused:?}");
+    };
+    assert_eq!(errors[0].path, "author");
+    assert_eq!(linked, json!(ann));
+    assert_eq!(count(&pool).await, 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_in_refuses_another_authors_uncommitted_draft(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(
+        &pool,
+        dir.path(),
+        &[json!({"slug": "posts", "versions": {"drafts": true},
+            "access": {"publish": true},
+            "fields": [{"name": "title", "type": "text"}]})],
+    )
+    .await;
+    let (ada, ann) = (
+        admin(&state).await,
+        user(&state, "ann@example.com", "author").await,
+    );
+    let as_ada = WriteCtx {
+        state: &state,
+        access: &ada,
+    };
+    let as_ann = WriteCtx {
+        state: &state,
+        access: &ann,
+    };
+    let posts = collection(&state, "posts");
+    in_tx::<_, ApiError>(&pool, async |tx| {
+        let hidden = draft(tx, &as_ada, &posts, json!({"title": "never live"})).await?;
+        let shown = draft(tx, &as_ada, &posts, json!({"title": "live"})).await?;
+        publish(tx, &as_ada, &posts, shown).await?;
+        let mine = draft(tx, &as_ann, &posts, json!({"title": "mine"})).await?;
+        // A draft of theirs she can't read, never published, isn't there for her.
+        let got = publish(tx, &as_ann, &posts, hidden).await;
+        assert!(matches!(got, Err(ApiError::NotFound)), "{:?}", got.err());
+        // One whose published copy she reads is theirs, not hers.
+        let why = forbidden(publish(tx, &as_ann, &posts, shown).await);
+        assert_eq!(why, "You can only change documents you created.");
+        let live = publish(tx, &as_ann, &posts, mine).await?;
+        assert_eq!(live.data.0["title"], json!("mine"));
+        Ok(End::Rollback(()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(count(&pool).await, 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_in_judges_read_and_publish_rules_on_uncommitted_rows(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(
+        &pool,
+        dir.path(),
+        &[json!({"slug": "posts", "versions": {"drafts": true},
+            "access": {
+                "read": {"title": {"not_equals": "hidden"}},
+                "publish": {"title": {"not_equals": "held back"}}
+            },
+            "fields": [{"name": "title", "type": "text"}]})],
+    )
+    .await;
+    let (ada, eve) = (
+        admin(&state).await,
+        user(&state, "eve@example.com", "editor").await,
+    );
+    // A request publishes, then another changes the draft, as by hand.
+    let amy = user(&state, "amy@example.com", "admin").await;
+    let as_ada = WriteCtx {
+        state: &state,
+        access: &ada,
+    };
+    let as_amy = WriteCtx {
+        state: &state,
+        access: &amy,
+    };
+    let as_eve = WriteCtx {
+        state: &state,
+        access: &eve,
+    };
+    let posts = collection(&state, "posts");
+    let patch = WriteOpts::new(DocCopy::Draft);
+    in_tx::<_, ApiError>(&pool, async |tx| {
+        let hidden = draft(tx, &as_ada, &posts, json!({"title": "hidden"})).await?;
+        // Live as "shown", its draft since held back.
+        let held = draft(tx, &as_ada, &posts, json!({"title": "shown"})).await?;
+        publish(tx, &as_ada, &posts, held).await?;
+        let body = Input::Json(json!({"title": "held back"}));
+        update_in(tx, &as_amy, &posts, held, body, &patch).await?;
+        let open = draft(tx, &as_ada, &posts, json!({"title": "open"})).await?;
+        let got = publish(tx, &as_eve, &posts, hidden).await;
+        assert!(matches!(got, Err(ApiError::NotFound)), "{:?}", got.err());
+        forbidden(publish(tx, &as_eve, &posts, held).await);
+        let live = publish(tx, &as_eve, &posts, open).await?;
+        assert_eq!(live.data.0["title"], json!("open"));
+        Ok(End::Rollback(()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(count(&pool).await, 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_in_names_only_fields_the_caller_can_read(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let admins = json!({"read": {"role": "admin"}});
+    let state = state(
+        &pool,
+        dir.path(),
+        &[
+            json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "summary", "type": "text"},
+                {"name": "secret", "type": "text", "access": admins}
+            ]}),
+        ],
+    )
+    .await;
+    let (ada, eve) = (
+        admin(&state).await,
+        user(&state, "eve@example.com", "editor").await,
+    );
+    // A request publishes, then another changes the draft, as by hand.
+    let amy = user(&state, "amy@example.com", "admin").await;
+    let as_ada = WriteCtx {
+        state: &state,
+        access: &ada,
+    };
+    let as_amy = WriteCtx {
+        state: &state,
+        access: &amy,
+    };
+    let as_eve = WriteCtx {
+        state: &state,
+        access: &eve,
+    };
+    let posts = collection(&state, "posts");
+    let patch = WriteOpts::new(DocCopy::Draft);
+    let only = |fields: &[&str]| PublishBody {
+        only_fields: Some(fields.iter().map(|f| f.to_string()).collect()),
+        ..PublishBody::default()
+    };
+    let opts = WriteOpts::new(DocCopy::Published);
+    in_tx::<_, ApiError>(&pool, async |tx| {
+        let body = json!({"title": "a", "summary": "a", "secret": "a"});
+        let id = draft(tx, &as_ada, &posts, body).await?;
+        publish(tx, &as_ada, &posts, id).await?;
+        let body = Input::Json(json!({"summary": "b", "secret": "b"}));
+        update_in(tx, &as_amy, &posts, id, body, &patch).await?;
+        // The readable change is named; the hidden one isn't, nor hinted at beside it.
+        let got = publish_in(tx, &as_eve, &posts, id, only(&["title"]), &opts).await;
+        let Err(ApiError::OutsideFields { fields, hidden }) = got else {
+            panic!("expected onlyFields' refusal, got {got:?}");
+        };
+        assert_eq!((fields, hidden), (vec!["summary".to_owned()], false));
+        // Naming every field she reads leaves only the hidden one: told as one bit.
+        let got = publish_in(tx, &as_eve, &posts, id, only(&["summary"]), &opts).await;
+        let Err(ApiError::OutsideFields { fields, hidden }) = got else {
+            panic!("expected onlyFields' refusal, got {got:?}");
+        };
+        assert_eq!((fields, hidden), (vec![], true));
+        // Naming it too changes nothing for her.
+        let got = publish_in(tx, &as_eve, &posts, id, only(&["summary", "secret"]), &opts).await;
+        assert!(
+            matches!(got, Err(ApiError::OutsideFields { hidden: true, .. })),
+            "{got:?}"
+        );
+        Ok(End::Rollback(()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(count(&pool).await, 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_in_keeps_a_hidden_link_the_caller_couldnt_set(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let admins = json!({"read": {"role": "admin"}});
+    let state = state(
+        &pool,
+        dir.path(),
+        &[
+            json!({"slug": "authors", "versions": {"drafts": true},
+                "fields": [{"name": "name", "type": "text"}]}),
+            json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "author", "type": "relationship", "relationTo": "authors",
+                 "access": admins}
+            ]}),
+        ],
+    )
+    .await;
+    let (ada, eve) = (
+        admin(&state).await,
+        user(&state, "eve@example.com", "editor").await,
+    );
+    let as_ada = WriteCtx {
+        state: &state,
+        access: &ada,
+    };
+    let as_eve = WriteCtx {
+        state: &state,
+        access: &eve,
+    };
+    let (authors, posts) = (collection(&state, "authors"), collection(&state, "posts"));
+    let (ann, refused, kept) = in_tx::<_, ApiError>(&pool, async |tx| {
+        let ann = draft(tx, &as_ada, &authors, json!({"name": "Ann"})).await?;
+        let post = draft(tx, &as_ada, &posts, json!({"title": "t", "author": ann})).await?;
+        // The Admin, who reads the link, is refused it while its target is a draft.
+        let refused = publish(tx, &as_ada, &posts, post).await;
+        // The Editor, who can't, publishes it as it is: refusing would say what it holds.
+        let kept = publish(tx, &as_eve, &posts, post).await?;
+        Ok(End::Rollback((ann, refused, kept.data.0["author"].clone())))
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(refused, Err(ApiError::Validation(_))),
+        "{refused:?}"
+    );
+    assert_eq!(kept, json!(ann));
+    assert_eq!(count(&pool).await, 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_in_refuses_while_someone_else_holds_the_lock(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(
+        &pool,
+        dir.path(),
+        &[json!({"slug": "posts", "versions": {"drafts": true},
+            "fields": [{"name": "title", "type": "text"}]})],
+    )
+    .await;
+    let (ada, eve) = (
+        admin(&state).await,
+        user(&state, "eve@example.com", "editor").await,
+    );
+    let as_eve = WriteCtx {
+        state: &state,
+        access: &eve,
+    };
+    let posts = collection(&state, "posts");
+    let checked = WriteOpts {
+        lock: Some(LockCheck { token: None }),
+        ..WriteOpts::new(DocCopy::Published)
+    };
+    let holder = ada.user_id().unwrap();
+    let (held, unchecked) = in_tx::<_, ApiError>(&pool, async |tx| {
+        let id = draft(tx, &as_eve, &posts, json!({"title": "t"})).await?;
+        let d = Doc {
+            c: posts.clone(),
+            id,
+        };
+        tachyon_db::locks::put(tx, &locks::lock_key(&d), holder, &[7; 32], 60, None).await?;
+        let held = publish_in(tx, &as_eve, &posts, id, PublishBody::default(), &checked).await;
+        // Without the header, as always, the lock doesn't stop it.
+        let unchecked = publish(tx, &as_eve, &posts, id).await.map(|_| ());
+        Ok(End::Rollback((held, unchecked)))
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(held, Err(ApiError::Held(u)) if u == holder),
+        "{held:?}"
+    );
+    unchecked.unwrap();
+    assert_eq!(count(&pool).await, 0);
+}
