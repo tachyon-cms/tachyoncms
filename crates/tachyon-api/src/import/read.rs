@@ -113,7 +113,7 @@ fn open(path: &Path, gzip: bool) -> Result<Box<dyn Read>, ApiError> {
 /// Reads a gzipped file through to its end, refusing it once it passes `cap` bytes
 /// uncompressed (a decompression bomb) or turns out not to be gzip after all.
 pub(crate) fn check_gzip(path: &Path, cap: u64) -> Result<(), ApiError> {
-    let mut out = open(path, true)?.take(cap + 1);
+    let mut out = open(path, true)?.take(cap.saturating_add(1));
     let n = std::io::copy(&mut out, &mut std::io::sink()).map_err(|e| {
         ApiError::Validation(vec![tachyon_core::FieldError {
             path: "file".into(),

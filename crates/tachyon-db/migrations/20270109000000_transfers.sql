@@ -47,6 +47,8 @@ CREATE TABLE transfer_rows (
     notes jsonb NULL,
     PRIMARY KEY (transfer_id, pass, phase, seq)
 );
+-- Ledger rows in source order, as the rows route and the report page through them.
+CREATE INDEX transfer_rows_order ON transfer_rows (transfer_id, pass, seq, phase);
 
 CREATE TABLE transfer_media (
     transfer_id uuid NOT NULL REFERENCES transfers (id) ON DELETE CASCADE,

@@ -39,7 +39,9 @@ pub struct Transfer {
     pub expires_at: Option<OffsetDateTime>,
 }
 
-/// A transfer to record, in state `uploaded`, expiring `keep_days` from now unless it runs.
+/// A transfer to record, in state `uploaded`, expiring in an hour: its file isn't stored
+/// yet, and `keep` sets its real expiry once it is. A record whose file never arrived goes
+/// on the next sweep after that hour.
 pub struct NewTransfer<'a> {
     pub id: Uuid,
     pub kind: &'a str,
@@ -52,7 +54,6 @@ pub struct NewTransfer<'a> {
     pub sha256: &'a [u8],
     pub created_by: Uuid,
     pub key_id: Option<Uuid>,
-    pub keep_days: i32,
 }
 
 /// Which transfers `list` answers. `created_by` `None` is everyone's. With `scoped`, only
@@ -86,7 +87,7 @@ pub async fn insert(pool: &PgPool, t: &NewTransfer<'_>) -> Result<Uuid, DbError>
         r#"INSERT INTO transfers (id, tenant_id, kind, format, collection_id, state, storage,
                                   key, filename, size, sha256, created_by, key_id, expires_at)
            VALUES ($1, $2, $3, $4, $5, 'uploaded', $6, $7, $8, $9, $10, $11, $12,
-                   now() + make_interval(days => $13))
+                   now() + interval '1 hour')
            RETURNING id"#,
         t.id,
         DEFAULT_TENANT,
@@ -100,14 +101,16 @@ pub async fn insert(pool: &PgPool, t: &NewTransfer<'_>) -> Result<Uuid, DbError>
         t.sha256,
         t.created_by,
         t.key_id,
-        t.keep_days,
     )
     .fetch_one(pool)
     .await?;
     Ok(id)
 }
 
-pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Transfer>, DbError> {
+pub async fn get<'e>(
+    conn: impl sqlx::PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Option<Transfer>, DbError> {
     Ok(sqlx::query_as!(
         Transfer,
         r#"SELECT id, kind, format, collection_id, state, options, plan, attempt, storage, key,
@@ -117,8 +120,22 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Transfer>, DbError> {
         DEFAULT_TENANT,
         id,
     )
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?)
+}
+
+/// Transfer `id` expires `keep_days` from now: its file is stored.
+pub async fn keep(pool: &PgPool, id: Uuid, keep_days: i32) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE transfers SET expires_at = now() + make_interval(days => $3)
+         WHERE tenant_id = $1 AND id = $2",
+        DEFAULT_TENANT,
+        id,
+        keep_days,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Page `page` (from 1) of `limit` transfers `filter` lets through, newest first, and how
@@ -264,6 +281,37 @@ pub async fn rows(
     .fetch_one(pool)
     .await?;
     Ok((rows, total))
+}
+
+/// Up to `limit` ledger rows of `pass` after `(seq, phase)` `after` (from the start when
+/// `None`), only `outcome`'s when given, in source order: a report's pages, each one an
+/// index range however far in it is, with no count.
+pub async fn rows_after(
+    pool: &PgPool,
+    id: Uuid,
+    pass: &str,
+    outcome: Option<&str>,
+    after: Option<(i32, &str)>,
+    limit: i64,
+) -> Result<Vec<LedgerRow>, DbError> {
+    let (seq, phase) = after.unwrap_or((i32::MIN, ""));
+    Ok(sqlx::query_as!(
+        LedgerRow,
+        r#"SELECT phase, seq, line, source_key, outcome, collection_id, document_id, notes
+           FROM transfer_rows
+           WHERE transfer_id = $1 AND pass = $2 AND ($3::text IS NULL OR outcome = $3)
+             AND (seq, phase) > ($4, $5)
+           ORDER BY seq, phase
+           LIMIT $6"#,
+        id,
+        pass,
+        outcome,
+        seq,
+        phase,
+        limit,
+    )
+    .fetch_all(pool)
+    .await?)
 }
 
 pub async fn insert_rows_in(

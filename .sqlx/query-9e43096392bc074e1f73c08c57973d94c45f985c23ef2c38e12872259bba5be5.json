@@ -1,0 +1,117 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT phase, seq, line, source_key, outcome, collection_id, document_id, notes\n           FROM transfer_rows\n           WHERE transfer_id = $1 AND pass = $2 AND ($3::text IS NULL OR outcome = $3)\n             AND (seq, phase) > ($4, $5)\n           ORDER BY seq, phase\n           LIMIT $6",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "phase",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transfer_rows",
+            "name": "phase"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "seq",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "transfer_rows",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "line",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "transfer_rows",
+            "name": "line"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "source_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transfer_rows",
+            "name": "source_key"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "outcome",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transfer_rows",
+            "name": "outcome"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "collection_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "transfer_rows",
+            "name": "collection_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "document_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "transfer_rows",
+            "name": "document_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "notes",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "transfer_rows",
+            "name": "notes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Int4",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "9e43096392bc074e1f73c08c57973d94c45f985c23ef2c38e12872259bba5be5"
+}

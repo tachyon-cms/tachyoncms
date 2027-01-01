@@ -19,7 +19,6 @@ async fn transfer(pool: &PgPool, by: Uuid) -> Uuid {
         sha256: &[0; 32],
         created_by: by,
         key_id: None,
-        keep_days: 7,
     };
     transfers::insert(pool, &t).await.unwrap()
 }
@@ -129,4 +128,52 @@ async fn list_pages_newest_first(pool: PgPool) {
         ..ListFilter::default()
     };
     assert_eq!(transfers::list(&pool, &scoped, 1, 10).await.unwrap().1, 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_new_transfer_expires_within_the_hour_until_kept(pool: PgPool) {
+    let id = transfer(&pool, Uuid::now_v7()).await;
+    let hours = async || -> f64 {
+        sqlx::query_scalar(
+            "SELECT extract(epoch FROM expires_at - now())::float8 / 3600 FROM transfers WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let h = hours().await;
+    assert!(h > 0.9 && h <= 1.0, "{h}");
+    transfers::keep(&pool, id, 7).await.unwrap();
+    let h = hours().await;
+    assert!(h > 7.0 * 24.0 - 0.1, "{h}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn rows_after_pages_by_key(pool: PgPool) {
+    let id = transfer(&pool, Uuid::now_v7()).await;
+    let rows: Vec<LedgerRow> = (0..5)
+        .flat_map(|i| [row("write", i), row("link", i)])
+        .collect();
+    in_tx::<_, DbError>(&pool, async |tx: &mut PgConnection| {
+        transfers::insert_rows_in(tx, id, "real", &rows).await?;
+        Ok(End::Commit(()))
+    })
+    .await
+    .unwrap();
+    let mut seen = Vec::new();
+    let mut after: Option<(i32, String)> = None;
+    loop {
+        let cursor = after.as_ref().map(|(s, p)| (*s, p.as_str()));
+        let page = transfers::rows_after(&pool, id, "real", None, cursor, 3)
+            .await
+            .unwrap();
+        let Some(last) = page.last() else { break };
+        after = Some((last.seq, last.phase.clone()));
+        seen.extend(page.iter().map(|r| (r.seq, r.phase.clone())));
+    }
+    let want: Vec<(i32, String)> = (0..5)
+        .flat_map(|i| [(i, "link".to_owned()), (i, "write".to_owned())])
+        .collect();
+    assert_eq!(seen, want);
 }

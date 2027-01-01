@@ -33,6 +33,7 @@ use crate::import::read::{self, Format};
 use crate::names::{Named, names};
 use crate::uploads::{Incoming, UploadBody};
 use crate::{ApiError, AppState, ImportConfig};
+use tachyon_db::collections::Collection;
 
 /// Refuses `[import]` settings the server can't serve: a `batch_rows` outside 50 to 500,
 /// or a `storage` that isn't configured.
@@ -43,11 +44,17 @@ pub(crate) fn check_config(c: &ImportConfig, storages: &Storages) -> Result<(), 
             c.batch_rows
         ));
     }
-    if storages.get(c.storage_name()).is_none() {
+    let Some(storage) = storages.get(c.storage_name()) else {
         return Err(format!(
             "import.storage is `{}`, which isn't a configured storage",
             c.storage_name()
         ));
+    };
+    if storage.config().public_url.is_some() {
+        tracing::warn!(
+            storage = c.storage_name(),
+            "uploads for import will be refused with 503: their storage has a public_url, so its files are public; set [import] storage to one without"
+        );
     }
     Ok(())
 }
@@ -152,10 +159,7 @@ pub async fn upload(
         .as_deref()
         .and_then(|h| hex::decode(h).ok())
         .unwrap_or_default();
-    let filename = match spool.name.as_str() {
-        "" => "upload",
-        name => name,
-    };
+    let filename = spool.name.as_str();
     let size = spool.len;
     let new = NewTransfer {
         id,
@@ -169,10 +173,10 @@ pub async fn upload(
         sha256: &sha256,
         created_by,
         key_id: access.key_id(),
-        keep_days: i32::try_from(state.import.keep_days).unwrap_or(i32::MAX),
     };
-    // Recorded before it's stored: a request cut off in between leaves a record the sweep
-    // deletes, file and all, where the other way round would leave a file nothing names.
+    // Recorded before it's stored, expiring in an hour: a request cut off in between leaves
+    // a record the next sweep after that deletes, file and all, where the other way round
+    // would leave a file nothing names.
     transfers::insert(&state.pool, &new).await?;
     if let Err(e) = storage
         .put_file(&key, spool.file.path(), "application/octet-stream")
@@ -185,6 +189,8 @@ pub async fn upload(
             "can't store a transfer: {e}"
         )));
     }
+    let keep_days = i32::try_from(state.import.keep_days).unwrap_or(i32::MAX);
+    transfers::keep(&state.pool, id, keep_days).await?;
     let answer = json!({"id": id, "format": format.as_str(), "size": size, "preview": preview});
     Ok((StatusCode::CREATED, Json(answer)))
 }
@@ -206,34 +212,58 @@ fn storage(state: &AppState) -> Result<Arc<Storage>, ApiError> {
     Ok(storage.clone())
 }
 
-/// Transfer `id`, if the caller may see it: its creator or an Admin, and for a key only
-/// with its scope on the transfer's collection (`write` for an import, `read` for an
-/// export, `admin` for one with no collection, or whose collection is gone) [M16]. To
-/// anyone else it's missing, as one that isn't there.
-async fn visible(state: &AppState, access: &Access, id: &str) -> Result<Transfer, ApiError> {
-    let Some(user) = access.user_id() else {
+/// Transfer `id`, if the caller may see it, with the caller's `Access` judged against its
+/// collection: an Admin, whose key needs its scope on the transfer's collection (`write`
+/// for an import, `read` for an export, `admin` for one with no collection, or whose
+/// collection is gone) [M16]; or its creator while they may still do what made it, as
+/// their role and key say now: `create` on the collection for an import, `read` for an
+/// export. To anyone else it's missing, as one that isn't there.
+async fn visible(
+    state: &AppState,
+    principal: Principal,
+    id: &str,
+) -> Result<(Transfer, Access), ApiError> {
+    let Some(user) = principal.identity().map(|i| i.user_id) else {
         return Err(ApiError::Unauthorized("Sign in first.".into()));
     };
     let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
     let t = transfers::get(&state.pool, id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    if (t.created_by == user || access.caller().admin) && key_reaches(state, access, &t) {
-        Ok(t)
-    } else {
-        Err(ApiError::NotFound)
+    let c = t.collection_id.and_then(|id| state.schemas.get_by_id(id));
+    let reach = c.as_deref().map_or(Reach::Nothing, Reach::From);
+    let access = Access::new(state, principal, reach).await?;
+    let admin = access.caller().admin && key_reaches(&access, &t, c.as_deref());
+    let creator = t.created_by == user && c.is_some_and(|c| still_may(&access, &t.kind, &c));
+    match admin || creator {
+        true => Ok((t, access)),
+        false => Err(ApiError::NotFound),
     }
 }
 
-/// Whether a key's scopes reach transfer `t` (see `visible`); anyone else's do.
-fn key_reaches(state: &AppState, access: &Access, t: &Transfer) -> bool {
-    let action = match t.kind.as_str() {
+/// Whether a key's scopes reach transfer `t` of collection `c` (see `visible`); anyone
+/// else's do.
+fn key_reaches(access: &Access, t: &Transfer, c: Option<&Collection>) -> bool {
+    match c {
+        Some(c) => access.scope(action_of(&t.kind), &c.schema.slug).is_ok(),
+        None => access.scope(Action::Schemas, "").is_ok(),
+    }
+}
+
+/// What making a transfer of `kind` takes on its collection.
+fn action_of(kind: &str) -> Action {
+    match kind {
         "export" => Action::Read,
         _ => Action::Create,
-    };
-    match t.collection_id.and_then(|id| state.schemas.get_by_id(id)) {
-        Some(c) => access.scope(action, &c.schema.slug).is_ok(),
-        None => access.scope(Action::Schemas, "").is_ok(),
+    }
+}
+
+/// Whether the caller may still do on `c` what a transfer of `kind` did: create in it for
+/// an import, read some of it for an export, a key's scope included.
+fn still_may(access: &Access, kind: &str, c: &Collection) -> bool {
+    match action_of(kind) {
+        Action::Create => access.may_create(c),
+        action => access.permits_any(action, c),
     }
 }
 
@@ -296,30 +326,37 @@ pub struct ListQuery {
 /// its scopes reach (`visible`).
 pub async fn list(
     State(state): State<AppState>,
-    access: Access,
+    principal: Principal,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
-    let Some(user) = access.user_id() else {
+    let Some(user) = principal.identity().map(|i| i.user_id) else {
         return Err(ApiError::Unauthorized("Sign in first.".into()));
     };
     let Query(q) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let (page, limit) = page_of(q.page, q.limit, 100)?;
+    let access = Access::new(&state, principal, Reach::EveryRule).await?;
+    let admin = access.caller().admin;
     let all = state.schemas.all();
-    let reached = |action| {
+    // Where the caller's transfers stay theirs to see (`visible`).
+    let reached = |action: Action| -> Vec<Uuid> {
         all.iter()
-            .filter(|c| access.scope(action, &c.schema.slug).is_ok())
+            .filter(|c| match admin {
+                true => access.scope(action, &c.schema.slug).is_ok(),
+                false if action == Action::Create => access.may_create(c),
+                false => access.permits_any(action, c),
+            })
             .map(|c| c.id)
             .collect()
     };
     let filter = ListFilter {
-        created_by: (!access.caller().admin).then_some(user),
+        created_by: (!admin).then_some(user),
         kind: q.kind,
         state: q.state,
         // One that doesn't exist matches nothing.
         collection_id: q
             .collection
             .map(|slug| state.schemas.get(&slug).map_or(Uuid::nil(), |c| c.id)),
-        scoped: access.scope(Action::Schemas, "").is_err(),
+        scoped: !admin || access.scope(Action::Schemas, "").is_err(),
         imports: reached(Action::Create),
         exports: reached(Action::Read),
     };
@@ -343,10 +380,10 @@ pub async fn list(
 /// `GET /api/admin/transfers/{id}`.
 pub async fn get_one(
     State(state): State<AppState>,
-    access: Access,
+    principal: Principal,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let t = visible(&state, &access, &id).await?;
+    let (t, access) = visible(&state, principal, &id).await?;
     let names = names(&state, &access, &[t.created_by]).await?;
     Ok(Json(transfer_json(&state, &t, &names)))
 }
@@ -394,11 +431,11 @@ fn notes_cut(notes: &Option<Value>) -> Option<Value> {
 /// order, at most 100 a page.
 pub async fn rows(
     State(state): State<AppState>,
-    access: Access,
+    principal: Principal,
     Path(id): Path<String>,
     query: Result<Query<RowsQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
-    let t = visible(&state, &access, &id).await?;
+    let (t, _) = visible(&state, principal, &id).await?;
     let Query(q) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let (page, limit) = page_of(q.page, q.limit, 100)?;
     let pass = pass_of(&t, q.pass)?;
@@ -411,7 +448,7 @@ pub async fn rows(
                 "phase": r.phase,
                 "seq": r.seq,
                 "line": r.line,
-                "key": r.source_key,
+                "key": r.source_key.as_deref().map(cut),
                 "outcome": r.outcome,
                 "collection": r.collection_id
                     .and_then(|id| state.schemas.get_by_id(id))
@@ -444,7 +481,7 @@ fn report_lines(rows: &[LedgerRow]) -> Result<Vec<u8>, csv::Error> {
             r.line.map(|l| l.to_string()).unwrap_or_default(),
             r.document_id.map(|d| d.to_string()).unwrap_or_default(),
         );
-        let key = r.source_key.as_deref().unwrap_or_default();
+        let key = cut(r.source_key.as_deref().unwrap_or_default());
         let errors: Vec<(String, String)> = r
             .notes
             .as_ref()
@@ -464,7 +501,7 @@ fn report_lines(rows: &[LedgerRow]) -> Result<Vec<u8>, csv::Error> {
         for (field, message) in &errors {
             out.write_record([
                 line.as_str(),
-                &escape_cell(key),
+                &escape_cell(&key),
                 &escape_cell(&r.outcome),
                 &document,
                 &escape_cell(field),
@@ -480,31 +517,37 @@ fn report_lines(rows: &[LedgerRow]) -> Result<Vec<u8>, csv::Error> {
 /// passes for a whole one.
 pub async fn report(
     State(state): State<AppState>,
-    access: Access,
+    principal: Principal,
     Path(id): Path<String>,
     query: Result<Query<RowsQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    let t = visible(&state, &access, &id).await?;
+    let (t, _) = visible(&state, principal, &id).await?;
     let Query(q) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let pass = pass_of(&t, q.pass)?;
     let header = Bytes::from_static(b"line,key,outcome,document,field,message\r\n");
-    let pages = futures_util::stream::try_unfold(Some(1), move |page| {
+    // The cursor is the last row sent, `(seq, phase)`; `None` once the ledger's read.
+    let start: Option<Option<(i32, String)>> = Some(None);
+    let pages = futures_util::stream::try_unfold(start, move |cursor| {
         let (state, pass, outcome) = (state.clone(), pass.clone(), q.outcome.clone());
         async move {
-            let Some(page) = page else {
+            let Some(after) = cursor else {
                 return Ok(None);
             };
-            let (rows, _) = transfers::rows(
+            let after = after.as_ref().map(|(seq, phase)| (*seq, phase.as_str()));
+            let rows = transfers::rows_after(
                 &state.pool,
                 t.id,
                 &pass,
                 outcome.as_deref(),
-                page,
+                after,
                 REPORT_PAGE,
             )
             .await
             .map_err(std::io::Error::other)?;
-            let next = (rows.len() as i64 == REPORT_PAGE).then_some(page + 1);
+            let next = match rows.last() {
+                Some(r) if rows.len() as i64 == REPORT_PAGE => Some(Some((r.seq, r.phase.clone()))),
+                _ => None,
+            };
             let bytes = report_lines(&rows).map_err(std::io::Error::other)?;
             Ok::<_, std::io::Error>(Some((Bytes::from(bytes), next)))
         }
@@ -528,10 +571,10 @@ pub async fn report(
 /// `GET /api/admin/transfers/{id}/file`: the stored file, as a download.
 pub async fn file(
     State(state): State<AppState>,
-    access: Access,
+    principal: Principal,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let t = visible(&state, &access, &id).await?;
+    let (t, _) = visible(&state, principal, &id).await?;
     let storage = state.media.storages.get(&t.storage).ok_or_else(|| {
         ApiError::Unavailable(format!("storage `{}` isn't configured", t.storage))
     })?;
@@ -559,10 +602,10 @@ pub async fn file(
 /// (or dry-running) is a 409 `running`: cancel it first.
 pub async fn delete(
     State(state): State<AppState>,
-    access: Access,
+    principal: Principal,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let t = visible(&state, &access, &id).await?;
+    let (t, _) = visible(&state, principal, &id).await?;
     match remove(&state, t.id).await? {
         true => Ok(StatusCode::NO_CONTENT),
         false => Err(running()),
@@ -585,7 +628,7 @@ pub(crate) async fn remove(state: &AppState, id: Uuid) -> Result<bool, ApiError>
     in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
         let mut keys = transfers::media_keys_in(tx, id).await?;
         let Some(t) = transfers::delete_in(tx, id).await? else {
-            let exists = transfers::get(&state.pool, id).await?.is_some();
+            let exists = transfers::get(&mut *tx, id).await?.is_some();
             return Ok(End::Rollback(!exists));
         };
         keys.push((t.storage.clone(), t.key.clone()));

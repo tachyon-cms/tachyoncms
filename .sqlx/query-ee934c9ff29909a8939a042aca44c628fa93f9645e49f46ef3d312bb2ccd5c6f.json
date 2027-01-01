@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO transfers (id, tenant_id, kind, format, collection_id, state, storage,\n                                  key, filename, size, sha256, created_by, key_id, expires_at)\n           VALUES ($1, $2, $3, $4, $5, 'uploaded', $6, $7, $8, $9, $10, $11, $12,\n                   now() + make_interval(days => $13))\n           RETURNING id",
+  "query": "INSERT INTO transfers (id, tenant_id, kind, format, collection_id, state, storage,\n                                  key, filename, size, sha256, created_by, key_id, expires_at)\n           VALUES ($1, $2, $3, $4, $5, 'uploaded', $6, $7, $8, $9, $10, $11, $12,\n                   now() + interval '1 hour')\n           RETURNING id",
   "describe": {
     "columns": [
       {
@@ -28,13 +28,12 @@
         "Int8",
         "Bytea",
         "Uuid",
-        "Uuid",
-        "Int4"
+        "Uuid"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "c7ba8a5b0cec3376556198e2590131da1f07c2fe65966d3d1d7c7518f3479440"
+  "hash": "ee934c9ff29909a8939a042aca44c628fa93f9645e49f46ef3d312bb2ccd5c6f"
 }

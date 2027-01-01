@@ -667,8 +667,8 @@ async fn a_running_transfer_cannot_be_deleted(pool: PgPool) {
     }
 }
 
-#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn the_sweep_removes_expired_transfers_and_files(pool: PgPool) {
+/// A site with one job worker, and what its worker notes it's running.
+async fn swept_site(pool: &PgPool) -> (Site, tachyon_api::RunningJobs) {
     let running = tachyon_api::RunningJobs::default();
     let options = Options {
         jobs: tachyon_api::JobsConfig {
@@ -678,34 +678,48 @@ async fn the_sweep_removes_expired_transfers_and_files(pool: PgPool) {
         },
         ..Options::default()
     };
-    let site = site_opts(&pool, options).await;
-    let old = uploaded(&site.admin).await;
-    let young = uploaded(&site.admin).await;
-    let busy = uploaded(&site.admin).await;
-    for (id, state) in [(&old, "uploaded"), (&busy, "running")] {
-        sqlx::query("UPDATE transfers SET expires_at = now() - interval '1 minute', state = $2 WHERE id = $1")
-            .bind(id.parse::<Uuid>().unwrap())
-            .bind(state)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-    // The hourly sweep, due now, run to its end.
+    (site_opts(pool, options).await, running)
+}
+
+/// Runs the hourly cleanup sweep now, to its end.
+async fn sweep_now(pool: &PgPool, running: &tachyon_api::RunningJobs) {
     let sweep: Uuid = sqlx::query_scalar(
         "UPDATE jobs SET run_at = now() WHERE kind = 'file_cleanup_sweep' AND state = 'queued'
          RETURNING id",
     )
-    .fetch_one(&pool)
+    .fetch_one(pool)
     .await
     .unwrap();
     for _ in 0..600 {
-        let (state, ..) = common::job_row(&pool, sweep).await;
+        let (state, ..) = common::job_row(pool, sweep).await;
         if state == "done" {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    common::until_runs_end(&running).await;
+    common::until_runs_end(running).await;
+}
+
+async fn expire(pool: &PgPool, id: &str, state: &str) {
+    sqlx::query(
+        "UPDATE transfers SET expires_at = now() - interval '1 minute', state = $2 WHERE id = $1",
+    )
+    .bind(id.parse::<Uuid>().unwrap())
+    .bind(state)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_sweep_removes_expired_transfers_and_files(pool: PgPool) {
+    let (site, running) = swept_site(&pool).await;
+    let old = uploaded(&site.admin).await;
+    let young = uploaded(&site.admin).await;
+    let busy = uploaded(&site.admin).await;
+    expire(&pool, &old, "uploaded").await;
+    expire(&pool, &busy, "running").await;
+    sweep_now(&pool, &running).await;
     let get = async |id: &str| {
         call(
             &site.admin,
@@ -727,6 +741,7 @@ async fn the_sweep_removes_expired_transfers_and_files(pool: PgPool) {
     assert!(site.stored(&busy).exists());
 }
 
+#[cfg(unix)]
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_file_that_cant_be_stored_leaves_no_transfer(pool: PgPool) {
     use std::os::unix::fs::PermissionsExt;
@@ -742,4 +757,158 @@ async fn a_file_that_cant_be_stored_leaves_no_transfer(pool: PgPool) {
         .unwrap();
     assert_eq!(count, 0);
     assert_eq!(spooled(&site), 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_sweep_takes_a_hundred_a_run(pool: PgPool) {
+    let (site, running) = swept_site(&pool).await;
+    let id = uploaded(&site.admin).await;
+    expire(&pool, &id, "uploaded").await;
+    // 100 more, copies of its record without files of their own.
+    sqlx::query(
+        "INSERT INTO transfers (id, tenant_id, kind, format, state, storage, key, filename, size,
+                                sha256, created_by, expires_at)
+         SELECT gen_random_uuid(), tenant_id, kind, format, state, storage,
+                '_transfers/none/' || n, filename, size, sha256, created_by, expires_at
+         FROM transfers, generate_series(1, 100) AS n WHERE id = $1",
+    )
+    .bind(id.parse::<Uuid>().unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let left = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM transfers")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    sweep_now(&pool, &running).await;
+    assert_eq!(left().await, 1, "a hundred a run");
+    sweep_now(&pool, &running).await;
+    assert_eq!(left().await, 0, "the rest on the next");
+}
+
+#[cfg(unix)]
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_storage_failure_rolls_the_delete_back(pool: PgPool) {
+    use std::os::unix::fs::PermissionsExt;
+    use tachyon_db::transfers::{LedgerRow, insert_rows_in};
+    let site = site(&pool).await;
+    let id = uploaded(&site.admin).await;
+    let row = LedgerRow {
+        phase: "write".into(),
+        seq: 0,
+        line: Some(2),
+        source_key: None,
+        outcome: "created".into(),
+        collection_id: None,
+        document_id: None,
+        notes: None,
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    insert_rows_in(&mut conn, id.parse().unwrap(), "real", &[row])
+        .await
+        .unwrap();
+    drop(conn);
+    let dir = site.stored(&id).parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let res = call(
+        &site.admin,
+        "DELETE",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_problem(&res, 503);
+    assert!(site.stored(&id).exists());
+    let kept: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM transfers), (SELECT count(*) FROM transfer_rows)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, (1, 1), "the record and its ledger are still there");
+    let res = call(
+        &site.admin,
+        "DELETE",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 204, "and go once storage works: {}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_needs_admin_once_the_collection_is_gone(pool: PgPool) {
+    let site = site(&pool).await;
+    let id = uploaded(&site.admin).await;
+    let body = json!({"name": "k", "scopes": ["posts:write"]});
+    let res = ok(&site.admin, "POST", "/api/auth/keys", Some(body)).await;
+    let writer = common::with_key(site.raw.clone(), res["key"].as_str().unwrap());
+    ok(&writer, "GET", &format!("/api/admin/transfers/{id}"), None).await;
+    let res = call(&site.admin, "DELETE", "/api/admin/collections/posts", None).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    for (method, uri) in routes_of(&id) {
+        assert_problem(&call(&writer, method, &uri, None).await, 404);
+    }
+    let t = ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        t["collection"],
+        Value::Null,
+        "an Admin's session still sees it"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_creator_who_lost_the_role_loses_the_transfer(pool: PgPool) {
+    let site = site(&pool).await;
+    let user = add_user(&pool, "ed@example.com", "editor").await;
+    let ed = signed_in(site.raw.clone(), "ed@example.com").await;
+    let id = uploaded(&ed).await;
+    let demote = json!({"role": "viewer"});
+    ok(
+        &site.admin,
+        "PATCH",
+        &format!("/api/users/{user}"),
+        Some(demote),
+    )
+    .await;
+    let ed = signed_in(site.raw.clone(), "ed@example.com").await;
+    for (method, uri) in routes_of(&id) {
+        assert_problem(&call(&ed, method, &uri, None).await, 404);
+    }
+    let list = ok(&ed, "GET", "/api/admin/transfers", None).await;
+    assert_eq!(list["totalDocs"], 0, "left out of their list");
+    // An Admin still sees it, and once its creator is deleted, still deletes it.
+    ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    let res = call(&site.admin, "DELETE", &format!("/api/users/{user}"), None).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    let res = call(
+        &site.admin,
+        "DELETE",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 204, "{}", res.json);
 }
