@@ -50,8 +50,9 @@ pub(crate) struct WriteCtx<'a> {
     pub access: &'a Access,
 }
 
-/// How a write is made. `copy` is the copy it writes, as `Access::write_copy` decides, so
-/// there's no default for it.
+/// How a write is made. `copy` is the copy a create writes, as `Access::write_copy`
+/// decides, so there's no default for it; an update writes the copy `may_change` decides,
+/// and doesn't read it.
 pub(crate) struct WriteOpts {
     pub copy: DocCopy,
     /// An update that would change nothing writes nothing (`?skipUnchanged=true`).
@@ -448,6 +449,11 @@ pub(crate) struct UpdateReady {
 /// no file stored. As `prepare_create`, `conn` is held while a file is fetched, claimed,
 /// made or decoded, so a handler runs `may_change`, `judge_update`, `UpdateJudged::checked`
 /// and `UpdateChecked::ready` itself.
+///
+/// A dry run makes no edit's file, so it skips the checks `uploads::edited` makes before
+/// it (a document with no file to edit, a file that isn't an image, a crop past its
+/// bounds): a dry run can pass where the real run is a 422.
+#[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn prepare_update(
     conn: &mut PgConnection,
     ctx: &WriteCtx<'_>,
@@ -460,7 +466,7 @@ pub(crate) async fn prepare_update(
     let change = may_change(Some(&mut *conn), state, access, Action::Update, c, id).await?;
     let checked = judge_update(Some(&mut *conn), ctx, c, id, change, input, opts)
         .await?
-        .checked(ctx, None)
+        .checked(Some(&mut *conn), ctx, None)
         .await?;
     let claimed = checked.claimed();
     let ready = checked.ready(Some(conn), ctx).await;
@@ -637,9 +643,11 @@ impl UpdateJudged {
     /// connection of the caller's. `limit` is the request's, lengthened as an edit fetches
     /// the original. A dry run fetches no URL, claims no client's file and makes no edit's
     /// file: it's judged without what the file sets, as a paste is before its fetch. A
-    /// spooled file is checked.
+    /// spooled file is checked. An edit's stored file is read through `conn`, or the pool
+    /// when `None`; a handler passes `None`, so none is held while the original is fetched.
     pub(crate) async fn checked(
         mut self,
+        conn: Option<&mut PgConnection>,
         ctx: &WriteCtx<'_>,
         limit: Option<&Limit>,
     ) -> Result<UpdateChecked, ApiError> {
@@ -654,7 +662,7 @@ impl UpdateJudged {
         let checked = match (&c.schema.upload, file, &self.edit) {
             (Some(u), Some(file), _) => Some(file.checked(state, access, &c, u, Some(id)).await?),
             (Some(u), None, Some(e)) if !self.dry => {
-                edited(state, &c, u, id, copy, e, limit).await?
+                edited(conn, state, &c, u, id, copy, e, limit).await?
             }
             _ => None,
         };
@@ -849,7 +857,7 @@ pub(crate) async fn commit_update(
 /// An update of document `id` with JSON `input`, both halves on `conn`: a caller's
 /// transaction sees it, and it sees what that transaction wrote. A file, sent or made by
 /// an image edit, needs storing between the halves, outside any transaction, so it's
-/// refused here as a bug; a dry run stores none, so it's judged as `prepare_update` judges.
+/// refused here as a bug, in a dry run too.
 #[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn update_in(
     conn: &mut PgConnection,
@@ -864,11 +872,19 @@ pub(crate) async fn update_in(
             "an update with a file is prepared, stored and committed in turn".into(),
         ));
     }
-    let ready = prepare_update(conn, ctx, c, id, input, opts).await?;
-    if ready.checked.is_some() {
+    let WriteCtx { state, access } = *ctx;
+    let change = may_change(Some(&mut *conn), state, access, Action::Update, c, id).await?;
+    let judged = judge_update(Some(&mut *conn), ctx, c, id, change, input, opts).await?;
+    // Refused before its file is made, dry or not, so a dry run answers as the real one.
+    if judged.edit.is_some() {
         return Err(ApiError::Internal(
             "an update that edits its file is prepared, stored and committed in turn".into(),
         ));
     }
+    let ready = judged
+        .checked(Some(&mut *conn), ctx, None)
+        .await?
+        .ready(Some(&mut *conn), ctx)
+        .await?;
     commit_update(conn, ctx, ready, None).await
 }

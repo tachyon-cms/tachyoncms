@@ -722,7 +722,7 @@ pub async fn update(
     // Read through the pool, so no connection is held while a file is fetched or decoded.
     let judged = write::judge_update(None, &ctx, &c, id, change, body, &opts).await?;
     // Decoded only once the write is allowed.
-    let checked = judged.checked(&ctx, deadline.limit.as_ref()).await?;
+    let checked = judged.checked(None, &ctx, deadline.limit.as_ref()).await?;
     // A file a client put in storage, claimed above, is given up if the write is refused.
     let claimed = checked.claimed();
     let written = async {

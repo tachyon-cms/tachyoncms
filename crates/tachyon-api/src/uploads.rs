@@ -1356,8 +1356,11 @@ pub(crate) fn focal_moved(
 /// The new file `e` makes from the image copy `copy` of document `id` holds: cropped from
 /// the stored original (fetched, then cut behind a `decodes` permit like any upload), or for a new
 /// focal point alone a copy of it made inside storage. `None` for a plain focal edit of a
-/// document with no image; a 422 at `uploadEdits` for an edit of one.
+/// document with no image; a 422 at `uploadEdits` for an edit of one. Reads through `conn`,
+/// or the pool when `None`.
+#[allow(clippy::too_many_arguments)] // an edit's, plus the connection it reads through
 pub(crate) async fn edited(
+    mut conn: Option<&mut sqlx::PgConnection>,
     state: &AppState,
     c: &Collection,
     u: &Upload,
@@ -1370,10 +1373,17 @@ pub(crate) async fn edited(
         true => Ok(None),
         false => Err(at_edits("", message)),
     };
-    let Some(from) = documents::file_of(&state.pool, c.id, id, copy).await? else {
+    let from = match conn.as_deref_mut() {
+        Some(conn) => documents::file_of(conn, c.id, id, copy).await?,
+        None => documents::file_of(&state.pool, c.id, id, copy).await?,
+    };
+    let Some(from) = from else {
         return none("this document has no file to edit");
     };
-    let row = files::get(&state.pool, from).await?;
+    let row = match conn {
+        Some(conn) => files::get(conn, from).await?,
+        None => files::get(&state.pool, from).await?,
+    };
     if picture::size_format(&row.mime_type).is_none() {
         return none("only images can be cropped or given a focal point");
     }
