@@ -42,6 +42,8 @@ const editor = { slug: "editor", name: "Editor", builtin: true, abilities: { con
 const reviewer = { slug: "reviewer", name: "Reviewer", builtin: false, abilities: { content: "read", schemas: false, users: false } };
 const admin = { slug: "admin", name: "Admin", builtin: true, abilities: { content: "all", schemas: true, users: true }, holders: 2 };
 let bobRole = "author";
+// Bob's name as the server has it, for a save that finds the account changed there.
+let bobName = "Bob";
 // Ann's name as the server has it, for a save that finds it changed there.
 let annName = "Ann";
 // What the roles list answers, read by each GET.
@@ -64,7 +66,7 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   if (path === "/api/users/u1/access") return answer({ update: true, delete: true, fields: fieldAnswers });
   if (path === "/api/users/u1") return answer({ id: "u1", name: annName, email: "ann@example.com", role: "author", updatedAt: "2026-12-01T00:00:00.000Z" });
   if (path === "/api/users/u2/access") return answer({ update: true, delete: true, fields: fieldAnswers });
-  if (path === "/api/users/u2") return answer({ id: "u2", name: "Bob", email: "bob@example.com", role: bobRole, updatedAt: "2026-12-01T00:00:00.000Z" });
+  if (path === "/api/users/u2") return answer({ id: "u2", name: bobName, email: "bob@example.com", role: bobRole, updatedAt: "2026-12-01T00:00:00.000Z" });
   throw new Error(`unexpected ${url}`);
 });
 
@@ -91,6 +93,7 @@ afterEach(() => {
   rolesFail = false;
   roles = [author_];
   bobRole = "author";
+  bobName = "Bob";
   annName = "Ann";
   vi.mocked(goto).mockClear();
   vi.unstubAllGlobals();
@@ -308,6 +311,35 @@ test("a stale save with the role changed there sends nothing again and shows the
   expect(sent()).toHaveLength(1);
   expect(role.value).toBe("reviewer");
   expect(save().disabled).toBe(true);
+});
+
+test("a stale save with the account and name changed there shows their name too", async () => {
+  const role = await openBob();
+  await fireEvent.click(screen.getByRole("button", { name: "Set a new password" }));
+  await fireEvent.change(role, { target: { value: "editor" } });
+  patches.push(problem(409, { title: "Conflict", code: "stale" }));
+  bobRole = "reviewer";
+  bobName = "Robert";
+  await fireEvent.click(screen.getByRole("button", { name: /^Save and/ }));
+  await vi.waitFor(() => expect(document.querySelector(".banner")?.textContent).toContain("Someone changed this account while you had it open. Check it and save again."));
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Robert");
+  expect((screen.getByRole("textbox", { name: "Name" }) as HTMLInputElement).value).toBe("Robert");
+  // The password set stays, its note naming them as stored.
+  expect(document.body.textContent).toContain(t("account.user.passwordNote", { name: "Robert" }));
+  expect(role.value).toBe("reviewer");
+});
+
+test("a stale save with the account changed there keeps what's typed in the profile", async () => {
+  const role = await openBob();
+  const name = screen.getByRole("textbox", { name: "Name" }) as HTMLInputElement;
+  await fireEvent.input(name, { target: { value: "Bobby" } });
+  await fireEvent.change(role, { target: { value: "editor" } });
+  patches.push(problem(409, { title: "Conflict", code: "stale" }));
+  bobRole = "reviewer";
+  await fireEvent.click(screen.getByRole("button", { name: "Save and change role" }));
+  await vi.waitFor(() => expect(document.querySelector(".banner")?.textContent).toContain("Someone changed this account while you had it open. Check it and save again."));
+  expect(name.value).toBe("Bobby");
+  expect(role.value).toBe("reviewer");
 });
 
 test("Add new user is in the header where the list offers it", async () => {
