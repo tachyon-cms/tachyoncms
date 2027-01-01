@@ -1,6 +1,6 @@
-//! The order a create and an update refuse in: collection before scope, refusal before
-//! any byte is spooled, validation before a file is stored or a stale copy is told, and a
-//! field's error before a link's.
+//! The order a create, an update and a publish refuse in: collection before scope,
+//! refusal before any byte is spooled, validation before a file is stored or a stale copy
+//! is told, and a field's error before a link's.
 
 mod common;
 
@@ -357,4 +357,85 @@ async fn skip_unchanged_records_no_version(pool: PgPool) {
     // A change still records one.
     ok(&app, "PATCH", &uri, Some(json!({"title": "u"}))).await;
     assert_eq!(versions(&pool, id).await, before + 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_scope_403_precedes_404(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    for slug in ["posts", "pages"] {
+        let schema = json!({"slug": slug, "versions": {"drafts": true},
+            "fields": [{"name": "title", "type": "text"}]});
+        ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    }
+    let made = ok(
+        &admin,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "site", "scopes": ["posts:write"]})),
+    )
+    .await;
+    let key = made["key"].as_str().unwrap();
+    let publish = |uri: String| {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", format!("Bearer {key}"))
+    };
+    let unknown = uuid::Uuid::now_v7();
+    // Short of publish, a malformed ID and one that isn't there are both the scope's 403.
+    for id in ["not-an-id".to_owned(), unknown.to_string()] {
+        let res = send_with(&admin, publish(format!("/api/posts/{id}/publish")), None).await;
+        assert_problem(&res, 403);
+        let res = send_with(&admin, publish(format!("/api/pages/{id}/publish")), None).await;
+        assert_problem(&res, 403);
+    }
+    // With the right, the same IDs are the 404, a lock header and a bad body told after it.
+    let res = call(&admin, "POST", "/api/posts/not-an-id/publish", None).await;
+    assert_problem(&res, 404);
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/api/posts/{unknown}/publish"))
+        .header("content-type", "application/json")
+        .header("tachyon-if-not-locked", "true");
+    let res = send_with(&admin, req, Some("not json")).await;
+    assert_problem(&res, 404);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publish_with_a_link_to_an_unpublished_doc_is_still_422(pool: PgPool) {
+    let app = admin_app(pool.clone()).await;
+    let authors = json!({"slug": "authors", "versions": {"drafts": true},
+        "fields": [{"name": "name", "type": "text"}]});
+    ok(&app, "POST", "/api/admin/collections", Some(authors)).await;
+    let posts = json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+        {"name": "title", "type": "text", "required": true},
+        {"name": "author", "type": "relationship", "relationTo": "authors"}
+    ]});
+    ok(&app, "POST", "/api/admin/collections", Some(posts)).await;
+    let author = ok(&app, "POST", "/api/authors", Some(json!({"name": "A"}))).await;
+    let author = author["id"].as_str().unwrap();
+    // A draft with a bad field too: full validation's error is told, links are checked after.
+    let post = ok(&app, "POST", "/api/posts", Some(json!({"author": author}))).await;
+    let uri = format!("/api/posts/{}", post["id"].as_str().unwrap());
+    let res = call(&app, "POST", &format!("{uri}/publish"), None).await;
+    assert_problem(&res, 422);
+    let errors = res.json["errors"].as_array().unwrap();
+    assert_eq!(errors[0]["path"], "title", "{}", res.json);
+    assert!(errors.iter().all(|e| e["path"] != "author"), "{}", res.json);
+    // Valid, the link to a draft that was never published is the refusal.
+    ok(&app, "PATCH", &uri, Some(json!({"title": "t"}))).await;
+    let res = call(&app, "POST", &format!("{uri}/publish"), None).await;
+    assert_problem(&res, 422);
+    assert_eq!(res.json["errors"][0]["path"], "author", "{}", res.json);
+    let published: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM documents WHERE id = ANY($1) AND published IS NOT NULL",
+    )
+    .bind(vec![
+        author.parse::<uuid::Uuid>().unwrap(),
+        post["id"].as_str().unwrap().parse().unwrap(),
+    ])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(published, 0, "nothing went live");
 }
