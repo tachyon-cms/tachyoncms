@@ -1542,12 +1542,12 @@ pub async fn get_many_matching(
 
 /// The IDs `get_many_readable` would return documents for, without reading the documents.
 pub async fn readable_ids(
-    pool: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     ids: &[Uuid],
     read: &HashMap<Uuid, Readable>,
 ) -> Result<Vec<Uuid>, DbError> {
     let mut qb = many_matching(ids, read, None, |_| "SELECT id".to_owned());
-    Ok(qb.build_query_scalar().fetch_all(pool).await?)
+    Ok(qb.build_query_scalar().fetch_all(db).await?)
 }
 
 /// `get_many_matching`'s query, each copy's half opening with `select(copy)`.

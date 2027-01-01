@@ -893,7 +893,11 @@ async fn restore_version(
     let copy = access.write_copy(c)?;
     let guard = match d.global() {
         true => access.global_guard(c)?,
-        false => access.write_guard(&state.pool, action, c, d.id).await?,
+        false => {
+            access
+                .write_guard(&state.pool, None, action, c, d.id)
+                .await?
+        }
     };
     // As an update checks it: against the stored copy, then again against the locked one.
     let stored = documents::get(&state.pool, c.id, d.id, copy).await?.data.0;

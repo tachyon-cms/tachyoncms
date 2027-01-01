@@ -312,10 +312,7 @@ pub(crate) async fn from_markdown(
         texts: paths,
         sent: sent.clone(),
         shown,
-        targets: match conn {
-            Some(conn) => targets(conn, state, access, &ids).await?,
-            None => targets(&state.pool, state, access, &ids).await?,
-        },
+        targets: targets(conn, state, access, &ids).await?,
     })
 }
 
@@ -1115,7 +1112,7 @@ async fn render(
     ids.dedup();
     let targets = match ids.is_empty() {
         true => Targets::new(),
-        false => targets(&state.pool, state, access, &ids).await?,
+        false => targets(None, state, access, &ids).await?,
     };
     with_ctx(&targets, Some((budget, format)), |ctx, _| {
         // Past a refusal the answer is a 400, so nothing more is rendered.
@@ -1136,15 +1133,21 @@ async fn render(
 /// its collection, its hidden fields gone and its file's URLs filled.
 type Targets = HashMap<Uuid, (Arc<Collection>, Map<String, Value>)>;
 
-/// The `Targets` among `ids`, in one query through `db`, whatever `ids` holds.
+/// The `Targets` among `ids`, in one query through `conn` (the pool when `None`), whatever
+/// `ids` holds.
 async fn targets(
-    db: impl sqlx::PgExecutor<'_>,
+    mut conn: Option<&mut PgConnection>,
     state: &AppState,
     access: &Access,
     ids: &[Uuid],
 ) -> Result<Targets, ApiError> {
     let (mut found, mut found_ids) = (Vec::new(), Vec::new());
-    for (collection_id, doc) in query::get_many_matching(db, ids, access.linked(), None).await? {
+    let read = access.linked();
+    let docs = match conn.as_deref_mut() {
+        Some(conn) => query::get_many_matching(conn, ids, read, None).await?,
+        None => query::get_many_matching(&state.pool, ids, read, None).await?,
+    };
+    for (collection_id, doc) in docs {
         let Some(c) = state.schemas.get_by_id(collection_id) else {
             continue;
         };
@@ -1154,7 +1157,10 @@ async fn targets(
         found_ids.push(doc.id);
     }
     // An upload node shows its file's URLs, worked out as any read's are.
-    crate::files::fill_urls(state, access, &mut found).await?;
+    match conn {
+        Some(conn) => crate::files::fill_urls_in(conn, state, access, &mut found).await?,
+        None => crate::files::fill_urls(state, access, &mut found).await?,
+    }
     Ok(found_ids
         .into_iter()
         .zip(found)

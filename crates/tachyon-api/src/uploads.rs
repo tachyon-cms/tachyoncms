@@ -1691,7 +1691,7 @@ async fn upload_instructions_in(
             let c = crate::documents::collection(state, slug)?;
             access.may_write(Action::Update, &c)?;
             let (copy, ..) =
-                crate::documents::may_change(state, access, Action::Update, &c, id).await?;
+                crate::documents::may_change(None, state, access, Action::Update, &c, id).await?;
             (c, Some((id, copy)))
         }
         None => {

@@ -195,7 +195,7 @@ async fn locking(state: &AppState, access: &Access, d: &Doc) -> Result<(Uuid, u3
     } else {
         // `write_guard`, then the update rule and ownership on the stored document, as an
         // update judges them before it reads a body. Plain reads: never a row lock.
-        let (copy, _, _) = may_change(state, access, Action::Update, &d.c, d.id).await?;
+        let (copy, _, _) = may_change(None, state, access, Action::Update, &d.c, d.id).await?;
         documents::get(&state.pool, d.c.id, d.id, copy).await?;
     }
     let user = access.user_id().ok_or_else(|| access.refuse())?;

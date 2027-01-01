@@ -78,6 +78,23 @@ async fn admin(state: &AppState) -> Access {
         .unwrap()
 }
 
+/// A 3×2 PNG spooled under `dir`, as a file part arrives.
+fn spooled(dir: &std::path::Path) -> Incoming {
+    let bytes = tachyon_media::fixtures::encoded(
+        &tachyon_media::fixtures::gradient(3, 2),
+        image::ImageFormat::Png,
+    );
+    let mut file = tachyon_media::spool_in(dir).unwrap();
+    std::io::Write::write_all(&mut file, &bytes).unwrap();
+    Incoming::Spooled(Spool {
+        file,
+        len: bytes.len() as u64,
+        head: bytes[..bytes.len().min(HEAD)].to_vec(),
+        name: "a.png".into(),
+        sha256: Some(tachyon_media::sha256_hex(&bytes)),
+    })
+}
+
 fn collection(state: &AppState, slug: &str) -> Arc<Collection> {
     state.schemas.get(slug).unwrap()
 }
@@ -187,22 +204,9 @@ async fn a_dry_create_stores_no_file(pool: PgPool) {
         access: &access,
     };
     let media = collection(&state, "media");
-    let bytes = tachyon_media::fixtures::encoded(
-        &tachyon_media::fixtures::gradient(3, 2),
-        image::ImageFormat::Png,
-    );
-    let mut file = tachyon_media::spool_in(dir.path()).unwrap();
-    std::io::Write::write_all(&mut file, &bytes).unwrap();
-    let spool = Spool {
-        file,
-        len: bytes.len() as u64,
-        head: bytes[..bytes.len().min(HEAD)].to_vec(),
-        name: "a.png".into(),
-        sha256: Some(tachyon_media::sha256_hex(&bytes)),
-    };
     let input = Input::Upload {
         payload: json!({"alt": "a"}),
-        file: Incoming::Spooled(spool),
+        file: spooled(dir.path()),
     };
     let opts = WriteOpts {
         dry: true,
@@ -340,5 +344,214 @@ async fn a_dry_create_fetches_no_pasted_url(pool: PgPool) {
     };
     let real = WriteOpts::new(DocCopy::Published);
     let fetched = prepare_create(&mut conn, &ctx, &media, input, &real).await;
+    assert!(fetched.is_err(), "a real run fetches it, and is refused");
+}
+
+/// The `id`, `name` and `slug` of an author `create_in` wrote in `tx`.
+async fn author(
+    tx: &mut PgConnection,
+    ctx: &WriteCtx<'_>,
+    authors: &Arc<Collection>,
+    name: &str,
+) -> Result<Written, ApiError> {
+    let body = json!({"name": name, "slug": name.to_lowercase()});
+    let opts = WriteOpts::new(DocCopy::Published);
+    create_in(tx, ctx, authors, Input::Json(body), &opts).await
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn update_in_patches_a_row_created_earlier_in_the_transaction(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(
+        &pool,
+        dir.path(),
+        &[json!({"slug": "authors", "fields": [
+            {"name": "name", "type": "text"}, {"name": "slug", "type": "slug"}
+        ]})],
+    )
+    .await;
+    let access = admin(&state).await;
+    let ctx = WriteCtx {
+        state: &state,
+        access: &access,
+    };
+    let authors = collection(&state, "authors");
+    let opts = WriteOpts::new(DocCopy::Published);
+    let name = in_tx::<_, ApiError>(&pool, async |tx| {
+        let a = author(tx, &ctx, &authors, "Ann").await?;
+        let patch = Input::Json(json!({"name": "Bea"}));
+        let Updated::Changed(w) = update_in(tx, &ctx, &authors, a.doc.id, patch, &opts).await?
+        else {
+            panic!("a change was written");
+        };
+        Ok(End::Rollback(w.doc.data.0["name"].clone()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(name, json!("Bea"));
+    assert_eq!(count(&pool).await, 0, "rolled back, nothing exists");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn update_in_links_to_rows_written_earlier_in_the_transaction(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(
+        &pool,
+        dir.path(),
+        &[
+            json!({"slug": "authors", "fields": [
+                {"name": "name", "type": "text"}, {"name": "slug", "type": "slug"}
+            ]}),
+            json!({"slug": "posts", "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "author", "type": "relationship", "relationTo": "authors"},
+                {"name": "body", "type": "richText", "relationTo": ["authors"]}
+            ]}),
+        ],
+    )
+    .await;
+    let access = admin(&state).await;
+    let ctx = WriteCtx {
+        state: &state,
+        access: &access,
+    };
+    let (authors, posts) = (collection(&state, "authors"), collection(&state, "posts"));
+    let opts = WriteOpts::new(DocCopy::Published);
+    let (ann, doc) = in_tx::<_, ApiError>(&pool, async |tx| {
+        let p = json!({"title": "t"});
+        let p = create_in(tx, &ctx, &posts, Input::Json(p), &opts).await?;
+        let a = author(tx, &ctx, &authors, "Ann").await?;
+        let text = "[by slug](doc:authors/ann)";
+        let patch = json!({
+            "author": a.doc.id,
+            "body": {"format": "markdown", "value": text}
+        });
+        let patch = Input::Json(patch);
+        let Updated::Changed(w) = update_in(tx, &ctx, &posts, p.doc.id, patch, &opts).await? else {
+            panic!("a change was written");
+        };
+        Ok(End::Rollback((a.doc.id, w.doc.data.0)))
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        doc["author"],
+        json!(ann),
+        "the link holds the uncommitted author"
+    );
+    let body = doc["body"].to_string();
+    assert!(body.contains(&ann.to_string()), "{body}");
+    assert_eq!(count(&pool).await, 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn update_in_with_skip_unchanged_reports_unchanged(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(
+        &pool,
+        dir.path(),
+        &[json!({"slug": "posts", "versions": {"drafts": true},
+            "fields": [{"name": "title", "type": "text"}]})],
+    )
+    .await;
+    let access = admin(&state).await;
+    let ctx = WriteCtx {
+        state: &state,
+        access: &access,
+    };
+    let posts = collection(&state, "posts");
+    // As the handlers ask it, before any read.
+    let copy = access.write_copy(&posts).unwrap();
+    assert_eq!(copy, DocCopy::Draft);
+    let draft = WriteOpts::new(copy);
+    let mut conn = pool.acquire().await.unwrap();
+    let p = create_in(
+        &mut conn,
+        &ctx,
+        &posts,
+        Input::Json(json!({"title": "t"})),
+        &draft,
+    )
+    .await
+    .unwrap();
+    let versions = async |conn: &mut PgConnection| -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM versions WHERE document_id = $1")
+            .bind(p.doc.id)
+            .fetch_one(conn)
+            .await
+            .unwrap()
+    };
+    let before = versions(&mut conn).await;
+    let skip = WriteOpts {
+        skip_unchanged: true,
+        ..WriteOpts::new(copy)
+    };
+    let same = Input::Json(json!({"title": "t"}));
+    let got = update_in(&mut conn, &ctx, &posts, p.doc.id, same, &skip)
+        .await
+        .unwrap();
+    let Updated::Unchanged(doc) = got else {
+        panic!("nothing changed");
+    };
+    assert_eq!(doc.id, p.doc.id);
+    assert_eq!(doc.data.0["title"], json!("t"));
+    assert_eq!(versions(&mut conn).await, before, "no version");
+    // A change is written, and records one.
+    let changed = Input::Json(json!({"title": "u"}));
+    let got = update_in(&mut conn, &ctx, &posts, p.doc.id, changed, &skip)
+        .await
+        .unwrap();
+    assert!(matches!(got, Updated::Changed(_)));
+    assert_eq!(versions(&mut conn).await, before + 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_dry_update_fetches_no_pasted_url(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(
+        &pool,
+        dir.path(),
+        &[json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]})],
+    )
+    .await;
+    let access = admin(&state).await;
+    let ctx = WriteCtx {
+        state: &state,
+        access: &access,
+    };
+    let media = collection(&state, "media");
+    // A document with a file, written as the handler writes one.
+    let opts = WriteOpts::new(DocCopy::Published);
+    let input = Input::Upload {
+        payload: json!({"alt": "a"}),
+        file: spooled(dir.path()),
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let ready = prepare_create(&mut conn, &ctx, &media, input, &opts)
+        .await
+        .unwrap();
+    let stored = ready.persist(&ctx).await.unwrap();
+    let id = in_tx::<_, ApiError>(&pool, async |tx| {
+        let w = commit_create(tx, &ctx, ready, stored.as_ref()).await?;
+        Ok(End::Commit(w.doc.id))
+    })
+    .await
+    .unwrap();
+    let pasted = || Input::Upload {
+        payload: json!({"alt": "b"}),
+        file: Incoming::Url("http://127.0.0.1:1/a.png".into(), None),
+    };
+    let dry = WriteOpts {
+        dry: true,
+        ..WriteOpts::new(DocCopy::Published)
+    };
+    let ready = prepare_update(&mut conn, &ctx, &media, id, pasted(), &dry).await;
+    let ready = ready.expect("judged without its file");
+    assert!(ready.claimed().is_none(), "nothing claimed");
+    assert!(
+        ready.persist(&ctx).await.unwrap().is_none(),
+        "nothing to store"
+    );
+    let fetched = prepare_update(&mut conn, &ctx, &media, id, pasted(), &opts).await;
     assert!(fetched.is_err(), "a real run fetches it, and is refused");
 }

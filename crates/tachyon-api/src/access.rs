@@ -15,7 +15,7 @@ use axum::extract::rejection::PathRejection;
 use axum::extract::{FromRequestParts, MatchedPath, Path, RawPathParams, State};
 use axum::http::request::Parts;
 use serde_json::{Map, Value, json};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tachyon_core::access::{
     Caller, Compiled, Locked, Rule, UNKNOWN_MARK, all_rules, compile, conditional_updates,
     error_visible, field_answers, has_blocks, hides, mark_unknown, path_exists, profile_names,
@@ -1234,7 +1234,7 @@ impl Access {
     /// Whether the caller may read the published copy of document `id` of `c`.
     async fn sees_published(
         &self,
-        pool: &PgPool,
+        db: impl sqlx::PgExecutor<'_>,
         c: &Collection,
         id: Uuid,
     ) -> Result<bool, ApiError> {
@@ -1242,7 +1242,7 @@ impl Access {
             return Ok(false);
         };
         let one = HashMap::from([(c.id, read)]);
-        Ok(!readable_ids(pool, &[id], &one).await?.is_empty())
+        Ok(!readable_ids(db, &[id], &one).await?.is_empty())
     }
 
     /// Whether the caller may read either copy of document `id` of `c`.
@@ -1297,10 +1297,11 @@ impl Access {
     /// a 404; one they can read but not change is a 403 (from the write, when it's a filter).
     /// With drafts, a write changes the draft, so it's the draft they must be able to read
     /// (`readDrafts` too, and their own for an own-only right), and the draft the guard
-    /// judges.
+    /// judges. Reads through `conn`, or `pool` when `None`.
     pub(crate) async fn write_guard(
         &self,
         pool: &PgPool,
+        mut conn: Option<&mut PgConnection>,
         action: Action,
         c: &Collection,
         id: Uuid,
@@ -1312,9 +1313,19 @@ impl Access {
         // published copy they can, is theirs to know about: a 403.
         if read.filter.is_some() || read.owner.is_some() {
             let one = HashMap::from([(c.id, read.clone())]);
-            if readable_ids(pool, &[id], &one).await?.is_empty() {
+            let found = match conn.as_deref_mut() {
+                Some(conn) => readable_ids(conn, &[id], &one).await?,
+                None => readable_ids(pool, &[id], &one).await?,
+            };
+            if found.is_empty() {
+                let sees = async {
+                    match conn {
+                        Some(conn) => self.sees_published(conn, c, id).await,
+                        None => self.sees_published(pool, c, id).await,
+                    }
+                };
                 return Err(match read.copy {
-                    DocCopy::Draft if self.sees_published(pool, c, id).await? => self.refuse(),
+                    DocCopy::Draft if sees.await? => self.refuse(),
                     _ => ApiError::NotFound,
                 });
             }
@@ -1895,8 +1906,8 @@ impl Access {
                 "update" if global => self.may_update_global(pool, c).await?,
                 // The account routes judge accounts, never the collection's write rules.
                 "update" if c.schema.slug == USERS => self_or_admin(&self.principal, id).is_ok(),
-                "update" => passes(may_change(state, self, Action::Update, c, id).await)?,
-                "delete" => passes(may_change(state, self, Action::Delete, c, id).await)?,
+                "update" => passes(may_change(None, state, self, Action::Update, c, id).await)?,
+                "delete" => passes(may_change(None, state, self, Action::Delete, c, id).await)?,
                 _ => unreachable!("no other answer is conditional"),
             };
             a[&k] = yes.into();
