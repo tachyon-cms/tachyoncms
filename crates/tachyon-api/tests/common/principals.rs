@@ -257,7 +257,8 @@ pub struct World {
     n: AtomicUsize,
     /// The collection and global each row's requests make their documents in, by row.
     schemas: Mutex<HashMap<String, Schemas>>,
-    _dir: tempfile::TempDir,
+    /// Where the router's files and spools are: a worker on the same files reads them.
+    pub dir: tempfile::TempDir,
 }
 
 fn sha256(s: &str) -> [u8; 32] {
@@ -330,7 +331,7 @@ pub async fn world(pool: PgPool) -> World {
         dead: HashMap::new(),
         n: AtomicUsize::new(0),
         schemas: Mutex::default(),
-        _dir: dir,
+        dir,
     };
     world.site.admin = cookie(&world.session(admin).await.1);
     // Reads content, manages users: a role that isn't one of the four.
@@ -1837,6 +1838,9 @@ pub const SUCCESS: &[(&str, &str, u16)] = &[
     ("GET", "/api/admin/transfers/{id}/file", 200),
     ("POST", "/api/admin/transfers/{id}/dry-run", 202),
     ("POST", "/api/admin/transfers/{id}/run", 202),
+    ("POST", "/api/admin/transfers/{id}/cancel", 200),
+    ("POST", "/api/admin/transfers/{id}/resume", 202),
+    ("POST", "/api/admin/transfers/{id}/undo", 200),
     ("GET", "/api/globals/{slug}", 200),
     ("PATCH", "/api/globals/{slug}", 200),
     ("POST", "/api/globals/{slug}/publish", 200),

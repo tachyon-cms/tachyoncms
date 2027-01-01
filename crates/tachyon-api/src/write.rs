@@ -24,8 +24,8 @@ use tachyon_db::{DbError, DocCopy, jobs};
 
 use crate::access::Access;
 use crate::documents::{
-    Change, may_change, mode_for, paused, read_back, record, sent_id, stale_in, unique_error,
-    unknown_first,
+    Change, delete_error, may_change, mode_for, paused, read_back, record, sent_id, stale_in,
+    unique_error, unknown_first,
 };
 use crate::media_jobs::queue_sizes;
 use crate::params::LockCheck;
@@ -992,4 +992,40 @@ pub(crate) async fn publish_in(
     };
     let ready = prepare_publish(Some(&mut *conn), &ctx, c, id, opts).await?;
     commit_publish(conn, &ctx, ready, PublishBody::checked(Ok(body))).await
+}
+
+/// Moves document `id` of `c` to the Trash, in `tx`'s transaction, as the caller of `ctx`
+/// may (P7): their `delete` right and rule on the copy a write changes, the document's lock
+/// refused when `check` asks, after the trash's own refusals, so a caller it refuses never
+/// learns who holds it. A held lock is `ApiError::Held`, unnamed, for the caller to name
+/// with `locks::named` once the transaction is over, and roll back on. The trash drops the
+/// document's lock too.
+pub(crate) async fn trash_in(
+    tx: &mut PgConnection,
+    ctx: &WriteCtx<'_>,
+    c: &Arc<Collection>,
+    id: Uuid,
+    check: Option<&LockCheck>,
+) -> Result<(), ApiError> {
+    let WriteCtx { state, access } = *ctx;
+    access.scope(Action::Delete, &c.schema.slug)?;
+    access.may_write(Action::Delete, c)?;
+    let copy = access.write_copy(c)?;
+    let guard = access
+        .write_guard(&state.pool, Some(&mut *tx), Action::Delete, c, id)
+        .await?;
+    let actor = access.actor(Action::Delete, c);
+    let d = Doc { c: c.clone(), id };
+    // The documents row, then its lock [B9]: read before `delete_in` drops it.
+    if check.is_some() {
+        documents::lock_for_delete_in(tx, c.id, id).await?;
+    }
+    let held = locks::holder(tx, check, &d).await?;
+    documents::delete_in(tx, c.id, id, actor, guard.as_ref(), copy)
+        .await
+        .map_err(|e| delete_error(access, e))?;
+    match held {
+        Some(user) => Err(ApiError::Held(user)),
+        None => Ok(()),
+    }
 }

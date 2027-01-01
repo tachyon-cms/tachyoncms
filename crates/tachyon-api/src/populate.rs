@@ -1649,6 +1649,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let b = collections::create(&pool, &schema(json!({"slug": "b", "fields": []})))

@@ -30,6 +30,10 @@ impl Site {
 }
 
 async fn site_with(pool: &PgPool, import: ImportConfig) -> Site {
+    site_workers(pool, import, 1).await
+}
+
+async fn site_workers(pool: &PgPool, import: ImportConfig, workers: usize) -> Site {
     let dir = tempfile::tempdir().unwrap();
     let spool = dir.path().join("spool");
     std::fs::create_dir_all(&spool).unwrap();
@@ -40,7 +44,7 @@ async fn site_with(pool: &PgPool, import: ImportConfig) -> Site {
     let options = Options {
         import,
         jobs: JobsConfig {
-            workers: 1,
+            workers,
             ..Default::default()
         },
         uploads: UploadsConfig {
@@ -637,4 +641,356 @@ async fn atomic_past_atomic_rows_is_refused(pool: PgPool) {
         t["plan"]["error"]["message"],
         "An all-or-nothing import takes at most 5 rows."
     );
+}
+
+/// 120 products, three batches of 50 under `batched()`.
+fn many() -> Vec<u8> {
+    let rows: Vec<String> = (1..=120).map(|i| format!("S-{i},Thing {i},{i}")).collect();
+    csv_of(&rows.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+async fn due_now(pool: &PgPool) {
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'import' AND state = 'queued'")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Cancels `id` from a task of its own, once it's waiting on the batch holding the fence.
+async fn cancel_while_paused(site: &Site, id: &str) -> tokio::task::JoinHandle<Res> {
+    let (app, uri) = (
+        site.admin.clone(),
+        format!("/api/admin/transfers/{id}/cancel"),
+    );
+    let cancel = tokio::spawn(async move { call(&app, "POST", &uri, None).await });
+    common::until_lock_wait(&site.pool, "%state = 'cancelled'%").await;
+    cancel
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn cancel_stops_after_the_current_batch(pool: PgPool) {
+    let site = site_with(&pool, batched()).await;
+    products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &site.admin, &many(), &options, false).await;
+    let pause = tachyon_api::pause_next_batch(id.parse().unwrap());
+    assert_eq!(run(&site.admin, &id).await.status, 202);
+    due_now(&pool).await;
+    pause.reached().await;
+    let expires: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT expires_at FROM transfers WHERE id = $1")
+            .bind(id.parse::<Uuid>().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(expires, None, "a running transfer doesn't expire");
+    let cancel = cancel_while_paused(&site, &id).await;
+    pause.resume();
+    let res = cancel.await.unwrap();
+    assert_eq!(res.status, 200, "{}", res.json);
+    common::run_due(&pool).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "cancelled", "{t}");
+    assert_eq!(
+        documents(&pool).await,
+        50,
+        "that batch committed, no later one"
+    );
+    assert_eq!(t["counts"], json!({"created": 50}));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_cancelled_dry_run_must_be_run_again(pool: PgPool) {
+    let site = site_with(&pool, batched()).await;
+    products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = upload(&site.admin, "products", "p.csv", &many()).await;
+    let pause = tachyon_api::pause_next_batch(id.parse().unwrap());
+    assert_eq!(dry_run(&site.admin, &id, &options).await.status, 202);
+    due_now(&pool).await;
+    pause.reached().await;
+    let cancel = cancel_while_paused(&site, &id).await;
+    pause.resume();
+    assert_eq!(cancel.await.unwrap().status, 200);
+    common::run_due(&pool).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "cancelled", "{t}");
+    assert!(
+        ledger(&site.admin, &id, "dry").await.is_empty(),
+        "its dry rows are gone"
+    );
+    let res = run(&site.admin, &id).await;
+    assert_eq!(res.status, 409, "{}", res.json);
+    assert_eq!(res.json["code"], "changed");
+    // A new dry run, then the run.
+    assert_eq!(dry_run(&site.admin, &id, &options).await.status, 202);
+    common::run_due(&pool).await;
+    assert_eq!(run(&site.admin, &id).await.status, 202);
+    common::run_due(&pool).await;
+    assert_eq!(documents(&pool).await, 120);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn resume_finishes_without_doubling(pool: PgPool) {
+    let site = site_with(&pool, batched()).await;
+    products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &site.admin, &many(), &options, false).await;
+    // Cancelled after its first batch.
+    let pause = tachyon_api::pause_next_batch(id.parse().unwrap());
+    assert_eq!(run(&site.admin, &id).await.status, 202);
+    due_now(&pool).await;
+    pause.reached().await;
+    let cancel = cancel_while_paused(&site, &id).await;
+    pause.resume();
+    assert_eq!(cancel.await.unwrap().status, 200);
+    common::run_due(&pool).await;
+    assert_eq!(documents(&pool).await, 50);
+    let res = call(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/resume"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    common::run_due(&pool).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "done", "{t}");
+    assert_eq!(t["counts"], json!({"created": 120}), "counted once each");
+    assert_eq!(documents(&pool).await, 120, "none twice");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_killed_run_goes_on_from_its_cursor(pool: PgPool) {
+    let site = site_workers(&pool, batched(), 2).await;
+    products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &site.admin, &many(), &options, false).await;
+    let transfer_id: Uuid = id.parse().unwrap();
+    // Let the first batch through, then hold the second.
+    let first = tachyon_api::pause_next_batch(transfer_id);
+    assert_eq!(run(&site.admin, &id).await.status, 202);
+    due_now(&pool).await;
+    first.reached().await;
+    let second = tachyon_api::pause_next_batch(transfer_id);
+    first.resume();
+    second.reached().await;
+    assert_eq!(documents(&pool).await, 50);
+    // Its server dies mid-batch: the connection goes, and its transaction with it.
+    let killed: i64 = sqlx::query_scalar(
+        "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+         WHERE datname = current_database() AND state = 'idle in transaction'
+           AND query LIKE '%lock_timeout%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(killed, 1);
+    second.resume();
+    common::run_due(&pool).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "done", "{t}");
+    assert_eq!(t["counts"], json!({"created": 120}), "{t}");
+    assert_eq!(
+        documents(&pool).await,
+        120,
+        "the killed batch wrote nothing, and nothing twice"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_second_import_waits_without_spending_attempts(pool: PgPool) {
+    let site = site_workers(&pool, batched(), 2).await;
+    products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let first = import(&site, &site.admin, &many(), &options, false).await;
+    let second = import(&site, &site.admin, &ten(), &options, false).await;
+    let pause = tachyon_api::pause_next_batch(first.parse().unwrap());
+    assert_eq!(run(&site.admin, &first).await.status, 202);
+    due_now(&pool).await;
+    pause.reached().await;
+    assert_eq!(run(&site.admin, &second).await.status, 202);
+    let job: Uuid = sqlx::query_scalar("SELECT job_id FROM transfers WHERE id = $1")
+        .bind(second.parse::<Uuid>().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        due_now(&pool).await;
+        // Claimed by the free worker, and put off for its turn.
+        for _ in 0..600 {
+            let later: bool = sqlx::query_scalar(
+                "SELECT state = 'queued' AND run_at > now() + interval '20 seconds' FROM jobs WHERE id = $1",
+            )
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if later {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    let (attempts, state): (i32, String) =
+        sqlx::query_as("SELECT attempts, state FROM jobs WHERE id = $1")
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (attempts, state.as_str()),
+        (0, "queued"),
+        "three waits spent nothing"
+    );
+    let t = transfer(&site.admin, &second).await;
+    assert_eq!(t["state"], "running", "untouched while it waits: {t}");
+    pause.resume();
+    common::run_due(&pool).await;
+    assert_eq!(documents(&pool).await, 130);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_schema_change_mid_run_pauses_cleanly(pool: PgPool) {
+    let site = site_with(&pool, batched()).await;
+    let mut schema = products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &site.admin, &many(), &options, false).await;
+    let pause = tachyon_api::pause_next_batch(id.parse().unwrap());
+    assert_eq!(run(&site.admin, &id).await.status, 202);
+    due_now(&pool).await;
+    pause.reached().await;
+    schema["fields"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "colour", "type": "text"}));
+    ok(
+        &site.admin,
+        "PUT",
+        "/api/admin/collections/products",
+        Some(json!({"schema": schema})),
+    )
+    .await;
+    pause.resume();
+    common::run_due(&pool).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "paused", "{t}");
+    let job_state: String = sqlx::query_scalar(
+        "SELECT j.state FROM jobs j JOIN transfers t ON t.job_id = j.id WHERE t.id = $1",
+    )
+    .bind(id.parse::<Uuid>().unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(job_state, "done", "the job ended cleanly");
+    // The mapping still fits: it goes on.
+    let res = call(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/resume"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    common::run_due(&pool).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "done", "{t}");
+    assert_eq!(documents(&pool).await, 120);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn undo_trashes_only_what_was_created(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "upsert", "matchField": "sku"});
+    import(
+        &site,
+        &site.admin,
+        &csv_of(&["S-1,One,1", "S-2,Two,2"]),
+        &options,
+        true,
+    )
+    .await;
+    let file = csv_of(&[
+        "S-1,Uno,1",
+        "S-2,Dos,2",
+        "S-3,Three,3",
+        "S-4,Four,4",
+        "S-5,Five,5",
+    ]);
+    let id = import(&site, &site.admin, &file, &options, true).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["counts"], json!({"created": 3, "updated": 2}), "{t}");
+    let res = ok(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/undo"),
+        None,
+    )
+    .await;
+    assert_eq!(res, json!({"trashed": 3, "refused": []}));
+    let trashed = count(
+        &pool,
+        "SELECT count(*) FROM documents WHERE deleted_at IS NOT NULL",
+    )
+    .await;
+    assert_eq!(trashed, 3);
+    assert_eq!(
+        documents(&pool).await,
+        5,
+        "the two updated stay, the three in the trash"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn undo_lists_what_the_caller_may_not_delete(pool: PgPool) {
+    let site = site(&pool).await;
+    let schema = json!({"slug": "products", "access": {"delete": {"role": ["admin"]}}, "fields": [
+        {"name": "sku", "type": "text", "unique": true}, {"name": "title", "type": "text"},
+        {"name": "price", "type": "number"}]});
+    ok(&site.admin, "POST", "/api/admin/collections", Some(schema)).await;
+    common::run_due(&pool).await;
+    let author = site.as_role("author@example.com", "author").await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(
+        &site,
+        &author,
+        &csv_of(&["S-1,One,1", "S-2,Two,2"]),
+        &options,
+        true,
+    )
+    .await;
+    let res = ok(
+        &author,
+        "POST",
+        &format!("/api/admin/transfers/{id}/undo"),
+        None,
+    )
+    .await;
+    assert_eq!(res["trashed"], 0, "{res}");
+    let refused = res["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 2, "{res}");
+    assert_eq!(refused[0]["title"], "One");
+    assert!(
+        refused[0]["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty()),
+        "{res}"
+    );
+    let trashed = count(
+        &pool,
+        "SELECT count(*) FROM documents WHERE deleted_at IS NOT NULL",
+    )
+    .await;
+    assert_eq!(trashed, 0);
+    // An Admin may.
+    let res = ok(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/undo"),
+        None,
+    )
+    .await;
+    assert_eq!(res, json!({"trashed": 2, "refused": []}));
 }

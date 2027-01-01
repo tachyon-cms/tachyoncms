@@ -183,3 +183,53 @@ async fn rows_after_pages_by_key(pool: PgPool) {
         .collect();
     assert_eq!(seen, want);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_transfer_left_running_by_a_dead_job_fails_and_may_resume(pool: PgPool) {
+    let (stuck, alive) = (
+        transfer(&pool, Uuid::now_v7()).await,
+        transfer(&pool, Uuid::now_v7()).await,
+    );
+    let job = |state: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO jobs (id, tenant_id, kind, payload, run_at, state)
+                 VALUES ($1, $2, 'import', '{}', now(), $3)",
+            )
+            .bind(id)
+            .bind(tachyon_db::DEFAULT_TENANT)
+            .bind(state)
+            .execute(&pool)
+            .await
+            .unwrap();
+            id
+        }
+    };
+    let (dead, running) = (job("failed").await, job("running").await);
+    for (t, j) in [(stuck, dead), (alive, running)] {
+        sqlx::query(
+            r#"UPDATE transfers SET state = 'running', job_id = $2, expires_at = NULL,
+                   progress = '{"pass": "real"}' WHERE id = $1"#,
+        )
+        .bind(t)
+        .bind(j)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(transfers::recover_stuck(&pool, 7).await.unwrap(), 1);
+    let t = transfers::get(&pool, stuck).await.unwrap().unwrap();
+    assert_eq!(t.state, "failed");
+    assert!(t.expires_at.is_some(), "kept for a while, then swept");
+    assert!(t.plan.unwrap()["error"]["message"].is_string());
+    let t = transfers::get(&pool, alive).await.unwrap().unwrap();
+    assert_eq!(t.state, "running", "its job still runs it");
+    let resumed = in_tx::<_, DbError>(&pool, async |tx: &mut PgConnection| {
+        Ok(End::Commit(transfers::resume_in(tx, stuck, None).await?))
+    })
+    .await
+    .unwrap();
+    assert!(resumed);
+}

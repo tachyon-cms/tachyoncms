@@ -99,6 +99,8 @@ pub(crate) struct AppState {
     pub trash_empty_after_days: u32,
     pub limits: Arc<limits::Limiter>,
     pub import: Arc<ImportConfig>,
+    /// One import runs at a time on this server [M6].
+    pub imports: import::OneAtATime,
 }
 
 /// `[uploads]` and the `[storage.*]` they go to.
@@ -399,6 +401,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         trash_empty_after_days: options.trash_empty_after_days,
         limits: limiter,
         import: Arc::new(options.import),
+        imports: Default::default(),
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
@@ -481,6 +484,9 @@ fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
         .add(M::GET, "/api/admin/transfers/{id}/file", transfers::file, Info::read(Who::SignedIn).needs(&[Transfer]))
         .add(M::POST, "/api/admin/transfers/{id}/dry-run", transfers::dry_run, Info::write(Who::SignedIn).needs(&[Transfer]).body(r#"{"collection": "{collection}", "mode": "create"}"#))
         .add(M::POST, "/api/admin/transfers/{id}/run", transfers::run, Info::write(Who::SignedIn).needs(&[Transfer, Reviewed]))
+        .add(M::POST, "/api/admin/transfers/{id}/cancel", transfers::cancel, Info::write(Who::SignedIn).needs(&[Transfer, Running]))
+        .add(M::POST, "/api/admin/transfers/{id}/resume", transfers::resume, Info::write(Who::SignedIn).needs(&[Transfer, Stopped]))
+        .add(M::POST, "/api/admin/transfers/{id}/undo", transfers::undo, Info::write(Who::SignedIn).needs(&[Transfer]))
         .add(M::POST, "/api/admin/transfers", transfers::upload, Info::write(Who::SignedIn).needs(&[Collection]).query("collection={collection}").body(TRANSFER))
         .add(M::GET, "/api/access", access::report, Info::read(Who::Rules))
         .add(M::GET, "/api/globals/{slug}", globals::get, Info::read(Who::Rules).docs().needs(&[Global]))
@@ -1038,6 +1044,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let fast = serve(|_| vec![response("200 OK", &["Content-Length: 2"], b"hi")]).await;

@@ -122,6 +122,10 @@ pub enum Need {
     Transfer,
     /// The transfer's dry run has finished, with options that create in its collection.
     Reviewed,
+    /// The transfer's real run is running (no worker runs it).
+    Running,
+    /// The transfer's real run failed, and may resume.
+    Stopped,
 }
 
 /// A request that gets past a route's validation once its `needs` exist, as

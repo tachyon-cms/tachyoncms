@@ -545,3 +545,51 @@ pub async fn recover_stuck(pool: &PgPool, keep_days: i32) -> Result<u64, DbError
     .await?;
     Ok(done.rows_affected())
 }
+
+/// Cancels transfer `id` while it runs (or dry-runs), kept `keep_days` from now: the
+/// caller's transaction takes its row lock alone, so it waits for a batch in progress to
+/// commit, and the next batch's fence stops the run. A cancelled dry run's ledger goes.
+/// The pass it cancelled, `dry` or `real`; `None` when it wasn't running.
+pub async fn cancel_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    keep_days: i32,
+) -> Result<Option<String>, DbError> {
+    let pass = sqlx::query_scalar!(
+        r#"UPDATE transfers SET state = 'cancelled', finished_at = now(),
+               expires_at = now() + make_interval(days => $3)
+           WHERE tenant_id = $1 AND id = $2 AND state IN ('dry_running', 'running')
+           RETURNING COALESCE(progress ->> 'pass', 'dry') AS "pass!""#,
+        DEFAULT_TENANT,
+        id,
+        keep_days,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if pass.as_deref() == Some("dry") {
+        delete_rows_in(tx, id, "dry").await?;
+    }
+    Ok(pass)
+}
+
+/// Runs transfer `id`'s real run again, from its cursors, once it failed, was cancelled or
+/// paused: its attempt moves on, it doesn't expire while it runs, and its plan's error goes
+/// (its plan replaced by `plan` when given). False when it's no such run.
+pub async fn resume_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    plan: Option<&Value>,
+) -> Result<bool, DbError> {
+    let resumed = sqlx::query!(
+        r#"UPDATE transfers SET state = 'running', attempt = attempt + 1, finished_at = NULL,
+               expires_at = NULL, plan = COALESCE($3, plan) - 'error'
+           WHERE tenant_id = $1 AND id = $2 AND state IN ('failed', 'cancelled', 'paused')
+             AND progress ->> 'pass' = 'real'"#,
+        DEFAULT_TENANT,
+        id,
+        plan,
+    )
+    .execute(tx)
+    .await?;
+    Ok(resumed.rows_affected() == 1)
+}

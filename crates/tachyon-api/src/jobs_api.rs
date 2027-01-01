@@ -478,7 +478,7 @@ pub(crate) fn policy(kind: &str, max_attempts: i32) -> (RetryPolicy, CancelPolic
 
 /// `doc`'s title as `viewer` may read it: its `admin.useAsTitle` field, else a `title` or
 /// `name` one, when that's a non-empty string or a number.
-fn title(viewer: &Access, c: &Collection, doc: &Document) -> Option<Value> {
+pub(crate) fn title(viewer: &Access, c: &Collection, doc: &Document) -> Option<Value> {
     let named = c.schema.admin.as_ref().and_then(|a| a.use_as_title.clone());
     let names = match &named {
         Some(n) => vec![n.as_str()],
@@ -558,6 +558,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         }
     }

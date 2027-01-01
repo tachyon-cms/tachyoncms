@@ -39,6 +39,20 @@ const BATCH_READING: Duration = Duration::from_secs(2);
 /// The most problems a dry run's plan lists; the ledger holds every one.
 const PLAN_PROBLEMS: i64 = 1_000;
 
+/// The one import this server runs at a time [M6]: imports are long and write-heavy, and
+/// two workers share a small pool, so a second waits its turn.
+#[derive(Clone)]
+pub(crate) struct OneAtATime(Arc<tokio::sync::Semaphore>);
+
+impl Default for OneAtATime {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(1)))
+    }
+}
+
+/// How long an import waits for its turn before it's tried again.
+const WAIT_TURN: Duration = Duration::from_secs(30);
+
 /// Which run: the dry run, whose batches always roll back, or the real one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pass {
@@ -101,6 +115,11 @@ pub(crate) async fn run(state: &AppState, job: &Job) -> Result<(), JobError> {
     let pass = match job.payload.get("pass").and_then(Value::as_str) {
         Some("real") => Pass::Real,
         _ => Pass::Dry,
+    };
+    // Its turn first, before its lease or its transfer is touched: a wait doesn't spend
+    // an attempt, and the transfer's attempt counts runs, not waits.
+    let Ok(_turn) = state.imports.0.clone().try_acquire_owned() else {
+        return Err(JobError::Postpone { after: WAIT_TURN });
     };
     let leased = keep_leased(state, job, LEASE).await?;
     if leased.lost() {
@@ -573,7 +592,7 @@ async fn dry_plan(
 }
 
 /// Where each column went, for the review.
-fn mapped(m: &Mapping) -> BTreeMap<String, Option<String>> {
+pub(crate) fn mapped(m: &Mapping) -> BTreeMap<String, Option<String>> {
     m.columns
         .iter()
         .map(|(c, p)| (c.clone(), p.as_ref().map(map::FieldPath::dotted)))

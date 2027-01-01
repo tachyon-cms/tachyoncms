@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE transfers SET state = 'cancelled', finished_at = now(),\n               expires_at = now() + make_interval(days => $3)\n           WHERE tenant_id = $1 AND id = $2 AND state IN ('dry_running', 'running')\n           RETURNING COALESCE(progress ->> 'pass', 'dry') AS \"pass!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pass!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8489d44a9c7c260651a4cd19d4b5657ad145b7f988680a9f76c6f03333ffd20c"
+}

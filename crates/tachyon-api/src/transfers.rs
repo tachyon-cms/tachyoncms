@@ -773,6 +773,194 @@ pub async fn run(
     accepted(&state, &access, t.id).await
 }
 
+/// `POST /api/admin/transfers/{id}/cancel`: stops a running import (or dry run) after the
+/// batch it's writing, which commits; a cancelled dry run's ledger goes, so it must be run
+/// again before a run. Takes the transfer's row lock alone, waiting out that batch.
+pub async fn cancel(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (t, access) = visible(&state, principal, &id).await?;
+    let keep_days = i32::try_from(state.import.keep_days).unwrap_or(i32::MAX);
+    let cancelled = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+        Ok(End::Commit(
+            transfers::cancel_in(tx, t.id, keep_days).await?,
+        ))
+    })
+    .await?;
+    if cancelled.is_none() {
+        return Err(ApiError::Conflict("This transfer isn't running.".into()).coded("not_running"));
+    }
+    let (_, Json(body)) = accepted(&state, &access, t.id).await?;
+    Ok(Json(body))
+}
+
+/// `POST /api/admin/transfers/{id}/resume`: runs a real run that failed, was cancelled or
+/// paused again, each phase from its cursor, so nothing is written twice. A paused run
+/// checks its mapping against the collection as it is now: if it still fits, it goes on;
+/// if not, it fails, 409 `changed`: dry-run again [R5]. Answers 202 `{transfer}`.
+pub async fn resume(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let caller = principal.identity().map(|i| i.user_id);
+    let (t, access) = visible(&state, principal, &id).await?;
+    let real = t.progress.get("pass").and_then(Value::as_str) == Some("real");
+    match t.state.as_str() {
+        "running" | "dry_running" => return Err(running()),
+        "failed" | "cancelled" | "paused" if real => {}
+        _ => {
+            return Err(
+                ApiError::Conflict("Only a real run that stopped can resume.".into())
+                    .coded("not_stopped"),
+            );
+        }
+    }
+    let mut plan = None;
+    if t.state == "paused" {
+        let options: Option<Options> = t
+            .options
+            .clone()
+            .and_then(|o| serde_json::from_value(o).ok());
+        let c = t.collection_id.and_then(|id| state.schemas.get_by_id(id));
+        let before = t.plan.clone().unwrap_or_default();
+        let fits = match (&options, &c) {
+            (Some(o), Some(c)) => {
+                let columns = import::stored_columns(&state, &t).await?;
+                mapping(c, &columns, &o.map, state.allow_id_on_create)
+                    .is_ok_and(|m| json!(import::mapped(&m)) == before["columns"])
+            }
+            _ => false,
+        };
+        match (fits, c) {
+            (true, Some(c)) => {
+                let mut renewed = before.clone();
+                renewed["schemaVersions"] = import::schema_versions(&c)["schemaVersions"].clone();
+                plan = Some(renewed);
+            }
+            _ => {
+                let message = "The collection changed during the import. Dry-run again.";
+                let mut failed = before;
+                failed["error"] = json!({"message": message, "line": null});
+                let keep_days = i32::try_from(state.import.keep_days).unwrap_or(i32::MAX);
+                transfers::finish(
+                    &state.pool,
+                    t.id,
+                    t.attempt,
+                    "paused",
+                    "failed",
+                    Some(&failed),
+                    keep_days,
+                )
+                .await?;
+                return Err(changed(message));
+            }
+        }
+    }
+    let by = caller.unwrap_or(t.created_by);
+    let key = access.key_id();
+    let resumed = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+        if !transfers::resume_in(tx, t.id, plan.as_ref()).await? {
+            return Ok(End::Rollback(false));
+        }
+        import::queue(tx, &t, Pass::Real, by, key).await?;
+        Ok(End::Commit(true))
+    })
+    .await?;
+    if !resumed {
+        return Err(running());
+    }
+    accepted(&state, &access, t.id).await
+}
+
+/// `POST /api/admin/transfers/{id}/undo`: moves every document this import created to the
+/// Trash, one by one, as the caller may delete each [A8]; updates stay (each has a version
+/// to restore). Answers `{trashed, refused: [{id, title, message}]}`, a title only where
+/// the caller may read it. One already gone counts as neither.
+/// shortcut: a very large import's undo can run past the request's time limit; trashing is
+/// idempotent, so sending it again goes on. Move it to a job if that's reported.
+pub async fn undo(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (t, access) = visible(&state, principal, &id).await?;
+    if matches!(t.state.as_str(), "running" | "dry_running") {
+        return Err(running());
+    }
+    let mut trashed = 0u64;
+    let mut refused: Vec<(Arc<Collection>, Uuid, String)> = Vec::new();
+    let mut after: Option<(i32, String)> = None;
+    loop {
+        let page = transfers::rows_after(
+            &state.pool,
+            t.id,
+            "real",
+            Some("created"),
+            after.as_ref().map(|(s, p)| (*s, p.as_str())),
+            REPORT_PAGE,
+        )
+        .await?;
+        for r in &page {
+            let (Some(cid), Some(doc)) = (r.collection_id, r.document_id) else {
+                continue;
+            };
+            let Some(c) = state.schemas.get_by_id(cid) else {
+                continue;
+            };
+            let a = access.fresh();
+            let ctx = crate::write::WriteCtx {
+                state: &state,
+                access: &a,
+            };
+            let check = crate::params::LockCheck { token: None };
+            let done = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+                crate::write::trash_in(tx, &ctx, &c, doc, Some(&check)).await?;
+                Ok(End::Commit(()))
+            })
+            .await;
+            let d = crate::versions::Doc {
+                c: c.clone(),
+                id: doc,
+            };
+            match crate::locks::named(&state, &a, &d, done).await {
+                Ok(()) => trashed += 1,
+                Err(ApiError::NotFound) => {}
+                Err(e) => {
+                    let (_, problem) = e.problem();
+                    let message = problem["detail"]
+                        .as_str()
+                        .unwrap_or("This document can't be moved to the Trash.");
+                    refused.push((c.clone(), doc, message.to_owned()));
+                }
+            }
+        }
+        match page.last() {
+            Some(r) if page.len() as i64 == REPORT_PAGE => after = Some((r.seq, r.phase.clone())),
+            _ => break,
+        }
+    }
+    let mut titles: HashMap<Uuid, Value> = HashMap::new();
+    for (c, doc, _) in &refused {
+        if let Some(read) = access.title_readable(c) {
+            let read = HashMap::from([(c.id, read)]);
+            let docs = tachyon_db::query::get_many_readable(&state.pool, &[*doc], &read).await?;
+            for (_, d) in docs {
+                if let Some(title) = crate::jobs_api::title(&access, c, &d) {
+                    titles.insert(d.id, title);
+                }
+            }
+        }
+    }
+    let refused: Vec<Value> = refused
+        .iter()
+        .map(|(_, doc, message)| json!({"id": doc, "title": titles.get(doc), "message": message}))
+        .collect();
+    Ok(Json(json!({"trashed": trashed, "refused": refused})))
+}
+
 fn running() -> ApiError {
     ApiError::Conflict("This transfer is running; cancel it first.".into()).coded("running")
 }
@@ -820,6 +1008,15 @@ const SWEPT_PER_RUN: i64 = 100;
 /// files, as `remove` does: on the hourly cleanup sweep, as the Trash's limit is. One that
 /// fails is logged and tried again next run. Returns how many went.
 pub(crate) async fn sweep(state: &AppState) -> usize {
+    let keep_days = i32::try_from(state.import.keep_days).unwrap_or(i32::MAX);
+    match transfers::recover_stuck(&state.pool, keep_days).await {
+        Ok(0) => {}
+        Ok(n) => tracing::warn!(
+            n,
+            "failed transfers left running by a run that stopped; each can resume"
+        ),
+        Err(error) => tracing::error!(%error, "couldn't look for transfers left running"),
+    }
     let expired = match transfers::expired(&state.pool, SWEPT_PER_RUN).await {
         Ok(expired) => expired,
         Err(error) => {
