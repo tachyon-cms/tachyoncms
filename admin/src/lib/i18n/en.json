@@ -255,6 +255,7 @@
   "edit.addUser": "Add new user",
   "edit.view": "View {label}",
   "edit.liveCopy": "You're reading the published copy, as it stands on the site. The draft behind it is hidden from you.",
+  "edit.cantCreate": "Your role changed, and you can no longer add {label} here. What you've typed stays on screen, so you can copy it before you leave.",
   "edit.save": "Save",
   "edit.saving": "Saving…",
   "edit.saved": "Saved.",

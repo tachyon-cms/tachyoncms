@@ -84,6 +84,9 @@
   // screen says so, and with no entry nothing is loaded. Not on Your account (C8).
   const users = $derived(isUsers(slug));
   const denied = $derived(users && !account && !session.access?.users);
+  // The collection whose create screen has a form open: losing `create` under it (D19) keeps
+  // what's typed, and says so, rather than reading as not found.
+  let createOpen = $state("");
   // Hidden collections still open by address; globals, blocks and unknown slugs don't.
   const entry = $derived(
     denied
@@ -92,11 +95,12 @@
       (e) =>
         e.schema.slug === slug &&
         (e.schema.kind ?? "collection") === (global ? "global" : "collection") &&
-        can(slug, opened === "create" ? "create" : "read"),
+        (opened === "create" ? can(slug, "create") || createOpen === slug : can(slug, "read")),
     ),
   );
   const schema = $derived(entry?.schema);
   const label = $derived(schema ? labelOf(schema) : { singular: "", plural: "" });
+  const cantCreate = $derived(mode === "create" && !!entry && !can(slug, "create"));
   // In a sentence: "Edit article", but "Edit FAQ".
   const inline = $derived(/^.[a-z]/.test(label.singular) ? label.singular.charAt(0).toLowerCase() + label.singular.slice(1) : label.singular);
   const drafts = $derived(!!schema?.versions?.drafts);
@@ -276,6 +280,7 @@
     // A confirm left open by a box that went with the last document can't hold Save shut.
     asking = lost = false;
     loaded = null;
+    createOpen = e && m === "create" ? s : "";
     if (!e) return;
     // What the create screen handed over, taken off the history entry at once, so leaving
     // before the load ends can't have Back replay it.
@@ -1279,6 +1284,7 @@
     </div>
     {#if loadError}<Banner text={loadError.text} requestId={loadError.requestId} />{/if}
     {#if liveCopy}<Banner tone="info" text={t("edit.liveCopy")} />{/if}
+    {#if cantCreate}<Banner tone="info" text={t("edit.cantCreate", { label: /^.[a-z]/.test(label.plural) ? label.plural.charAt(0).toLowerCase() + label.plural.slice(1) : label.plural })} />{/if}
     {#if lockError}<Banner text={lockError.text} requestId={lockError.requestId} />{/if}
     <div role="status">{#if lockUnsure}<Banner tone="info" live={false} text={lockUnsure} />{/if}</div>
     {#if heldBy && lockWords && !lockAsk}
