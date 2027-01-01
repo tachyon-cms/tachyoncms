@@ -11,6 +11,9 @@
 //!
 //! A collection's `skipSafeFetch` turns the address check off only when the host allows
 //! it (`allowing_skip`, from `[uploads] allow_skip_safe_fetch`); otherwise it's ignored.
+//!
+//! `fetch_listed`, for an import, takes its own list of hosts in place of a collection's
+//! `pasteURL`, and always goes through the guard.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -39,6 +42,8 @@ pub const MAX_URL: usize = 8 * 1024;
 pub const MAX_REDIRECTS: usize = 5;
 /// What a target on a non-public address is refused with. It never names the address.
 pub const PRIVATE: &str = "this URL points at a private address";
+/// What `fetch_listed` refuses a host that isn't on its list with.
+pub const OFF_LIST: &str = "this URL's host isn't on the import's list";
 
 /// A file written to a temporary file that's deleted when this is dropped.
 pub struct Spool {
@@ -146,6 +151,23 @@ impl SafeFetch {
         !self.allow_skip && matches!(guarded(url, u, true), Ok(false))
     }
 
+    /// Fetches `url` into a new spool file in `dir`, as `to_spool` does, but with every
+    /// hop's host checked against `allow` (exact hosts, read without ASCII case; `www.` isn't
+    /// implied) in place of a collection's `pasteURL`, and every hop through the guard:
+    /// `skipSafeFetch` never applies.
+    pub async fn fetch_listed(
+        &self,
+        url: &Url,
+        allow: &[String],
+        cap: u64,
+        dir: &Path,
+    ) -> Result<Spool, FetchError> {
+        let hop = |at: &Url| listed(at, allow).map(|()| &self.guarded);
+        tokio::time::timeout(self.timeout, self.hops(url, cap, dir, hop))
+            .await
+            .map_err(|_| FetchError::Timeout)?
+    }
+
     async fn fetch(
         &self,
         url: &Url,
@@ -153,13 +175,28 @@ impl SafeFetch {
         cap: u64,
         dir: &Path,
     ) -> Result<Spool, FetchError> {
-        let (mut at, mut hops) = (url.clone(), 0);
-        let mut res = loop {
-            let client = if guarded(&at, u, self.allow_skip)? {
+        self.hops(url, cap, dir, |at| {
+            Ok(if guarded(at, u, self.allow_skip)? {
                 &self.guarded
             } else {
                 &self.open
-            };
+            })
+        })
+        .await
+    }
+
+    /// Follows `url`'s redirects, each hop first passing `check`, which names the client
+    /// to send it with, then spools the file.
+    async fn hops<'a>(
+        &'a self,
+        url: &Url,
+        cap: u64,
+        dir: &Path,
+        check: impl Fn(&Url) -> Result<&'a Client, FetchError>,
+    ) -> Result<Spool, FetchError> {
+        let (mut at, mut hops) = (url.clone(), 0);
+        let mut res = loop {
+            let client = check(&at)?;
             let res = client.get(at.clone()).send().await.map_err(failed)?;
             if !matches!(res.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
                 break res;
@@ -216,19 +253,7 @@ impl SafeFetch {
 /// `skipSafeFetch` names it and `allow_skip` honours it.
 fn guarded(url: &Url, u: &Upload, allow_skip: bool) -> Result<bool, FetchError> {
     let refused = |m: &str| Err(FetchError::Refused(m.into()));
-    if url.as_str().len() > MAX_URL {
-        return refused("this URL is too long");
-    }
-    if !matches!(url.scheme(), "http" | "https") {
-        return refused("only http and https URLs can be fetched");
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return refused("a URL with a user name or password can't be fetched");
-    }
-    let host = match url.host() {
-        Some(Host::Domain("")) | None => return refused("this URL has no host"),
-        Some(h) => h,
-    };
+    let host = checked(url)?;
     match &u.paste_url {
         PasteUrl::Off => return refused("this collection doesn't take URLs"),
         PasteUrl::AllowList(list) if !pattern_allows(list, url) => {
@@ -242,16 +267,55 @@ fn guarded(url: &Url, u: &Upload, allow_skip: bool) -> Result<bool, FetchError> 
             SkipSafeFetch::All => true,
             SkipSafeFetch::AllowList(list) => pattern_allows(list, url),
         };
-    // A name is checked as it's resolved; an address written in the URL, here.
-    let ip = match host {
-        Host::Ipv4(ip) => Some(ip.into()),
-        Host::Ipv6(ip) => Some(ip.into()),
-        Host::Domain(_) => None,
-    };
-    if !skip && ip.is_some_and(|ip| !is_public_addr(ip)) {
+    if !skip && private_literal(&host) {
         return refused(PRIVATE);
     }
     Ok(!skip)
+}
+
+/// Whether `url` may be fetched for an import allowing `allow`'s hosts. The guard always
+/// runs after this.
+fn listed(url: &Url, allow: &[String]) -> Result<(), FetchError> {
+    let host = checked(url)?;
+    // `url` holds a domain in lowercase, punycoded; an address as it's written in a URL.
+    let name = url.host_str().unwrap_or_default();
+    if !allow.iter().any(|a| a.to_ascii_lowercase() == name) {
+        return Err(FetchError::Refused(OFF_LIST.into()));
+    }
+    if private_literal(&host) {
+        return Err(FetchError::Refused(PRIVATE.into()));
+    }
+    Ok(())
+}
+
+/// The checks every hop gets, whatever it's fetched for: its length, `http` or `https`, no
+/// user name or password, and a host, which it returns.
+fn checked(url: &Url) -> Result<Host<&str>, FetchError> {
+    let refused = |m: &str| Err(FetchError::Refused(m.into()));
+    if url.as_str().len() > MAX_URL {
+        return refused("this URL is too long");
+    }
+    if !matches!(url.scheme(), "http" | "https") {
+        return refused("only http and https URLs can be fetched");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return refused("a URL with a user name or password can't be fetched");
+    }
+    match url.host() {
+        Some(Host::Domain("")) | None => refused("this URL has no host"),
+        Some(h) => Ok(h),
+    }
+}
+
+/// Whether `host` is an address, written in the URL, that isn't public. A name is checked
+/// as it's resolved instead, by `Guard`.
+fn private_literal(host: &Host<&str>) -> bool {
+    let ip: std::net::IpAddr = match *host {
+        Host::Ipv4(ip) => ip.into(),
+        Host::Ipv6(ip) => ip.into(),
+        Host::Domain(_) => return false,
+    };
+    !is_public_addr(ip)
 }
 
 /// What a failed request was: refused by the guard, too slow, or unreachable. Its own text,
@@ -700,6 +764,125 @@ mod tests {
             guarded(&Url::parse("https://example.com/").unwrap(), &listed, true),
             Ok(false)
         ));
+    }
+
+    /// Gives every name 127.0.0.1.
+    struct Loopback;
+
+    impl Resolve for Loopback {
+        fn resolve(&self, _: Name) -> Resolving {
+            let addrs = vec![SocketAddr::from(([127, 0, 0, 1], 0))];
+            Box::pin(async move { Ok(Box::new(addrs.into_iter()) as Addrs) })
+        }
+    }
+
+    /// A `SafeFetch` whose guarded client is the open one, every name resolving to
+    /// 127.0.0.1, so a test server can be reached by name: only this module can build one,
+    /// and only its tests do.
+    fn unguarded() -> SafeFetch {
+        let mut f = SafeFetch::with_resolver(Duration::from_secs(10), Arc::new(Loopback)).unwrap();
+        f.guarded = f.open.clone();
+        f
+    }
+
+    async fn listed(
+        url: &str,
+        allow: &[String],
+        cap: u64,
+    ) -> (Result<Spool, FetchError>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let out = unguarded()
+            .fetch_listed(&Url::parse(url).unwrap(), allow, cap, dir.path())
+            .await;
+        if out.is_err() {
+            assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        }
+        (out, dir)
+    }
+
+    fn ok(body: &[u8]) -> Vec<Vec<u8>> {
+        vec![crate::fixtures::response(
+            "200 OK",
+            &[&format!("Content-Length: {}", body.len())],
+            body,
+        )]
+    }
+
+    fn redirect(to: &str) -> Vec<Vec<u8>> {
+        vec![crate::fixtures::response(
+            "302 Found",
+            &[&format!("Location: {to}"), "Content-Length: 0"],
+            b"",
+        )]
+    }
+
+    #[tokio::test]
+    async fn fetch_listed_refuses_a_redirect_to_a_host_off_the_list() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        let off = crate::fixtures::serve(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ok(b"off the list")
+        })
+        .await;
+        let on = crate::fixtures::serve(move |path| match path {
+            "/off" => redirect(&format!("http://off.test:{}/", off.port())),
+            "/on" => redirect("/file"),
+            _ => ok(b"listed"),
+        })
+        .await;
+        let allow = vec!["on.test".to_owned()];
+        let (out, _dir) = listed(&format!("http://on.test:{}/on", on.port()), &allow, 100).await;
+        assert_eq!(
+            out.unwrap().head,
+            b"listed",
+            "a redirect on the list is followed"
+        );
+        let (out, _dir) = listed(&format!("http://on.test:{}/off", on.port()), &allow, 100).await;
+        assert!(
+            matches!(&out, Err(FetchError::Refused(m)) if m == OFF_LIST),
+            "{:?}",
+            out.err()
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the unlisted hop was never sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_listed_caps_the_size() {
+        let addr = crate::fixtures::serve(|path| match path {
+            "/said" => ok(&[b'a'; 2048]),
+            "/unsaid" => vec![
+                crate::fixtures::response("200 OK", &[], &[b'a'; 1024]),
+                vec![b'a'; 1024],
+            ],
+            _ => ok(&[b'a'; 1024]),
+        })
+        .await;
+        let allow = vec!["on.test".to_owned()];
+        for path in ["/said", "/unsaid"] {
+            let (out, _dir) = listed(
+                &format!("http://on.test:{}{path}", addr.port()),
+                &allow,
+                1024,
+            )
+            .await;
+            assert!(
+                matches!(out, Err(FetchError::TooLarge(1024))),
+                "{path}: {:?}",
+                out.err()
+            );
+        }
+        let (out, _dir) = listed(
+            &format!("http://on.test:{}/exact", addr.port()),
+            &allow,
+            1024,
+        )
+        .await;
+        assert_eq!(out.unwrap().len, 1024);
     }
 
     fn refusal_for(url: &str, u: &Upload) -> String {

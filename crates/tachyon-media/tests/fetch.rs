@@ -383,3 +383,100 @@ async fn proxy_child() {
     let spool = fetch(&url, &open()).await.unwrap();
     assert_eq!(spool.head, b"direct");
 }
+
+async fn fetch_listed(client: &SafeFetch, url: &str, allow: &[&str]) -> Result<Spool, FetchError> {
+    let dir = spool_dir();
+    let allow: Vec<String> = allow.iter().map(|h| (*h).to_owned()).collect();
+    let out = client
+        .fetch_listed(&Url::parse(url).unwrap(), &allow, 1_000_000, dir.path())
+        .await;
+    if out.is_err() {
+        assert!(empty(dir.path()), "{url}: a spool file was left behind");
+    }
+    out
+}
+
+const OFF_LIST: &str = "this URL's host isn't on the import's list";
+
+/// A host not on the list is refused before it's looked up; `www.` isn't implied.
+#[tokio::test]
+async fn fetch_listed_refuses_a_host_off_the_list() {
+    let resolver = stub(vec![]);
+    let client = SafeFetch::with_resolver(Duration::from_secs(10), resolver.clone()).unwrap();
+    for url in [
+        "https://other.test/a.png",
+        "https://www.example.test/a.png",
+        "https://cdn.example.test/a.png",
+        "https://example.test.evil.test/a.png",
+    ] {
+        let m = refusal(fetch_listed(&client, url, &["example.test"]).await);
+        assert_eq!(m, OFF_LIST, "{url}");
+    }
+    let m = refusal(fetch_listed(&client, "https://example.test/a.png", &[]).await);
+    assert_eq!(m, OFF_LIST, "an empty list allows nothing");
+    assert_eq!(resolver.lookups.load(Ordering::Relaxed), 0);
+}
+
+/// An unlisted address is refused as unlisted, before the address check. Redirects and the
+/// cap need a server the guard lets through, so `fetch.rs`'s own tests cover them.
+#[tokio::test]
+async fn fetch_listed_checks_the_list_before_the_address() {
+    let client = SafeFetch::with_resolver(Duration::from_secs(10), stub(vec![])).unwrap();
+    let m = refusal(fetch_listed(&client, "http://127.0.0.1/a", &["example.test"]).await);
+    assert_eq!(m, OFF_LIST, "a listed check comes before the address check");
+}
+
+/// Being on the list never skips the guard: a listed name resolving to a private address,
+/// or a listed private address, is refused, whatever `skipSafeFetch` the host allows.
+#[tokio::test]
+async fn fetch_listed_refuses_a_listed_name_that_resolves_private() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    let inside = serve(move |_| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        ok(b"secret")
+    })
+    .await;
+    let resolver = stub(vec![
+        ("example.test", vec!["10.0.0.5"]),
+        ("site.test", vec!["127.0.0.1"]),
+    ]);
+    let client = SafeFetch::with_resolver(Duration::from_secs(10), resolver.clone())
+        .unwrap()
+        .allowing_skip(true);
+    // Listed in another case: the list is read without ASCII case.
+    let m = refusal(fetch_listed(&client, "https://example.test/a.png", &["Example.TEST"]).await);
+    assert_eq!(m, PRIVATE);
+    let url = format!("http://site.test:{}/", inside.port());
+    assert_eq!(
+        refusal(fetch_listed(&client, &url, &["site.test"]).await),
+        PRIVATE
+    );
+    let url = format!("http://{inside}/");
+    assert_eq!(
+        refusal(fetch_listed(&client, &url, &["127.0.0.1"]).await),
+        PRIVATE
+    );
+    assert_eq!(hits.load(Ordering::Relaxed), 0, "nothing private was sent");
+    assert_eq!(resolver.lookups.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn fetch_listed_refuses_file_and_ftp_schemes() {
+    let client = SafeFetch::with_resolver(Duration::from_secs(10), stub(vec![])).unwrap();
+    for url in [
+        "file:///etc/passwd",
+        "ftp://example.test/a",
+        "gopher://example.test/",
+    ] {
+        let m = refusal(fetch_listed(&client, url, &["example.test", ""]).await);
+        assert!(m.contains("http and https"), "{url}: {m}");
+    }
+    let m = refusal(fetch_listed(&client, "https://me:pw@example.test/", &["example.test"]).await);
+    assert!(m.contains("user name"), "{m}");
+    let long = format!("https://example.test/{}", "a".repeat(8 * 1024));
+    assert_eq!(
+        refusal(fetch_listed(&client, &long, &["example.test"]).await),
+        "this URL is too long"
+    );
+}
