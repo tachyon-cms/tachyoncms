@@ -504,7 +504,7 @@ async fn overlay(
     // Each key judged alone, over nothing, so its errors are its own and the cost is
     // linear in what's sent.
     let nothing = Map::new();
-    let targets = link_targets(state, c).await?;
+    let targets = link_targets(None, state, c).await?;
     let (mut keys, mut next, mut links) = (Vec::new(), Map::new(), 0);
     for (k, v) in sent {
         let one = Value::Object(Map::from_iter([(k.clone(), v)]));
@@ -533,7 +533,7 @@ async fn overlay(
         r => r.map(|_| Vec::new()),
     };
     let before = link_ids(c, doc);
-    let vouched = check_links(state, access, c, &prepared, &before).await;
+    let vouched = check_links(None, state, access, c, &prepared, &before).await;
     let mut errors = refused(vouched.map(|_| ()))?;
     let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
     let data = &prepared.data;

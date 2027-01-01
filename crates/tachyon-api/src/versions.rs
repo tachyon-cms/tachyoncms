@@ -176,7 +176,7 @@ async fn publish_doc(
     let check = lock_check(headers)?;
     no_params(raw.as_deref())?;
     let guard = access.publish_guard(&state.pool, c, d.id).await?;
-    let targets = link_targets(state, c).await?;
+    let targets = link_targets(None, state, c).await?;
     // Read now, not under the lock; refused only once the lock says they may publish it,
     // so whoever may not is refused whatever they sent.
     let body = PublishBody::read(&body);
@@ -584,7 +584,7 @@ pub async fn publish_batch(
         let rights = async {
             let d = in_collection(&state, &access, Action::Publish, &e.collection, &e.id)?;
             let guard = access.publish_guard(&state.pool, &d.c, d.id).await?;
-            let targets = link_targets(&state, &d.c).await?;
+            let targets = link_targets(None, &state, &d.c).await?;
             Ok::<_, ApiError>((d, guard, targets))
         };
         let (d, guard, targets) = rights.await.map_err(|err| entry_error(i, err))?;
@@ -897,7 +897,7 @@ async fn restore_version(
     };
     // As an update checks it: against the stored copy, then again against the locked one.
     let stored = documents::get(&state.pool, c.id, d.id, copy).await?.data.0;
-    let targets = link_targets(state, c).await?;
+    let targets = link_targets(None, state, c).await?;
     let apply = |current: &Map<String, Value>, data: &Map<String, Value>| {
         // The version's file writes back what it sets, so the field rules judge what that
         // changes, as they judge a replacement's.
@@ -924,6 +924,7 @@ async fn restore_version(
             .map_err(|e| access.hide(c, e, Some(&next)))
     };
     let vouched = check_links(
+        None,
         state,
         access,
         c,

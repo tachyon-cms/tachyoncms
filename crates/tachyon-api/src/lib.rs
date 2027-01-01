@@ -32,6 +32,7 @@ pub mod startup;
 mod trash;
 mod uploads;
 mod versions;
+mod write;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

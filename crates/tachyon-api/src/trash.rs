@@ -159,7 +159,7 @@ pub async fn restore(
     let c = collection(&state, &slug)?;
     let read = access.trash_readable(&c)?;
     no_params(raw.as_deref())?;
-    let targets = link_targets(&state, &c).await?;
+    let targets = link_targets(None, &state, &c).await?;
     // Links are checked outside the transaction, as an update checks them, then held to
     // what was checked once the document is locked.
     let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
@@ -170,7 +170,7 @@ pub async fn restore(
     // A link in a field the caller can't see comes back as it was, as an update keeps
     // what it can't see: judging it would tell them what the field holds.
     for (copy, p, _) in &stored {
-        match check_links(&state, &access, &c, p, &unseen_fields(&access, &c, p)).await {
+        match check_links(None, &state, &access, &c, p, &unseen_fields(&access, &c, p)).await {
             Ok(v) => vouched.extend(v),
             Err(e) => errors.add(&c, *copy, e)?,
         }

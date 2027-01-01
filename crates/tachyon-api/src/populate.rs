@@ -40,9 +40,11 @@ pub(crate) struct LinkTargets {
 }
 
 /// The collection IDs a collection's relationship fields may link to, by slug. Reads the
-/// database when the cache hasn't caught up (another server may have just created the
-/// target). Globals and unknown slugs are left out, so `prepare` refuses links to them.
+/// database, through `conn` (the pool when `None`), when the cache hasn't caught up (another
+/// server may have just created the target). Globals and unknown slugs are left out, so
+/// `prepare` refuses links to them.
 pub(crate) async fn link_targets(
+    mut conn: Option<&mut PgConnection>,
     state: &AppState,
     c: &Collection,
 ) -> Result<LinkTargets, ApiError> {
@@ -53,7 +55,11 @@ pub(crate) async fn link_targets(
         } else if let Some(t) = state.schemas.get(slug) {
             Some((t.id, t.schema.kind))
         } else {
-            match collections::get_by_slug(&state.pool, slug).await {
+            let got = match conn.as_deref_mut() {
+                Some(conn) => collections::get_by_slug(conn, slug).await,
+                None => collections::get_by_slug(&state.pool, slug).await,
+            };
+            match got {
                 Ok(t) => Some((t.id, t.schema.kind)),
                 Err(DbError::NotFound) => None,
                 Err(e) => return Err(e.into()),
@@ -175,6 +181,7 @@ const MAX_SLUGS: usize = 1000;
 /// Returns what the caller can't read of the stored texts the Markdown replaces, for the
 /// write to keep: always one query when it replaces any, whatever they hold.
 pub(crate) async fn from_markdown(
+    mut conn: Option<&mut PgConnection>,
     state: &AppState,
     access: &Access,
     c: &Collection,
@@ -223,7 +230,8 @@ pub(crate) async fn from_markdown(
     }
     let mut found: HashMap<(String, String), HashSet<Uuid>> = HashMap::new();
     for (to, slugs) in named {
-        for (slug, ids) in by_slug(state, access, &to, slugs.into_iter().collect()).await? {
+        let slugs = slugs.into_iter().collect();
+        for (slug, ids) in by_slug(conn.as_deref_mut(), state, access, &to, slugs).await? {
             found.insert((to.clone(), slug), ids);
         }
     }
@@ -304,7 +312,10 @@ pub(crate) async fn from_markdown(
         texts: paths,
         sent: sent.clone(),
         shown,
-        targets: targets(state, access, &ids).await?,
+        targets: match conn {
+            Some(conn) => targets(conn, state, access, &ids).await?,
+            None => targets(&state.pool, state, access, &ids).await?,
+        },
     })
 }
 
@@ -320,6 +331,7 @@ fn clipped(s: &str) -> String {
 /// `slugs`, by slug: two where drafts share it, since no more are looked for. None when
 /// they can't read the collection or its slug field.
 async fn by_slug(
+    conn: Option<&mut PgConnection>,
     state: &AppState,
     access: &Access,
     to: &str,
@@ -341,7 +353,10 @@ async fn by_slug(
         return Ok(out);
     };
     // Two per slug at most: a second match already makes the link ambiguous.
-    Ok(query::by_slug(&state.pool, c.id, &field.name, &slugs, &read).await?)
+    Ok(match conn {
+        Some(conn) => query::by_slug(conn, c.id, &field.name, &slugs, &read).await?,
+        None => query::by_slug(&state.pool, c.id, &field.name, &slugs, &read).await?,
+    })
 }
 
 /// Links a write adds, as `(document, collection)`, that `check_links` has seen readable.
@@ -354,6 +369,7 @@ pub(crate) type Vouched = HashSet<(Uuid, Uuid)>;
 /// working on drafts) may link to a draft the caller may read as well as to what's
 /// published; anything else links only to what's published.
 pub(crate) async fn check_links(
+    conn: Option<&mut PgConnection>,
     state: &AppState,
     access: &Access,
     c: &Collection,
@@ -380,7 +396,10 @@ pub(crate) async fn check_links(
     if let Some(users) = state.schemas.get(tachyon_db::auth::USERS) {
         linkable.insert(users.id, Readable::published(None));
     }
-    let found = get_many_readable(&state.pool, &ids, &linkable).await?;
+    let found = match conn {
+        Some(conn) => query::get_many_matching(conn, &ids, &linkable, None).await?,
+        None => get_many_readable(&state.pool, &ids, &linkable).await?,
+    };
     let vouched = found
         .into_iter()
         .map(|(collection_id, doc)| (doc.id, collection_id))
@@ -1096,7 +1115,7 @@ async fn render(
     ids.dedup();
     let targets = match ids.is_empty() {
         true => Targets::new(),
-        false => targets(state, access, &ids).await?,
+        false => targets(&state.pool, state, access, &ids).await?,
     };
     with_ctx(&targets, Some((budget, format)), |ctx, _| {
         // Past a refusal the answer is a 400, so nothing more is rendered.
@@ -1117,10 +1136,15 @@ async fn render(
 /// its collection, its hidden fields gone and its file's URLs filled.
 type Targets = HashMap<Uuid, (Arc<Collection>, Map<String, Value>)>;
 
-/// The `Targets` among `ids`, in one query, whatever `ids` holds.
-async fn targets(state: &AppState, access: &Access, ids: &[Uuid]) -> Result<Targets, ApiError> {
+/// The `Targets` among `ids`, in one query through `db`, whatever `ids` holds.
+async fn targets(
+    db: impl sqlx::PgExecutor<'_>,
+    state: &AppState,
+    access: &Access,
+    ids: &[Uuid],
+) -> Result<Targets, ApiError> {
     let (mut found, mut found_ids) = (Vec::new(), Vec::new());
-    for (collection_id, doc) in readable_docs(state, access, ids).await? {
+    for (collection_id, doc) in query::get_many_matching(db, ids, access.linked(), None).await? {
         let Some(c) = state.schemas.get_by_id(collection_id) else {
             continue;
         };
@@ -1640,7 +1664,7 @@ mod tests {
         .unwrap();
         let id = uuid::Uuid::now_v7();
 
-        let targets = link_targets(&state, &a).await.unwrap();
+        let targets = link_targets(None, &state, &a).await.unwrap();
         let data = json!({"to_b": id.to_string()});
         let prepared = prepare(&targets, &a, data.as_object().unwrap().clone(), None).unwrap();
         assert_eq!(prepared.relations.len(), 1);

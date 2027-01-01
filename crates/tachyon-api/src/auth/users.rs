@@ -517,7 +517,7 @@ pub(crate) async fn create(
     let caller = caller_of(&principal);
     let mut profile = Value::Object(profile);
     let access = Access::new(&state, principal.clone(), Reach::From(&users)).await?;
-    let data = match from_markdown(&state, &access, &users, &mut profile, None).await {
+    let data = match from_markdown(None, &state, &access, &users, &mut profile, None).await {
         Err(ApiError::Validation(more)) => Err(more),
         Err(e) => return Err(e),
         // A new account replaces nothing, so nothing is unseen.
@@ -552,7 +552,7 @@ pub(crate) async fn create(
     }
     may_assign(&state, &principal, None, &role, &mine).await?;
     check_new_password(&state, "password", &password, &email).await?;
-    let targets = link_targets(&state, &users).await?;
+    let targets = link_targets(None, &state, &users).await?;
     let prepared = data
         .map_err(ApiError::Validation)
         .and_then(|data| prepare(&targets, &users, data, None))
@@ -562,7 +562,7 @@ pub(crate) async fn create(
         })?;
     // Links the profile holds must point at documents the caller can read and fit each
     // field's `filterOptions`, as a document's do.
-    check_links(&state, &access, &users, &prepared, &Held::new()).await?;
+    check_links(None, &state, &access, &users, &prepared, &Held::new()).await?;
     let hash = state.auth.hasher.hash(&password).await?;
     let new = NewAccount {
         email: &email,
@@ -631,7 +631,8 @@ pub(crate) async fn update(
             .data
             .0;
         let access = Access::new(&state, principal.clone(), Reach::From(&users)).await?;
-        let unseen = from_markdown(&state, &access, &users, &mut profile, Some(&stored)).await?;
+        let unseen =
+            from_markdown(None, &state, &access, &users, &mut profile, Some(&stored)).await?;
         refuse_fields(
             &users,
             &profile,
@@ -712,7 +713,7 @@ pub(crate) async fn update(
     };
     // An account-only change (role, email, password) leaves the profile alone.
     let profile_write = if let Some(stored) = stored {
-        let targets = link_targets(&state, &users).await?;
+        let targets = link_targets(None, &state, &users).await?;
         let (users, patch, caller, unseen) = (&users, &profile, &caller, &unseen);
         let apply = move |current: &Map<String, Value>| {
             refuse_fields(
@@ -736,7 +737,8 @@ pub(crate) async fn update(
         let access = Access::new(&state, principal.clone(), Reach::From(users)).await?;
         let (next, own) = apply(&stored)?;
         let own = own.as_ref().unwrap_or(&next);
-        let vouched = check_links(&state, &access, users, own, &link_ids(users, &stored)).await?;
+        let vouched =
+            check_links(None, &state, &access, users, own, &link_ids(users, &stored)).await?;
         Some((apply, vouched, access))
     } else {
         None
