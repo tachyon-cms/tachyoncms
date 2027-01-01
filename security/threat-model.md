@@ -336,6 +336,17 @@ Accounts, keys, roles, schemas and jobs.
 | E4-8 | Elevation | A stolen Admin password is the whole CMS | One factor today | | Open: #95 (two-factor sign-in) |
 | E4-9 | Repudiation, elevation | An Admin can't end someone else's sessions and keys, or suspend an account, during an incident | Deleting the user ends their sessions | `a_deleted_users_cookie_writes_count_only_as_anonymous`, `a_deleted_users_old_password_signs_in_nothing` | Open: #638, #640 |
 
+### `SignedIn`: import transfers
+
+A source file uploaded for import, kept with its record under `/api/admin/transfers` until it expires: `crates/tachyon-api/src/transfers.rs`, `crates/tachyon-db/src/transfers.rs`.
+
+| ID | STRIDE | Threat | Control | Test | Status |
+|---|---|---|---|---|---|
+| E5-1 | Elevation | Someone uploads a file to import into a collection they may not write, or a WordPress export without being an Admin | Before a byte of the body is read: a key's scope for `create` on the collection, then the collection's `create` rule, judged with the caller's profile; with no collection, an unscoped Admin only. `users` can't be named | `a_viewer_is_refused_before_spooling`, `admin_routes_answer_each_principal_as_the_table_says` | Tested |
+| E5-2 | Denial of service | A huge upload, or a small gzip that inflates without end, fills the disk or holds a worker | The body is refused one byte past `[import] max_file_size` as it streams to the spool; a gzipped file is read through once, refused past the same size uncompressed, before it's stored; the upload has the uploads time limit, and an in-flight slot like any request | `a_gzip_bomb_stops_at_the_decompressed_cap`, `a_body_over_json_limit_is_accepted_under_the_import_limit`, `uploads_get_the_upload_time_limit` | Tested |
+| E5-3 | Tampering | An archive unpacks outside where it should (zip slip), or a name picks where the file lands | Archives are refused by their bytes, inside a gzip too; the server names the key, `_transfers/{tenant}/{id}`, and the file's own name is only kept as text | `a_zip_is_refused`, `archives_are_refused_by_their_magic` | Tested |
+| E5-4 | Information disclosure | A transfer file is read through a collection's file route or straight from the bucket | Files routes serve only rows of the files table, which a transfer never has; a storage with a `public_url` is refused for transfers (503), so a bucket that serves its files to browsers never holds one | `the_source_file_is_not_served_by_the_file_route`, `a_public_storage_keeps_no_transfers` | Tested |
+
 ## Entry points outside the route table
 
 ### The startup Switch

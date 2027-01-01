@@ -52,8 +52,14 @@ pub fn request_from(ip: IpAddr, method: Method, uri: &str, body: Option<&str>) -
         .method(method)
         .uri(uri)
         .extension(axum::extract::ConnectInfo(peer));
-    if body.is_some() {
-        req = req.header("content-type", "application/json");
+    // A sample starting `--` is a multipart body, its first line its boundary.
+    match body.and_then(|b| b.lines().next()?.strip_prefix("--")) {
+        Some(boundary) => {
+            let kind = format!("multipart/form-data; boundary={boundary}");
+            req = req.header("content-type", kind);
+        }
+        None if body.is_some() => req = req.header("content-type", "application/json"),
+        None => {}
     }
     req.body(body.map_or_else(Body::empty, |b| Body::from(b.to_owned())))
         .unwrap()

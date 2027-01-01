@@ -1359,6 +1359,17 @@ fn content(info: &RouteInfo, p: &P, caller: &Caller) -> Option<u16> {
             Grant::Yes => ok,
             _ => refuse,
         },
+        // An upload for import takes `create` on its collection as a create judges it,
+        // before a byte is read (`transfers::upload`).
+        ("POST", "/api/admin/transfers") => {
+            if !scoped(Create) {
+                403
+            } else if caller.grant(Create) == Grant::Yes {
+                ok
+            } else {
+                refuse
+            }
+        }
         ("POST", "/api/upload-instructions" | "/api/{collection}/upload-instructions") => {
             match (caller, caller.grant(Create)) {
                 // Instructions are for someone signed in, whatever the rules say.
@@ -1806,6 +1817,7 @@ pub const SUCCESS: &[(&str, &str, u16)] = &[
     ("POST", "/api/admin/jobs/{id}/retry", 200),
     ("POST", "/api/admin/jobs/{id}/cancel", 200),
     ("GET", "/api/admin/uploads", 200),
+    ("POST", "/api/admin/transfers", 201),
     ("GET", "/api/globals/{slug}", 200),
     ("PATCH", "/api/globals/{slug}", 200),
     ("POST", "/api/globals/{slug}/publish", 200),

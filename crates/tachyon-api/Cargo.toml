@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 argon2.workspace = true
 base64.workspace = true
+csv.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 http-body.workspace = true
 httpdate.workspace = true

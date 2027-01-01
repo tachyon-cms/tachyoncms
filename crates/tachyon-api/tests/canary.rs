@@ -2434,6 +2434,12 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
             let share = fx.w.share(user, VAULT, Some(mine)).await;
             send(&format!("/api/auth/shares/{share}"), Value::Null, log).await;
         }
+        // A CSV upload into a collection every caller may read: its preview is the file.
+        ("POST", "/api/admin/transfers") => {
+            let uri = format!("/api/admin/transfers?collection={VAULT}");
+            fx.check(caller, m.clone(), &uri, row.sample.body, &[], log)
+                .await;
+        }
         ("POST", "/api/admin/jobs/{id}/retry") => {
             for j in &fx.jobs {
                 send(&format!("/api/admin/jobs/{j}/retry"), Value::Null, log).await;
