@@ -110,7 +110,7 @@ pub async fn upload(
         }
         None => {}
     }
-    let storage = storage(&state)?;
+    storage(&state)?;
     let cap = state.import.max_file_size;
     let body = UploadBody::read(req, Some(cap), &state.media.temp_dir)
         .await
@@ -155,6 +155,27 @@ pub async fn upload(
     let (format, preview) = inspected
         .await
         .map_err(|e| ApiError::Internal(format!("a preview failed: {e}")))??;
+    let into = c.as_ref().map(|c| c.id);
+    let id = keep_file(&state, &spool, format, into, created_by, access.key_id()).await?;
+    let size = spool.len;
+    let answer = json!({"id": id, "format": format.as_str(), "size": size, "preview": preview});
+    Ok((StatusCode::CREATED, Json(answer)))
+}
+
+/// Records spooled file `spool` as an import transfer of `format` into collection `into`,
+/// made by `created_by` with key `key_id`, and stores it: its id. Recorded before it's
+/// stored, expiring in an hour, so a request cut off in between leaves a record the next
+/// sweep after that deletes, file and all, where the other way round would leave a file
+/// nothing names; kept `keep_days` once stored.
+async fn keep_file(
+    state: &AppState,
+    spool: &tachyon_media::fetch::Spool,
+    format: Format,
+    into: Option<Uuid>,
+    created_by: Uuid,
+    key_id: Option<Uuid>,
+) -> Result<Uuid, ApiError> {
+    let storage = storage(state)?;
     let id = Uuid::now_v7();
     let key = format!("_transfers/{DEFAULT_TENANT}/{id}");
     let sha256 = spool
@@ -162,30 +183,25 @@ pub async fn upload(
         .as_deref()
         .and_then(|h| hex::decode(h).ok())
         .unwrap_or_default();
-    let filename = spool.name.as_str();
-    let size = spool.len;
     let new = NewTransfer {
         id,
         kind: "import",
         format: format.as_str(),
-        collection_id: c.as_ref().map(|c| c.id),
+        collection_id: into,
         storage: state.import.storage_name(),
         key: &key,
-        filename,
-        size: i64::try_from(size).unwrap_or(i64::MAX),
+        filename: spool.name.as_str(),
+        size: i64::try_from(spool.len).unwrap_or(i64::MAX),
         sha256: &sha256,
         created_by,
-        key_id: access.key_id(),
+        key_id,
     };
-    // Recorded before it's stored, expiring in an hour: a request cut off in between leaves
-    // a record the next sweep after that deletes, file and all, where the other way round
-    // would leave a file nothing names.
     transfers::insert(&state.pool, &new).await?;
     if let Err(e) = storage
         .put_file(&key, spool.file.path(), "application/octet-stream")
         .await
     {
-        if let Err(error) = remove(&state, id).await {
+        if let Err(error) = remove(state, id).await {
             tracing::warn!(?error, transfer = %id, "couldn't delete a transfer whose file wasn't stored; the sweep will");
         }
         return Err(ApiError::Unavailable(format!(
@@ -194,8 +210,7 @@ pub async fn upload(
     }
     let keep_days = i32::try_from(state.import.keep_days).unwrap_or(i32::MAX);
     transfers::keep(&state.pool, id, keep_days).await?;
-    let answer = json!({"id": id, "format": format.as_str(), "size": size, "preview": preview});
-    Ok((StatusCode::CREATED, Json(answer)))
+    Ok(id)
 }
 
 /// The storage transfer files go to, refused when browsers can read it straight from the
@@ -637,16 +652,7 @@ pub async fn dry_run(
             "Only a CSV or JSON import has a dry run here.".into(),
         ));
     }
-    let options: Options = serde_json::from_slice(&body)
-        .map_err(|e| ApiError::BadRequest(format!("The options can't be read: {e}")))?;
-    if options
-        .delimiter
-        .is_some_and(|d| !matches!(d, ',' | ';' | '\t'))
-    {
-        return Err(ApiError::BadRequest(
-            "`delimiter` is `,`, `;` or a tab.".into(),
-        ));
-    }
+    let options = options_of(serde_json::from_slice(&body), None)?;
     let c = crate::documents::collection(&state, &options.collection)?;
     if t.collection_id != Some(c.id) {
         return Err(ApiError::Validation(vec![FieldError {
@@ -654,23 +660,8 @@ pub async fn dry_run(
             message: "This file was uploaded for another collection.".into(),
         }]));
     }
-    check_options(&c, &options).map_err(ApiError::Validation)?;
     let columns = import::stored_columns(&state, &t).await?;
-    let m = mapping(&c, &columns, &options.map, state.allow_id_on_create)
-        .map_err(ApiError::Validation)?;
-    if let Some(f) = &options.match_field
-        && !m
-            .columns
-            .iter()
-            .any(|(_, p)| p.as_ref().is_some_and(|p| p.dotted() == *f))
-    {
-        return Err(ApiError::Validation(vec![FieldError {
-            path: "matchField".into(),
-            message: format!("No column goes to {f}, so rows can't be matched."),
-        }]));
-    }
-    let stored = serde_json::to_value(&options).map_err(|e| ApiError::Internal(e.to_string()))?;
-    let plan = import::schema_versions(&c);
+    let (stored, plan) = judge(&state, &c, &options, &columns)?;
     let by = caller.unwrap_or(t.created_by);
     let key = access.key_id();
     let started = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
@@ -688,6 +679,252 @@ pub async fn dry_run(
         });
     }
     accepted(&state, &access, t.id).await
+}
+
+/// An import's options from a body: 400 when they can't be read, or name a delimiter that
+/// isn't `,`, `;` or tab. `collection` is `into`'s when they leave it out.
+fn options_of(
+    body: Result<Value, serde_json::Error>,
+    into: Option<&str>,
+) -> Result<Options, ApiError> {
+    let bad = |e: String| ApiError::BadRequest(format!("The options can't be read: {e}"));
+    let mut body = body.map_err(|e| bad(e.to_string()))?;
+    if let (Some(slug), Value::Object(o)) = (into, &mut body) {
+        o.entry("collection").or_insert_with(|| slug.into());
+    }
+    let options: Options = serde_json::from_value(body).map_err(|e| bad(e.to_string()))?;
+    if options
+        .delimiter
+        .is_some_and(|d| !matches!(d, ',' | ';' | '\t'))
+    {
+        return Err(ApiError::BadRequest(
+            "`delimiter` is `,`, `;` or a tab.".into(),
+        ));
+    }
+    Ok(options)
+}
+
+/// Judges `options` against collection `c` and a file's `columns` (422 with what's wrong),
+/// and answers them as a transfer keeps them, with the plan a run is judged against.
+fn judge(
+    state: &AppState,
+    c: &Collection,
+    options: &Options,
+    columns: &[String],
+) -> Result<(Value, Value), ApiError> {
+    check_options(c, options).map_err(ApiError::Validation)?;
+    let m = mapping(c, columns, &options.map, state.allow_id_on_create)
+        .map_err(ApiError::Validation)?;
+    if let Some(f) = &options.match_field
+        && !m
+            .columns
+            .iter()
+            .any(|(_, p)| p.as_ref().is_some_and(|p| p.dotted() == *f))
+    {
+        return Err(ApiError::Validation(vec![FieldError {
+            path: "matchField".into(),
+            message: format!("No column goes to {f}, so rows can't be matched."),
+        }]));
+    }
+    let stored = serde_json::to_value(options).map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok((stored, import::schema_versions(c)))
+}
+
+/// `POST /api/{collection}/import` query.
+#[derive(Debug, Deserialize)]
+pub struct ImportQuery {
+    #[serde(rename = "dryRun")]
+    dry_run: Option<bool>,
+}
+
+/// `POST /api/{collection}/import` (#239), the one-shot form: a multipart `file` with its
+/// options in `_data`, or JSON `{rows: [...], options}` up to `JSON_LIMIT`. Checked as a dry
+/// run's options are, it makes a transfer and queues its real run, or only its dry run with
+/// `?dryRun=true`, as the same engine runs any import, and waits up to 10 s. One of at most
+/// `inline_rows` rows that finished answers 200 `{transfer, counts, problems}`; anything
+/// else 202 `{transfer}` with `Location` [M16].
+pub async fn import_rows(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(slug): Path<String>,
+    query: Result<Query<ImportQuery>, QueryRejection>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let Some(created_by) = principal.identity().map(|i| i.user_id) else {
+        return Err(ApiError::Unauthorized("Sign in first.".into()));
+    };
+    let Query(q) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    let dry = q.dry_run.unwrap_or(false);
+    let c = crate::documents::collection(&state, &slug)?;
+    let access = Access::new(&state, principal, Reach::From(&c)).await?;
+    access.scope(Action::Create, &c.schema.slug)?;
+    if !access.may_create(&c) {
+        return Err(access.refuse());
+    }
+    storage(&state)?;
+    let (spool, options) = match crate::uploads::is_multipart(req.headers()) {
+        true => {
+            let cap = state.import.max_file_size;
+            match UploadBody::read(req, Some(cap), &state.media.temp_dir).await? {
+                UploadBody::Upload {
+                    file: Incoming::Spooled(spool),
+                    payload,
+                } => (spool, payload),
+                _ => {
+                    return Err(ApiError::BadRequest(
+                        "Send the file as a multipart `file` part, its options as `_data`.".into(),
+                    ));
+                }
+            }
+        }
+        false => rows_spool(&state, req).await?,
+    };
+    let options = options_of(Ok(options), Some(&slug))?;
+    if options.collection != slug {
+        return Err(ApiError::Validation(vec![FieldError {
+            path: "collection".into(),
+            message: format!("These rows go into {slug}."),
+        }]));
+    }
+    let (path, head, cap) = (
+        spool.file.path().to_owned(),
+        spool.head.clone(),
+        state.import.max_file_size,
+    );
+    let (format, columns) = tokio::task::spawn_blocking(move || {
+        let (format, gzip) = read::sniff(&head)?;
+        if format == Format::Wxr {
+            return Err(ApiError::Validation(vec![FieldError {
+                path: "file".into(),
+                message: "A WordPress export is imported from Tools, not into a collection.".into(),
+            }]));
+        }
+        if gzip {
+            read::check_gzip(&path, cap)?;
+        }
+        let preview = read::preview(&path, format, gzip)?;
+        let columns: Vec<String> = preview["columns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        Ok::<_, ApiError>((format, columns))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("a preview failed: {e}")))??;
+    let (stored, plan) = judge(&state, &c, &options, &columns)?;
+    let key = access.key_id();
+    let id = keep_file(&state, &spool, format, Some(c.id), created_by, key).await?;
+    let t = transfers::get(&state.pool, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let pass = match dry {
+        true => Pass::Dry,
+        false => Pass::Real,
+    };
+    let started = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+        let begun = match pass {
+            Pass::Dry => transfers::begin_dry_in(tx, id, &stored, &plan).await?,
+            Pass::Real => transfers::begin_direct_in(tx, id, &stored, &plan).await?,
+        };
+        if begun {
+            import::queue(tx, &t, pass, created_by, key).await?;
+        }
+        Ok(End::Commit(begun))
+    })
+    .await?;
+    if !started {
+        return Err(ApiError::Internal("a new transfer wouldn't start".into()));
+    }
+    let deadline = tokio::time::Instant::now() + state.import.one_shot_wait;
+    let t = loop {
+        let t = transfers::get(&state.pool, id)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        let running = matches!(t.state.as_str(), "running" | "dry_running");
+        if !running || tokio::time::Instant::now() >= deadline {
+            break t;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let names = names(&state, &access, &[t.created_by]).await?;
+    let transfer = transfer_json(&state, &t, &names);
+    let read = t.progress.get("read").and_then(Value::as_u64).unwrap_or(0);
+    let inline = u64::try_from(state.import.inline_rows).unwrap_or(u64::MAX);
+    let finished = matches!(t.state.as_str(), "done" | "reviewed");
+    if !finished || read > inline {
+        let location = format!("/api/admin/transfers/{id}");
+        return Ok((
+            StatusCode::ACCEPTED,
+            [(axum::http::header::LOCATION, location)],
+            Json(json!({"transfer": transfer})),
+        )
+            .into_response());
+    }
+    let counts = match pass {
+        Pass::Dry => t.plan.as_ref().map_or(Value::Null, |p| p["counts"].clone()),
+        Pass::Real => t.counts.clone(),
+    };
+    let limit = i64::try_from(state.import.inline_rows.max(1)).unwrap_or(i64::MAX);
+    let (failed, _) =
+        transfers::rows(&state.pool, id, pass.as_str(), Some("failed"), 1, limit).await?;
+    let problems: Vec<Value> = failed
+        .iter()
+        .map(|r| {
+            json!({"line": r.line, "key": r.source_key.as_deref().map(cut), "notes": notes_cut(&r.notes)})
+        })
+        .collect();
+    Ok(Json(json!({"transfer": transfer, "counts": counts, "problems": problems})).into_response())
+}
+
+/// A JSON body's `rows`, spooled as a JSON array file, and its `options` (`{}` without).
+async fn rows_spool(
+    state: &AppState,
+    req: Request,
+) -> Result<(tachyon_media::fetch::Spool, Value), ApiError> {
+    let limit = crate::documents::JSON_LIMIT;
+    let bytes = axum::body::to_bytes(req.into_body(), limit)
+        .await
+        .map_err(|_| {
+            ApiError::BodyTooLarge(format!(
+                "A JSON import is at most {limit} bytes; upload a file instead."
+            ))
+        })?;
+    let mut body: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::BadRequest(format!("The body isn't JSON: {e}")))?;
+    let Some(rows) = body
+        .get_mut("rows")
+        .map(Value::take)
+        .filter(Value::is_array)
+    else {
+        return Err(ApiError::Validation(vec![FieldError {
+            path: "rows".into(),
+            message: "Send the rows as a JSON array.".into(),
+        }]));
+    };
+    let options = body
+        .get_mut("options")
+        .map(Value::take)
+        .unwrap_or_else(|| json!({}));
+    let bytes = serde_json::to_vec(&rows).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let dir = state.media.temp_dir.clone();
+    let spool = tokio::task::spawn_blocking(move || {
+        let mut file = tachyon_media::spool_in(&dir)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        Ok::<_, std::io::Error>(tachyon_media::fetch::Spool {
+            len: bytes.len() as u64,
+            head: bytes[..bytes.len().min(tachyon_media::fetch::HEAD)].to_vec(),
+            name: "rows.json".into(),
+            sha256: Some(tachyon_media::sha256_hex(&bytes)),
+            file,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::Internal(e.to_string()))?
+    .map_err(|e| ApiError::Internal(format!("can't spool an import: {e}")))?;
+    Ok((spool, options))
 }
 
 /// 202 `{transfer}` with transfer `id` as it is now.

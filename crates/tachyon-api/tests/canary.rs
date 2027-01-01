@@ -2499,6 +2499,13 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
                 .await;
             }
         }
+        // A one-shot dry run into a collection every caller may read: it answers the
+        // transfer it made, and no worker runs it.
+        ("POST", "/api/{collection}/import") => {
+            let uri = format!("/api/{VAULT}/import?dryRun=true");
+            fx.check(caller, m.clone(), &uri, row.sample.body, &[], log)
+                .await;
+        }
         // A CSV upload into a collection every caller may read: its preview is the file.
         ("POST", "/api/admin/transfers") => {
             let uri = format!("/api/admin/transfers?collection={VAULT}");

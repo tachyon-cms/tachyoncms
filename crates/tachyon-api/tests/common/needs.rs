@@ -543,6 +543,11 @@ pub fn sample_options(dir: &Path) -> Options {
         ("bucket".into(), Arc::new(client)),
     ]));
     Options {
+        // No worker runs a one-shot import here: it answers 202 at once.
+        import: tachyon_api::ImportConfig {
+            one_shot_wait: std::time::Duration::ZERO,
+            ..tachyon_api::ImportConfig::default()
+        },
         uploads: UploadsConfig {
             temp_dir: temp,
             storages: Arc::new(storages),

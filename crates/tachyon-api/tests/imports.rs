@@ -994,3 +994,95 @@ async fn undo_lists_what_the_caller_may_not_delete(pool: PgPool) {
     .await;
     assert_eq!(res, json!({"trashed": 2, "refused": []}));
 }
+
+fn rows_of(n: usize, bad: &[usize]) -> Vec<Value> {
+    (1..=n)
+        .map(|i| match bad.contains(&i) {
+            true => json!({"sku": format!("S-{i}"), "title": "Bad", "price": "lots"}),
+            false => json!({"sku": format!("S-{i}"), "title": format!("Thing {i}"), "price": i}),
+        })
+        .collect()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn one_shot_a_small_json_import_answers_200_with_the_report(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let body = json!({"rows": rows_of(3, &[2]), "options": {"mode": "create"}});
+    let res = call(&site.admin, "POST", "/api/products/import", Some(body)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(
+        res.json["counts"],
+        json!({"created": 2, "failed": 1}),
+        "{}",
+        res.json
+    );
+    assert_eq!(res.json["transfer"]["state"], "done");
+    let problems = res.json["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(
+        problems[0]["line"], 2,
+        "a JSON row's line is its place in the array"
+    );
+    assert_eq!(problems[0]["notes"][0]["path"], "price");
+    assert_eq!(documents(&pool).await, 2);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn one_shot_a_large_import_answers_202_with_location(pool: PgPool) {
+    let cfg = ImportConfig {
+        inline_rows: 5,
+        ..ImportConfig::default()
+    };
+    let site = site_with(&pool, cfg).await;
+    products(&site, json!([])).await;
+    let body =
+        json!({"rows": rows_of(20, &[]), "options": {"collection": "products", "mode": "create"}});
+    let res = call(&site.admin, "POST", "/api/products/import", Some(body)).await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    let id = res.json["transfer"]["id"].as_str().unwrap();
+    assert_eq!(
+        res.headers["location"],
+        format!("/api/admin/transfers/{id}").as_str()
+    );
+    assert!(
+        res.json.get("counts").is_none(),
+        "a 202 carries only the transfer"
+    );
+    common::run_due(&pool).await;
+    assert_eq!(
+        transfer(&site.admin, id).await["counts"],
+        json!({"created": 20})
+    );
+    // A multipart file works the same, its options in `_data`.
+    let (kind, form) = common::multipart(Some(&ten()), "p.csv", Some(&json!({"mode": "create"})));
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/products/import")
+        .header("content-type", kind);
+    let res = send_body(&site.admin, req, Body::from(form)).await;
+    assert_eq!(res.status, 202, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn one_shot_dry_run_true_queues_a_dry_run_only(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let body = json!({"rows": rows_of(3, &[]), "options": {"mode": "create"}});
+    let res = call(
+        &site.admin,
+        "POST",
+        "/api/products/import?dryRun=true",
+        Some(body),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["transfer"]["state"], "reviewed");
+    assert_eq!(res.json["counts"], json!({"would_create": 3}));
+    assert_eq!(documents(&pool).await, 0, "nothing written");
+    // A caller who may not create there can't import there.
+    let viewer = site.as_role("viewer@example.com", "viewer").await;
+    let body = json!({"rows": rows_of(1, &[]), "options": {"mode": "create"}});
+    let res = call(&viewer, "POST", "/api/products/import", Some(body)).await;
+    assert_eq!(res.status, 403, "{}", res.json);
+}

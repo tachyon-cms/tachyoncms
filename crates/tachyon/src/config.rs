@@ -1330,6 +1330,7 @@ impl Config {
             max_media_files: i.max_media_files,
             keep_days: i.keep_days,
             storage: i.storage.clone(),
+            ..ImportConfig::default()
         })
     }
 

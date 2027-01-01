@@ -1371,6 +1371,13 @@ fn content(info: &RouteInfo, p: &P, caller: &Caller) -> Option<u16> {
                 refuse
             }
         }
+        // A one-shot import makes a transfer as an upload does, for someone signed in.
+        ("POST", "/api/{collection}/import") => match caller {
+            Caller::Nobody => 401,
+            _ if !scoped(Create) => 403,
+            _ if caller.grant(Create) == Grant::Yes => ok,
+            _ => refuse,
+        },
         // A transfer is its creator's and the Admins' (the row's is made by `doc_writer`),
         // and a key's only with its scope on the transfer's collection: `write` for an
         // import (`transfers::visible`). To anyone else it's missing.
@@ -1841,6 +1848,7 @@ pub const SUCCESS: &[(&str, &str, u16)] = &[
     ("POST", "/api/admin/transfers/{id}/cancel", 200),
     ("POST", "/api/admin/transfers/{id}/resume", 202),
     ("POST", "/api/admin/transfers/{id}/undo", 200),
+    ("POST", "/api/{collection}/import", 202),
     ("GET", "/api/globals/{slug}", 200),
     ("PATCH", "/api/globals/{slug}", 200),
     ("POST", "/api/globals/{slug}/publish", 200),

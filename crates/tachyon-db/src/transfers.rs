@@ -593,3 +593,27 @@ pub async fn resume_in(
     .await?;
     Ok(resumed.rows_affected() == 1)
 }
+
+/// Starts transfer `id`'s real run straight from `uploaded`, with `options` and `plan` and
+/// no dry run: a script's one-shot import. As `begin_real_in` starts one. False when it
+/// isn't `uploaded`.
+pub async fn begin_direct_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    options: &Value,
+    plan: &Value,
+) -> Result<bool, DbError> {
+    let started = sqlx::query!(
+        r#"UPDATE transfers SET state = 'running', options = $3, plan = $4, counts = '{}',
+               progress = '{"pass": "real"}', attempt = attempt + 1, started_at = now(),
+               finished_at = NULL, expires_at = NULL
+           WHERE tenant_id = $1 AND id = $2 AND state = 'uploaded'"#,
+        DEFAULT_TENANT,
+        id,
+        options,
+        plan,
+    )
+    .execute(tx)
+    .await?;
+    Ok(started.rows_affected() == 1)
+}

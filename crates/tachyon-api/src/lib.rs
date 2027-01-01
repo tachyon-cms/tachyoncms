@@ -192,6 +192,10 @@ pub struct ImportConfig {
     pub keep_days: i64,
     /// The storage transfer files go to; `None` is `default`.
     pub storage: Option<String>,
+    /// How long `POST /api/{collection}/import` waits for its run before answering 202:
+    /// 10 s. Not a setting; tests with no worker shorten it.
+    #[doc(hidden)]
+    pub one_shot_wait: Duration,
 }
 
 impl ImportConfig {
@@ -221,6 +225,7 @@ impl Default for ImportConfig {
             max_media_files: 100_000,
             keep_days: 7,
             storage: None,
+            one_shot_wait: Duration::from_secs(10),
         }
     }
 }
@@ -518,6 +523,7 @@ fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
         .add(M::POST, "/api/publish-batch", versions::publish_batch, Info::write(Who::Rules).needs(&[Document]).body(r#"{"documents": [{"collection": "{collection}", "id": "{id}"}]}"#))
         .add(M::POST, "/api/upload-instructions", uploads::upload_instructions, Info::write(Who::Rules).needs(&[UploadCollection]).body(r#"{"collectionSlug": "{collection}", "filename": "a.png", "mimeType": "image/png", "filesize": 1}"#))
         .add(M::POST, "/api/{collection}/upload-instructions", uploads::instructions_for, Info::write(Who::Rules).needs(&[UploadCollection]).body(r#"{"filename": "a.png", "mimeType": "image/png", "filesize": 1}"#))
+        .add(M::POST, "/api/{collection}/import", transfers::import_rows, Info::write(Who::Rules).needs(&[Collection]).query("dryRun=true").body(r#"{"rows": [{"title": "hi"}], "options": {"mode": "create"}}"#))
         .add(M::GET, "/api/{collection}/trash", trash::list, Info::read(Who::Rules).docs().needs(&[Collection]))
         .add(M::DELETE, "/api/{collection}/trash", trash::empty, Info::write(Who::Rules).needs(&[Collection]))
         .add(M::GET, "/api/{collection}/trash/{id}", trash::get_one, Info::read(Who::Rules).docs().needs(&[Trashed]))
@@ -579,7 +585,14 @@ fn upload_time(req: &Request) -> Option<UploadTime> {
         .extensions()
         .get::<MatchedPath>()
         .map(MatchedPath::as_str);
-    if (req.method(), route) == (&Method::POST, Some("/api/admin/transfers")) {
+    let transfer = matches!(
+        (req.method(), route),
+        (
+            &Method::POST,
+            Some("/api/admin/transfers" | "/api/{collection}/import")
+        )
+    );
+    if transfer {
         return uploads::is_multipart(req.headers()).then_some(UploadTime::File);
     }
     let document = matches!(

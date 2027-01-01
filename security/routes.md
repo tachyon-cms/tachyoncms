@@ -80,6 +80,7 @@ While it migrates at startup, the server answers every other path with a 503 fro
 | POST | `/api/publish-batch` | Rules | AnonymousWrites | no | Document |
 | POST | `/api/upload-instructions` | Rules | AnonymousWrites | no | UploadCollection |
 | POST | `/api/{collection}/upload-instructions` | Rules | AnonymousWrites | no | UploadCollection |
+| POST | `/api/{collection}/import` | Rules | AnonymousWrites | no | Collection |
 | GET | `/api/{collection}/trash` | Rules | CredentialOnly | yes | Collection |
 | DELETE | `/api/{collection}/trash` | Rules | AnonymousWrites | no | Collection |
 | GET | `/api/{collection}/trash/{id}` | Rules | CredentialOnly | yes | Trashed |
