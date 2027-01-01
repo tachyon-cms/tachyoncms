@@ -140,7 +140,13 @@ pub async fn setup_json(pool: &PgPool, email: &str, password: &str) -> Value {
 /// The API, set up, signed in as its first Admin.
 pub async fn admin_app(pool: PgPool) -> Router {
     let body = setup_json(&pool, ADMIN, PASSWORD).await;
-    let app = tachyon_api::router(pool).await.unwrap();
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    // The router's startup build, finished. One still running when a test holds a
+    // transaction open waits it out on a pooled connection, and the next router's build
+    // holds another polling for its turn, until the pool under test runs dry.
+    tachyon_db::indexes::ensure_time_indexes(&pool)
+        .await
+        .unwrap();
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
     assert_eq!(res.status, 201, "setup: {}", res.json);
     signed_in(app, ADMIN).await
