@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM transfer_rows WHERE transfer_id = $1 AND pass = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "92b67ae4ca68dee615abb93e2034616d4bae2755b5aefcdb0862ef942057b090"
+}

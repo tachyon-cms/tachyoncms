@@ -597,6 +597,8 @@ struct Fx {
     versions: HashMap<String, Vec<String>>,
     /// Failed jobs.
     jobs: Vec<String>,
+    /// Transfers: a CSV the Admin uploaded into `vault`.
+    transfers: Vec<String>,
     /// Every account's ID by name, and a session cookie of each.
     ids: HashMap<&'static str, Uuid>,
     cookies: HashMap<&'static str, String>,
@@ -671,6 +673,23 @@ impl Fx {
 
     async fn ok(&self, method: Method, uri: &str, body: Value) -> Value {
         self.w.site.ok(method, uri, body).await
+    }
+
+    /// A transfer `writer` uploads into `vault`: its route's sample CSV.
+    async fn transfer(&self, writer: &str) -> String {
+        let sample = route_table()
+            .into_iter()
+            .find(|r| r.method == Method::POST && r.path == "/api/admin/transfers")
+            .and_then(|r| r.sample.body)
+            .unwrap();
+        let uri = format!("/api/admin/transfers?collection={VAULT}");
+        let (status, json) = self
+            .w
+            .site
+            .send(&Method::POST, &uri, Some(sample), Some(writer))
+            .await;
+        assert_eq!(status, 201, "a transfer: {json}");
+        id_of(&json)
     }
 
     async fn ok_as(&self, who: &str, method: Method, uri: &str, body: Value) -> Value {
@@ -1432,6 +1451,7 @@ async fn fixtures(pool: PgPool) -> Fx {
         filename: String::new(),
         versions: HashMap::new(),
         jobs: Vec::new(),
+        transfers: Vec::new(),
         ids,
         cookies,
         callers: Vec::new(),
@@ -1449,6 +1469,10 @@ async fn fixtures(pool: PgPool) -> Fx {
         )
         .await;
     }
+
+    let admin = fx.w.site.admin.clone();
+    let transfer = fx.transfer(&admin).await;
+    fx.transfers.push(transfer);
 
     // The upload, its hidden field set when it's made.
     let payload = json!({"alt": "shown", "secret": fx.plant("media")});
@@ -2128,6 +2152,18 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
             .map(|j| format!("/api/admin/jobs/{j}"))
             .collect()),
         "/api/users" => get(with("/api/users", &["", "depth=5", "limit=100"])),
+        "/api/admin/transfers" => get(with(
+            "/api/admin/transfers",
+            &["", "collection=vault", "kind=import&limit=1"],
+        )),
+        "/api/admin/transfers/{id}"
+        | "/api/admin/transfers/{id}/rows"
+        | "/api/admin/transfers/{id}/report.csv"
+        | "/api/admin/transfers/{id}/file" => get(fx
+            .transfers
+            .iter()
+            .map(|t| row.path.replace("{id}", t))
+            .collect()),
         "/api/users/{id}" => get(fx
             .ids
             .values()
@@ -2433,6 +2469,16 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
         ("DELETE", "/api/auth/shares/{share}") => {
             let share = fx.w.share(user, VAULT, Some(mine)).await;
             send(&format!("/api/auth/shares/{share}"), Value::Null, log).await;
+        }
+        ("DELETE", "/api/admin/transfers/{id}") => {
+            let t = fx.transfer(w).await;
+            send(&format!("/api/admin/transfers/{t}"), Value::Null, log).await;
+        }
+        // A CSV upload into a collection every caller may read: its preview is the file.
+        ("POST", "/api/admin/transfers") => {
+            let uri = format!("/api/admin/transfers?collection={VAULT}");
+            fx.check(caller, m.clone(), &uri, row.sample.body, &[], log)
+                .await;
         }
         ("POST", "/api/admin/jobs/{id}/retry") => {
             for j in &fx.jobs {
@@ -4088,4 +4134,99 @@ fn the_matcher_finds_a_canary_however_its_carried() {
         "shorter than the least piece"
     );
     assert!(all(other.as_bytes()).iter().all(|(place, ..)| place == "y"));
+}
+
+/// A transfer carries its creator's data: its file, its name and its ledger (a row's source
+/// key and message quote the file). With canaries in each, the Admin's transfer is read by
+/// every swept caller on every route that shows any of it, and the list: only the Admin,
+/// its creator, sees them; everyone else is refused or finds it missing, and never sees
+/// one. Steps 7 and 8 revisit this when row messages quote cells and exports carry
+/// documents.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_transfer_shows_its_data_to_its_creator_alone(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let fx = fixtures(common::heavy(opts, connect).await).await;
+    let (file, name) = (fx.plant("transfer-file"), fx.plant("transfer-name"));
+    let (key, message) = (fx.plant("transfer-key"), fx.plant("transfer-message"));
+    let csv = format!("title\r\n{file}\r\n");
+    let body = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}.csv\"\r\n\r\n{csv}\r\n--b--\r\n"
+    );
+    let uri = format!("/api/admin/transfers?collection={VAULT}");
+    let admin = fx.w.site.admin.clone();
+    let (status, json) =
+        fx.w.site
+            .send(&Method::POST, &uri, Some(&body), Some(&admin))
+            .await;
+    assert_eq!(status, 201, "{json}");
+    let id = id_of(&json);
+    let row = tachyon_db::transfers::LedgerRow {
+        phase: "write".into(),
+        seq: 0,
+        line: Some(2),
+        source_key: Some(key),
+        outcome: "failed".into(),
+        collection_id: None,
+        document_id: None,
+        notes: Some(json!([{"path": "title", "message": message, "code": "x"}])),
+    };
+    let mut conn = fx.w.pool().acquire().await.unwrap();
+    tachyon_db::transfers::insert_rows_in(&mut conn, id.parse().unwrap(), "dry", &[row])
+        .await
+        .unwrap();
+    drop(conn);
+
+    let mut labels: Vec<&str> = VIEWERS.to_vec();
+    labels.extend(CURATORS);
+    labels.extend(AUTHORS);
+    let mut callers = pick(&fx, &labels);
+    callers.push(admin_caller(&fx));
+    let at = format!("/api/admin/transfers/{id}");
+    let uris = [
+        at.clone(),
+        format!("{at}/rows"),
+        format!("{at}/report.csv"),
+        format!("{at}/file"),
+    ];
+    let mut log = Log::default();
+    for caller in &callers {
+        let admin = caller.sees == Sees::Admin;
+        for uri in &uris {
+            let raw = fx
+                .check(caller, Method::GET, uri, None, &[], &mut log)
+                .await;
+            let want: &[u16] = if admin { &[200] } else { &[401, 403, 404] };
+            assert!(
+                want.contains(&raw.status.as_u16()),
+                "GET {uri} as {}: {}",
+                caller.label,
+                raw.status
+            );
+        }
+        let raw = fx
+            .check(
+                caller,
+                Method::GET,
+                "/api/admin/transfers",
+                None,
+                &[],
+                &mut log,
+            )
+            .await;
+        let listed = raw.json()["docs"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|t| t["id"] == id.as_str()));
+        assert_eq!(listed, admin, "the list as {}", caller.label);
+    }
+    log.assert_clean("a transfer's data");
+    for place in [
+        "transfer-file",
+        "transfer-name",
+        "transfer-key",
+        "transfer-message",
+    ] {
+        assert!(log.saw("Admin", place), "the Admin never saw {place}");
+    }
 }

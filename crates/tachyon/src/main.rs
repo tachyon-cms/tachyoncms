@@ -366,6 +366,7 @@ async fn serve(
     let trash_empty_after_days = config
         .trash_empty_after_days()
         .map_err(anyhow::Error::msg)?;
+    let import = config.import_config().map_err(anyhow::Error::msg)?;
     let health = tachyon_api::health::Health::new(connect.clone());
     let switch = tachyon_api::startup::Switch::new(
         health.clone(),
@@ -407,6 +408,7 @@ async fn serve(
             trash_empty_after_days,
             health: Some(health.clone()),
             limits,
+            import,
         };
         let app = tachyon_api::router_with(pool.clone(), options).await?;
         workers_pool = Some(pool.clone());

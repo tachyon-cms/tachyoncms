@@ -258,6 +258,7 @@ async fn variants(
         key: m.key.clone(),
         user: m.user.clone(),
         role: m.role.clone(),
+        transfer: m.transfer.clone(),
     };
     let mut tries: Vec<Variant> = Vec::new();
     if main_ok && content && text.contains("{id}") && row.path.contains("{id}")

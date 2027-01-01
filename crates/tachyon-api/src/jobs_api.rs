@@ -557,6 +557,7 @@ mod tests {
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
             trash_empty_after_days: 0,
+            import: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         }
     }

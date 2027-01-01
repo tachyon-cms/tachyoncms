@@ -6,10 +6,12 @@ pub mod auth;
 mod collections;
 mod documents;
 mod error;
+mod export;
 mod files;
 mod folders;
 mod globals;
 pub mod health;
+mod import;
 mod jobs;
 mod jobs_api;
 mod joins;
@@ -29,6 +31,7 @@ mod schemas;
 mod serve;
 mod share;
 pub mod startup;
+mod transfers;
 mod trash;
 mod uploads;
 mod versions;
@@ -93,6 +96,7 @@ pub(crate) struct AppState {
     /// See `Options::trash_empty_after_days`.
     pub trash_empty_after_days: u32,
     pub limits: Arc<limits::Limiter>,
+    pub import: Arc<ImportConfig>,
 }
 
 /// `[uploads]` and the `[storage.*]` they go to.
@@ -160,6 +164,63 @@ impl Default for UploadsConfig {
     }
 }
 
+/// `[import]`: what one import or export may take, and where their files are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportConfig {
+    /// Bytes of an uploaded source file, and of a gzipped one once uncompressed.
+    pub max_file_size: u64,
+    pub max_rows: u64,
+    /// Bytes of one CSV row, JSON object or WXR item's fields other than its body.
+    pub max_row_bytes: u64,
+    /// Rows written per transaction, 50 to 500.
+    pub batch_rows: usize,
+    /// The most rows a one-shot import answers inline, its report and all.
+    pub inline_rows: usize,
+    /// The most rows an all-or-nothing import takes.
+    pub atomic_rows: usize,
+    /// Entries of one import's planned set and id map.
+    pub planned_entries: usize,
+    pub media_concurrency: usize,
+    pub max_media_bytes: u64,
+    pub max_media_files: u64,
+    /// Days a transfer and its file are kept after it finishes, or after its upload if it
+    /// never runs.
+    pub keep_days: i64,
+    /// The storage transfer files go to; `None` is `default`.
+    pub storage: Option<String>,
+}
+
+impl ImportConfig {
+    /// The rows a batch may hold (B2).
+    pub const BATCH_ROWS: std::ops::RangeInclusive<usize> = 50..=500;
+    /// The longest `keep_days` honoured: ten years.
+    pub const MAX_KEEP_DAYS: i64 = 3_650;
+
+    /// The storage transfer files go to.
+    pub fn storage_name(&self) -> &str {
+        self.storage.as_deref().unwrap_or("default")
+    }
+}
+
+impl Default for ImportConfig {
+    fn default() -> Self {
+        Self {
+            max_file_size: 1_000_000_000,
+            max_rows: 1_000_000,
+            max_row_bytes: 1 << 20,
+            batch_rows: 100,
+            inline_rows: 500,
+            atomic_rows: 5_000,
+            planned_entries: 2_000_000,
+            media_concurrency: 4,
+            max_media_bytes: 20_000_000_000,
+            max_media_files: 100_000,
+            keep_days: 7,
+            storage: None,
+        }
+    }
+}
+
 /// The longest `Options::trash_empty_after_days` honoured: a hundred years.
 pub const TRASH_MAX_DAYS: u32 = 36_500;
 
@@ -191,6 +252,7 @@ pub struct Options {
     pub health: Option<Arc<health::Health>>,
     /// Rate and in-flight limits; `Default` is the production limits.
     pub limits: LimitsConfig,
+    pub import: ImportConfig,
 }
 
 /// Why the API couldn't start.
@@ -241,6 +303,8 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .await
         .map_err(StartError::Config)?;
     uploads::size_decodes(&options.uploads);
+    transfers::check_config(&options.import, &options.uploads.storages)
+        .map_err(StartError::Config)?;
     // A process killed mid-upload leaves its spools behind: none is live this much later.
     let (spools, age) = (
         options.uploads.temp_dir.clone(),
@@ -332,6 +396,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         ),
         trash_empty_after_days: options.trash_empty_after_days,
         limits: limiter,
+        import: Arc::new(options.import),
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
@@ -391,6 +456,8 @@ fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
     const DOC: &str = r#"{"title": "hi"}"#;
     const LIVE: &str = r#"{"data": {"title": "hi"}}"#;
     const SCHEDULE: &str = r#"{"publishAt": "{soon}"}"#;
+    // A multipart body: the tests send a sample starting `--` as one, with that boundary.
+    const TRANSFER: &str = "--tachyon-sample\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.csv\"\r\nContent-Type: text/csv\r\n\r\ntitle\r\nhello\r\n--tachyon-sample--\r\n";
     Routes::new()
         .add(M::GET, "/api/admin/collections", collections::list, Info::read(Who::SignedIn))
         .add(M::POST, "/api/admin/collections", collections::create, Info::write(Who::Schemas).body(NEW_SCHEMA))
@@ -404,6 +471,13 @@ fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
         .add(M::POST, "/api/admin/jobs/{id}/retry", jobs_api::retry, Info::write(Who::Users).docs().needs(&[FailedJob]))
         .add(M::POST, "/api/admin/jobs/{id}/cancel", jobs_api::cancel, Info::write(Who::Users).docs().needs(&[QueuedJob]))
         .add(M::GET, "/api/admin/uploads", collections::upload_limits, Info::read(Who::Schemas))
+        .add(M::GET, "/api/admin/transfers", transfers::list, Info::read(Who::SignedIn))
+        .add(M::GET, "/api/admin/transfers/{id}", transfers::get_one, Info::read(Who::SignedIn).needs(&[Transfer]))
+        .add(M::DELETE, "/api/admin/transfers/{id}", transfers::delete, Info::write(Who::SignedIn).needs(&[Transfer]))
+        .add(M::GET, "/api/admin/transfers/{id}/rows", transfers::rows, Info::read(Who::SignedIn).needs(&[Transfer]))
+        .add(M::GET, "/api/admin/transfers/{id}/report.csv", transfers::report, Info::read(Who::SignedIn).needs(&[Transfer]))
+        .add(M::GET, "/api/admin/transfers/{id}/file", transfers::file, Info::read(Who::SignedIn).needs(&[Transfer]))
+        .add(M::POST, "/api/admin/transfers", transfers::upload, Info::write(Who::SignedIn).needs(&[Collection]).query("collection={collection}").body(TRANSFER))
         .add(M::GET, "/api/access", access::report, Info::read(Who::Rules))
         .add(M::GET, "/api/globals/{slug}", globals::get, Info::read(Who::Rules).docs().needs(&[Global]))
         .add(M::PATCH, "/api/globals/{slug}", globals::update, Info::write(Who::Rules).docs().needs(&[Global]).body(DOC))
@@ -481,7 +555,7 @@ struct TimeLimits {
 /// Why a request may take the upload time limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UploadTime {
-    /// A multipart create or update of a document.
+    /// A multipart create or update of a document, or a transfer's upload.
     File,
     /// A create or update of a document that waits for what its file makes (`?wait=true`),
     /// once the caller is known to be signed in (`anonymous_wait`).
@@ -495,6 +569,9 @@ fn upload_time(req: &Request) -> Option<UploadTime> {
         .extensions()
         .get::<MatchedPath>()
         .map(MatchedPath::as_str);
+    if (req.method(), route) == (&Method::POST, Some("/api/admin/transfers")) {
+        return uploads::is_multipart(req.headers()).then_some(UploadTime::File);
+    }
     let document = matches!(
         (req.method(), route),
         (&Method::POST, Some("/api/{collection}"))
@@ -770,6 +847,7 @@ mod tests {
             .route("/api/{collection}", post(slow).get(slow))
             .route("/api/{collection}/{id}", axum::routing::patch(slow))
             .route("/api/globals/{slug}", axum::routing::patch(slow))
+            .route("/api/admin/transfers", post(slow))
             .route("/api/auth/login", post(slow));
         let limits = TimeLimits {
             normal: Duration::from_millis(50),
@@ -787,6 +865,13 @@ mod tests {
             ("POST", "/api/images", multipart, StatusCode::OK),
             ("PATCH", "/api/images/1", multipart, StatusCode::OK),
             ("POST", "/api/images?wait=true", multipart, StatusCode::OK),
+            ("POST", "/api/admin/transfers", multipart, StatusCode::OK),
+            (
+                "POST",
+                "/api/admin/transfers?wait=true",
+                "application/json",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
             (
                 "POST",
                 "/api/images",
@@ -948,6 +1033,7 @@ mod tests {
             live_preview: Default::default(),
             allow_id_on_create: false,
             trash_empty_after_days: 0,
+            import: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let fast = serve(|_| vec![response("200 OK", &["Content-Length: 2"], b"hi")]).await;

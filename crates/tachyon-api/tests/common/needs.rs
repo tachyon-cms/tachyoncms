@@ -52,8 +52,14 @@ pub fn request_from(ip: IpAddr, method: Method, uri: &str, body: Option<&str>) -
         .method(method)
         .uri(uri)
         .extension(axum::extract::ConnectInfo(peer));
-    if body.is_some() {
-        req = req.header("content-type", "application/json");
+    // A sample starting `--` is a multipart body, its first line its boundary.
+    match body.and_then(|b| b.lines().next()?.strip_prefix("--")) {
+        Some(boundary) => {
+            let kind = format!("multipart/form-data; boundary={boundary}");
+            req = req.header("content-type", kind);
+        }
+        None if body.is_some() => req = req.header("content-type", "application/json"),
+        None => {}
     }
     req.body(body.map_or_else(Body::empty, |b| Body::from(b.to_owned())))
         .unwrap()
@@ -78,6 +84,7 @@ pub struct Made {
     pub key: Option<String>,
     pub user: Option<String>,
     pub role: Option<String>,
+    pub transfer: Option<String>,
 }
 
 impl Made {
@@ -108,6 +115,7 @@ impl Made {
                 &self.session,
                 &self.key,
                 &self.user,
+                &self.transfer,
             ]
             .into_iter()
             .find_map(Option::clone)
@@ -303,9 +311,14 @@ impl Site {
             made.collection = Some(slug);
         }
         let global = has(Need::Global);
-        let in_collection = [Need::Collection, Need::Document, Need::Trashed]
-            .into_iter()
-            .any(has)
+        let in_collection = [
+            Need::Collection,
+            Need::Document,
+            Need::Trashed,
+            Need::Transfer,
+        ]
+        .into_iter()
+        .any(has)
             || (!global && (has(Need::Version) || has(Need::Share)));
         if in_collection && let Some(slug) = reuse.collection.clone() {
             made.collection = Some(slug);
@@ -414,6 +427,22 @@ impl Site {
                               "abilities": {"content": "read", "schemas": false, "users": false}});
             self.ok(Method::POST, "/api/admin/roles", body).await;
             made.role = Some(slug);
+        }
+        if has(Need::Transfer) {
+            let sample = tachyon_api::route_table()
+                .into_iter()
+                .find(|r| r.method == Method::POST && r.path == "/api/admin/transfers")
+                .and_then(|r| r.sample.body)
+                .unwrap();
+            let uri = format!(
+                "/api/admin/transfers?collection={}",
+                made.collection.as_ref().unwrap()
+            );
+            let (status, json) = self
+                .send(&Method::POST, &uri, Some(sample), Some(writer))
+                .await;
+            assert_eq!(status, 201, "a transfer: {json}");
+            made.transfer = json["id"].as_str().map(str::to_owned);
         }
         made
     }

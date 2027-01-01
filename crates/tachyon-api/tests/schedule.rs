@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::http::Request;
-use common::{Res, add_user, admin_app, assert_problem, send, send_with, signed_in};
+use common::{
+    Res, add_user, admin_app, assert_problem, run_due, send, send_with, signed_in, worker,
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tachyon_db::documents::MISSING_LINK;
@@ -70,50 +72,6 @@ async fn blog(pool: &PgPool) -> Router {
 async fn post(admin: &Router, title: &str) -> String {
     let doc = ok(admin, "POST", "/api/posts", Some(json!({"title": title}))).await;
     doc["id"].as_str().unwrap().to_owned()
-}
-
-/// An API with one job worker, for running what's due.
-async fn worker(pool: &PgPool) -> Router {
-    let options = tachyon_api::Options {
-        jobs: tachyon_api::JobsConfig {
-            workers: 1,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    tachyon_api::router_with(pool.clone(), options)
-        .await
-        .unwrap()
-}
-
-/// Makes every queued job due now, then waits until none is queued or running. The hourly
-/// file cleanup sweep is left to its hour: each run queues the next.
-async fn run_due(pool: &PgPool) {
-    sqlx::query(
-        "UPDATE jobs SET run_at = now() WHERE state = 'queued' AND kind <> 'file_cleanup_sweep'",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    for _ in 0..200 {
-        // A run that's to try again later counts as due now too.
-        sqlx::query("UPDATE jobs SET run_at = now() WHERE state = 'queued' AND kind <> 'file_cleanup_sweep'")
-            .execute(pool)
-            .await
-            .unwrap();
-        let pending: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM jobs
-                 WHERE state IN ('queued', 'running') AND kind <> 'file_cleanup_sweep'",
-        )
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        if pending == 0 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("jobs still pending");
 }
 
 /// Document `id`'s jobs, oldest first: kind, state, last error.

@@ -117,6 +117,9 @@ pub enum Need {
     User,
     /// A custom role, for `{slug}`.
     Role,
+    /// A transfer of the caller's (the Admin's for a caller who may not make one), its CSV
+    /// uploaded into the row's collection, for `{id}`.
+    Transfer,
 }
 
 /// A request that gets past a route's validation once its `needs` exist, as

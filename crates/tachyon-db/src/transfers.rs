@@ -1,0 +1,412 @@
+//! Transfers: the record of an import or export, its stored source file, and its ledger
+//! (`transfer_rows`), one row per source item per phase, kept apart by pass (`dry`, `real`).
+//!
+//! A batch's writes, its ledger rows and its progress go in one transaction, which starts
+//! with `fence_in`: the fence takes the transfer's row lock, and a run whose attempt isn't
+//! the stored one updates nothing, so it stops before it writes.
+
+use serde_json::Value;
+use sqlx::{PgConnection, PgPool};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{DEFAULT_TENANT, DbError};
+
+/// One stored transfer.
+#[derive(Debug, Clone)]
+pub struct Transfer {
+    pub id: Uuid,
+    pub kind: String,
+    pub format: String,
+    pub collection_id: Option<Uuid>,
+    pub state: String,
+    pub options: Option<Value>,
+    pub plan: Option<Value>,
+    pub attempt: i32,
+    pub storage: String,
+    pub key: String,
+    pub filename: String,
+    pub size: i64,
+    pub sha256: Vec<u8>,
+    pub counts: Value,
+    pub progress: Value,
+    pub job_id: Option<Uuid>,
+    pub created_by: Uuid,
+    pub key_id: Option<Uuid>,
+    pub created_at: OffsetDateTime,
+    pub started_at: Option<OffsetDateTime>,
+    pub finished_at: Option<OffsetDateTime>,
+    pub expires_at: Option<OffsetDateTime>,
+}
+
+/// A transfer to record, in state `uploaded`, expiring in an hour: its file isn't stored
+/// yet, and `keep` sets its real expiry once it is. A record whose file never arrived goes
+/// on the next sweep after that hour.
+pub struct NewTransfer<'a> {
+    pub id: Uuid,
+    pub kind: &'a str,
+    pub format: &'a str,
+    pub collection_id: Option<Uuid>,
+    pub storage: &'a str,
+    pub key: &'a str,
+    pub filename: &'a str,
+    pub size: i64,
+    pub sha256: &'a [u8],
+    pub created_by: Uuid,
+    pub key_id: Option<Uuid>,
+}
+
+/// Which transfers `list` answers. `created_by` `None` is everyone's. With `scoped`, only
+/// imports into `imports` and exports of `exports`: what a key's scopes reach.
+#[derive(Debug, Default)]
+pub struct ListFilter {
+    pub created_by: Option<Uuid>,
+    pub kind: Option<String>,
+    pub state: Option<String>,
+    pub collection_id: Option<Uuid>,
+    pub scoped: bool,
+    pub imports: Vec<Uuid>,
+    pub exports: Vec<Uuid>,
+}
+
+/// One ledger row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LedgerRow {
+    pub phase: String,
+    pub seq: i32,
+    pub line: Option<i32>,
+    pub source_key: Option<String>,
+    pub outcome: String,
+    pub collection_id: Option<Uuid>,
+    pub document_id: Option<Uuid>,
+    pub notes: Option<Value>,
+}
+
+pub async fn insert(pool: &PgPool, t: &NewTransfer<'_>) -> Result<Uuid, DbError> {
+    let id = sqlx::query_scalar!(
+        r#"INSERT INTO transfers (id, tenant_id, kind, format, collection_id, state, storage,
+                                  key, filename, size, sha256, created_by, key_id, expires_at)
+           VALUES ($1, $2, $3, $4, $5, 'uploaded', $6, $7, $8, $9, $10, $11, $12,
+                   now() + interval '1 hour')
+           RETURNING id"#,
+        t.id,
+        DEFAULT_TENANT,
+        t.kind,
+        t.format,
+        t.collection_id,
+        t.storage,
+        t.key,
+        t.filename,
+        t.size,
+        t.sha256,
+        t.created_by,
+        t.key_id,
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+
+pub async fn get<'e>(
+    conn: impl sqlx::PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Option<Transfer>, DbError> {
+    Ok(sqlx::query_as!(
+        Transfer,
+        r#"SELECT id, kind, format, collection_id, state, options, plan, attempt, storage, key,
+                  filename, size, sha256, counts, progress, job_id, created_by, key_id,
+                  created_at, started_at, finished_at, expires_at
+           FROM transfers WHERE tenant_id = $1 AND id = $2"#,
+        DEFAULT_TENANT,
+        id,
+    )
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Transfer `id` expires `keep_days` from now: its file is stored.
+pub async fn keep(pool: &PgPool, id: Uuid, keep_days: i32) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE transfers SET expires_at = now() + make_interval(days => $3)
+         WHERE tenant_id = $1 AND id = $2",
+        DEFAULT_TENANT,
+        id,
+        keep_days,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Page `page` (from 1) of `limit` transfers `filter` lets through, newest first, and how
+/// many there are in all.
+pub async fn list(
+    pool: &PgPool,
+    filter: &ListFilter,
+    page: i64,
+    limit: i64,
+) -> Result<(Vec<Transfer>, i64), DbError> {
+    let docs = sqlx::query_as!(
+        Transfer,
+        r#"SELECT id, kind, format, collection_id, state, options, plan, attempt, storage, key,
+                  filename, size, sha256, counts, progress, job_id, created_by, key_id,
+                  created_at, started_at, finished_at, expires_at
+           FROM transfers
+           WHERE tenant_id = $1
+             AND ($2::uuid IS NULL OR created_by = $2)
+             AND ($3::text IS NULL OR kind = $3)
+             AND ($4::text IS NULL OR state = $4)
+             AND ($5::uuid IS NULL OR collection_id = $5)
+             AND (NOT $6 OR (kind = 'import' AND collection_id = ANY($7))
+                         OR (kind = 'export' AND collection_id = ANY($8)))
+           ORDER BY created_at DESC, id DESC
+           LIMIT $9 OFFSET $10"#,
+        DEFAULT_TENANT,
+        filter.created_by,
+        filter.kind,
+        filter.state,
+        filter.collection_id,
+        filter.scoped,
+        &filter.imports,
+        &filter.exports,
+        limit,
+        (page - 1).saturating_mul(limit),
+    )
+    .fetch_all(pool)
+    .await?;
+    let total = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM transfers
+           WHERE tenant_id = $1
+             AND ($2::uuid IS NULL OR created_by = $2)
+             AND ($3::text IS NULL OR kind = $3)
+             AND ($4::text IS NULL OR state = $4)
+             AND ($5::uuid IS NULL OR collection_id = $5)
+             AND (NOT $6 OR (kind = 'import' AND collection_id = ANY($7))
+                         OR (kind = 'export' AND collection_id = ANY($8)))"#,
+        DEFAULT_TENANT,
+        filter.created_by,
+        filter.kind,
+        filter.state,
+        filter.collection_id,
+        filter.scoped,
+        &filter.imports,
+        &filter.exports,
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok((docs, total))
+}
+
+/// Moves transfer `id` to `to` if it's in one of `from`. False when it isn't (or is gone).
+pub async fn set_state_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    from: &[&str],
+    to: &str,
+) -> Result<bool, DbError> {
+    let from: Vec<String> = from.iter().map(|s| (*s).to_owned()).collect();
+    let moved = sqlx::query!(
+        "UPDATE transfers SET state = $3 WHERE tenant_id = $1 AND id = $2 AND state = ANY($4)",
+        DEFAULT_TENANT,
+        id,
+        to,
+        &from,
+    )
+    .execute(tx)
+    .await?;
+    Ok(moved.rows_affected() == 1)
+}
+
+/// A batch's fence [M5]: sets `progress` and adds `counts_delta`'s numbers to `counts`, only
+/// while `attempt` is the stored one, taking the transfer's row lock. False means another run
+/// owns the transfer: the caller rolls back and stops.
+pub async fn fence_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    attempt: i32,
+    progress: &Value,
+    counts_delta: &Value,
+) -> Result<bool, DbError> {
+    let fenced = sqlx::query_scalar!(
+        r#"UPDATE transfers SET progress = $4,
+               counts = counts || COALESCE((
+                   SELECT jsonb_object_agg(d.key, COALESCE((counts ->> d.key)::bigint, 0)
+                                                  + (d.value #>> '{}')::bigint)
+                   FROM jsonb_each($5) AS d), '{}')
+           WHERE tenant_id = $1 AND id = $2 AND attempt = $3
+           RETURNING id"#,
+        DEFAULT_TENANT,
+        id,
+        attempt,
+        progress,
+        counts_delta,
+    )
+    .fetch_optional(tx)
+    .await?;
+    Ok(fenced.is_some())
+}
+
+/// Page `page` (from 1) of `limit` ledger rows of `pass`, only `outcome`'s when given, in
+/// source order, and how many there are in all.
+pub async fn rows(
+    pool: &PgPool,
+    id: Uuid,
+    pass: &str,
+    outcome: Option<&str>,
+    page: i64,
+    limit: i64,
+) -> Result<(Vec<LedgerRow>, i64), DbError> {
+    let rows = sqlx::query_as!(
+        LedgerRow,
+        r#"SELECT phase, seq, line, source_key, outcome, collection_id, document_id, notes
+           FROM transfer_rows
+           WHERE transfer_id = $1 AND pass = $2 AND ($3::text IS NULL OR outcome = $3)
+           ORDER BY seq, phase
+           LIMIT $4 OFFSET $5"#,
+        id,
+        pass,
+        outcome,
+        limit,
+        (page - 1).saturating_mul(limit),
+    )
+    .fetch_all(pool)
+    .await?;
+    let total = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM transfer_rows
+           WHERE transfer_id = $1 AND pass = $2 AND ($3::text IS NULL OR outcome = $3)"#,
+        id,
+        pass,
+        outcome,
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok((rows, total))
+}
+
+/// Up to `limit` ledger rows of `pass` after `(seq, phase)` `after` (from the start when
+/// `None`), only `outcome`'s when given, in source order: a report's pages, each one an
+/// index range however far in it is, with no count.
+pub async fn rows_after(
+    pool: &PgPool,
+    id: Uuid,
+    pass: &str,
+    outcome: Option<&str>,
+    after: Option<(i32, &str)>,
+    limit: i64,
+) -> Result<Vec<LedgerRow>, DbError> {
+    let (seq, phase) = after.unwrap_or((i32::MIN, ""));
+    Ok(sqlx::query_as!(
+        LedgerRow,
+        r#"SELECT phase, seq, line, source_key, outcome, collection_id, document_id, notes
+           FROM transfer_rows
+           WHERE transfer_id = $1 AND pass = $2 AND ($3::text IS NULL OR outcome = $3)
+             AND (seq, phase) > ($4, $5)
+           ORDER BY seq, phase
+           LIMIT $6"#,
+        id,
+        pass,
+        outcome,
+        seq,
+        phase,
+        limit,
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn insert_rows_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    pass: &str,
+    rows: &[LedgerRow],
+) -> Result<(), DbError> {
+    let phases: Vec<String> = rows.iter().map(|r| r.phase.clone()).collect();
+    let seqs: Vec<i32> = rows.iter().map(|r| r.seq).collect();
+    let lines: Vec<Option<i32>> = rows.iter().map(|r| r.line).collect();
+    let keys: Vec<Option<String>> = rows.iter().map(|r| r.source_key.clone()).collect();
+    let outcomes: Vec<String> = rows.iter().map(|r| r.outcome.clone()).collect();
+    let collections: Vec<Option<Uuid>> = rows.iter().map(|r| r.collection_id).collect();
+    let documents: Vec<Option<Uuid>> = rows.iter().map(|r| r.document_id).collect();
+    let notes: Vec<Option<Value>> = rows.iter().map(|r| r.notes.clone()).collect();
+    sqlx::query!(
+        r#"INSERT INTO transfer_rows (transfer_id, pass, phase, seq, line, source_key, outcome,
+                                      collection_id, document_id, notes)
+           SELECT $1, $2, * FROM unnest($3::text[], $4::int[], $5::int[], $6::text[],
+                                        $7::text[], $8::uuid[], $9::uuid[], $10::jsonb[])"#,
+        id,
+        pass,
+        &phases,
+        &seqs,
+        &lines as &[Option<i32>],
+        &keys as &[Option<String>],
+        &outcomes,
+        &collections as &[Option<Uuid>],
+        &documents as &[Option<Uuid>],
+        &notes as &[Option<Value>],
+    )
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Deletes transfer `id`'s ledger rows of `pass`.
+pub async fn delete_rows_in(tx: &mut PgConnection, id: Uuid, pass: &str) -> Result<(), DbError> {
+    sqlx::query!(
+        "DELETE FROM transfer_rows WHERE transfer_id = $1 AND pass = $2",
+        id,
+        pass,
+    )
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Deletes transfer `id`, its ledger and its media rows, unless it's running (or its dry
+/// run is): the transfer as it was, or `None` when it's gone or was left.
+pub async fn delete_in(tx: &mut PgConnection, id: Uuid) -> Result<Option<Transfer>, DbError> {
+    Ok(sqlx::query_as!(
+        Transfer,
+        r#"DELETE FROM transfers
+           WHERE tenant_id = $1 AND id = $2 AND state NOT IN ('dry_running', 'running')
+           RETURNING id, kind, format, collection_id, state, options, plan, attempt, storage,
+                     key, filename, size, sha256, counts, progress, job_id, created_by, key_id,
+                     created_at, started_at, finished_at, expires_at"#,
+        DEFAULT_TENANT,
+        id,
+    )
+    .fetch_optional(tx)
+    .await?)
+}
+
+/// The keys of transfer `id`'s staged media, as `(storage, key)`.
+pub async fn media_keys_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+) -> Result<Vec<(String, String)>, DbError> {
+    let rows = sqlx::query!(
+        "SELECT storage, key FROM transfer_media WHERE transfer_id = $1 ORDER BY wp_id",
+        id
+    )
+    .fetch_all(tx)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.storage, r.key)).collect())
+}
+
+/// Up to `limit` transfers past `expires_at` that aren't running, oldest first.
+pub async fn expired(pool: &PgPool, limit: i64) -> Result<Vec<Transfer>, DbError> {
+    Ok(sqlx::query_as!(
+        Transfer,
+        r#"SELECT id, kind, format, collection_id, state, options, plan, attempt, storage, key,
+                  filename, size, sha256, counts, progress, job_id, created_by, key_id,
+                  created_at, started_at, finished_at, expires_at
+           FROM transfers
+           WHERE tenant_id = $1 AND expires_at <= now()
+             AND state NOT IN ('dry_running', 'running')
+           ORDER BY expires_at
+           LIMIT $2"#,
+        DEFAULT_TENANT,
+        limit,
+    )
+    .fetch_all(pool)
+    .await?)
+}

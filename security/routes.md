@@ -38,6 +38,13 @@ While it migrates at startup, the server answers every other path with a 503 fro
 | POST | `/api/admin/jobs/{id}/retry` | Users | AnonymousWrites | yes | FailedJob |
 | POST | `/api/admin/jobs/{id}/cancel` | Users | AnonymousWrites | yes | QueuedJob |
 | GET | `/api/admin/uploads` | Schemas | CredentialOnly | no |  |
+| GET | `/api/admin/transfers` | SignedIn | CredentialOnly | no |  |
+| GET | `/api/admin/transfers/{id}` | SignedIn | CredentialOnly | no | Transfer |
+| DELETE | `/api/admin/transfers/{id}` | SignedIn | AnonymousWrites | no | Transfer |
+| GET | `/api/admin/transfers/{id}/rows` | SignedIn | CredentialOnly | no | Transfer |
+| GET | `/api/admin/transfers/{id}/report.csv` | SignedIn | CredentialOnly | no | Transfer |
+| GET | `/api/admin/transfers/{id}/file` | SignedIn | CredentialOnly | no | Transfer |
+| POST | `/api/admin/transfers` | SignedIn | AnonymousWrites | no | Collection |
 | GET | `/api/access` | Rules | CredentialOnly | no |  |
 | GET | `/api/globals/{slug}` | Rules | CredentialOnly | yes | Global |
 | PATCH | `/api/globals/{slug}` | Rules | AnonymousWrites | yes | Global |
