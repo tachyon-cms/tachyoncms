@@ -151,7 +151,7 @@ content types, filenames, size limits and client uploads.
 | B3-5 | A public bucket exposes a private collection | `signed_downloads_redirect_after_access`, `signed_storages_keep_the_route_s_rules`, `uploads_never_leak` | Tested for the server; the bucket policy is yours (A1) |
 | B3-6 | A signed link outlives access | `signed_links_last_seven_days_at_most`, `identity_links_last_two_hours_at_most_on_azure`, `signed_downloads_redirect_after_access` | Accepted (A8) |
 | B3-7 | A client upload overwrites a checked file or is claimed by someone else | `client_upload_cant_be_claimed_by_another_user`, `a_claim_is_taken_once`, `a_client_cant_overwrite_the_checked_file`, `claims_are_matched_in_their_scope`, `client_upload_is_verified_after_put`, `the_stored_file_carries_its_sniffed_type`, `rights_come_before_the_body`, `a_claimed_upload_isnt_swept_from_under_its_claim` | Tested |
-| B3-8 | A client upload to S3 or Azure is any size until claimed | `outstanding_instructions_are_capped`, `the_cap_holds_under_concurrency`, `giving_up_doesnt_escape_the_cap`, `stray_staging_objects_are_swept` | Accepted (A9) |
+| B3-8 | A client upload to S3 or Azure is any size until claimed | `sigv4_matches_the_aws_sdk`, `s3_without_its_credentials_signs_no_put`, `outstanding_instructions_are_capped`, `the_cap_holds_under_concurrency`, `giving_up_doesnt_escape_the_cap`, `stray_staging_objects_are_swept` | Tested on S3 (#704, the PUT is signed over the exact length); accepted on Azure (A9) |
 | B3-9 | Signed links point outside the CSP | `s3_presigned_links_come_from_a_listed_origin`, `azure_presigned_links_come_from_a_listed_origin`, `gcs_presigned_links_come_from_a_listed_origin`, `media_origins_are_exactly_the_storages` | Tested |
 | B4-1 | `pasteURL` reaches a private network (SSRF) | `names_resolving_privately_are_refused`, `connects_to_the_resolved_address`, `each_hop_is_guarded_on_its_own`, `redirects_are_bounded_and_checked`, `hops_are_checked_before_they_are_sent`, `public_addr_table`, `proxy_variables_are_ignored`, `paste_url_refuses_private_targets`, `paste_url_allow_list_and_cap`, `hostnames_are_normalised_on_both_sides` | Tested |
 | B4-2 | A slow or huge remote file | `a_slow_body_times_out`, `the_cap_holds_with_and_without_a_length`, `a_pasted_url_gets_the_upload_time_limit`, `paste_url_allow_list_and_cap` | Tested |
@@ -185,7 +185,7 @@ content types, filenames, size limits and client uploads.
 | EXIF and GPS leaking | Stripped from the stored original, every size and format made from it, a pasted file and a claimed client upload, unless the collection sets `withMetadata` | `gps_is_stripped`, `no_copy_carries_the_uploads_gps`, `a_pasted_jpeg_keeps_no_gps`, `a_claimed_jpeg_with_exif_is_hashed_as_stored`, `fixture_corpus` |
 | A paste that redirects to a private address | Each hop is checked before it's sent, at most 5, and the connection goes to the checked address | `redirects_are_bounded_and_checked`, `each_hop_is_guarded_on_its_own`, `connects_to_the_resolved_address`, `paste_url_refuses_private_targets` |
 | An upload's size hidden by chunked encoding | The limit counts bytes as they arrive, so a body without a length is refused at the limit and not read further | `a_streamed_upload_without_a_length_stops_at_the_limit` |
-| The client-upload path | The claim is the caller's, once, in scope; the stored file is sniffed and copied from staging, so a second `PUT` changes nothing; sizes on S3 and Azure are accepted (A9) | `client_upload_is_verified_after_put`, `client_upload_cant_be_claimed_by_another_user`, `a_client_cant_overwrite_the_checked_file`, `outstanding_instructions_are_capped` |
+| The client-upload path | The claim is the caller's, once, in scope; the stored file is sniffed and copied from staging, so a second `PUT` changes nothing; S3's PUT is signed over the exact size; Azure's size is checked at the claim (A9) | `client_upload_is_verified_after_put`, `client_upload_cant_be_claimed_by_another_user`, `a_client_cant_overwrite_the_checked_file`, `outstanding_instructions_are_capped` |
 | A `Range` on a file the caller can't read | `HEAD`, `Range`, `If-None-Match` and `If-Modified-Since` on a hidden file answer as they do for a missing one | `uploads_never_leak` |
 
 ## Tests this audit added
@@ -205,8 +205,9 @@ content types, filenames, size limits and client uploads.
 No vulnerability was found. Two rows stay accepted, and each would need a change to the
 product rather than a test:
 
-- **B3-8 (A9)**: a client upload to S3 or Azure isn't size-bound until claimed, because
-  their signed upload URLs can't carry a limit. A bucket-side limit is the mitigation.
+- **B3-8 (A9)**: a client upload to Azure isn't size-bound until claimed, because its SAS
+  can't carry a limit. On S3 the PUT is signed over the exact length since #704. A
+  container-side limit is the mitigation on Azure.
 - **E3-12 (A19)**: PDFs are served inline without a sandbox.
 
 One observation, not a gap: types the route sandboxes (SVG, HTML, XML, text) are served

@@ -6,6 +6,7 @@ What TachyonCMS trusts, what guards each way in, and where the tests are. To rep
 |---|---|
 | [`threat-model.md`](threat-model.md) | The data-flow diagram with its eight trust boundaries, the assets and actors, and every threat with its control and test, or why it has none yet |
 | [`routes.md`](routes.md) | Every route the server answers: who may call it, the rate rule it falls under, and whether it can return document data. Generated, don't edit it by hand |
+| [`audit/2027-auth-and-access.md`](audit/2027-auth-and-access.md) | The internal audit of sign-in and access: each of the nine checks with its result and the test that proves it, every finding with its number, and the unique-clash decision |
 | [`audit/sql-construction.md`](audit/sql-construction.md) | Every place SQL is built from strings, and why none of it can carry text a user sent |
 | [`test-instance/seed.sh`](test-instance/seed.sh) | Seeds a fresh server with synthetic content through the HTTP API, for a reviewer to test against, and prints the credentials it made |
 | [`audit/uploads-and-fetch.md`](audit/uploads-and-fetch.md) | Every upload and fetch test mapped to the threats it proves, every upload, file and fetch threat with its tests, and the attacks tried |
