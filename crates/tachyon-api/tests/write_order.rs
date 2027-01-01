@@ -1,5 +1,6 @@
-//! The order a create refuses in: collection before scope, refusal before any byte is
-//! spooled, validation before a file is stored, and a field's error before a link's.
+//! The order a create and an update refuse in: collection before scope, refusal before
+//! any byte is spooled, validation before a file is stored or a stale copy is told, and a
+//! field's error before a link's.
 
 mod common;
 
@@ -8,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
+use axum::body::Body;
 use common::{
-    ADMIN, PASSWORD, Res, add_user, admin_app, assert_problem, png, send, send_with, signed_in,
-    upload,
+    ADMIN, PASSWORD, Res, add_user, admin_app, assert_problem, png, send, send_body, send_with,
+    signed_in, upload,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -90,6 +92,14 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+async fn versions(pool: &PgPool, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM versions WHERE document_id = $1")
+        .bind(id.parse::<uuid::Uuid>().unwrap())
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 async fn file_rows(pool: &PgPool) -> i64 {
@@ -192,4 +202,159 @@ async fn a_create_link_to_a_missing_doc_is_422_after_validation(pool: PgPool) {
     let errors = res.json["errors"].as_array().unwrap();
     assert_eq!(errors[0]["path"], "title", "{}", res.json);
     assert!(errors.iter().all(|e| e["path"] != "author"), "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn update_refuses_a_key_scope_before_a_malformed_id(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    for slug in ["posts", "pages"] {
+        let schema = json!({"slug": slug, "fields": [{"name": "title", "type": "text"}]});
+        ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    }
+    let made = ok(
+        &admin,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "site", "scopes": ["posts:read"]})),
+    )
+    .await;
+    let key = made["key"].as_str().unwrap();
+    let patch = |uri: &str| {
+        axum::http::Request::builder()
+            .method("PATCH")
+            .uri(uri)
+            .header("authorization", format!("Bearer {key}"))
+    };
+    // Outside the key's scopes, a malformed ID is still the scope's 403.
+    let res = send_with(
+        &admin,
+        patch("/api/pages/not-an-id"),
+        Some(r#"{"title": "x"}"#),
+    )
+    .await;
+    assert_problem(&res, 403);
+    let res = send_with(
+        &admin,
+        patch("/api/posts/not-an-id"),
+        Some(r#"{"title": "x"}"#),
+    )
+    .await;
+    assert_problem(&res, 403);
+    // With the scope, the malformed ID is the 404.
+    let res = call(
+        &admin,
+        "PATCH",
+        "/api/posts/not-an-id",
+        Some(json!({"title": "x"})),
+    )
+    .await;
+    assert_problem(&res, 404);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn update_404_comes_before_any_byte_is_spooled(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    // A read rule, so whether the caller sees the document is asked before the body.
+    let media = json!({
+        "slug": "media", "upload": true,
+        "access": {"read": {"alt": {"not_equals": "hidden"}}},
+        "fields": [{"name": "alt", "type": "text"}]
+    });
+    ok(&app, "POST", "/api/admin/collections", Some(media)).await;
+    add_user(&pool, "author@example.com", "author").await;
+    let author = signed_in(router(&pool, &d).await, "author@example.com").await;
+    let before = files_in(&d.temp);
+    let uri = format!("/api/media/{}", uuid::Uuid::now_v7());
+    let big = vec![b'a'; 5 * 1024 * 1024];
+    let res = upload(&author, "PATCH", &uri, Some(&big), "a.png", None).await;
+    assert_problem(&res, 404);
+    assert_eq!(files_in(&d.temp), before, "nothing was spooled");
+    // A body that can't be read at all: the 404 is told, not the body's 400, so it was
+    // never read.
+    let req = axum::http::Request::builder()
+        .method("PATCH")
+        .uri(&uri)
+        .header("content-type", "multipart/form-data; boundary=x");
+    let res = send_body(&author, req, Body::from("not multipart")).await;
+    assert_problem(&res, 404);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stale_invalid_update_is_422_before_409(pool: PgPool) {
+    let app = admin_app(pool.clone()).await;
+    let posts = json!({"slug": "posts", "fields": [
+        {"name": "title", "type": "text", "required": true}
+    ]});
+    ok(&app, "POST", "/api/admin/collections", Some(posts)).await;
+    let doc = ok(&app, "POST", "/api/posts", Some(json!({"title": "t"}))).await;
+    let uri = format!("/api/posts/{}", doc["id"].as_str().unwrap());
+    let req = |body: &'static str| {
+        let uri = uri.clone();
+        let app = app.clone();
+        async move {
+            let req = axum::http::Request::builder()
+                .method("PATCH")
+                .uri(&uri)
+                .header("content-type", "application/json")
+                .header("tachyon-if-updated-at", "2000-01-01T00:00:00Z");
+            send_with(&app, req, Some(body)).await
+        }
+    };
+    // Validation runs before the write locks the copy and compares its time.
+    let res = req(r#"{"title": null}"#).await;
+    assert_problem(&res, 422);
+    assert_eq!(res.json["errors"][0]["path"], "title", "{}", res.json);
+    // A valid body is told the copy is stale.
+    let res = req(r#"{"title": "u"}"#).await;
+    assert_problem(&res, 409);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_update_422_stores_no_file(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    let media = json!({
+        "slug": "media", "upload": true,
+        "fields": [{"name": "alt", "type": "text", "required": true}]
+    });
+    ok(&app, "POST", "/api/admin/collections", Some(media)).await;
+    let image = png(3, 2);
+    let res = upload(
+        &app,
+        "POST",
+        "/api/media",
+        Some(&image),
+        "a.png",
+        Some(&json!({"alt": "a"})),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let uri = format!("/api/media/{}", res.json["id"].as_str().unwrap());
+    let (rows, stored) = (file_rows(&pool).await, files_in(&d.root));
+    let other = png(4, 4);
+    let bad = json!({"alt": null});
+    let res = upload(&app, "PATCH", &uri, Some(&other), "b.png", Some(&bad)).await;
+    assert_problem(&res, 422);
+    assert_eq!(res.json["errors"][0]["path"], "alt", "{}", res.json);
+    assert_eq!(file_rows(&pool).await, rows, "no file row");
+    assert_eq!(files_in(&d.root), stored, "nothing in storage");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn skip_unchanged_records_no_version(pool: PgPool) {
+    let app = admin_app(pool.clone()).await;
+    let posts = json!({"slug": "posts", "versions": {"drafts": true},
+        "fields": [{"name": "title", "type": "text"}]});
+    ok(&app, "POST", "/api/admin/collections", Some(posts)).await;
+    let doc = ok(&app, "POST", "/api/posts", Some(json!({"title": "t"}))).await;
+    let id = doc["id"].as_str().unwrap();
+    let before = versions(&pool, id).await;
+    let uri = format!("/api/posts/{id}?skipUnchanged=true");
+    let same = ok(&app, "PATCH", &uri, Some(json!({"title": "t"}))).await;
+    assert_eq!(same["updatedAt"], doc["updatedAt"], "{same}");
+    assert_eq!(versions(&pool, id).await, before, "no version");
+    // A change still records one.
+    ok(&app, "PATCH", &uri, Some(json!({"title": "u"}))).await;
+    assert_eq!(versions(&pool, id).await, before + 1);
 }

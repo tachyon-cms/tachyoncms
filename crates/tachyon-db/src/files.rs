@@ -1417,7 +1417,7 @@ pub async fn by_name(
 /// The storage key of the file each of `docs` holds in its published copy, by document;
 /// trashed documents left out.
 pub async fn published_keys(
-    pool: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     docs: &[Uuid],
 ) -> Result<std::collections::HashMap<Uuid, String>, DbError> {
     let rows = sqlx::query!(
@@ -1426,7 +1426,7 @@ pub async fn published_keys(
         DEFAULT_TENANT,
         docs,
     )
-    .fetch_all(pool)
+    .fetch_all(db)
     .await?;
     Ok(rows.into_iter().map(|r| (r.id, r.key)).collect())
 }

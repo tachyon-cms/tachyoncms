@@ -15,10 +15,10 @@ use tachyon_core::auth::Action;
 use tachyon_core::query::ValueKind;
 use tachyon_core::select::{Select, project};
 use tachyon_core::validate::Mode;
-use tachyon_core::{CollectionKind, Field, FieldError, adopt_ids, merged};
+use tachyon_core::{CollectionKind, Field, FieldError, merged};
 use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
-use tachyon_db::documents::{self, Document, FileChange, Reference};
+use tachyon_db::documents::{self, Document, Reference};
 use tachyon_db::indexes::{IndexKind, index_name};
 use tachyon_db::jobs;
 use tachyon_db::query::{self, ListQuery, Readable, get_many_readable};
@@ -30,22 +30,14 @@ use crate::access::Access;
 use crate::folders;
 use crate::joins::fill_joins;
 use crate::locks;
-use crate::media_jobs::queue_sizes;
 use crate::params::{
     Format, Joins, ReadParams, UpdateParams, create_params, if_updated_at, list_params, lock_check,
     move_params, no_params, page_params, read_params, update_params,
 };
-use crate::populate::{
-    Budget, Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown,
-    link_ids, link_targets, or_smaller, populate, prepare_kept, to_value, vouched_links,
-};
-use crate::uploads::{
-    UploadBody, edit_of, edited, file_limit, file_writes, focal_moved, focal_of, or_give_up,
-    persist, scope_of, server_fields, settle_server_set, take_edits, taken_or_abandoned,
-    with_fields,
-};
+use crate::populate::{Budget, Shapes, fill_virtuals, or_smaller, populate, to_value};
+use crate::uploads::{UploadBody, file_limit, or_give_up, taken_or_abandoned};
 use crate::versions::Doc;
-use crate::write::{self, WriteCtx, WriteOpts, Written};
+use crate::write::{self, Updated, WriteCtx, WriteOpts, Written};
 use crate::{ApiError, AppState};
 
 /// A collection (not a global) by slug, from the in-memory cache.
@@ -636,27 +628,31 @@ pub(crate) fn read_back(
     Ok(())
 }
 
+/// The copy an update or a delete writes, the guard it runs under and who it runs as.
+pub(crate) type Change = (
+    DocCopy,
+    Option<tachyon_core::query::Filter>,
+    Option<documents::Actor>,
+);
+
 /// The copy an update (or a delete: `action`) of document `id` of `c` writes, the guard it
 /// runs under and who it runs as, or the refusal it gets. The update rule and ownership are
 /// judged on the stored document before a byte of the body is read, so a refused caller
 /// never has a file spooled or stored; the lock judges again. Upload instructions for a
 /// replacement ask the same, and the document's access answer asks it of both actions.
+/// Reads through `conn`, or the pool when `None`.
 pub(crate) async fn may_change(
+    mut conn: Option<&mut sqlx::PgConnection>,
     state: &AppState,
     access: &Access,
     action: Action,
     c: &Collection,
     id: Uuid,
-) -> Result<
-    (
-        DocCopy,
-        Option<tachyon_core::query::Filter>,
-        Option<documents::Actor>,
-    ),
-    ApiError,
-> {
+) -> Result<Change, ApiError> {
     let copy = access.write_copy(c)?;
-    let guard = access.write_guard(&state.pool, action, c, id).await?;
+    let guard = access
+        .write_guard(&state.pool, conn.as_deref_mut(), action, c, id)
+        .await?;
     let actor = access.actor(action, c);
     // The update rule and ownership, judged on the stored document before a byte of the
     // body is read, so a refused caller never has a file spooled or
@@ -670,10 +666,11 @@ pub(crate) async fn may_change(
             otherwise: None,
         };
         let one = HashMap::from([(c.id, may)]);
-        if get_many_readable(&state.pool, &[id], &one)
-            .await?
-            .is_empty()
-        {
+        let found = match conn {
+            Some(conn) => query::get_many_matching(conn, &[id], &one, None).await?,
+            None => get_many_readable(&state.pool, &[id], &one).await?,
+        };
+        if found.is_empty() {
             return Err(match (own, &guard) {
                 // With ownership-only access, the guard is just the read filter already checked by write_guard.
                 (Some(_), _) => DbError::NotOwner,
@@ -707,233 +704,52 @@ pub async fn update(
     let check = lock_check(req.headers())?;
     let d = Doc { c: c.clone(), id };
     let deadline = deadline(&req);
-    let (copy, guard, actor) = may_change(&state, &access, Action::Update, &c, id).await?;
+    let change = may_change(None, &state, &access, Action::Update, &c, id).await?;
+    let copy = change.0;
     // Read only now, so a caller who may not change this document never gets a byte spooled.
     let body = UploadBody::read(req, file_limit(&state, &c), &state.media.temp_dir).await?;
-    let (mut sent, file) = match body {
-        UploadBody::Json(v) => (v, None),
-        UploadBody::Upload { payload, file } => (payload, Some(file)),
+    let ctx = WriteCtx {
+        state: &state,
+        access: &access,
     };
-    let edits = take_edits(&c, &mut sent, file.is_some())?;
-    folders::normalise(&c, &mut sent);
-    let moves = folders::moves(&c, &sent);
-    // Which fields the patch writes depends on the block rows it replaces, so it's checked
-    // against the stored document, then again against the locked one. `write_guard` has
-    // seen the caller may read this copy of it.
-    let stored = documents::get(&state.pool, c.id, id, copy).await?;
-    read_back(&c, &mut sent, id, Some(stored.created_at), &access.caller())?;
-    let stored = stored.data.0;
-    paused("update", id).await;
-    // Server-set fields are only compared, here and again against the locked document, and
-    // never written from the patch: the stored ones, or the new file's, stay.
-    let settle = |current: &Map<String, Value>| {
-        settle_server_set(&c, &sent, Some(current))
-            .map_err(|e| access.hide(&c, e, Some(&merged(c.schema.data(), &sent, Some(current)))))
+    let opts = WriteOpts {
+        skip_unchanged,
+        seen,
+        lock: check,
+        autosave,
+        ..WriteOpts::new(copy)
     };
-    let mut patch = settle(&stored)?;
-    // The focal point an edit ends at is written into the patch, for the field rules and
-    // validation to judge like any other value.
-    let edit = edit_of(&c, edits, &mut patch, &stored, file.is_some())
-        .map_err(|e| access.hide(&c, e, Some(&merged(c.schema.data(), &sent, Some(&stored)))))?;
-    // What the caller can't read of the texts their Markdown replaces stays: field rules
-    // judge the rest, and it goes back in once the write validates.
-    let unseen = from_markdown(None, &state, &access, &c, &mut patch, Some(&stored)).await?;
-    access.writes(&c, &patch, Action::Update, Some(&unseen.seen(&c, &stored)))?;
-    if file.is_some() || edit.is_some() {
-        unknown_first(&access, &c, &patch, Some(&stored))?;
-    }
-    let targets = link_targets(None, &state, &c).await?;
-    // A file part or an image edit is always written, and so is a field the caller can't
-    // read: a no-op would tell them whether what they sent is what's stored.
-    let skip = skip_unchanged && file.is_none() && edit.is_none() && access.reads_all(&c, &patch);
-    // Validated with the server-set fields the file brings; those are written in after, as
-    // they are, `null`s included.
-    let apply = |current: &Map<String, Value>, fields: Option<&Map<String, Value>>| {
-        settle(current)?;
-        access.writes(&c, &patch, Action::Update, Some(&unseen.seen(&c, current)))?;
-        // A new file writes what it sets: the field rules judge what changes. The dry run
-        // judges the name as sent, this run the one `reserve` numbered, which only it knows;
-        // a refusal here gives up what was stored.
-        // Its sets include taking away the stored file's `hashSkipped`, as a restore's do:
-        // every server-set field a new file changes is a write the field rules judge.
-        let sets = fields.map(|f| {
-            let mut sets = f.clone();
-            sets.entry("hashSkipped").or_insert(Value::Null);
-            sets
-        });
-        let file = file_writes(sets.as_ref(), Some(current));
-        access.writes(&c, &file, Action::Update, Some(current))?;
-        let mut input = with_fields(&patch, fields);
-        // Block rows and nodes sent without ids take the stored ones, so a list sent back
-        // as it was compares as unchanged.
-        if skip && let Value::Object(input) = &mut input {
-            adopt_ids(c.schema.data(), input, current);
-        }
-        // Put back after validation, so an error's path is the same whether or not the
-        // text held anything the caller can't read.
-        let (mut next, own) = access
-            .validate(&c, mode_for(copy), &input, Some(current))
-            .map_err(ApiError::Validation)
-            .and_then(|data| prepare_kept(&targets, &c, data, &unseen, Some(current)))
-            .map_err(|e| {
-                let doc = merged(c.schema.data(), &input, Some(current));
-                access.hide(&c, e, Some(&doc))
-            })?;
-        if let Some(fields) = fields {
-            // A new file is hashed, or skipped anew: the old file's mark goes with it,
-            // judged above.
-            next.data.remove("hashSkipped");
-            next.data.extend(fields.clone());
-        }
-        Ok::<_, ApiError>((next, own))
-    };
-    // A URL is fetched only for a write that could pass: judged first without what its file
-    // sets, which no other field's rules depend on, and again with it below.
-    // So a paste faulty both in its file and elsewhere is told the other fault first. The
-    // rules on what the file sets wait for it: only what differs from the stored file counts.
-    if let Some(f) = &file
-        && f.pasted(c.schema.upload.as_ref())?
-    {
-        let (dry, own) = apply(&stored, None)?;
-        let own = own.as_ref().unwrap_or(&dry);
-        check_links(None, &state, &access, &c, own, &link_ids(&c, &stored)).await?;
-    }
-    // Decoded only once the write is allowed. An edit makes its new file as a replacement
-    // would arrive, and goes the same way from here.
-    let checked = match (&c.schema.upload, file, &edit) {
-        (Some(u), Some(file), _) => {
-            Some((u, file.checked(&state, &access, &c, u, Some(id)).await?))
-        }
-        (Some(u), None, Some(e)) => edited(&state, &c, u, id, copy, e, deadline.limit.as_ref())
-            .await?
-            .map(|f| (u, f)),
-        _ => None,
-    };
+    // Read through the pool, so no connection is held while a file is fetched or decoded.
+    let judged = write::judge_update(None, &ctx, &c, id, change, body, &opts).await?;
+    // Decoded only once the write is allowed.
+    let checked = judged.checked(None, &ctx, deadline.limit.as_ref()).await?;
     // A file a client put in storage, claimed above, is given up if the write is refused.
-    let claimed = checked.as_ref().and_then(|(_, f)| f.claimed());
+    let claimed = checked.claimed();
     let written = async {
-        let would = checked.as_ref().map(|(u, f)| server_fields(u, f, &f.name));
-        // Links the patch adds are checked against the stored document, then again against the
-        // locked one, in case it changed in between.
-        let (dry, own) = apply(&stored, would.as_ref())?;
-        let own = own.as_ref().unwrap_or(&dry);
-        let vouched = check_links(None, &state, &access, &c, own, &link_ids(&c, &stored)).await?;
-        let saved = match &checked {
-            Some((u, f)) => {
-                let (scope, focal) = (scope_of(u, &dry.data), focal_of(&dry.data));
-                Some(persist(&state, &c, u, f, &scope, focal, Some(id)).await?)
-            }
-            None => None,
-        };
+        let ready = checked.ready(None, &ctx).await?;
+        let saved = ready.persist(&ctx).await?;
         taken_or_abandoned(
             &state,
             saved.as_ref(),
             in_tx(&state.pool, async |tx| {
-                if moves {
-                    folders::lock(tx).await?;
+                match write::commit_update(tx, &ctx, ready, saved.as_ref()).await? {
+                    Updated::Changed(written) => Ok(End::Commit(written)),
+                    // Rolled back, as a refusal is.
+                    Updated::Unchanged(_) => Err(ApiError::Unchanged),
                 }
-                // The locked copy's folder, so only a change of it is judged.
-                let mut filed_before = None;
-                // The locked copy, when the write would change nothing.
-                let mut unchanged = None;
-                // The links the locked copy holds: what `filtered_links` keeps is what's
-                // there under the lock, not what was read before it.
-                let mut held = Held::new();
-                // A copy not there is the update's to answer; any other failure, at once.
-                let stale = match stale_in(tx, &c, id, copy, seen).await {
-                    Err(ApiError::NotFound) => false,
-                    stale => stale?,
-                };
-                let doc = documents::update_in(
-                    tx,
-                    c.id,
-                    c.schema_version,
-                    id,
-                    copy,
-                    actor,
-                    guard.as_ref(),
-                    |current| {
-                        // Told only once the write's own checks pass, so it says nothing of a
-                        // document the caller may not change.
-                        if stale {
-                            return Err(ApiError::Stale);
-                        }
-                        filed_before = current.get("folder").cloned();
-                        let (mut next, own) = apply(current, saved.as_ref().map(|s| &s.fields))?;
-                        let own = own.as_ref().unwrap_or(&next);
-                        held = link_ids(&c, current);
-                        vouched_links(&access, &c, own, &held, &vouched)?;
-                        // Judged under the lock, on what would be stored: validated, with what
-                        // the caller can't read put back, so it neither hides nor fakes a change.
-                        if skip && next.data == *current {
-                            unchanged = Some(next.data);
-                            return Err(ApiError::Unchanged);
-                        }
-                        let from = checked.as_ref().and_then(|(_, f)| f.edits);
-                        next.file = match (&saved, from) {
-                            (Some(s), Some(from)) => {
-                                focal_moved(&c, &patch, &stored, current)?;
-                                FileChange::Edit {
-                                    from,
-                                    to: s.file.id,
-                                }
-                            }
-                            (Some(s), None) => FileChange::Set(s.file.id),
-                            (None, _) => {
-                                focal_moved(&c, &patch, &stored, current)?;
-                                FileChange::Keep
-                            }
-                        };
-                        Ok(next)
-                    },
-                )
-                .await;
-                // After the row lock `update_in` took, and only once its checks pass [B9]: a
-                // write that would change nothing is refused too.
-                if doc.is_ok() || unchanged.is_some() {
-                    locks::refuse_if_held(tx, check.as_ref(), &d).await?;
-                }
-                // A body is valid or not whatever the parameter says: the links the write would
-                // check after it are checked before it's given up.
-                if let Some(current) = &unchanged {
-                    let sent = Sent::Keys(&sent);
-                    let read = access.linked();
-                    filtered_links(tx, &state, &access, &c, current, sent, &held, read).await?;
-                }
-                let doc = doc.map_err(|e| access.hide(&c, unique_error(&c, e), None))?;
-                if moves {
-                    folders::check_place(tx, id).await?;
-                }
-                let after = doc.data.0.get("folder");
-                folders::check_filed(tx, &c, id, copy, filed_before.as_ref(), after).await?;
-                let data = &doc.data.0;
-                filtered_links(
-                    tx,
-                    &state,
-                    &access,
-                    &c,
-                    data,
-                    Sent::Keys(&sent),
-                    &held,
-                    access.linked(),
-                )
-                .await?;
-                record(tx, &c, &doc, copy, actor.map(|a| a.id), autosave).await?;
-                let sizes = match &saved {
-                    Some(s) => queue_sizes(tx, &c, s.file.id).await?,
-                    None => None,
-                };
-                Ok(End::Commit((doc, sizes)))
             }),
         )
         .await
     }
     .await;
     let written = or_give_up(&state, claimed, written).await;
-    let (doc, sizes) = match locks::named(&state, &access, &d, written).await {
+    let Written { doc, sizes } = match locks::named(&state, &access, &d, written).await {
         // Nothing was written: the answer is the stored copy, as an update's would be. A
         // fresh read, so it shows any write that landed since the rollback.
-        Err(ApiError::Unchanged) => (documents::get(&state.pool, c.id, id, copy).await?, None),
+        Err(ApiError::Unchanged) => Written {
+            doc: documents::get(&state.pool, c.id, id, copy).await?,
+            sizes: None,
+        },
         r => r?,
     };
     let doc = waited(&state, &c, doc, copy, sizes.filter(|_| wait), deadline).await;
@@ -1043,7 +859,7 @@ pub async fn delete(
     let check = lock_check(&headers)?;
     let copy = access.write_copy(&c)?;
     let guard = access
-        .write_guard(&state.pool, Action::Delete, &c, id)
+        .write_guard(&state.pool, None, Action::Delete, &c, id)
         .await?;
     let actor = access.actor(Action::Delete, &c);
     // Folders never lock, so only the trash checks the header.

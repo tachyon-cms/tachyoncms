@@ -591,6 +591,16 @@ pub(crate) async fn fill_urls(
     access: &Access,
     items: &mut [(Value, Arc<Collection>)],
 ) -> Result<(), ApiError> {
+    fill_urls_in(&state.pool, state, access, items).await
+}
+
+/// `fill_urls`, its query through `db`.
+pub(crate) async fn fill_urls_in(
+    db: impl sqlx::PgExecutor<'_>,
+    state: &AppState,
+    access: &Access,
+    items: &mut [(Value, Arc<Collection>)],
+) -> Result<(), ApiError> {
     let id_of = |v: &Value| v.get("id")?.as_str()?.parse::<Uuid>().ok();
     let mut direct: HashMap<Uuid, bool> = HashMap::new();
     let mut wanted = Vec::new();
@@ -607,7 +617,7 @@ pub(crate) async fn fill_urls(
     }
     let keys = match wanted.is_empty() {
         true => HashMap::new(),
-        false => files::published_keys(&state.pool, &wanted).await?,
+        false => files::published_keys(db, &wanted).await?,
     };
     for (v, c) in items.iter_mut() {
         let (Some(id), Value::Object(doc)) = (id_of(v), &mut *v) else {

@@ -329,6 +329,7 @@ pub(crate) fn if_updated_at(headers: &HeaderMap) -> Result<Option<OffsetDateTime
 
 /// What a write's `Tachyon-If-Not-Locked: true` asks: refuse while someone else's take holds
 /// the lock. `token` is the hash of the request's `Tachyon-Lock-Token`, whose take may write.
+#[derive(Clone)]
 pub(crate) struct LockCheck {
     pub token: Option<[u8; 32]>,
 }
