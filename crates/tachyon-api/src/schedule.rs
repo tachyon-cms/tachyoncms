@@ -216,7 +216,7 @@ async fn put_schedule(
     let check = lock_check(headers)?;
     no_params(raw.as_deref())?;
     // Rights before the body, so a caller who may not schedule hears that first.
-    let guard = access.publish_guard(&state.pool, c, d.id).await?;
+    let guard = access.publish_guard(&state.pool, None, c, d.id).await?;
     let (publish, unpublish) = sides(&json_body(body)?)?;
     let targets = link_targets(None, state, c).await?;
     let done = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
@@ -309,7 +309,7 @@ async fn delete_schedule(
     // After the scope, so a key without it hears 403 whatever header it sent.
     let check = lock_check(headers)?;
     no_params(raw.as_deref())?;
-    let guard = access.publish_guard(&state.pool, c, d.id).await?;
+    let guard = access.publish_guard(&state.pool, None, c, d.id).await?;
     let done = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
         documents::lock_in(
             tx,
@@ -494,7 +494,7 @@ pub(crate) async fn run(state: &AppState, job: &Job) -> Result<(), JobError> {
         .scope(Action::Publish, &c.schema.slug)
         .map_err(refused)?;
     let guard = access
-        .publish_guard(&state.pool, &c, id)
+        .publish_guard(&state.pool, None, &c, id)
         .await
         .map_err(refused)?;
     let publish = match job.kind == PUBLISH {

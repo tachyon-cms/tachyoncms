@@ -440,6 +440,20 @@ impl Access {
         }
     }
 
+    /// The same caller on a request that doesn't work on drafts, as every publish request
+    /// is: links read as what's published. For a publish inside a caller's transaction
+    /// whose `Access` has written a draft already.
+    pub(crate) fn published_twin(&self) -> Access {
+        Access {
+            principal: self.principal.clone(),
+            user: self.user.clone(),
+            schemas: self.schemas.clone(),
+            drafts: OnceLock::from(false),
+            linked: OnceLock::new(),
+            visible: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// Whether the caller may read every document of `c`: its read is an unconditional
     /// `Allow`, not a filter.
     pub(crate) fn reads_every_document(&self, c: &Collection) -> bool {
@@ -1439,10 +1453,12 @@ impl Access {
     /// own-only `readDrafts`. A key needs only the `:publish` scope (Ruling T1-2): its
     /// owner's rights decide what it may read to publish, and it reads nothing back. A
     /// document whose draft the caller can't read is a 404, or a 403 when they can read
-    /// what's published; a global, whose existence isn't secret, is a 403.
+    /// what's published; a global, whose existence isn't secret, is a 403. Reads through
+    /// `conn`, or `pool` when `None`.
     pub(crate) async fn publish_guard(
         &self,
         pool: &PgPool,
+        mut conn: Option<&mut PgConnection>,
         c: &Collection,
         id: Uuid,
     ) -> Result<Readable, ApiError> {
@@ -1450,10 +1466,16 @@ impl Access {
         let draft = self.publish_rules(c)?;
         // Checked first so a hidden document is a 404; the lock checks it again.
         let one = HashMap::from([(c.id, draft.clone())]);
-        if readable_ids(pool, &[id], &one).await?.is_empty() {
-            let known = match global {
-                true => documents::get(pool, c.id, id, DocCopy::Draft).await.is_ok(),
-                false => self.sees_published(pool, c, id).await?,
+        let found = match conn.as_deref_mut() {
+            Some(conn) => readable_ids(conn, &[id], &one).await?,
+            None => readable_ids(pool, &[id], &one).await?,
+        };
+        if found.is_empty() {
+            let known = match (global, conn.as_deref_mut()) {
+                (true, Some(conn)) => documents::get(conn, c.id, id, DocCopy::Draft).await.is_ok(),
+                (true, None) => documents::get(pool, c.id, id, DocCopy::Draft).await.is_ok(),
+                (false, Some(conn)) => self.sees_published(conn, c, id).await?,
+                (false, None) => self.sees_published(pool, c, id).await?,
             };
             if !known {
                 return Err(ApiError::NotFound);
@@ -1465,7 +1487,11 @@ impl Access {
                     ..Readable::published(None)
                 };
                 let one = HashMap::from([(c.id, own)]);
-                if readable_ids(pool, &[id], &one).await?.is_empty() {
+                let own = match conn {
+                    Some(conn) => readable_ids(conn, &[id], &one).await?,
+                    None => readable_ids(pool, &[id], &one).await?,
+                };
+                if own.is_empty() {
                     return Err(DbError::NotOwner.into());
                 }
             }
@@ -1901,7 +1927,7 @@ impl Access {
                 "readVersions" => passes(self.versions_of(pool, c, id).await)?,
                 "publish" => {
                     self.scope(Action::Publish, &c.schema.slug).is_ok()
-                        && passes(self.publish_guard(pool, c, id).await)?
+                        && passes(self.publish_guard(pool, None, c, id).await)?
                 }
                 "update" if global => self.may_update_global(pool, c).await?,
                 // The account routes judge accounts, never the collection's write rules.

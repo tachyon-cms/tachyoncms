@@ -1,5 +1,5 @@
-//! The write core: a document create and update as functions of a connection, so a
-//! handler and a caller holding its own transaction write the same way. Every read goes
+//! The write core: a document create, update and publish as functions of a connection, so
+//! a handler and a caller holding its own transaction write the same way. Every read goes
 //! through the connection it's given, so a write sees what that connection's transaction
 //! already wrote.
 //!
@@ -15,12 +15,12 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use tachyon_core::auth::Action;
-use tachyon_core::query::Filter;
+use tachyon_core::query::{Filter, Readable};
 use tachyon_core::validate::fill_caller;
 use tachyon_core::{adopt_ids, merged};
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Actor, Document, FileChange, Prepared};
-use tachyon_db::{DbError, DocCopy};
+use tachyon_db::{DbError, DocCopy, jobs};
 
 use crate::access::Access;
 use crate::documents::{
@@ -31,14 +31,15 @@ use crate::media_jobs::queue_sizes;
 use crate::params::LockCheck;
 use crate::populate::{
     Held, LinkTargets, Sent, Unseen, Vouched, check_links, filtered_links, from_markdown, link_ids,
-    link_targets, prepare, prepare_kept, vouched_links,
+    link_targets, prepare, prepare_kept, published_links, vouched_links,
 };
+use crate::schedule::{PUBLISH, dedupe_key};
 use crate::uploads::{
     Checked, Edit, Incoming, Stored, edit_of, edited, file_writes, focal_moved, focal_of,
     or_give_up, persist, require_file, scope_of, server_fields, settle_server_set, take_edits,
     with_fields,
 };
-use crate::versions::Doc;
+use crate::versions::{self, Doc, PublishBody};
 use crate::{ApiError, AppState, Limit, folders, locks};
 
 #[cfg(test)]
@@ -52,12 +53,14 @@ pub(crate) struct WriteCtx<'a> {
 
 /// How a write is made. `copy` is the copy a create writes, as `Access::write_copy`
 /// decides, so there's no default for it; an update writes the copy `may_change` decides,
-/// and doesn't read it.
+/// and a publish the published copy, and neither reads it.
 pub(crate) struct WriteOpts {
     pub copy: DocCopy,
-    /// An update that would change nothing writes nothing (`?skipUnchanged=true`).
+    /// An update that would change nothing writes nothing (`?skipUnchanged=true`). A
+    /// publish ignores it: its body's `skipUnchanged` decides.
     pub skip_unchanged: bool,
-    /// The `updatedAt` the caller last saw: an update of a copy changed since is stale.
+    /// The `updatedAt` the caller last saw: an update of a copy changed since is stale. A
+    /// publish ignores it: its body's `updatedAt` decides.
     pub seen: Option<OffsetDateTime>,
     #[expect(dead_code, reason = "the WordPress import reads it")]
     pub owner: Option<Uuid>,
@@ -65,7 +68,8 @@ pub(crate) struct WriteOpts {
     pub transfer: Option<Uuid>,
     /// Stores no file, and neither fetches a pasted URL nor claims a client's file.
     pub dry: bool,
-    /// `Tachyon-If-Not-Locked`: an update is refused while someone else holds the lock.
+    /// `Tachyon-If-Not-Locked`: an update or publish is refused while someone else holds
+    /// the lock.
     pub lock: Option<LockCheck>,
     /// An update's version is an autosave (`?autosave=true`).
     pub autosave: bool,
@@ -381,7 +385,9 @@ pub(crate) async fn commit_create(
 
 /// A create of JSON `input`, both halves on `conn`: a caller's transaction sees it, and it
 /// sees what that transaction wrote. A file needs storing between the halves, outside any
-/// transaction, so `Input::Upload` is refused here as a bug.
+/// transaction, so `Input::Upload` is refused here as a bug. The document returned is
+/// unpruned, with every hidden field: it's never shown to the caller's user without
+/// pruning, as the handler's answer prunes it.
 #[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn create_in(
     conn: &mut PgConnection,
@@ -857,7 +863,10 @@ pub(crate) async fn commit_update(
 /// An update of document `id` with JSON `input`, both halves on `conn`: a caller's
 /// transaction sees it, and it sees what that transaction wrote. A file, sent or made by
 /// an image edit, needs storing between the halves, outside any transaction, so it's
-/// refused here as a bug, in a dry run too.
+/// refused here as a bug, in a dry run too. A held lock is `ApiError::Held`, unnamed, for
+/// the caller to name with `locks::named`. The document returned, changed or not, is
+/// unpruned, with every hidden field: it's never shown to the caller's user without
+/// pruning, as the handler's answer prunes it.
 #[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn update_in(
     conn: &mut PgConnection,
@@ -887,4 +896,105 @@ pub(crate) async fn update_in(
         .ready(Some(&mut *conn), ctx)
         .await?;
     commit_update(conn, ctx, ready, None).await
+}
+
+/// A publish ready to lock its draft: the caller's rights to publish it judged, and where
+/// its links may point.
+pub(crate) struct PublishReady {
+    d: Doc,
+    guard: Readable,
+    targets: LinkTargets,
+    lock: Option<LockCheck>,
+}
+
+/// Every read a publish of document `id` makes before it locks the draft, through `conn`,
+/// or the pool when `None`: whether the caller may publish it (a 404 for a draft they
+/// can't read), and the collections its links may point to. Nothing written.
+pub(crate) async fn prepare_publish(
+    mut conn: Option<&mut PgConnection>,
+    ctx: &WriteCtx<'_>,
+    c: &Arc<Collection>,
+    id: Uuid,
+    opts: &WriteOpts,
+) -> Result<PublishReady, ApiError> {
+    let WriteCtx { state, access } = *ctx;
+    let guard = access
+        .publish_guard(&state.pool, conn.as_deref_mut(), c, id)
+        .await?;
+    let targets = link_targets(conn, state, c).await?;
+    Ok(PublishReady {
+        d: Doc { c: c.clone(), id },
+        guard,
+        targets,
+        lock: opts.lock.clone(),
+    })
+}
+
+/// The publish itself, in `tx`'s transaction: the draft locked, a held document lock
+/// refused, then `body` (refused only now, so whoever may not publish is told that
+/// whatever they sent) judged, the draft validated in full, its links checked against
+/// what's published, and written as the published copy. The published copy as it is when
+/// `skipUnchanged` finds nothing to publish.
+pub(crate) async fn commit_publish(
+    tx: &mut PgConnection,
+    ctx: &WriteCtx<'_>,
+    ready: PublishReady,
+    body: Result<versions::Checked, ApiError>,
+) -> Result<Document, ApiError> {
+    let WriteCtx { state, access } = *ctx;
+    let PublishReady {
+        d,
+        guard,
+        targets,
+        lock,
+    } = ready;
+    let c = &d.c;
+    let locked = versions::lock(tx, &d, &guard).await?;
+    // Before the body is judged, on purpose: the lock has judged their rights first.
+    locks::refuse_if_held(tx, lock.as_ref(), &d).await?;
+    let body = body?;
+    if let Some(p) = versions::judged(tx, access, &d, &body, &locked).await? {
+        // Nothing to write, but what's live is what they meant: a scheduled publish of an
+        // older snapshot would replace it.
+        jobs::cancel(tx, &dedupe_key(PUBLISH, d.id)).await?;
+        return Ok(p);
+    }
+    let draft = &locked.0;
+    let prepared = versions::validated(access, &targets, c, draft)?;
+    published_links(tx, state, access, c, &prepared)
+        .await
+        .map_err(|e| access.hide(c, e, Some(draft)))?;
+    versions::published(tx, access, &d, &prepared).await
+}
+
+/// A publish of document `id`'s draft as `body` asks, both halves on `conn`: a caller's
+/// transaction sees it, and it sees what that transaction wrote, a draft created or links'
+/// targets published earlier in it included.
+///
+/// It judges as a publish request does, on a request that doesn't work on drafts, even
+/// when `ctx`'s `Access` has written a draft: links through a `filterOptions` filter read
+/// what's live, and that `Access` is left as it was.
+///
+/// Of `opts` it reads only `lock`: `body` carries `updatedAt` and `skipUnchanged`, so a
+/// re-run that should leave an unchanged document alone sets `skip_unchanged` there.
+/// A held lock is `ApiError::Held`, unnamed: the caller names it with `locks::named`, as
+/// the handler does. The document returned is unpruned, with every hidden field (the whole
+/// live copy when `skipUnchanged` finds nothing to publish): it's never shown to the
+/// caller's user without pruning, as the handler's answer prunes it.
+#[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
+pub(crate) async fn publish_in(
+    conn: &mut PgConnection,
+    ctx: &WriteCtx<'_>,
+    c: &Arc<Collection>,
+    id: Uuid,
+    body: PublishBody,
+    opts: &WriteOpts,
+) -> Result<Document, ApiError> {
+    let twin = ctx.access.published_twin();
+    let ctx = WriteCtx {
+        state: ctx.state,
+        access: &twin,
+    };
+    let ready = prepare_publish(Some(&mut *conn), &ctx, c, id, opts).await?;
+    commit_publish(conn, &ctx, ready, PublishBody::checked(Ok(body))).await
 }
