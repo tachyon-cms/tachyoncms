@@ -3705,6 +3705,7 @@ dependencies = [
  "tachyon-admin",
  "tachyon-core",
  "tachyon-db",
+ "tachyon-import",
  "tachyon-media",
  "tempfile",
  "thiserror",
@@ -3756,6 +3757,11 @@ dependencies = [
 [[package]]
 name = "tachyon-import"
 version = "0.7.0"
+dependencies = [
+ "dhat",
+ "percent-encoding",
+ "quick-xml 0.43.0",
+]
 
 [[package]]
 name = "tachyon-media"
