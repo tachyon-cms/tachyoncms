@@ -81,6 +81,7 @@ While it migrates at startup, the server answers every other path with a 503 fro
 | POST | `/api/upload-instructions` | Rules | AnonymousWrites | no | UploadCollection |
 | POST | `/api/{collection}/upload-instructions` | Rules | AnonymousWrites | no | UploadCollection |
 | POST | `/api/{collection}/import` | Rules | AnonymousWrites | no | Collection |
+| GET | `/api/{collection}/export` | Rules | CredentialOnly | yes | Collection |
 | GET | `/api/{collection}/trash` | Rules | CredentialOnly | yes | Collection |
 | DELETE | `/api/{collection}/trash` | Rules | AnonymousWrites | no | Collection |
 | GET | `/api/{collection}/trash/{id}` | Rules | CredentialOnly | yes | Trashed |
@@ -126,6 +127,7 @@ While it migrates at startup, the server answers every other path with a 503 fro
 | POST | `/api/auth/keys/{id}/rotate` | Session | AnonymousWrites | no | Key |
 | GET | `/api/users` | Users | CredentialOnly | yes |  |
 | POST | `/api/users` | Users | AnonymousWrites | yes |  |
+| GET | `/api/users/export` | Users | CredentialOnly | yes |  |
 | GET | `/api/users/access` | Rules | CredentialOnly | no | User |
 | GET | `/api/users/{id}` | OwnOrUsers | CredentialOnly | yes | User |
 | PATCH | `/api/users/{id}` | OwnOrUsers | AnonymousWrites | yes | User |

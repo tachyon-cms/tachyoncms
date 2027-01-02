@@ -2023,6 +2023,27 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
             ));
             get(uris)
         }
+        // An export reads as the list does: every field shape, populated and not, as each
+        // format writes it.
+        "/api/{collection}/export" => get([VAULT, REL, MEDIA, SHAPES, DERIVED]
+            .iter()
+            .flat_map(|c| {
+                with(
+                    &format!("/api/{c}/export"),
+                    &[
+                        "",
+                        "format=json",
+                        "format=ndjson&draft=true",
+                        "depth=2&draft=true",
+                        "depth=1&lists=text",
+                        "richText=markdown&format=json&depth=2",
+                        "richText=text&draft=true",
+                        "select[title]=true&draft=true",
+                    ],
+                )
+            })
+            .collect()),
+        "/api/users/export" => get(with("/api/users/export", &["", "format=json&depth=2"])),
         "/api/{collection}/trash" => get([VAULT, REL, MEDIA]
             .iter()
             .flat_map(|c| {

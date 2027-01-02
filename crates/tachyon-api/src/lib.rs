@@ -60,6 +60,7 @@ pub use collections::{SKIP_REFUSED, check_upload};
 #[doc(hidden)]
 pub use documents::{Pause, pause_next_create, pause_next_undo, pause_next_update};
 pub use error::ApiError;
+pub use export::{fail_export_after, pause_next_export_page};
 #[doc(hidden)]
 pub use import::batch::pause_next_batch;
 pub use jobs::{JobsConfig, RunningJobs};
@@ -528,6 +529,7 @@ fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
         .add(M::POST, "/api/upload-instructions", uploads::upload_instructions, Info::write(Who::Rules).needs(&[UploadCollection]).body(r#"{"collectionSlug": "{collection}", "filename": "a.png", "mimeType": "image/png", "filesize": 1}"#))
         .add(M::POST, "/api/{collection}/upload-instructions", uploads::instructions_for, Info::write(Who::Rules).needs(&[UploadCollection]).body(r#"{"filename": "a.png", "mimeType": "image/png", "filesize": 1}"#))
         .add(M::POST, "/api/{collection}/import", transfers::import_rows, Info::write(Who::Rules).needs(&[Collection]).query("dryRun=true").body(r#"{"rows": [{"title": "hi"}], "options": {"mode": "create"}}"#))
+        .add(M::GET, "/api/{collection}/export", export::get, Info::read(Who::Rules).docs().needs(&[Collection]).query("format=json"))
         .add(M::GET, "/api/{collection}/trash", trash::list, Info::read(Who::Rules).docs().needs(&[Collection]))
         .add(M::DELETE, "/api/{collection}/trash", trash::empty, Info::write(Who::Rules).needs(&[Collection]))
         .add(M::GET, "/api/{collection}/trash/{id}", trash::get_one, Info::read(Who::Rules).docs().needs(&[Trashed]))

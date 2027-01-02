@@ -1352,7 +1352,9 @@ fn content(info: &RouteInfo, p: &P, caller: &Caller) -> Option<u16> {
             false => 404,
         },
 
-        ("GET", "/api/{collection}") | ("GET", "/api/globals/{slug}") => match coll(Read) {
+        // An export reads as the list does, a page at a time.
+        ("GET", "/api/{collection}" | "/api/{collection}/export")
+        | ("GET", "/api/globals/{slug}") => match coll(Read) {
             true => ok,
             false => refuse,
         },
@@ -1610,6 +1612,11 @@ pub const ANONYMOUS_MAY: &[(&str, &str, &str)] = &[
     ),
     (
         "GET",
+        "/api/{collection}/export",
+        "what the list gives a visitor, written as a file",
+    ),
+    (
+        "GET",
         "/api/{collection}/{id}/references",
         "a readable document's public links",
     ),
@@ -1817,6 +1824,7 @@ pub const SUCCESS: &[(&str, &str, u16)] = &[
     ("GET", "/api/users", 200),
     ("POST", "/api/users", 201),
     ("GET", "/api/users/access", 200),
+    ("GET", "/api/users/export", 200),
     ("GET", "/api/users/{id}", 200),
     ("PATCH", "/api/users/{id}", 200),
     ("DELETE", "/api/users/{id}", 204),
@@ -1849,6 +1857,7 @@ pub const SUCCESS: &[(&str, &str, u16)] = &[
     ("POST", "/api/admin/transfers/{id}/resume", 202),
     ("POST", "/api/admin/transfers/{id}/undo", 200),
     ("POST", "/api/{collection}/import", 202),
+    ("GET", "/api/{collection}/export", 200),
     ("GET", "/api/globals/{slug}", 200),
     ("PATCH", "/api/globals/{slug}", 200),
     ("POST", "/api/globals/{slug}/publish", 200),

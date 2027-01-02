@@ -1,0 +1,533 @@
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, Request, StatusCode};
+use common::{ADMIN, PASSWORD, Res, add_user, send, send_body, signed_in};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tachyon_api::{ImportConfig, JobsConfig, Options, UploadsConfig};
+use tachyon_media::storage::{StorageConfig, Storages};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+/// A server with one job worker, whose files and spools sit in a directory of its own, set
+/// up with its Admin.
+struct Site {
+    raw: Router,
+    admin: Router,
+    pool: PgPool,
+    _dir: tempfile::TempDir,
+}
+
+impl Site {
+    async fn as_role(&self, email: &str, role: &str) -> Router {
+        add_user(&self.pool, email, role).await;
+        signed_in(self.raw.clone(), email).await
+    }
+}
+
+async fn site(pool: &PgPool) -> Site {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    std::fs::create_dir_all(&spool).unwrap();
+    let configs = BTreeMap::from([(
+        "default".to_owned(),
+        StorageConfig::local(dir.path().join("store")),
+    )]);
+    let options = Options {
+        import: ImportConfig::default(),
+        jobs: JobsConfig {
+            workers: 1,
+            ..Default::default()
+        },
+        uploads: UploadsConfig {
+            temp_dir: spool,
+            storages: Arc::new(Storages::open(&configs).unwrap()),
+            ..UploadsConfig::default()
+        },
+        ..Options::default()
+    };
+    let raw = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    common::until_time_indexes(pool).await;
+    let body = common::setup_json(pool, ADMIN, PASSWORD).await;
+    let res = send(&raw, "POST", "/api/setup", Some(&body.to_string())).await;
+    assert_eq!(res.status, 201, "setup: {}", res.json);
+    let admin = signed_in(raw.clone(), ADMIN).await;
+    Site {
+        raw,
+        admin,
+        pool: pool.clone(),
+        _dir: dir,
+    }
+}
+
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> Res {
+    send(app, method, uri, body.map(|b| b.to_string()).as_deref()).await
+}
+
+async fn ok(app: &Router, method: &str, uri: &str, body: Option<Value>) -> Value {
+    let res = call(app, method, uri, body).await;
+    assert!(res.status.is_success(), "{method} {uri}: {}", res.json);
+    res.json
+}
+
+/// A `GET` whose body isn't JSON: its status, headers and body, or the error reading the
+/// body ended with.
+struct Raw {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Result<Bytes, String>,
+}
+
+impl Raw {
+    fn text(&self) -> String {
+        let bytes = self.body.as_ref().expect("a whole body");
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.text()).unwrap()
+    }
+}
+
+async fn raw(app: &Router, uri: &str) -> Raw {
+    let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let (status, headers) = (res.status(), res.headers().clone());
+    let body = res
+        .into_body()
+        .collect()
+        .await
+        .map(|b| b.to_bytes())
+        .map_err(|e| e.to_string());
+    Raw {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// A CSV's rows, its byte order mark gone, each as its cells.
+fn rows_of(csv: &str) -> Vec<Vec<String>> {
+    let csv = csv.strip_prefix('\u{feff}').expect("a byte order mark");
+    csv::ReaderBuilder::new()
+        .has_headers(false)
+        .from_reader(csv.as_bytes())
+        .records()
+        .map(|r| r.unwrap().iter().map(str::to_owned).collect())
+        .collect()
+}
+
+/// `products` with a title, a price, a unique sku and a field only Editors and Admins read.
+async fn products(site: &Site, access: Value) -> Value {
+    let schema = json!({"slug": "products", "access": access, "fields": [
+        {"name": "title", "type": "text"},
+        {"name": "price", "type": "number"},
+        {"name": "sku", "type": "text", "unique": true},
+        {"name": "cost", "type": "number", "access": {"read": {"role": ["editor", "admin"]}}},
+        {"name": "owner", "type": "relationship", "relationTo": "users", "default": "$user.id", "access": {"create": false, "update": false}}
+    ]});
+    ok(
+        &site.admin,
+        "POST",
+        "/api/admin/collections",
+        Some(schema.clone()),
+    )
+    .await;
+    schema
+}
+
+async fn add(app: &Router, slug: &str, doc: Value) -> String {
+    let made = ok(app, "POST", &format!("/api/{slug}"), Some(doc)).await;
+    made["doc"]["id"]
+        .as_str()
+        .or_else(|| made["id"].as_str())
+        .unwrap()
+        .to_owned()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn export_honours_where_sort_and_select(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!({})).await;
+    for (title, price) in [("b", 2), ("a", 1), ("c", 3), ("d", -4)] {
+        add(
+            &site.admin,
+            "products",
+            json!({"title": title, "price": price}),
+        )
+        .await;
+    }
+    let got = raw(
+        &site.admin,
+        "/api/products/export?where[price][gt]=1&sort=-title&select[title]=true",
+    )
+    .await;
+    assert_eq!(got.status, 200);
+    assert_eq!(got.headers["content-type"], "text/csv; charset=utf-8");
+    let disposition = got.headers["content-disposition"].to_str().unwrap();
+    assert!(disposition.starts_with("attachment;"), "{disposition}");
+    assert_eq!(got.headers["cache-control"], "private, no-store");
+    let rows = rows_of(&got.text());
+    assert_eq!(rows[0], ["id", "title"]);
+    let titles: Vec<&str> = rows[1..].iter().map(|r| r[1].as_str()).collect();
+    assert_eq!(titles, ["c", "b"]);
+
+    let json = raw(&site.admin, "/api/products/export?format=json&sort=price").await;
+    assert_eq!(json.headers["content-type"], "application/json");
+    let prices: Vec<i64> = json
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["price"].as_i64().unwrap())
+        .collect();
+    assert_eq!(prices, [-4, 1, 2, 3]);
+    let csv = raw(
+        &site.admin,
+        "/api/products/export?sort=price&select[price]=true",
+    )
+    .await;
+    assert_eq!(rows_of(&csv.text())[1][1], "-4", "a number isn't escaped");
+
+    let nd = raw(
+        &site.admin,
+        "/api/products/export?format=ndjson&limit=2&page=2&sort=price",
+    )
+    .await;
+    assert_eq!(nd.headers["content-type"], "application/x-ndjson");
+    let lines: Vec<Value> = nd
+        .text()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let prices: Vec<i64> = lines.iter().map(|d| d["price"].as_i64().unwrap()).collect();
+    assert_eq!(prices, [2, 3], "the second page of two");
+
+    for (query, says) in [
+        ("format=xml", "format must be csv, json or ndjson"),
+        ("depth=3", "depth must be 0, 1 or 2"),
+        ("page=2", "page needs a limit"),
+        ("joins=false", "unknown query parameter `joins`"),
+    ] {
+        let res = call(
+            &site.admin,
+            "GET",
+            &format!("/api/products/export?{query}"),
+            None,
+        )
+        .await;
+        assert_eq!(res.status, 400, "{query}: {}", res.json);
+        assert_eq!(res.json["detail"], says, "{query}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn export_pages_through_more_than_a_list_page(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!({})).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let c: Uuid = sqlx::query_scalar("SELECT id FROM collections WHERE slug = 'products'")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    // 250 documents straight into the table: a list page is 100.
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         SELECT gen_random_uuid(), $2, $1, 'published',
+                jsonb_build_object('title', 't' || lpad(n::text, 3, '0'), 'price', n)
+         FROM generate_series(1, 250) AS n",
+    )
+    .bind(c)
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+    let all = raw(&site.admin, "/api/products/export?format=json&sort=price").await;
+    let prices: Vec<i64> = all
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["price"].as_i64().unwrap())
+        .collect();
+    assert_eq!(prices, (1..=250).collect::<Vec<_>>());
+    let some = raw(
+        &site.admin,
+        "/api/products/export?limit=120&page=2&sort=price",
+    )
+    .await;
+    let rows = rows_of(&some.text());
+    assert_eq!(rows.len(), 1 + 120, "{}", rows.len());
+    let price = rows[0].iter().position(|h| h == "price").unwrap();
+    assert_eq!(rows[1][price], "121");
+    assert_eq!(rows[120][price], "240");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn export_reads_only_what_a_list_would(pool: PgPool) {
+    let site = site(&pool).await;
+    products(
+        &site,
+        json!({"read": {"owner": "$user.id"}, "create": true}),
+    )
+    .await;
+    let author = site.as_role("author@example.com", "author").await;
+    add(&author, "products", json!({"title": "mine"})).await;
+    add(
+        &site.admin,
+        "products",
+        json!({"title": "theirs", "cost": 9}),
+    )
+    .await;
+    let csv = raw(&author, "/api/products/export").await;
+    assert_eq!(csv.status, 200);
+    let rows = rows_of(&csv.text());
+    assert!(
+        !rows[0].contains(&"cost".to_owned()),
+        "a field they can't read has no column: {:?}",
+        rows[0]
+    );
+    let titles: Vec<&str> = rows[1..].iter().map(|r| r[1].as_str()).collect();
+    assert_eq!(titles, ["mine"]);
+    let json = raw(&author, "/api/products/export?format=json")
+        .await
+        .json();
+    assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
+    assert!(json[0].get("cost").is_none(), "{json}");
+    // A filter on a field they can't read is one on a field that isn't there.
+    let res = call(
+        &author,
+        "GET",
+        "/api/products/export?where[cost][equals]=9",
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 400, "{}", res.json);
+    // Signed out, the list's answer.
+    let anonymous = raw(&site.raw, "/api/products/export").await;
+    let list = raw(&site.raw, "/api/products").await;
+    assert_eq!(anonymous.status, list.status);
+    // The list refuses `users`, so does its export; users have their own.
+    let res = call(&site.admin, "GET", "/api/%75sers/export", None).await;
+    assert_eq!(res.status, 404, "{}", res.json);
+    assert_eq!(raw(&site.admin, "/api/users/export").await.status, 200);
+    let res = call(&author, "GET", "/api/users/export", None).await;
+    assert_eq!(res.status, 403, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn drafts_export_only_for_those_who_read_drafts(pool: PgPool) {
+    let site = site(&pool).await;
+    let schema = json!({"slug": "posts", "versions": {"drafts": true}, "fields": [{"name": "title", "type": "text"}]});
+    ok(&site.admin, "POST", "/api/admin/collections", Some(schema)).await;
+    add(&site.admin, "posts", json!({"title": "only a draft"})).await;
+    let viewer = site.as_role("viewer@example.com", "viewer").await;
+    let got = raw(&site.admin, "/api/posts/export?format=json&draft=true")
+        .await
+        .json();
+    assert_eq!(got[0]["title"], "only a draft", "{got}");
+    let res = call(&viewer, "GET", "/api/posts/export?draft=true", None).await;
+    let list = call(&viewer, "GET", "/api/posts?draft=true", None).await;
+    assert_eq!(res.status, list.status, "{}", res.json);
+    let got = raw(&viewer, "/api/posts/export?format=json").await;
+    assert!(!got.text().contains("only a draft"), "{}", got.text());
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_failure_mid_stream_ends_the_body_unclean(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!({})).await;
+    let c: Uuid = sqlx::query_scalar("SELECT id FROM collections WHERE slug = 'products'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         SELECT gen_random_uuid(), $2, $1, 'published',
+                jsonb_build_object('title', 't' || n)
+         FROM generate_series(1, 150) AS n",
+    )
+    .bind(c)
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for format in ["csv", "json", "ndjson"] {
+        tachyon_api::fail_export_after(c, 1);
+        let got = raw(
+            &site.admin,
+            &format!("/api/products/export?format={format}"),
+        )
+        .await;
+        assert_eq!(got.status, 200, "the first page made it");
+        assert!(
+            got.body.is_err(),
+            "{format}: a cut-off body reads as an error, not its end"
+        );
+    }
+    // The first page failing is a problem answer, not a cut-off one.
+    tachyon_api::fail_export_after(c, 0);
+    let res = call(&site.admin, "GET", "/api/products/export?format=json", None).await;
+    assert_eq!(res.status, 503, "{}", res.json);
+}
+
+/// Uploads `bytes` as `name` for an import into `collection`; the transfer's id.
+async fn upload(app: &Router, collection: &str, name: &str, bytes: &[u8]) -> String {
+    let (kind, body) = common::multipart(Some(bytes), name, None);
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/admin/transfers?collection={collection}"))
+        .header("content-type", kind);
+    let res = send_body(app, req, Body::from(body)).await;
+    assert_eq!(res.status, 201, "upload: {}", res.json);
+    res.json["id"].as_str().unwrap().to_owned()
+}
+
+/// Imports `bytes` into `collection`, upserting by id, dry run first: the real run's counts.
+async fn reimport(site: &Site, collection: &str, name: &str, bytes: &[u8]) -> Value {
+    let id = upload(&site.admin, collection, name, bytes).await;
+    let options = json!({"collection": collection, "mode": "upsert", "matchField": "id"});
+    let res = call(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/dry-run"),
+        Some(options),
+    )
+    .await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    common::run_due(&site.pool).await;
+    let t = ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(t["state"], "reviewed", "{t}");
+    let problems = &t["plan"]["problems"];
+    assert_eq!(problems, &json!([]), "dry run: {t}");
+    let res = call(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/run"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    common::run_due(&site.pool).await;
+    let t = ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(t["state"], "done", "{t}");
+    t["counts"].clone()
+}
+
+/// A collection with a field of every kind, a linked brand and two documents using them.
+async fn every_kind(site: &Site) {
+    for slug in ["brands", "shops"] {
+        let schema = json!({"slug": slug, "fields": [{"name": "name", "type": "text"}]});
+        ok(&site.admin, "POST", "/api/admin/collections", Some(schema)).await;
+    }
+    let brand = add(&site.admin, "brands", json!({"name": "Acme"})).await;
+    let shop = add(&site.admin, "shops", json!({"name": "Corner"})).await;
+    let schema = json!({"slug": "things", "fields": [
+        {"name": "title", "type": "text"},
+        {"name": "summary", "type": "textarea"},
+        {"name": "price", "type": "number"},
+        {"name": "sizes", "type": "number", "hasMany": true},
+        {"name": "tags", "type": "text", "hasMany": true},
+        {"name": "inStock", "type": "checkbox"},
+        {"name": "launch", "type": "date"},
+        {"name": "day", "type": "date", "dateOnly": true},
+        {"name": "contact", "type": "email"},
+        {"name": "colour", "type": "select", "options": ["red", "blue"]},
+        {"name": "colours", "type": "select", "options": ["red", "blue"], "multiple": true},
+        {"name": "snippet", "type": "code"},
+        {"name": "where", "type": "point"},
+        {"name": "brand", "type": "relationship", "relationTo": "brands"},
+        {"name": "brands", "type": "relationship", "relationTo": "brands", "hasMany": true},
+        {"name": "seller", "type": "relationship", "relationTo": ["brands", "shops"]},
+        {"name": "extra", "type": "json"},
+        {"name": "seo", "type": "group", "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "inner", "type": "group", "fields": [{"name": "note", "type": "text"}]}
+        ]},
+        {"name": "parts", "type": "array", "fields": [{"name": "name", "type": "text"}]},
+        {"name": "layout", "type": "blocks", "blocks": [
+            {"slug": "quote", "fields": [{"name": "text", "type": "text"}]}
+        ]},
+        {"name": "body", "type": "richText"}
+    ]});
+    ok(&site.admin, "POST", "/api/admin/collections", Some(schema)).await;
+    let body = json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+        {"type": "text", "text": "=1+1 and a \"quote\""}]}]});
+    add(
+        &site.admin,
+        "things",
+        json!({
+            "title": "-dash first", "summary": "two\nlines, and a comma", "price": -5.25,
+            "sizes": [1, -2], "tags": ["=a", "b"], "inStock": true,
+            "launch": "2026-03-01T10:00:00.000Z", "day": "2026-03-01",
+            "contact": "a@example.com", "colour": "red", "colours": ["red", "blue"],
+            "snippet": "@x = 1", "where": [12.5, -3.25], "brand": brand, "brands": [brand],
+            "seller": {"relationTo": "shops", "value": shop},
+            "extra": {"k": [1, "two"]}, "seo": {"title": "+plus", "inner": {"note": "'=quoted"}},
+            "parts": [{"name": "p"}], "layout": [{"blockType": "quote", "text": "hi"}],
+            "body": body
+        }),
+    )
+    .await;
+    add(&site.admin, "things", json!({"title": "bare"})).await;
+}
+
+async fn things(pool: &PgPool) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT d.published FROM documents d JOIN collections c ON c.id = d.collection_id
+         WHERE c.slug = 'things' ORDER BY d.id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn json_export_reimports_to_the_same_documents(pool: PgPool) {
+    let site = site(&pool).await;
+    every_kind(&site).await;
+    let before = things(&pool).await;
+    let json = raw(&site.admin, "/api/things/export?format=json").await;
+    let counts = reimport(&site, "things", "things.json", json.body.as_ref().unwrap()).await;
+    assert_eq!(counts, json!({"unchanged": 2}), "{counts}");
+    assert_eq!(things(&pool).await, before);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn csv_export_reimports_with_the_same_columns(pool: PgPool) {
+    let site = site(&pool).await;
+    every_kind(&site).await;
+    let before = things(&pool).await;
+    let csv = raw(&site.admin, "/api/things/export").await;
+    let text = csv.text();
+    assert!(
+        text.contains(",'-dash first,"),
+        "formula cells escaped: {text}"
+    );
+    assert!(text.contains(",'+plus,"), "{text}");
+    assert!(text.contains(",''=quoted"), "{text}");
+    let counts = reimport(&site, "things", "things.csv", csv.body.as_ref().unwrap()).await;
+    assert_eq!(counts, json!({"unchanged": 2}), "{counts}");
+    assert_eq!(things(&pool).await, before);
+}

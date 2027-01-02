@@ -320,12 +320,22 @@ fn unescape(cell: &str) -> &str {
     }
 }
 
-/// Whether a field takes a JSON value from a CSV cell: lists, rows, points and JSON.
+/// Whether a field takes a JSON value from a CSV cell: lists, rows, points and JSON, and a
+/// link to one of several collections, which says which as `{relationTo, value}`.
 fn takes_json(kind: &FieldKind) -> bool {
     match kind {
         FieldKind::Text { has_many, .. } | FieldKind::Number { has_many, .. } => *has_many,
         FieldKind::Select { multiple, .. } => *multiple,
-        FieldKind::Relationship { has_many, .. } | FieldKind::Upload { has_many, .. } => *has_many,
+        FieldKind::Relationship {
+            has_many,
+            relation_to,
+            ..
+        }
+        | FieldKind::Upload {
+            has_many,
+            relation_to,
+            ..
+        } => *has_many || relation_to.targets().len() > 1,
         FieldKind::Array { .. }
         | FieldKind::Blocks { .. }
         | FieldKind::Json

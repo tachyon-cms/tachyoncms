@@ -162,6 +162,23 @@ pub(crate) async fn list_in(
 ) -> Result<Json<Value>, ApiError> {
     access.permit(Action::Read, &c)?;
     let p = list_params(raw.as_deref(), &c, access)?;
+    let page = p.page.unwrap_or(1);
+    let offset = (page - 1)
+        .checked_mul(p.limit)
+        .ok_or_else(|| ApiError::BadRequest("page is too large".into()))?;
+    list_page(state, access, c, &p, offset).await
+}
+
+/// One page of `list_in`, `p` already read, from `offset` when `p` pages by number: as an
+/// export reads a list page after page, the caller's right to read `c` checked each time.
+pub(crate) async fn list_page(
+    state: &AppState,
+    access: &Access,
+    c: Arc<Collection>,
+    p: &crate::params::ListParams,
+    offset: i64,
+) -> Result<Json<Value>, ApiError> {
+    access.permit(Action::Read, &c)?;
     let read = access.listed_of(&c).ok_or_else(|| access.refuse())?;
     let linked = match &p.linked_from {
         Some(from) => crate::populate::linked_from(state, access, &c, from).await?,
@@ -172,9 +189,6 @@ pub(crate) async fn list_in(
         (a, b) => a.or(b),
     };
     let page = p.page.unwrap_or(1);
-    let offset = (page - 1)
-        .checked_mul(p.limit)
-        .ok_or_else(|| ApiError::BadRequest("page is too large".into()))?;
     let q = ListQuery {
         filter: filter.as_ref(),
         sort: p.sort.as_ref(),
