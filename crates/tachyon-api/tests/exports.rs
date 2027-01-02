@@ -1198,3 +1198,110 @@ async fn an_export_file_is_kept_for_export_keep_days(pool: PgPool) {
     .unwrap();
     assert!((days - 2.0).abs() < 0.01, "{days}");
 }
+
+/// An export of `products` made by `app` and run to its end: its file's URI.
+async fn made_by(site: &Site, app: &Router) -> String {
+    let res = call(
+        app,
+        "POST",
+        "/api/products/export",
+        Some(json!({"format": "json"})),
+    )
+    .await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    let id = res.json["transfer"]["id"].as_str().unwrap().to_owned();
+    common::run_due(&site.pool).await;
+    format!("/api/admin/transfers/{id}/file")
+}
+
+fn stale(res: &Res) {
+    assert_eq!(res.status, 409, "{}", res.json);
+    assert_eq!(res.json["code"], "stale", "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_export_file_goes_stale_when_a_field_rule_narrows(pool: PgPool) {
+    let site = site(&pool).await;
+    let schema = products(&site, json!({})).await;
+    many(&pool, "products", 3).await;
+    let author = site.as_role("author@example.com", "author").await;
+    let file = made_by(&site, &author).await;
+    assert_eq!(raw(&author, &file).await.status, 200);
+    assert_eq!(
+        raw(&site.admin, &file).await.status,
+        200,
+        "an Admin, judged by the maker's rights"
+    );
+    hide_price(&site, &schema).await;
+    stale(&call(&author, "GET", &file, None).await);
+    stale(&call(&site.admin, "GET", &file, None).await);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_export_file_goes_stale_when_its_maker_loses_the_collection(pool: PgPool) {
+    let site = site(&pool).await;
+    products(
+        &site,
+        json!({"read": {"role": ["author", "editor", "admin"]}}),
+    )
+    .await;
+    many(&pool, "products", 3).await;
+    let author = site.as_role("author@example.com", "author").await;
+    let file = made_by(&site, &author).await;
+    assert_eq!(raw(&site.admin, &file).await.status, 200);
+    sqlx::query("UPDATE accounts SET role = 'viewer' WHERE email = 'author@example.com'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    stale(&call(&site.admin, "GET", &file, None).await);
+    // The maker can't see it any more at all.
+    let res = call(&author, "GET", &file, None).await;
+    assert!(res.status.is_client_error(), "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_export_file_goes_stale_when_its_maker_is_deleted(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!({})).await;
+    many(&pool, "products", 3).await;
+    let editor = site.as_role("editor@example.com", "editor").await;
+    let file = made_by(&site, &editor).await;
+    assert_eq!(raw(&site.admin, &file).await.status, 200);
+    let id: Uuid =
+        sqlx::query_scalar("SELECT user_id FROM accounts WHERE email = 'editor@example.com'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let res = call(&site.admin, "DELETE", &format!("/api/users/{id}"), None).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    stale(&call(&site.admin, "GET", &file, None).await);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_export_job_fails_when_its_makers_rights_change_mid_way(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!({})).await;
+    let c = many(&pool, "products", 150).await;
+    let author = site.as_role("author@example.com", "author").await;
+    let res = call(&author, "POST", "/api/products/export", Some(json!({}))).await;
+    let id = res.json["transfer"]["id"].as_str().unwrap().to_owned();
+    between_pages(&site, c, async || {
+        sqlx::query("UPDATE accounts SET role = 'editor' WHERE email = 'author@example.com'")
+            .execute(&pool)
+            .await
+            .unwrap();
+    })
+    .await;
+    let t = ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(t["state"], "failed", "{t}");
+    assert_eq!(
+        t["plan"]["error"]["message"],
+        "Access changed during the export; export again."
+    );
+}

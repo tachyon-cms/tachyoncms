@@ -327,6 +327,78 @@ pub(crate) fn may_export(access: &Access, c: &Collection) -> bool {
         && access.permits_any(Action::Read, c)
 }
 
+/// A digest of everything that decides what `access` reads in an export: who the caller
+/// is to the rules (account, role and its abilities, Admin or not, the profile values rules
+/// read) and their key's scopes, and every collection by id and schema version, which holds
+/// all its read rules, field rules and link targets. The rules are worked out from these
+/// alone, so two digests match only when the same export would read the same; the digest
+/// is of those inputs, not the filters made from them, whose order isn't fixed. Any schema
+/// change anywhere moves it: a false alarm costs an export made again, where a miss would
+/// hand out what's no longer theirs.
+pub(crate) fn rights(access: &Access) -> Vec<u8> {
+    let mut h = sha2::Sha256::new();
+    let mut part = |s: String| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    let caller = access.caller();
+    part("export rights 1".into());
+    part(format!("{:?}", access.identity()));
+    part(format!(
+        "{:?} {:?} {:?} {:?}",
+        caller.signed_in, caller.admin, caller.role, caller.user
+    ));
+    part(format!("{:?}", access.key_scopes()));
+    let mut all: Vec<(Uuid, i32)> = access
+        .schemas()
+        .all()
+        .iter()
+        .map(|c| (c.id, c.schema_version))
+        .collect();
+    all.sort();
+    part(format!("{all:?}"));
+    h.finalize().to_vec()
+}
+
+/// 409 `stale`: what made an export's file no longer holds.
+fn stale() -> ApiError {
+    ApiError::Conflict("Access changed since this export was made; export again.".into())
+        .coded("stale")
+}
+
+/// Whether export `t` of `c` may be served to `downloader` now: they may export `c`
+/// themselves, and its maker, as their account, key and rights are now, would read what
+/// the file holds, judged by `rights` against the digest it was made with. 409 `stale`
+/// otherwise, the maker gone included; whoever downloads, an Admin too, is judged so.
+pub(crate) async fn still_fresh(
+    state: &AppState,
+    t: &tachyon_db::transfers::Transfer,
+    c: &Collection,
+    downloader: &Access,
+) -> Result<(), ApiError> {
+    if !may_export(downloader, c) {
+        return Err(downloader.refuse());
+    }
+    let Some(made) = transfers::rights(&state.pool, t.id).await? else {
+        return Err(stale());
+    };
+    let Some(maker) = Principal::for_job(state, t.created_by, t.key_id).await? else {
+        return Err(stale());
+    };
+    let maker = Access::new(state, maker, Reach::From(c)).await?;
+    let options = match t.options.clone() {
+        Some(Value::Object(o)) => o,
+        _ => return Err(stale()),
+    };
+    if !may_export(&maker, c) || export_params(options, c, &maker).is_err() {
+        return Err(stale());
+    }
+    match rights(&maker) == made {
+        true => Ok(()),
+        false => Err(stale()),
+    }
+}
+
 /// Pages an export fails at, by collection, for tests: the export reads `n` pages, then
 /// the next read fails as a database would.
 static FAIL_AT: LazyLock<Mutex<HashMap<Uuid, usize>>> = LazyLock::new(Mutex::default);
@@ -915,6 +987,8 @@ async fn write(
     let mut hash = sha2::Sha256::new();
     let mut size = 0u64;
     let mut pages: Option<Pages> = None;
+    // What the first page was read with: every page must be read with the same.
+    let mut made_with: Option<Vec<u8>> = None;
     loop {
         if leased.lost() {
             return Ok(Ok(()));
@@ -945,6 +1019,14 @@ async fn write(
             Ok((p, export)) => (p, export),
             Err(e) => return Ok(Err(problem_text(e))),
         };
+        let now = rights(&access);
+        match &made_with {
+            None => made_with = Some(now),
+            Some(first) if *first == now => {}
+            Some(_) => {
+                return Ok(Err("Access changed during the export; export again.".into()));
+            }
+        }
         let pages = match &mut pages {
             Some(pages) => {
                 // Read as the caller's rights read now, from where it got to.
@@ -1001,9 +1083,13 @@ async fn write(
     let size = i64::try_from(size).unwrap_or(i64::MAX);
     let sha256 = hash.finalize().to_vec();
     let counts = json!({"rows": rows});
-    if !transfers::finish_export(&state.pool, id, attempt, size, &sha256, &counts, keep_days)
-        .await?
-    {
+    let made = transfers::Made {
+        size,
+        sha256: &sha256,
+        counts: &counts,
+        rights: made_with.as_deref().unwrap_or_default(),
+    };
+    if !transfers::finish_export(&state.pool, id, attempt, &made, keep_days).await? {
         // Cancelled as it ended: its file goes with it.
         if let Err(e) = storage.delete(&t.key).await {
             tracing::warn!(transfer = %id, "an export cancelled as it ended left its file for the sweep: {e}");

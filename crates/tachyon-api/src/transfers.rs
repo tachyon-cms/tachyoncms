@@ -641,7 +641,7 @@ pub async fn file(
     principal: Principal,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let (t, _) = visible(&state, principal, &id).await?;
+    let (t, access) = visible(&state, principal, &id).await?;
     // An export's file holds the collection's documents: none leaves once it's turned
     // off, or its collection is gone, nor before its run is done (what's stored may be an
     // earlier attempt's).
@@ -655,6 +655,7 @@ pub async fn file(
         if t.state != "done" {
             return Err(ApiError::Conflict("This export isn't done yet.".into()).coded("not_done"));
         }
+        crate::export::still_fresh(&state, &t, &c, &access).await?;
     }
     let storage = state.media.storages.get(&t.storage).ok_or_else(|| {
         ApiError::Unavailable(format!("storage `{}` isn't configured", t.storage))

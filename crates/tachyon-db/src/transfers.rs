@@ -733,34 +733,54 @@ pub async fn begin_direct_in(
     Ok(started.rows_affected() == 1)
 }
 
-/// Ends export run `attempt` of transfer `id` done, its file stored: `size` bytes hashing
-/// to `sha256`, with `counts`, kept `keep_days` from now. False when the run no longer owns
-/// it (cancelled as it ended, say).
+/// What an export's file was made with (see `finish_export`).
+pub struct Made<'a> {
+    pub size: i64,
+    pub sha256: &'a [u8],
+    pub counts: &'a Value,
+    /// The digest of its maker's rights it was read with.
+    pub rights: &'a [u8],
+}
+
+/// Ends export run `attempt` of transfer `id` done, its file stored as `made` says, kept
+/// `keep_days` from now. False when the run no longer owns it (cancelled as it ended, say).
 pub async fn finish_export(
     pool: &PgPool,
     id: Uuid,
     attempt: i32,
-    size: i64,
-    sha256: &[u8],
-    counts: &Value,
+    made: &Made<'_>,
     keep_days: i32,
 ) -> Result<bool, DbError> {
     let done = sqlx::query!(
         r#"UPDATE transfers SET state = 'done', size = $4, sha256 = $5, counts = $6,
-               finished_at = now(), expires_at = now() + make_interval(days => $7)
+               rights = $8, finished_at = now(),
+               expires_at = now() + make_interval(days => $7)
            WHERE tenant_id = $1 AND id = $2 AND attempt = $3 AND state = 'running'
              AND kind = 'export'"#,
         DEFAULT_TENANT,
         id,
         attempt,
-        size,
-        sha256,
-        counts,
+        made.size,
+        made.sha256,
+        made.counts,
         keep_days,
+        made.rights,
     )
     .execute(pool)
     .await?;
     Ok(done.rows_affected() == 1)
+}
+
+/// The digest of its maker's rights export `id` was made with, if it has one.
+pub async fn rights(pool: &PgPool, id: Uuid) -> Result<Option<Vec<u8>>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT rights FROM transfers WHERE tenant_id = $1 AND id = $2",
+        DEFAULT_TENANT,
+        id,
+    )
+    .fetch_optional(pool)
+    .await?
+    .flatten())
 }
 
 /// How many exports `created_by` has waiting or running.

@@ -1766,6 +1766,16 @@ impl Access {
     }
 
     /// The API key the caller came with, if any, which a job they schedule acts as.
+    /// The caller's account, role and abilities, when signed in.
+    pub(crate) fn identity(&self) -> Option<&tachyon_db::auth::Identity> {
+        self.principal.identity()
+    }
+
+    /// The caller's key scopes, when it's a key (or a scoped token).
+    pub(crate) fn key_scopes(&self) -> Option<&[tachyon_core::auth::Scope]> {
+        self.principal.scopes()
+    }
+
     pub(crate) fn key_id(&self) -> Option<Uuid> {
         match &self.principal {
             Principal::Key { key, .. } => Some(*key),
