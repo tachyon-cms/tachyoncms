@@ -762,3 +762,25 @@ pub async fn finish_export(
     .await?;
     Ok(done.rows_affected() == 1)
 }
+
+/// Starts export transfer `id` from `uploaded`, with `options`: running, its attempt moved
+/// on, not expiring while it runs. An export has no pass: nothing may dry-run, run or
+/// resume it as an import. False when it isn't `uploaded`.
+pub async fn begin_export_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    options: &Value,
+) -> Result<bool, DbError> {
+    let started = sqlx::query!(
+        r#"UPDATE transfers SET state = 'running', options = $3, plan = '{}', counts = '{}',
+               progress = '{}', attempt = attempt + 1, started_at = now(),
+               finished_at = NULL, expires_at = NULL
+           WHERE tenant_id = $1 AND id = $2 AND state = 'uploaded' AND kind = 'export'"#,
+        DEFAULT_TENANT,
+        id,
+        options,
+    )
+    .execute(tx)
+    .await?;
+    Ok(started.rows_affected() == 1)
+}

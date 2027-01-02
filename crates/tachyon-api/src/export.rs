@@ -689,7 +689,7 @@ pub async fn post(
     let key_id = access.key_id();
     let options = Value::Object(options);
     in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
-        if !transfers::begin_direct_in(tx, id, &options, &json!({})).await? {
+        if !transfers::begin_export_in(tx, id, &options).await? {
             return Err(ApiError::Internal("a new export wouldn't start".into()));
         }
         let job = NewJob {

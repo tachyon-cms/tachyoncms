@@ -642,11 +642,19 @@ pub async fn file(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let (t, _) = visible(&state, principal, &id).await?;
-    // An export's file holds the collection's documents: none leaves once it's turned off.
-    if t.kind == "export"
-        && let Some(c) = t.collection_id.and_then(|c| state.schemas.get_by_id(c))
-    {
+    // An export's file holds the collection's documents: none leaves once it's turned
+    // off, or its collection is gone, nor before its run is done (what's stored may be an
+    // earlier attempt's).
+    if t.kind == "export" {
+        let Some(c) = t.collection_id.and_then(|c| state.schemas.get_by_id(c)) else {
+            return Err(
+                ApiError::Conflict("The collection this exported is gone.".into()).coded("gone"),
+            );
+        };
         crate::export::allowed(&c)?;
+        if t.state != "done" {
+            return Err(ApiError::Conflict("This export isn't done yet.".into()).coded("not_done"));
+        }
     }
     let storage = state.media.storages.get(&t.storage).ok_or_else(|| {
         ApiError::Unavailable(format!("storage `{}` isn't configured", t.storage))
@@ -705,6 +713,7 @@ pub async fn dry_run(
     let actor = crate::jobs_api::actor(&principal);
     let (t, access) = visible(&state, principal, &id).await?;
     let actor = actor?;
+    import_only(&t)?;
     if t.kind != "import" || t.format == Format::Wxr.as_str() {
         return Err(ApiError::BadRequest(
             "Only a CSV or JSON import has a dry run here.".into(),
@@ -1031,6 +1040,7 @@ pub async fn run(
     let actor = crate::jobs_api::actor(&principal);
     let (t, access) = visible(&state, principal, &id).await?;
     let actor = actor?;
+    import_only(&t)?;
     let stored: Option<Options> = t
         .options
         .clone()
@@ -1134,6 +1144,7 @@ pub async fn resume(
     let actor = crate::jobs_api::actor(&principal);
     let (t, access) = visible(&state, principal, &id).await?;
     let actor = actor?;
+    import_only(&t)?;
     let real = t.progress.get("pass").and_then(Value::as_str) == Some("real");
     match t.state.as_str() {
         "running" | "dry_running" => return Err(running()),
@@ -1247,6 +1258,7 @@ pub async fn undo(
     let actor = crate::jobs_api::actor(&principal);
     let (t, access) = visible(&state, principal, &id).await?;
     let actor = actor?;
+    import_only(&t)?;
     // Held while it trashes, so no run or resume writes under it [S5].
     if let Some(now) = transfers::undo_begin(&state.pool, t.id).await? {
         return Err(match now.as_str() {
@@ -1402,6 +1414,17 @@ async fn undo_all(
             Some(r) if page.len() as i64 == REPORT_PAGE => after = Some((r.seq, r.phase.clone())),
             _ => return Ok((trashed, refused)),
         }
+    }
+}
+
+/// 400 unless transfer `t` is an import: an export is made once, by its own route, and
+/// has nothing to dry-run, run, resume or undo.
+fn import_only(t: &Transfer) -> Result<(), ApiError> {
+    match t.kind.as_str() {
+        "import" => Ok(()),
+        _ => Err(ApiError::BadRequest(
+            "An export doesn't run, resume or undo; export again instead.".into(),
+        )),
     }
 }
 

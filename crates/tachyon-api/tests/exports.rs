@@ -707,7 +707,7 @@ async fn an_export_job_reads_with_its_makers_rights_at_each_page(pool: PgPool) {
         None,
     )
     .await;
-    assert_eq!(res.status, 404, "nothing stored: {}", res.json);
+    assert_eq!(res.status, 409, "nothing to serve: {}", res.json);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -738,7 +738,7 @@ async fn a_cancelled_export_stores_nothing(pool: PgPool) {
         None,
     )
     .await;
-    assert_eq!(res.status, 404, "{}", res.json);
+    assert_eq!(res.status, 409, "nothing to serve: {}", res.json);
     let res = call(
         &site.admin,
         "DELETE",
@@ -910,5 +910,93 @@ async fn a_streamed_export_stops_when_its_collection_changes(pool: PgPool) {
     assert!(
         got.body.is_err(),
         "the rest is cut off, not read under the old rules"
+    );
+}
+
+/// An export of `products` run to its end: its transfer id.
+async fn done_export(site: &Site) -> String {
+    let res = call(&site.admin, "POST", "/api/products/export", Some(json!({}))).await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    let id = res.json["transfer"]["id"].as_str().unwrap().to_owned();
+    common::run_due(&site.pool).await;
+    let t = ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(t["state"], "done", "{t}");
+    id
+}
+
+async fn set_state(pool: &PgPool, id: &str, state: &str) {
+    sqlx::query("UPDATE transfers SET state = $2 WHERE id = $1")
+        .bind(id.parse::<Uuid>().unwrap())
+        .bind(state)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_export_never_runs_resumes_or_undoes_as_an_import(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!({})).await;
+    let id = done_export(&site).await;
+    let t = ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert!(
+        t["progress"].get("pass").is_none(),
+        "an export has no pass: {t}"
+    );
+    for state in ["failed", "cancelled", "paused", "reviewed"] {
+        set_state(&pool, &id, state).await;
+        for action in ["resume", "run", "undo", "dry-run"] {
+            let uri = format!("/api/admin/transfers/{id}/{action}");
+            let body =
+                (action == "dry-run").then(|| json!({"collection": "products", "mode": "create"}));
+            let res = call(&site.admin, "POST", &uri, body).await;
+            assert_eq!(res.status, 400, "{state} {action}: {}", res.json);
+        }
+    }
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind IN ('import', 'export') AND state = 'queued'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 0, "nothing queued");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_export_file_is_served_only_once_done_while_its_collection_is_there(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!({})).await;
+    let id = done_export(&site).await;
+    let file = format!("/api/admin/transfers/{id}/file");
+    assert_eq!(raw(&site.admin, &file).await.status, 200);
+    set_state(&pool, &id, "running").await;
+    let res = call(&site.admin, "GET", &file, None).await;
+    assert_eq!(res.status, 409, "a run under way: {}", res.json);
+    set_state(&pool, &id, "done").await;
+    let res = call(
+        &site.admin,
+        "DELETE",
+        "/api/admin/collections/products?confirm=true",
+        None,
+    )
+    .await;
+    assert!(res.status.is_success(), "{}", res.json);
+    let res = call(&site.admin, "GET", &file, None).await;
+    assert!(
+        res.status.is_client_error(),
+        "its collection is gone: {}",
+        res.json
     );
 }
