@@ -98,8 +98,7 @@ pub async fn upload(
     let access = Access::new(&state, principal, reach).await?;
     match &c {
         Some(c) => {
-            access.scope(Action::Create, &c.schema.slug)?;
-            if !access.may_create(c) {
+            if !import::may_import(&access, c, None) {
                 return Err(access.refuse());
             }
         }
@@ -252,7 +251,7 @@ async fn visible(
     let reach = c.as_deref().map_or(Reach::Nothing, Reach::From);
     let access = Access::new(state, principal, reach).await?;
     let admin = access.caller().admin && key_reaches(&access, &t, c.as_deref());
-    let creator = t.created_by == user && c.is_some_and(|c| still_may(&access, &t.kind, &c));
+    let creator = t.created_by == user && c.is_some_and(|c| still_may(&access, &t, &c));
     match admin || creator {
         true => Ok((t, access)),
         false => Err(ApiError::NotFound),
@@ -263,6 +262,9 @@ async fn visible(
 /// else's do.
 fn key_reaches(access: &Access, t: &Transfer, c: Option<&Collection>) -> bool {
     match c {
+        Some(c) if t.kind == "import" => {
+            import::key_may_import(access, &c.schema.slug, import::mode_of(t))
+        }
         Some(c) => access.scope(action_of(&t.kind), &c.schema.slug).is_ok(),
         None => access.scope(Action::Schemas, "").is_ok(),
     }
@@ -276,11 +278,11 @@ fn action_of(kind: &str) -> Action {
     }
 }
 
-/// Whether the caller may still do on `c` what a transfer of `kind` did: create in it for
-/// an import, read some of it for an export, a key's scope included.
-fn still_may(access: &Access, kind: &str, c: &Collection) -> bool {
-    match action_of(kind) {
-        Action::Create => access.may_create(c),
+/// Whether the caller may still do on `c` what transfer `t` does: import in its mode
+/// (`import::may_import`), or read some of it for an export, a key's scope included.
+fn still_may(access: &Access, t: &Transfer, c: &Collection) -> bool {
+    match action_of(&t.kind) {
+        Action::Create => import::may_import(access, c, import::mode_of(t)),
         action => access.permits_any(action, c),
     }
 }
@@ -360,10 +362,11 @@ pub async fn list(
     // Where the caller's transfers stay theirs to see (`visible`).
     let reached = |action: Action| -> Vec<Uuid> {
         all.iter()
-            .filter(|c| match admin {
-                true => access.scope(action, &c.schema.slug).is_ok(),
-                false if action == Action::Create => access.may_create(c),
-                false => access.permits_any(action, c),
+            .filter(|c| match (admin, action) {
+                (true, Action::Create) => import::key_may_import(&access, &c.schema.slug, None),
+                (true, _) => access.scope(action, &c.schema.slug).is_ok(),
+                (false, Action::Create) => import::may_import(&access, c, None),
+                (false, _) => access.permits_any(action, c),
             })
             .map(|c| c.id)
             .collect()
@@ -692,6 +695,9 @@ pub async fn dry_run(
     }
     let mut options = options_of(serde_json::from_slice(&body), None)?;
     let c = crate::documents::collection(&state, &options.collection)?;
+    if !import::may_import(&access, &c, Some(options.mode)) {
+        return Err(access.refuse());
+    }
     if t.collection_id != Some(c.id) {
         return Err(ApiError::Validation(vec![FieldError {
             path: "collection".into(),
@@ -807,8 +813,7 @@ pub async fn import_rows(
     let dry = q.dry_run.unwrap_or(false);
     let c = crate::documents::collection(&state, &slug)?;
     let access = Access::new(&state, principal, Reach::From(&c)).await?;
-    access.scope(Action::Create, &c.schema.slug)?;
-    if !access.may_create(&c) {
+    if !import::may_import(&access, &c, None) {
         return Err(access.refuse());
     }
     storage(&state)?;
@@ -830,6 +835,9 @@ pub async fn import_rows(
         false => rows_spool(&state, req).await?,
     };
     let mut options = options_of(Ok(options), Some(&slug))?;
+    if !import::may_import(&access, &c, Some(options.mode)) {
+        return Err(access.refuse());
+    }
     if options.collection != slug {
         return Err(ApiError::Validation(vec![FieldError {
             path: "collection".into(),

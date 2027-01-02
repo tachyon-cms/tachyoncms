@@ -34,6 +34,52 @@ use crate::{ApiError, AppState};
 /// The job kind that runs an import, its dry run or its real run.
 pub(crate) const KIND: &str = "import";
 
+/// Whether the caller may import into `c` in `mode`: create for `create`, update for
+/// `update`, both for `upsert`; either, when the mode isn't chosen yet (an upload, or a
+/// transfer before its dry run). Update is judged per document by the write core: here,
+/// only that some update is allowed. A key's scopes count, as `allows` counts them.
+pub(crate) fn may_import(
+    access: &crate::access::Access,
+    c: &Collection,
+    mode: Option<map::Mode>,
+) -> bool {
+    let create = access.may_create(c);
+    let update = access.allows(tachyon_core::auth::Action::Update, c)
+        != tachyon_core::access::Compiled::Deny;
+    match mode {
+        None => create || update,
+        Some(map::Mode::Create) => create,
+        Some(map::Mode::Update) => update,
+        Some(map::Mode::Upsert) => create && update,
+    }
+}
+
+/// `may_import` by a key's scopes alone, whatever its owner's rules: what an Admin's key
+/// must reach to see an import of `slug`.
+pub(crate) fn key_may_import(
+    access: &crate::access::Access,
+    slug: &str,
+    mode: Option<map::Mode>,
+) -> bool {
+    use tachyon_core::auth::Action;
+    let create = access.scope(Action::Create, slug).is_ok();
+    let update = access.scope(Action::Update, slug).is_ok();
+    match mode {
+        None => create || update,
+        Some(map::Mode::Create) => create,
+        Some(map::Mode::Update) => update,
+        Some(map::Mode::Upsert) => create && update,
+    }
+}
+
+/// The mode transfer `t`'s options choose, once it has them.
+pub(crate) fn mode_of(t: &Transfer) -> Option<map::Mode> {
+    let options = t.options.as_ref()?;
+    serde_json::from_value::<Options>(options.clone())
+        .ok()
+        .map(|o| o.mode)
+}
+
 /// How long a batch reads before it writes what it has, however few rows.
 const BATCH_READING: Duration = Duration::from_secs(2);
 /// The most problems a dry run's plan lists; the ledger holds every one.

@@ -83,7 +83,7 @@ async fn importer(run: &Run) -> Result<Result<Access, String>, JobError> {
         .await
         .map_err(fault)?;
     let slug = &run.c.schema.slug;
-    if access.scope(Action::Create, slug).is_err() || !access.may_create(&run.c) {
+    if !crate::import::may_import(&access, &run.c, Some(run.options.mode)) {
         return Ok(Err(format!(
             "The account or key that made this import may no longer import into {slug}."
         )));

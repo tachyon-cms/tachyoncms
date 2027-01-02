@@ -1765,3 +1765,45 @@ async fn a_ledger_row_is_timed_by_its_documents_write(pool: PgPool) {
     .await;
     assert_eq!(off, 0);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_import_takes_the_rights_its_mode_needs(pool: PgPool) {
+    let site = site(&pool).await;
+    let schema = json!({"slug": "products", "access": {"create": {"role": ["admin"]}}, "fields": [
+        {"name": "sku", "type": "text", "unique": true}, {"name": "title", "type": "text"},
+        {"name": "price", "type": "number"}]});
+    ok(&site.admin, "POST", "/api/admin/collections", Some(schema)).await;
+    common::run_due(&pool).await;
+    let create = json!({"collection": "products", "mode": "create"});
+    import(&site, &site.admin, &csv_of(&["S-1,One,1"]), &create, true).await;
+    // An editor may change products but not create them: an update import is theirs.
+    let editor = site.as_role("editor@example.com", "editor").await;
+    let update = json!({"collection": "products", "mode": "update", "matchField": "sku"});
+    let id = import(&site, &editor, &csv_of(&["S-1,Won,1"]), &update, true).await;
+    assert_eq!(
+        transfer(&editor, &id).await["counts"],
+        json!({"updated": 1})
+    );
+    for mode in ["create", "upsert"] {
+        let options = json!({"collection": "products", "mode": mode, "matchField": "sku"});
+        let id = upload(&editor, "products", "p.csv", &csv_of(&["S-2,Two,2"])).await;
+        let res = dry_run(&editor, &id, &options).await;
+        assert_eq!(res.status, 403, "{mode}: {}", res.json);
+    }
+    let res = call(
+        &editor,
+        "POST",
+        "/api/products/import",
+        Some(json!({"rows": [{"sku": "S-1", "title": "Once"}], "options": update})),
+    )
+    .await;
+    assert_eq!(res.status, 200, "one-shot update: {}", res.json);
+    let res = call(
+        &editor,
+        "POST",
+        "/api/products/import",
+        Some(json!({"rows": [{"sku": "S-3"}], "options": create})),
+    )
+    .await;
+    assert_eq!(res.status, 403, "one-shot create: {}", res.json);
+}
