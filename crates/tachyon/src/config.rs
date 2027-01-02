@@ -187,7 +187,7 @@ pub struct ImportSettings {
     pub batch_rows: usize,
     pub inline_rows: usize,
     pub atomic_rows: usize,
-    /// The rows of an all-or-nothing import, in bytes: `64MiB`.
+    /// The rows of an all-or-nothing import, in bytes: `64MiB`, at least `max_row_bytes`.
     pub atomic_bytes: String,
     /// At least `max_rows`.
     pub planned_entries: usize,
@@ -1329,14 +1329,24 @@ impl Config {
                 i.planned_entries, i.max_rows
             ));
         }
+        let (max_row_bytes, atomic_bytes) = (
+            size("max_row_bytes", &i.max_row_bytes)?,
+            size("atomic_bytes", &i.atomic_bytes)?,
+        );
+        // An all-or-nothing import must take at least one row of the largest kind.
+        if atomic_bytes < max_row_bytes {
+            return Err(format!(
+                "import.atomic_bytes is {atomic_bytes}; it has to be at least max_row_bytes ({max_row_bytes})"
+            ));
+        }
         Ok(ImportConfig {
             max_file_size: size("max_file_size", &i.max_file_size)?,
             max_rows: i.max_rows,
-            max_row_bytes: size("max_row_bytes", &i.max_row_bytes)?,
+            max_row_bytes,
             batch_rows: i.batch_rows,
             inline_rows: i.inline_rows,
             atomic_rows: i.atomic_rows,
-            atomic_bytes: size("atomic_bytes", &i.atomic_bytes)?,
+            atomic_bytes,
             planned_entries: i.planned_entries,
             media_concurrency: i.media_concurrency,
             max_media_bytes: size("max_media_bytes", &i.max_media_bytes)?,
@@ -2067,6 +2077,14 @@ mod tests {
             (
                 "planned_entries = 10\nmax_rows = 11",
                 "import.planned_entries is 10; it has to be at least max_rows (11)",
+            ),
+            (
+                "atomic_bytes = \"1B\"",
+                "import.atomic_bytes is 1; it has to be at least max_row_bytes (1048576)",
+            ),
+            (
+                "atomic_bytes = \"1KiB\"\nmax_row_bytes = \"2KiB\"",
+                "import.atomic_bytes is 1024; it has to be at least max_row_bytes (2048)",
             ),
             (
                 "atomic_bytes = \"lots\"",
