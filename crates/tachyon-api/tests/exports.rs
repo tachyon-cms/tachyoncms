@@ -849,3 +849,66 @@ async fn users_export_never_has_credentials(pool: PgPool) {
     let rows = rows_of(&raw(&site.admin, "/api/users/export").await.text());
     assert_eq!(rows.len(), 3, "the header and both profiles: {rows:?}");
 }
+
+/// `products` with `price` readable by Admins only, as a schema change mid-export makes it.
+async fn hide_price(site: &Site, schema: &Value) {
+    let mut changed = schema.clone();
+    changed["fields"][1]["access"] = json!({"read": {"role": ["admin"]}});
+    ok(
+        &site.admin,
+        "PUT",
+        "/api/admin/collections/products",
+        Some(json!({"schema": changed})),
+    )
+    .await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_export_job_stops_when_its_collection_changes(pool: PgPool) {
+    let site = site(&pool).await;
+    let schema = products(&site, json!({})).await;
+    let c = many(&pool, "products", 150).await;
+    let author = site.as_role("author@example.com", "author").await;
+    let res = call(
+        &author,
+        "POST",
+        "/api/products/export",
+        Some(json!({"format": "json"})),
+    )
+    .await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    let id = res.json["transfer"]["id"].as_str().unwrap().to_owned();
+    between_pages(&site, c, async || hide_price(&site, &schema).await).await;
+    let t = ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(t["state"], "failed", "{t}");
+    assert_eq!(
+        t["plan"]["error"]["message"], "The collection changed during the export; export again.",
+        "{t}"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_streamed_export_stops_when_its_collection_changes(pool: PgPool) {
+    let site = site(&pool).await;
+    let schema = products(&site, json!({})).await;
+    let c = many(&pool, "products", 150).await;
+    let author = site.as_role("author@example.com", "author").await;
+    let pause = tachyon_api::pause_next_export_page(c);
+    let reading =
+        tokio::spawn(async move { raw(&author, "/api/products/export?format=json").await });
+    pause.reached().await;
+    hide_price(&site, &schema).await;
+    pause.resume();
+    let got = reading.await.unwrap();
+    assert_eq!(got.status, 200, "the first page made it");
+    assert!(
+        got.body.is_err(),
+        "the rest is cut off, not read under the old rules"
+    );
+}

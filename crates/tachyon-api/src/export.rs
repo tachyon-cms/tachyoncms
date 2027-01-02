@@ -450,6 +450,12 @@ impl Pages {
         if fails_now(self.c.id, self.read - 1) {
             return Err(ApiError::Unavailable("the database went away".into()));
         }
+        // Rules are read from `self.c`: one changed since the first page (a field's read
+        // rule, the collection's) would go on being read under the old ones.
+        match self.state.schemas.get_by_id(self.c.id) {
+            Some(now) if now.schema_version == self.c.schema_version => {}
+            _ => return Err(changed_during()),
+        }
         let Json(mut body) =
             crate::documents::list_page(&self.state, access, self.c.clone(), &self.p, self.offset)
                 .await?;
@@ -476,6 +482,13 @@ impl Pages {
         }
         Ok((docs, more))
     }
+}
+
+/// An export whose collection changed after its first page: it stops rather than read on
+/// under the rules it started with.
+fn changed_during() -> ApiError {
+    ApiError::Conflict("The collection changed during the export; export again.".into())
+        .coded("changed")
 }
 
 fn csv_row(out: &mut Vec<u8>, cells: &[String]) -> Result<(), ApiError> {
@@ -820,11 +833,11 @@ async fn write(
         let bytes = match pages.next(&access).await {
             Ok(Some(bytes)) => bytes,
             Ok(None) => break,
-            Err(e @ (ApiError::Forbidden(_) | ApiError::Unauthorized(_) | ApiError::NotFound)) => {
-                return Ok(Err(problem_text(e)));
+            // A fault is worth another try; anything else is why the export can't go on.
+            Err(e @ (ApiError::Internal(_) | ApiError::Unavailable(_) | ApiError::Busy { .. })) => {
+                return Err(fault(e));
             }
-            Err(ApiError::BadRequest(m)) => return Ok(Err(m)),
-            Err(e) => return Err(fault(e)),
+            Err(e) => return Ok(Err(problem_text(e))),
         };
         hash.update(&bytes);
         size += bytes.len() as u64;
