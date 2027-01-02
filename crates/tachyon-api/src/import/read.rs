@@ -39,6 +39,10 @@ const PREVIEW_BYTES: u64 = 8 << 20;
 const PREVIEW_ROWS: usize = 5;
 /// Objects a JSON preview takes its columns from.
 const PREVIEW_KEYS_FROM: usize = 100;
+/// Post types a WordPress export's preview counts apart; the rest count as `other`.
+const PREVIEW_TYPES: usize = 100;
+/// The longest post type name a preview shows, in bytes.
+const PREVIEW_TYPE_LEN: usize = 64;
 const WXR_NAMESPACE: &[u8] = b"xmlns:wp=\"http://wordpress.org/export/";
 const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
 
@@ -152,7 +156,15 @@ fn wxr_preview(read: impl BufRead) -> Result<Value, ApiError> {
     for item in wxr::Reader::new(read) {
         match item {
             Ok(wxr::Item::Site(s)) => site = s,
-            Ok(wxr::Item::Post(p)) => *counts.entry(p.post_type).or_default() += 1,
+            Ok(wxr::Item::Post(p)) => {
+                // The file names its post types, so both their number and length are capped.
+                let mut key = p.post_type;
+                key.truncate(key.floor_char_boundary(PREVIEW_TYPE_LEN));
+                if counts.len() >= PREVIEW_TYPES && !counts.contains_key(&key) {
+                    key = "other".into();
+                }
+                *counts.entry(key).or_default() += 1
+            }
             Ok(_) => {}
             Err(e) => {
                 return Err(ApiError::Validation(vec![tachyon_core::FieldError {
@@ -399,5 +411,37 @@ mod tests {
         file.write_all(&xml[..xml.len() / 2]).unwrap();
         let e = preview(file.path(), Format::Wxr, false).unwrap_err();
         assert_eq!(e.problem().0.as_u16(), 422);
+    }
+
+    #[test]
+    fn a_wxr_preview_caps_its_post_types() {
+        let item = |t: &str| {
+            format!("<item><wp:post_id>1</wp:post_id><wp:post_type>{t}</wp:post_type></item>")
+        };
+        let long = format!("{}\u{e9}tail", "a".repeat(63));
+        let items: String = (0..150)
+            .map(|i| item(&format!("t{i:03}")))
+            .chain([item(&long)])
+            .collect();
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><rss xmlns:wp="http://wordpress.org/export/1.2/"><channel><wp:wxr_version>1.2</wp:wxr_version>{items}</channel></rss>"#
+        );
+        let p = preview_of(xml.as_bytes(), Format::Wxr);
+        let counts = p["counts"].as_object().unwrap();
+        assert_eq!(counts.len(), 101);
+        assert_eq!(counts["other"], 51);
+        assert!(counts.keys().all(|k| k.len() <= 64));
+
+        let items: String = [item(&long), item("post")].concat();
+        let xml = xml.replace(
+            &xml[xml.find("<item>").unwrap()..xml.rfind("</item>").unwrap() + 7],
+            &items,
+        );
+        let p = preview_of(xml.as_bytes(), Format::Wxr);
+        assert_eq!(
+            p["counts"][&"a".repeat(63)],
+            1,
+            "cut at a character boundary"
+        );
     }
 }
