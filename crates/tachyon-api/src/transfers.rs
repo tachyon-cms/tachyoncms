@@ -365,9 +365,11 @@ pub async fn list(
     let reached = |action: Action| -> Vec<Uuid> {
         all.iter()
             .filter(|c| match (admin, action) {
-                (true, Action::Create) => import::key_may_import(&access, &c.schema.slug, None),
                 (true, _) => access.scope(action, &c.schema.slug).is_ok(),
-                (false, Action::Create) => import::may_import(&access, c, None),
+                (false, Action::Create) => access.may_create(c),
+                (false, Action::Update) => {
+                    access.allows(Action::Update, c) != tachyon_core::access::Compiled::Deny
+                }
                 (false, _) => access.permits_any(action, c),
             })
             .map(|c| c.id)
@@ -382,7 +384,9 @@ pub async fn list(
             .collection
             .map(|slug| state.schemas.get(&slug).map_or(Uuid::nil(), |c| c.id)),
         scoped: !admin || access.scope(Action::Schemas, "").is_err(),
+        // Each import judged by its own mode, as `visible` judges it.
         imports: reached(Action::Create),
+        import_updates: reached(Action::Update),
         exports: reached(Action::Read),
     };
     let (rows, total) = transfers::list(&state.pool, &filter, page, limit).await?;

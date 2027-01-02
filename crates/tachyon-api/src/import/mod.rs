@@ -670,7 +670,9 @@ async fn read_and_write(
     Ok(outcome)
 }
 
-/// Bytes of rows read ahead of the batch being written.
+/// Bytes of rows read ahead of the batch being written, counted as each row's raw bytes in
+/// the file: its parsed cells take more. A batch itself holds up to `batch_rows` rows of
+/// up to `max_row_bytes` each, which those settings size.
 const READ_AHEAD_BYTES: usize = 16 << 20;
 
 /// A row as read ahead, with the share of the read-ahead's bytes it holds until dropped.

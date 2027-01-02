@@ -57,7 +57,8 @@ pub struct NewTransfer<'a> {
 }
 
 /// Which transfers `list` answers. `created_by` `None` is everyone's. With `scoped`, only
-/// imports into `imports` and exports of `exports`: what a key's scopes reach.
+/// imports their mode reaches, as `import::may_import` judges one, where the caller may
+/// create (`imports`) or update (`import_updates`), and exports of `exports`.
 #[derive(Debug, Default)]
 pub struct ListFilter {
     pub created_by: Option<Uuid>,
@@ -66,6 +67,7 @@ pub struct ListFilter {
     pub collection_id: Option<Uuid>,
     pub scoped: bool,
     pub imports: Vec<Uuid>,
+    pub import_updates: Vec<Uuid>,
     pub exports: Vec<Uuid>,
 }
 
@@ -157,7 +159,11 @@ pub async fn list(
              AND ($3::text IS NULL OR kind = $3)
              AND ($4::text IS NULL OR state = $4)
              AND ($5::uuid IS NULL OR collection_id = $5)
-             AND (NOT $6 OR (kind = 'import' AND collection_id = ANY($7))
+             AND (NOT $6 OR (kind = 'import' AND CASE options ->> 'mode'
+                                 WHEN 'create' THEN collection_id = ANY($7)
+                                 WHEN 'update' THEN collection_id = ANY($11)
+                                 WHEN 'upsert' THEN collection_id = ANY($7) AND collection_id = ANY($11)
+                                 ELSE collection_id = ANY($7) OR collection_id = ANY($11) END)
                          OR (kind = 'export' AND collection_id = ANY($8)))
            ORDER BY created_at DESC, id DESC
            LIMIT $9 OFFSET $10"#,
@@ -171,6 +177,7 @@ pub async fn list(
         &filter.exports,
         limit,
         (page - 1).saturating_mul(limit),
+        &filter.import_updates,
     )
     .fetch_all(pool)
     .await?;
@@ -181,7 +188,11 @@ pub async fn list(
              AND ($3::text IS NULL OR kind = $3)
              AND ($4::text IS NULL OR state = $4)
              AND ($5::uuid IS NULL OR collection_id = $5)
-             AND (NOT $6 OR (kind = 'import' AND collection_id = ANY($7))
+             AND (NOT $6 OR (kind = 'import' AND CASE options ->> 'mode'
+                                 WHEN 'create' THEN collection_id = ANY($7)
+                                 WHEN 'update' THEN collection_id = ANY($9)
+                                 WHEN 'upsert' THEN collection_id = ANY($7) AND collection_id = ANY($9)
+                                 ELSE collection_id = ANY($7) OR collection_id = ANY($9) END)
                          OR (kind = 'export' AND collection_id = ANY($8)))"#,
         DEFAULT_TENANT,
         filter.created_by,
@@ -191,6 +202,7 @@ pub async fn list(
         filter.scoped,
         &filter.imports,
         &filter.exports,
+        &filter.import_updates,
     )
     .fetch_one(pool)
     .await?;
@@ -360,7 +372,8 @@ pub async fn insert_rows_in(
 }
 
 /// When transfer `id`'s ledger row `(pass, phase, seq)` was written, in `tx`: the
-/// `updated_at` the import gave the row's document. `None` for a dry run's row, or for no
+/// `updated_at` the import gave the row's document, which is `now()`, the start of its
+/// batch's transaction, not the moment of the write. `None` for a dry run's row, or for no
 /// such row.
 pub async fn written_at_in(
     tx: &mut PgConnection,

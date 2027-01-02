@@ -1914,3 +1914,43 @@ async fn the_plan_counts_rows_over_several_lines(pool: PgPool) {
         );
     }
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_list_judges_an_import_by_its_mode_as_its_page_does(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut schema = products(&site, json!([])).await;
+    let editor = site.as_role("editor@example.com", "editor").await;
+    let create = json!({"collection": "products", "mode": "create"});
+    let made = import(&site, &editor, &csv_of(&["S-1,One,1"]), &create, false).await;
+    let fresh = upload(&editor, "products", "p.csv", &csv_of(&["S-2,Two,2"])).await;
+    // The editor may update products still, but no longer create them.
+    schema["access"] = json!({"create": {"role": ["admin"]}});
+    ok(
+        &site.admin,
+        "PUT",
+        "/api/admin/collections/products",
+        Some(json!({"schema": schema})),
+    )
+    .await;
+    let page = call(
+        &editor,
+        "GET",
+        &format!("/api/admin/transfers/{made}"),
+        None,
+    )
+    .await;
+    assert_eq!(page.status, 404, "{}", page.json);
+    let list = ok(&editor, "GET", "/api/admin/transfers", None).await;
+    let ids: Vec<&str> = list["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![fresh.as_str()],
+        "the create import goes, the one with no mode stays"
+    );
+    assert_eq!(list["totalDocs"], 1);
+}

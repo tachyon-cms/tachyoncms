@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, kind, format, collection_id, state, options, plan, attempt, storage, key,\n                  filename, size, sha256, counts, progress, job_id, created_by, key_id,\n                  created_at, started_at, finished_at, expires_at\n           FROM transfers\n           WHERE tenant_id = $1\n             AND ($2::uuid IS NULL OR created_by = $2)\n             AND ($3::text IS NULL OR kind = $3)\n             AND ($4::text IS NULL OR state = $4)\n             AND ($5::uuid IS NULL OR collection_id = $5)\n             AND (NOT $6 OR (kind = 'import' AND collection_id = ANY($7))\n                         OR (kind = 'export' AND collection_id = ANY($8)))\n           ORDER BY created_at DESC, id DESC\n           LIMIT $9 OFFSET $10",
+  "query": "SELECT id, kind, format, collection_id, state, options, plan, attempt, storage, key,\n                  filename, size, sha256, counts, progress, job_id, created_by, key_id,\n                  created_at, started_at, finished_at, expires_at\n           FROM transfers\n           WHERE tenant_id = $1\n             AND ($2::uuid IS NULL OR created_by = $2)\n             AND ($3::text IS NULL OR kind = $3)\n             AND ($4::text IS NULL OR state = $4)\n             AND ($5::uuid IS NULL OR collection_id = $5)\n             AND (NOT $6 OR (kind = 'import' AND CASE options ->> 'mode'\n                                 WHEN 'create' THEN collection_id = ANY($7)\n                                 WHEN 'update' THEN collection_id = ANY($11)\n                                 WHEN 'upsert' THEN collection_id = ANY($7) AND collection_id = ANY($11)\n                                 ELSE collection_id = ANY($7) OR collection_id = ANY($11) END)\n                         OR (kind = 'export' AND collection_id = ANY($8)))\n           ORDER BY created_at DESC, id DESC\n           LIMIT $9 OFFSET $10",
   "describe": {
     "columns": [
       {
@@ -257,7 +257,8 @@
         "UuidArray",
         "UuidArray",
         "Int8",
-        "Int8"
+        "Int8",
+        "UuidArray"
       ]
     },
     "nullable": [
@@ -285,5 +286,5 @@
       true
     ]
   },
-  "hash": "511d427f39eaebfcbe14f97f2c51ffeb768cb496a1ef586c87687ae424742656"
+  "hash": "1928395587a37d62daca4f98b246a96a8fe76b418d40fad66dc85b9eced0bcfe"
 }
