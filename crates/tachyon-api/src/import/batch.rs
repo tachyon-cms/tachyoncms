@@ -34,9 +34,6 @@ use tachyon_core::access::Compiled;
 /// ids a backend caches, with room for the write core's own [M7].
 pub(crate) const REPLAY_ROWS: usize = 50;
 
-/// The most of a source key the ledger keeps.
-const KEY_CHARS: usize = 200;
-
 /// An import's run: who it writes as, where, how, and the transfer attempt it owns.
 pub(crate) struct Run {
     pub state: AppState,
@@ -214,7 +211,7 @@ pub(crate) fn prepare_rows(
                     return out;
                 }
                 (Some(key), true) => {
-                    if let Some(first) = seen.see(key, line, cap) {
+                    if let Some(first) = seen.see(&plan::ledger_key(key), line, cap) {
                         out.body = Err(vec![FieldError {
                             path: column,
                             message: plan::duplicate(line, &field, first),
@@ -596,7 +593,7 @@ fn ledger(run: &Run, done: &[Done]) -> Vec<LedgerRow> {
             phase: "write".into(),
             seq: i32::try_from(d.seq).unwrap_or(i32::MAX),
             line: i32::try_from(d.line).ok(),
-            source_key: d.key.as_ref().map(|k| k.chars().take(KEY_CHARS).collect()),
+            source_key: d.key.as_deref().map(plan::ledger_key),
             outcome: d.outcome.into(),
             collection_id: Some(run.c.id),
             document_id: d.document,

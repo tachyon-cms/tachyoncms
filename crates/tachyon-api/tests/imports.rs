@@ -1375,3 +1375,41 @@ async fn a_duplicate_key_across_a_resume_is_still_told(pool: PgPool) {
         "{failed:?}"
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn long_keys_that_start_alike_stay_apart_across_a_resume(pool: PgPool) {
+    let site = site_with(&pool, batched()).await;
+    products(&site, json!([])).await;
+    // Every sku shares its first 200 characters: only what follows tells them apart.
+    let head = "S".repeat(200);
+    let mut rows: Vec<String> = (1..=120)
+        .map(|i| format!("{head}-{i},Thing {i},{i}"))
+        .collect();
+    rows[99] = format!("{head}-10,Again,1");
+    let file = csv_of(&rows.iter().map(String::as_str).collect::<Vec<_>>());
+    let options = json!({"collection": "products", "mode": "upsert", "matchField": "sku"});
+    let id = import(&site, &site.admin, &file, &options, false).await;
+    let pause = tachyon_api::pause_next_batch(id.parse().unwrap());
+    assert_eq!(run(&site.admin, &id).await.status, 202);
+    due_now(&pool).await;
+    pause.reached().await;
+    let cancel = cancel_while_paused(&site, &id).await;
+    pause.resume();
+    assert_eq!(cancel.await.unwrap().status, 200);
+    common::run_due(&pool).await;
+    let uri = format!("/api/admin/transfers/{id}/resume");
+    assert_eq!(call(&site.admin, "POST", &uri, None).await.status, 202);
+    common::run_due(&pool).await;
+    let failed: Vec<Value> = ledger(&site.admin, &id, "real")
+        .await
+        .into_iter()
+        .filter(|r| r["outcome"] == "failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "only the true duplicate: {failed:?}");
+    assert_eq!(failed[0]["line"], 101);
+    assert!(
+        failed[0]["notes"].to_string().contains("line 11"),
+        "{failed:?}"
+    );
+    assert_eq!(documents(&pool).await, 119);
+}

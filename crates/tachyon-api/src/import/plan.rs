@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
 use sqlx::PgConnection;
 use tachyon_core::{Field, FieldError, FieldKind, data_fields};
 use tachyon_db::collections::Collection;
@@ -104,8 +105,25 @@ impl Planned {
     }
 }
 
-/// The line each match value was first seen on, so a later row with the same one is that
-/// row's error ("line 14 has the same sku as line 9"), however many batches apart. Holds at
+/// The longest source key the ledger holds.
+pub(crate) const KEY_CHARS: usize = 200;
+
+/// Match key `key` as the ledger keeps it: as given under `KEY_CHARS` characters, else its
+/// head, `#` and its SHA-256, exactly `KEY_CHARS` long. Two keys never share a form (short
+/// ones are never that long), so the keys a resumed run reads back from the ledger still
+/// tell a duplicate from a key that only starts the same way.
+pub(crate) fn ledger_key(key: &str) -> String {
+    if key.chars().count() < KEY_CHARS {
+        return key.to_owned();
+    }
+    let hash = hex::encode(Sha256::digest(key.as_bytes()));
+    let head: String = key.chars().take(KEY_CHARS - 1 - hash.len()).collect();
+    format!("{head}#{hash}")
+}
+
+/// The line each match value was first seen on (in its `ledger_key` form), so a later row
+/// with the same one is that row's error ("line 14 has the same sku as line 9"), however
+/// many batches apart. Holds at
 /// most `cap` values; past that, later duplicates go unnoticed here and meet the write's
 /// own checks.
 #[derive(Debug, Default)]
@@ -455,6 +473,33 @@ mod tests {
         let mut full = SeenKeys::default();
         assert_eq!(full.see("x", 1, 0), None);
         assert_eq!(full.see("x", 2, 0), None, "past its cap it notes nothing");
+    }
+
+    #[test]
+    fn a_long_key_keeps_its_own_ledger_form() {
+        assert_eq!(ledger_key("A-1"), "A-1");
+        let short = "x".repeat(KEY_CHARS - 1);
+        assert_eq!(
+            ledger_key(&short),
+            short,
+            "under the cut it's kept as given"
+        );
+        let (a, b) = ("k".repeat(KEY_CHARS) + "1", "k".repeat(KEY_CHARS) + "2");
+        let (la, lb) = (ledger_key(&a), ledger_key(&b));
+        assert_ne!(la, lb, "keys that share the first {KEY_CHARS} characters");
+        assert_eq!(la.chars().count(), KEY_CHARS);
+        assert_eq!(ledger_key(&a), la, "the same key, the same form");
+        assert_ne!(
+            ledger_key(&la),
+            la,
+            "a key spelled as a long one's form is hashed too"
+        );
+        let wide = "é".repeat(KEY_CHARS);
+        assert_eq!(
+            ledger_key(&wide).chars().count(),
+            KEY_CHARS,
+            "cut by characters"
+        );
     }
 
     #[test]
