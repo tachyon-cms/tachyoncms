@@ -60,7 +60,7 @@ impl Plan {
                         plan.updates.insert(c.to_owned());
                     }
                 }
-                Matched::Failed(_) => continue,
+                Matched::Failed(_) | Matched::Skipped(_) => continue,
             }
             if r.schema.drafts() {
                 plan.touched_drafts.insert(c.to_owned());

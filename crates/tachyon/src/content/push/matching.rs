@@ -21,6 +21,8 @@ pub enum Matched {
         said: Option<String>,
     },
     Failed(String),
+    /// Left out by `--mode`, and why: not written, and not a failure.
+    Skipped(String),
 }
 
 /// The longest URL a slug lookup sends (spec M8).
@@ -56,18 +58,19 @@ impl From<&str> for Why {
     }
 }
 
-/// Matches each file to a server document, in D5's one order: its `id`, then its slug, else
-/// a create. Only reads: every file that can't be matched safely fails before any write.
+/// Matches each file to a server document, in D5's one order: its `id`, then its slug (or
+/// the unique `match_field`'s value, where given), else a create. Only reads: every file that can't be matched safely fails before any write.
 /// An unreachable server, a refused path or a refused key stops the run (spec D15).
 pub async fn match_all(
     client: &Client,
     site: &Site,
     inputs: &[Input],
+    match_field: Option<&str>,
 ) -> Result<Vec<Matched>, Fatal> {
     let mut out = Vec::with_capacity(inputs.len());
     // shortcut: one file at a time; run them concurrently if big pushes are slow
     for input in inputs {
-        out.push(match match_one(client, site, input).await {
+        out.push(match match_one(client, site, input, match_field).await {
             Ok(m) => m,
             Err(Why::File(why)) => Matched::Failed(why),
             Err(Why::Stop(f)) => return Err(f),
@@ -151,7 +154,7 @@ pub async fn match_all(
             Matched::Create { .. } => (input.id.map(|id| format!("{c}/{id}")).into_iter())
                 .chain(slug)
                 .collect(),
-            Matched::Failed(_) => vec![],
+            Matched::Failed(_) | Matched::Skipped(_) => vec![],
         };
         for k in keys {
             match seen.get(&k) {
@@ -216,7 +219,12 @@ pub(super) fn held(input: &Input, id: &str, file: &str) -> String {
     format!("{named} is still the slug of {id}, whose rename in {file} failed")
 }
 
-pub(super) async fn match_one(client: &Client, site: &Site, input: &Input) -> Result<Matched, Why> {
+pub(super) async fn match_one(
+    client: &Client,
+    site: &Site,
+    input: &Input,
+    match_field: Option<&str>,
+) -> Result<Matched, Why> {
     let c = input.collection.as_str();
     if c == "globals" {
         let name = input.slug.as_deref().unwrap_or_default();
@@ -267,23 +275,39 @@ pub(super) async fn match_one(client: &Client, site: &Site, input: &Input) -> Re
         }
     }
 
-    let Some(field) = r.schema.slug_field() else {
-        return match (input.id, site.allow_id_on_create) {
-            (Some(_), true) => Ok(Matched::Create {
-                send_id: true,
-                said: None,
-            }),
-            (Some(_), false) => Err(format!(
-                "this server doesn't take ids on create and {c} has no slug field; turn on allow_id_on_create, or add a slug field"
-            ).into()),
-            (None, _) => Err(format!("add a slug field to {c}, or an `id`").into()),
-        };
+    // The field a file is found by, as the server names it, what it's called in a line,
+    // and the file's value of it.
+    let (field, what, value) = match match_field {
+        // `push` checked the field is unique in every collection folder pushed.
+        Some(f) => {
+            let value = match input.fields.get(f) {
+                Some(Value::String(s)) if !s.is_empty() => s.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => return Err(format!("the file has no {f} to match by").into()),
+            };
+            (f, f, value)
+        }
+        None => {
+            let Some(field) = r.schema.slug_field() else {
+                return match (input.id, site.allow_id_on_create) {
+                    (Some(_), true) => Ok(Matched::Create {
+                        send_id: true,
+                        said: None,
+                    }),
+                    (Some(_), false) => Err(format!(
+                        "this server doesn't take ids on create and {c} has no slug field; turn on allow_id_on_create, or add a slug field"
+                    ).into()),
+                    (None, _) => Err(format!("add a slug field to {c}, or an `id`").into()),
+                };
+            };
+            // read_document always names a document in a slug collection
+            let slug = input.slug.as_deref().ok_or("the file names no slug")?;
+            (field.name.as_str(), "slug", slug.to_owned())
+        }
     };
-    // read_document always names a document in a slug collection
-    let slug = input.slug.as_deref().ok_or("the file names no slug")?;
+    let slug = value.as_str();
     let list = format!(
-        "{base}?where[{}][equals]={}&depth=0&limit={MAX_IN}",
-        field.name,
+        "{base}?where[{field}][equals]={}&depth=0&limit={MAX_IN}",
         encode(slug)
     );
     // A draft list falls back to the published copy where the draft is hidden: such a hit
@@ -311,12 +335,12 @@ pub(super) async fn match_one(client: &Client, site: &Site, input: &Input) -> Re
         [doc] => {
             let found = doc["id"].as_str().unwrap_or_default();
             let said = (input.id.filter(|was| was.to_string() != found))
-                .map(|_| format!("matched by slug; its id here is {found}"));
+                .map(|_| format!("matched by {what}; its id here is {found}"));
             return existing(doc.clone(), said);
         }
         [a, b, ..] => {
             return Err(format!(
-                "two documents here have the slug {slug}: {} and {}; push with `id:` to pick one",
+                "two documents here have the {what} {slug}: {} and {}; push with `id:` to pick one",
                 a["id"].as_str().unwrap_or_default(),
                 b["id"].as_str().unwrap_or_default()
             )
@@ -330,12 +354,18 @@ pub(super) async fn match_one(client: &Client, site: &Site, input: &Input) -> Re
     {
         let id = doc["id"].as_str().unwrap_or_default();
         let draft = find(client, &format!("{base}/{}?depth=0&draft=true", seg(id)?)).await?;
-        let now = match draft.as_ref().and_then(|d| d[&field.name].as_str()) {
+        let now = match draft.as_ref().and_then(|d| d.get(field)) {
+            Some(Value::String(s)) if what == "slug" => format!("is now {s}"),
+            Some(v) if what != "slug" => format!("has {what} {v}"),
             Some(s) => format!("is now {s}"),
             None => "is hidden from this key".into(),
         };
+        let was = match what {
+            "slug" => slug.to_owned(),
+            _ => format!("with {what} {slug}"),
+        };
         return Err(format!(
-            "published as {slug} on {id}, whose draft {now}; push with `id:` to pick it"
+            "published as {was} on {id}, whose draft {now}; push with `id:` to pick it"
         )
         .into());
     }
@@ -848,7 +878,7 @@ mod tests {
             // Published as hidden, its draft out of the key's sight.
             input(&site, "notes", "notes/hidden.md", ""),
         ];
-        let found = match_all(&client, &site, &inputs).await.unwrap();
+        let found = match_all(&client, &site, &inputs, None).await.unwrap();
 
         let (id, stored, status, said) = existing(&found[0]);
         assert_eq!((id.as_str(), status, said), (first.as_str(), "draft", None));
@@ -920,7 +950,7 @@ mod tests {
             "posts/hello-world.md",
             "---\ntitle: Hi\n---\n",
         )];
-        let found = match_all(&client, &site, &inputs).await.unwrap();
+        let found = match_all(&client, &site, &inputs, None).await.unwrap();
         assert_eq!(
             failed(&found[0]),
             format!(
@@ -962,7 +992,7 @@ mod tests {
             input(&site, "notes", "notes/alone.md", "---\ntitle: shut\n---\n"),
             input(&site, "notes", "notes/shared.md", "---\ntitle: open\n---\n"),
         ];
-        let found = match_all(&client, &site, &inputs).await.unwrap();
+        let found = match_all(&client, &site, &inputs, None).await.unwrap();
         assert_eq!(
             failed(&found[0]),
             format!(
@@ -988,6 +1018,7 @@ mod tests {
             &client,
             &site,
             &[input(&site, "posts", "posts/twin.md", "")],
+            None,
         )
         .await
         .unwrap();
@@ -1047,7 +1078,7 @@ mod tests {
                 &format!("{{\"id\": \"{gid}\"}}"),
             ),
         ];
-        let found = match_all(&client, &site, &inputs).await.unwrap();
+        let found = match_all(&client, &site, &inputs, None).await.unwrap();
         assert_eq!(
             failed(&found[5]),
             "`globals/site.json` names the same document"
@@ -1092,7 +1123,7 @@ mod tests {
                 &format!("---\nid: {z}\nslug: fresh\n---\n"),
             ),
         ];
-        let found = match_all(&client, &site, &inputs).await.unwrap();
+        let found = match_all(&client, &site, &inputs, None).await.unwrap();
         assert_eq!(failed(&found[0]), "`posts/y.md` names the same document");
         assert_eq!(failed(&found[1]), "`posts/x.md` names the same document");
         assert_eq!(failed(&found[2]), "`posts/z.md` names the same document");
@@ -1166,7 +1197,7 @@ mod tests {
             ),
             input(&site, "shelves", "shelves/y.json", r#"{"title": "Y"}"#),
         ];
-        let found = match_all(&client, &site, &inputs).await.unwrap();
+        let found = match_all(&client, &site, &inputs, None).await.unwrap();
         assert_eq!(
             failed(&found[0]),
             "this server doesn't take ids on create and shelves has no slug field; turn on allow_id_on_create, or add a slug field"
@@ -1311,7 +1342,7 @@ mod tests {
                 )
             })
             .collect();
-        let Err(Fatal(why)) = match_all(&client, &site, &inputs).await else {
+        let Err(Fatal(why)) = match_all(&client, &site, &inputs, None).await else {
             panic!("the run went on");
         };
         assert!(why.starts_with("couldn't reach"), "{why}");
@@ -1330,7 +1361,7 @@ mod tests {
             "posts/a.json",
             r#"{"related": ["b"]}"#,
         )];
-        let Err(Fatal(why)) = match_all(&client, &site, &inputs).await else {
+        let Err(Fatal(why)) = match_all(&client, &site, &inputs, None).await else {
             panic!("match went on");
         };
         assert!(why.contains("refused the key (401)"), "{why}");
@@ -1349,7 +1380,7 @@ mod tests {
         // Any other status fails only the file.
         let (addr, _) = stub(500, json!({"status": 500, "title": "Boom"})).await;
         let client = client_at(&format!("http://{addr}"));
-        let found = match_all(&client, &site, &inputs).await.unwrap();
+        let found = match_all(&client, &site, &inputs, None).await.unwrap();
         assert_eq!(failed(&found[0]), "GET /api/posts answered 500: Boom");
     }
 

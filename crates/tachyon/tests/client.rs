@@ -144,6 +144,22 @@ fn upload_to_is_offered() {
     assert!(help.contains("--upload-to <UPLOAD_TO>"), "{help}");
 }
 
+/// `--match-field` and `--mode` are offered, with the modes and the default.
+#[test]
+fn match_field_and_mode_are_offered() {
+    let dir = broken_config_dir();
+    let help = tachyon(dir.path())
+        .args(["content", "push", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--match-field <FIELD>"), "{help}");
+    assert!(
+        help.contains("[default: upsert] [possible values: create, update, upsert]"),
+        "{help}"
+    );
+}
+
 /// `--collection` names one collection folder: a path, or a name the walk hides, is
 /// refused before anything is sent. One trailing slash, as a shell completes it, is fine.
 #[test]

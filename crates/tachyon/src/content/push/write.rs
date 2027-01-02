@@ -22,6 +22,8 @@ pub(super) struct Out {
     updated: usize,
     unchanged: usize,
     failed: usize,
+    /// Left out by `--mode`: a `!` line each, not counted as pushed.
+    skipped: usize,
     /// Published with `--publish` (forecast, in a dry run): a `^ publish` line each.
     published: usize,
     /// Written but not published with `--publish`, skipped or failed.
@@ -95,12 +97,11 @@ pub(super) type Waits = HashMap<usize, Vec<(String, usize)>>;
 pub async fn run(
     client: &Client,
     site: &Site,
-    dir: &Path,
     walked: Walk,
-    dry_run: bool,
-    publish: bool,
-    upload_to: Option<&str>,
+    args: &PushArgs,
 ) -> Result<Exit, Fatal> {
+    let (dir, dry_run, publish) = (args.dir.as_path(), args.dry_run, args.publish);
+    let upload_to = args.upload_to.as_deref();
     let mut out = Out::default();
     if dry_run && walked.hidden > 0 {
         let n = walked.hidden;
@@ -161,7 +162,22 @@ pub async fn run(
     let (mut inputs, mut wants) =
         prepare(client, site, dir, inputs, upload_to, &mut uploads, &mut out).await?;
 
-    let matched = match_all(client, site, &inputs).await?;
+    let mut matched = match_all(client, site, &inputs, args.match_field.as_deref()).await?;
+    // `--mode`: a file whose document is (or isn't) here already is left out, and said.
+    for (i, m) in inputs.iter().zip(matched.iter_mut()) {
+        let new = match m {
+            Matched::Create { .. } => true,
+            // A global never saved is made by its update.
+            Matched::Existing { id, .. } => i.collection == "globals" && id.is_nil(),
+            Matched::Failed(_) | Matched::Skipped(_) => continue,
+        };
+        let why = match (args.mode, new) {
+            (Mode::Update, true) => "it's not here, and --mode update only changes what is",
+            (Mode::Create, false) => "it's here already, and --mode create only makes what isn't",
+            _ => continue,
+        };
+        *m = Matched::Skipped(why.into());
+    }
     let key = |i: &Input| {
         (i.collection != "globals")
             .then(|| i.slug.clone().map(|s| (i.collection.clone(), s)))
@@ -171,7 +187,7 @@ pub async fn run(
     let known: HashSet<Key> = inputs
         .iter()
         .zip(&matched)
-        .filter(|(_, m)| !matches!(m, Matched::Failed(_)))
+        .filter(|(_, m)| !matches!(m, Matched::Failed(_) | Matched::Skipped(_)))
         .filter_map(|(i, _)| key(i))
         .collect();
     let fresh: HashSet<Key> = inputs
@@ -197,6 +213,10 @@ pub async fn run(
         let file = inputs[n].file.to_string_lossy().into_owned();
         match (m, failure) {
             (Matched::Failed(why), _) => out.fail(&file, &[why]),
+            (Matched::Skipped(why), _) => {
+                out.note(&format!("! {file}: skipped; {why}"));
+                out.skipped += 1;
+            }
             (m, Some(why)) => {
                 if let (Matched::Existing { id, stored, .. }, Some(k)) = (&m, key(&inputs[n]))
                     && let Some(was) = old_slug(site, &inputs[n], stored)
@@ -688,7 +708,9 @@ pub async fn run(
                             }
                         }
                     }
-                    Job::Doc(Matched::Failed(_)) => unreachable!("failed matches never wait"),
+                    Job::Doc(Matched::Failed(_) | Matched::Skipped(_)) => {
+                        unreachable!("failed and skipped matches never wait")
+                    }
                     Job::Links {
                         id,
                         fields,
@@ -749,8 +771,12 @@ pub async fn run(
         1 => "; 1 upload".into(),
         n => format!("; {n} uploads"),
     };
+    let skipped = match out.skipped {
+        0 => String::new(),
+        n => format!("; {n} skipped"),
+    };
     out.line(&format!(
-        "pushed {}: {} created, {} updated, {} unchanged, {} failed{uploaded}{unpublished}",
+        "pushed {}: {} created, {} updated, {} unchanged, {} failed{uploaded}{unpublished}{skipped}",
         out.created + out.updated + out.unchanged + out.failed,
         out.created,
         out.updated,

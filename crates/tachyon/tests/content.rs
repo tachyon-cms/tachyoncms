@@ -9809,3 +9809,206 @@ mod bucket {
         admin.close().await;
     }
 }
+
+/// #390's flags: `content push --match-field --mode`, `content pull --where --fields --sort
+/// --limit`.
+mod match_and_filter {
+    use super::*;
+
+    /// `site`, plus `products`: a unique `sku` and a `colour` that isn't unique, holding
+    /// one product, `old-name` with sku A1; its id.
+    async fn products(pool: PgPool) -> (u16, support::Admin, String, String) {
+        let (port, admin, key) = site(pool).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "products", "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+                {"name": "sku", "type": "text", "unique": true},
+                {"name": "colour", "type": "text"},
+            ]}),
+        )
+        .await;
+        let body = json!({"title": "Old", "slug": "old-name", "sku": "A1", "colour": "red"});
+        let (status, res) = admin.send(Method::POST, "/api/products", Some(body)).await;
+        assert_eq!(status, 201, "{res}");
+        (port, admin, key, res["id"].as_str().unwrap().to_owned())
+    }
+
+    async fn all_products(admin: &support::Admin) -> Vec<Value> {
+        let res = get(admin, "/api/products?depth=0&sort=title").await;
+        res["docs"].as_array().unwrap().clone()
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn push_matches_on_a_unique_field(pool: PgPool) {
+        let (port, admin, key, old) = products(pool).await;
+        let dir = tempfile::tempdir().unwrap();
+        // Named by another slug: only the sku can find the product.
+        put(
+            dir.path(),
+            "products/renamed.json",
+            r#"{"sku": "A1", "title": "New"}"#,
+        );
+        put(
+            dir.path(),
+            "products/fresh.json",
+            r#"{"sku": "B2", "title": "Fresh"}"#,
+        );
+        put(dir.path(), "products/bare.json", r#"{"title": "Bare"}"#);
+        let run = push(port, &key, dir.path(), &["--match-field", "sku"]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(
+            run.stderr
+                .contains("✗ products/bare.json: the file has no sku to match by"),
+            "{run:?}"
+        );
+        assert_eq!(
+            run.lines().last(),
+            Some(&"pushed 3: 1 created, 1 updated, 0 unchanged, 1 failed"),
+            "{run:?}"
+        );
+        let docs = all_products(&admin).await;
+        assert_eq!(docs.len(), 2, "{docs:?}");
+        assert_eq!(
+            (docs[1]["id"].as_str(), &docs[1]["title"]),
+            (Some(old.as_str()), &json!("New"))
+        );
+        assert_eq!(docs[1]["sku"], "A1");
+        // What the file leaves out stays.
+        assert_eq!(docs[1]["colour"], "red");
+        assert_eq!(
+            (&docs[0]["title"], &docs[0]["sku"]),
+            (&json!("Fresh"), &json!("B2"))
+        );
+
+        // Pushed again, matched by sku, nothing changes.
+        std::fs::remove_file(dir.path().join("products/bare.json")).unwrap();
+        let again = push(port, &key, dir.path(), &["--match-field", "sku"]).await;
+        assert_eq!(again.code, Some(0), "{again:?}");
+        assert_eq!(
+            again.lines().last(),
+            Some(&"pushed 2: 0 created, 0 updated, 2 unchanged, 0 failed"),
+            "{again:?}"
+        );
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn push_refuses_a_non_unique_match_field(pool: PgPool) {
+        let (port, admin, key, _) = products(pool.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "products/old-name.json",
+            r#"{"sku": "A1", "colour": "blue"}"#,
+        );
+        let before = writes(&pool).await;
+        for (field, why) in [
+            (
+                "colour",
+                "--match-field colour: colour isn't a unique field of products; match on a field the schema marks unique, such as sku",
+            ),
+            (
+                "weight",
+                "--match-field weight: products has no field weight; match on a field the schema marks unique, such as sku",
+            ),
+        ] {
+            let run = push(port, &key, dir.path(), &["--match-field", field]).await;
+            assert_eq!(run.code, Some(2), "{run:?}");
+            assert_eq!(run.stderr, format!("{why}\n"), "{run:?}");
+            assert!(run.stdout.is_empty(), "{run:?}");
+        }
+        // `authors` has no sku: naming the folder of a collection without it is refused too.
+        put(dir.path(), "authors/ann.json", r#"{"name": "Ann"}"#);
+        let run = push(port, &key, dir.path(), &["--match-field", "sku"]).await;
+        assert_eq!(run.code, Some(2), "{run:?}");
+        assert!(
+            run.stderr
+                .starts_with("--match-field sku: authors has no field sku;"),
+            "{run:?}"
+        );
+        assert_eq!(writes(&pool).await, before);
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn push_mode_update_skips_new_files_with_a_line(pool: PgPool) {
+        let (port, admin, key, old) = products(pool.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "products/old-name.json",
+            r#"{"title": "Changed"}"#,
+        );
+        put(dir.path(), "products/new-one.json", r#"{"title": "New"}"#);
+        let run = push(port, &key, dir.path(), &["--mode", "update"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "! products/new-one.json: skipped; it's not here, and --mode update only changes what is\n",
+            "{run:?}"
+        );
+        assert_eq!(
+            run.lines().last(),
+            Some(&"pushed 1: 0 created, 1 updated, 0 unchanged, 0 failed; 1 skipped"),
+            "{run:?}"
+        );
+        let docs = all_products(&admin).await;
+        assert_eq!(docs.len(), 1, "{docs:?}");
+        assert_eq!(
+            (docs[0]["id"].as_str(), &docs[0]["title"]),
+            (Some(old.as_str()), &json!("Changed"))
+        );
+
+        // `create` is the other way round: what's here already is left as it is.
+        put(
+            dir.path(),
+            "products/old-name.json",
+            r#"{"title": "Again"}"#,
+        );
+        let run = push(port, &key, dir.path(), &["--mode", "create"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "! products/old-name.json: skipped; it's here already, and --mode create only makes what isn't\n",
+            "{run:?}"
+        );
+        let docs = all_products(&admin).await;
+        assert_eq!(docs.len(), 2, "{docs:?}");
+        assert_eq!(docs[0]["title"], "Changed", "{docs:?}");
+        assert_eq!(docs[1]["title"], "New", "{docs:?}");
+
+        // A typo in the mode stops the run before anything is read.
+        let run = push(port, &key, dir.path(), &["--mode", "upsertt"]).await;
+        assert_eq!(run.code, Some(2), "{run:?}");
+        assert!(run.stderr.contains("upsertt"), "{run:?}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn push_without_flags_still_matches_by_slug(pool: PgPool) {
+        let (port, admin, key, old) = products(pool.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        // Another sku, the same slug: without --match-field the slug decides.
+        put(
+            dir.path(),
+            "products/old-name.json",
+            r#"{"sku": "Z9", "title": "Same doc"}"#,
+        );
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.lines().last(),
+            Some(&"pushed 1: 0 created, 1 updated, 0 unchanged, 0 failed"),
+            "{run:?}"
+        );
+        let docs = all_products(&admin).await;
+        assert_eq!(docs.len(), 1, "{docs:?}");
+        assert_eq!(
+            (docs[0]["id"].as_str(), &docs[0]["sku"]),
+            (Some(old.as_str()), &json!("Z9"))
+        );
+        admin.close().await;
+    }
+}
