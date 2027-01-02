@@ -24,8 +24,8 @@ use tachyon_db::{DbError, DocCopy, jobs};
 
 use crate::access::Access;
 use crate::documents::{
-    Change, may_change, mode_for, paused, read_back, record, sent_id, stale_in, unique_error,
-    unknown_first,
+    Change, delete_error, may_change, mode_for, paused, read_back, record, sent_id, stale_in,
+    unique_error, unknown_first,
 };
 use crate::media_jobs::queue_sizes;
 use crate::params::LockCheck;
@@ -43,7 +43,7 @@ use crate::versions::{self, Doc, PublishBody};
 use crate::{ApiError, AppState, Limit, folders, locks};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Who writes, and to which server.
 pub(crate) struct WriteCtx<'a> {
@@ -64,7 +64,6 @@ pub(crate) struct WriteOpts {
     pub seen: Option<OffsetDateTime>,
     #[expect(dead_code, reason = "the WordPress import reads it")]
     pub owner: Option<Uuid>,
-    #[expect(dead_code, reason = "the import reads it")]
     pub transfer: Option<Uuid>,
     /// Stores no file, and neither fetches a pasted URL nor claims a client's file.
     pub dry: bool,
@@ -136,7 +135,6 @@ pub(crate) struct Written {
 /// pool connection of its own. So a caller with files (the handler, and the import's media)
 /// runs the three steps itself, `judge_create`, `CreateJudged::checked` and
 /// `CreateChecked::ready`, holding no connection across the middle one.
-#[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn prepare_create(
     conn: &mut PgConnection,
     ctx: &WriteCtx<'_>,
@@ -388,7 +386,6 @@ pub(crate) async fn commit_create(
 /// transaction, so `Input::Upload` is refused here as a bug. The document returned is
 /// unpruned, with every hidden field: it's never shown to the caller's user without
 /// pruning, as the handler's answer prunes it.
-#[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn create_in(
     conn: &mut PgConnection,
     ctx: &WriteCtx<'_>,
@@ -867,7 +864,6 @@ pub(crate) async fn commit_update(
 /// the caller to name with `locks::named`. The document returned, changed or not, is
 /// unpruned, with every hidden field: it's never shown to the caller's user without
 /// pruning, as the handler's answer prunes it.
-#[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn update_in(
     conn: &mut PgConnection,
     ctx: &WriteCtx<'_>,
@@ -981,7 +977,6 @@ pub(crate) async fn commit_publish(
 /// the handler does. The document returned is unpruned, with every hidden field (the whole
 /// live copy when `skipUnchanged` finds nothing to publish): it's never shown to the
 /// caller's user without pruning, as the handler's answer prunes it.
-#[cfg_attr(not(test), expect(dead_code, reason = "the import calls it"))]
 pub(crate) async fn publish_in(
     conn: &mut PgConnection,
     ctx: &WriteCtx<'_>,
@@ -997,4 +992,40 @@ pub(crate) async fn publish_in(
     };
     let ready = prepare_publish(Some(&mut *conn), &ctx, c, id, opts).await?;
     commit_publish(conn, &ctx, ready, PublishBody::checked(Ok(body))).await
+}
+
+/// Moves document `id` of `c` to the Trash, in `tx`'s transaction, as the caller of `ctx`
+/// may (P7): their `delete` right and rule on the copy a write changes, the document's lock
+/// refused when `check` asks, after the trash's own refusals, so a caller it refuses never
+/// learns who holds it. A held lock is `ApiError::Held`, unnamed, for the caller to name
+/// with `locks::named` once the transaction is over, and roll back on. The trash drops the
+/// document's lock too.
+pub(crate) async fn trash_in(
+    tx: &mut PgConnection,
+    ctx: &WriteCtx<'_>,
+    c: &Arc<Collection>,
+    id: Uuid,
+    check: Option<&LockCheck>,
+) -> Result<(), ApiError> {
+    let WriteCtx { state, access } = *ctx;
+    access.scope(Action::Delete, &c.schema.slug)?;
+    access.may_write(Action::Delete, c)?;
+    let copy = access.write_copy(c)?;
+    let guard = access
+        .write_guard(&state.pool, Some(&mut *tx), Action::Delete, c, id)
+        .await?;
+    let actor = access.actor(Action::Delete, c);
+    let d = Doc { c: c.clone(), id };
+    // The documents row, then its lock [B9]: read before `delete_in` drops it.
+    if check.is_some() {
+        documents::lock_for_delete_in(tx, c.id, id).await?;
+    }
+    let held = locks::holder(tx, check, &d).await?;
+    documents::delete_in(tx, c.id, id, actor, guard.as_ref(), copy)
+        .await
+        .map_err(|e| delete_error(access, e))?;
+    match held {
+        Some(user) => Err(ApiError::Held(user)),
+        None => Ok(()),
+    }
 }

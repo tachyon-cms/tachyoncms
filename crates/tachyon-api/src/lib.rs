@@ -58,8 +58,10 @@ pub use admin::{AdminFile, AdminFiles};
 pub use auth::{AuthConfig, AuthState};
 pub use collections::{SKIP_REFUSED, check_upload};
 #[doc(hidden)]
-pub use documents::{Pause, pause_next_create, pause_next_update};
+pub use documents::{Pause, pause_next_create, pause_next_undo, pause_next_update};
 pub use error::ApiError;
+#[doc(hidden)]
+pub use import::batch::pause_next_batch;
 pub use jobs::{JobsConfig, RunningJobs};
 pub use limits::{LimitsConfig, Rate, parse_rate};
 #[doc(hidden)]
@@ -97,6 +99,8 @@ pub(crate) struct AppState {
     pub trash_empty_after_days: u32,
     pub limits: Arc<limits::Limiter>,
     pub import: Arc<ImportConfig>,
+    /// One import runs at a time on this server [M6].
+    pub imports: import::OneAtATime,
 }
 
 /// `[uploads]` and the `[storage.*]` they go to.
@@ -178,7 +182,10 @@ pub struct ImportConfig {
     pub inline_rows: usize,
     /// The most rows an all-or-nothing import takes.
     pub atomic_rows: usize,
-    /// Entries of one import's planned set and id map.
+    /// The most bytes of rows an all-or-nothing import takes: its real run holds them all
+    /// in memory at once.
+    pub atomic_bytes: u64,
+    /// Entries of one import's planned set and id map, at least `max_rows`.
     pub planned_entries: usize,
     pub media_concurrency: usize,
     pub max_media_bytes: u64,
@@ -188,6 +195,10 @@ pub struct ImportConfig {
     pub keep_days: i64,
     /// The storage transfer files go to; `None` is `default`.
     pub storage: Option<String>,
+    /// How long `POST /api/{collection}/import` waits for its run before answering 202:
+    /// 10 s. Not a setting; tests with no worker shorten it.
+    #[doc(hidden)]
+    pub one_shot_wait: Duration,
 }
 
 impl ImportConfig {
@@ -211,12 +222,14 @@ impl Default for ImportConfig {
             batch_rows: 100,
             inline_rows: 500,
             atomic_rows: 5_000,
+            atomic_bytes: 64 << 20,
             planned_entries: 2_000_000,
             media_concurrency: 4,
             max_media_bytes: 20_000_000_000,
             max_media_files: 100_000,
             keep_days: 7,
             storage: None,
+            one_shot_wait: Duration::from_secs(10),
         }
     }
 }
@@ -397,6 +410,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         trash_empty_after_days: options.trash_empty_after_days,
         limits: limiter,
         import: Arc::new(options.import),
+        imports: Default::default(),
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
@@ -477,6 +491,11 @@ fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
         .add(M::GET, "/api/admin/transfers/{id}/rows", transfers::rows, Info::read(Who::SignedIn).needs(&[Transfer]))
         .add(M::GET, "/api/admin/transfers/{id}/report.csv", transfers::report, Info::read(Who::SignedIn).needs(&[Transfer]))
         .add(M::GET, "/api/admin/transfers/{id}/file", transfers::file, Info::read(Who::SignedIn).needs(&[Transfer]))
+        .add(M::POST, "/api/admin/transfers/{id}/dry-run", transfers::dry_run, Info::write(Who::SignedIn).needs(&[Transfer]).body(r#"{"collection": "{collection}", "mode": "create"}"#))
+        .add(M::POST, "/api/admin/transfers/{id}/run", transfers::run, Info::write(Who::SignedIn).needs(&[Transfer, Reviewed]))
+        .add(M::POST, "/api/admin/transfers/{id}/cancel", transfers::cancel, Info::write(Who::SignedIn).needs(&[Transfer, Running]))
+        .add(M::POST, "/api/admin/transfers/{id}/resume", transfers::resume, Info::write(Who::SignedIn).needs(&[Transfer, Stopped]))
+        .add(M::POST, "/api/admin/transfers/{id}/undo", transfers::undo, Info::write(Who::SignedIn).needs(&[Transfer]))
         .add(M::POST, "/api/admin/transfers", transfers::upload, Info::write(Who::SignedIn).needs(&[Collection]).query("collection={collection}").body(TRANSFER))
         .add(M::GET, "/api/access", access::report, Info::read(Who::Rules))
         .add(M::GET, "/api/globals/{slug}", globals::get, Info::read(Who::Rules).docs().needs(&[Global]))
@@ -508,6 +527,7 @@ fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
         .add(M::POST, "/api/publish-batch", versions::publish_batch, Info::write(Who::Rules).needs(&[Document]).body(r#"{"documents": [{"collection": "{collection}", "id": "{id}"}]}"#))
         .add(M::POST, "/api/upload-instructions", uploads::upload_instructions, Info::write(Who::Rules).needs(&[UploadCollection]).body(r#"{"collectionSlug": "{collection}", "filename": "a.png", "mimeType": "image/png", "filesize": 1}"#))
         .add(M::POST, "/api/{collection}/upload-instructions", uploads::instructions_for, Info::write(Who::Rules).needs(&[UploadCollection]).body(r#"{"filename": "a.png", "mimeType": "image/png", "filesize": 1}"#))
+        .add(M::POST, "/api/{collection}/import", transfers::import_rows, Info::write(Who::Rules).needs(&[Collection]).query("dryRun=true").body(r#"{"rows": [{"title": "hi"}], "options": {"mode": "create"}}"#))
         .add(M::GET, "/api/{collection}/trash", trash::list, Info::read(Who::Rules).docs().needs(&[Collection]))
         .add(M::DELETE, "/api/{collection}/trash", trash::empty, Info::write(Who::Rules).needs(&[Collection]))
         .add(M::GET, "/api/{collection}/trash/{id}", trash::get_one, Info::read(Who::Rules).docs().needs(&[Trashed]))
@@ -569,7 +589,14 @@ fn upload_time(req: &Request) -> Option<UploadTime> {
         .extensions()
         .get::<MatchedPath>()
         .map(MatchedPath::as_str);
-    if (req.method(), route) == (&Method::POST, Some("/api/admin/transfers")) {
+    let transfer = matches!(
+        (req.method(), route),
+        (
+            &Method::POST,
+            Some("/api/admin/transfers" | "/api/{collection}/import")
+        )
+    );
+    if transfer {
         return uploads::is_multipart(req.headers()).then_some(UploadTime::File);
     }
     let document = matches!(
@@ -1034,6 +1061,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let fast = serve(|_| vec![response("200 OK", &["Content-Length: 2"], b"hi")]).await;

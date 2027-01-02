@@ -170,6 +170,12 @@ pub(crate) enum JobError {
         code: Code,
         error: String,
     },
+    /// Waiting for something of unknown length, such as an import its turn: run again
+    /// after `after`, the attempt given back, the deferral count untouched, as often as it
+    /// takes (`jobs::postpone`).
+    Postpone {
+        after: Duration,
+    },
 }
 
 impl JobError {
@@ -358,6 +364,13 @@ pub(crate) async fn run(state: &AppState, running: &RunningJobs, job: Job) {
                 }
             }
         }
+        Ok(Err(JobError::Postpone { after })) => {
+            if let Err(e) = jobs::postpone(&state.pool, &job, after).await {
+                // Its lease runs out, and the job is claimed again.
+                tracing::warn!(job = %job.id, error = %e, "couldn't postpone a job");
+            }
+            return;
+        }
         Ok(Err(JobError::Retry { code, error })) => (code, error, true, None),
         Ok(Err(JobError::Permanent { code, error })) => (code, error, false, None),
         Ok(Err(JobError::Failed {
@@ -393,12 +406,17 @@ async fn dispatch(state: &AppState, job: &Job) -> Result<(), JobError> {
         tachyon_db::files::REGENERATE => crate::media_jobs::run_regenerate(state, job).await,
         crate::media_jobs::FILE_ATTRIBUTES => crate::media_jobs::run_attributes(state, job).await,
         crate::media_jobs::HASH_FILES => crate::media_jobs::run_hashes(state, job).await,
+        crate::import::KIND => crate::import::run(state, job).await,
         #[cfg(test)]
         "test-panic" => panic!("a handler panicked"),
         #[cfg(test)]
         "test-hang" => std::future::pending().await,
         #[cfg(test)]
         "test-defer" => Err(JobError::defer(Code::Busy, "held off")),
+        #[cfg(test)]
+        "test-postpone" => Err(JobError::Postpone {
+            after: Duration::from_secs(30),
+        }),
         _ => Err(JobError::permanent(Code::UnknownKind, "unknown job kind")),
     }
 }
@@ -460,6 +478,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         }
     }
@@ -548,6 +567,36 @@ mod tests {
             coded(&pool, id).await,
             ("failed".to_owned(), 2, Some("lease_lost".to_owned())),
             "lost on its last attempt"
+        );
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_postponed_run_waits_without_spending_anything(pool: PgPool) {
+        let id = add(&pool, "test-postpone", db_now(&pool).await).await;
+        let state = app_state(&pool, crate::schemas::Schemas::load(&pool).await.unwrap());
+        for _ in 0..(jobs::MAX_DEFERRALS + 2) {
+            sqlx::query("UPDATE jobs SET run_at = now() WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let job = jobs::claim(&pool, LEASE, &Retention::default())
+                .await
+                .unwrap()
+                .unwrap();
+            run(&state, &RunningJobs::default(), job).await;
+        }
+        let (state, attempts, later): (String, i32, bool) = sqlx::query_as(
+            "SELECT state, attempts, run_at > now() + interval '20 seconds' FROM jobs WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (state.as_str(), attempts, later),
+            ("queued", 0, true),
+            "postponed past the deferral limit, every attempt given back"
         );
     }
 
@@ -669,6 +718,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let job = jobs::claim(&pool, lease, &Retention::default())
@@ -724,6 +774,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let job = jobs::claim(&pool, lease, &Retention::default())
@@ -774,6 +825,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let job = jobs::claim(&pool, lease, &Retention::default())
@@ -839,6 +891,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let job = jobs::claim(&pool, LEASE, &Retention::default())

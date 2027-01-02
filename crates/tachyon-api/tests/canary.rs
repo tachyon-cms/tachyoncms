@@ -2474,6 +2474,38 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
             let t = fx.transfer(w).await;
             send(&format!("/api/admin/transfers/{t}"), Value::Null, log).await;
         }
+        // A dry run and a run of the Admin's transfer: each answers only the transfer, and
+        // to anyone else it's missing. No worker runs them.
+        ("POST", "/api/admin/transfers/{id}/dry-run") => {
+            for t in &fx.transfers {
+                let body = json!({"collection": VAULT, "mode": "create"});
+                send(&format!("/api/admin/transfers/{t}/dry-run"), body, log).await;
+            }
+        }
+        (
+            "POST",
+            "/api/admin/transfers/{id}/run"
+            | "/api/admin/transfers/{id}/cancel"
+            | "/api/admin/transfers/{id}/resume"
+            | "/api/admin/transfers/{id}/undo",
+        ) => {
+            let action = row.path.rsplit('/').next().unwrap();
+            for t in &fx.transfers {
+                send(
+                    &format!("/api/admin/transfers/{t}/{action}"),
+                    Value::Null,
+                    log,
+                )
+                .await;
+            }
+        }
+        // A one-shot dry run into a collection every caller may read: it answers the
+        // transfer it made, and no worker runs it.
+        ("POST", "/api/{collection}/import") => {
+            let uri = format!("/api/{VAULT}/import?dryRun=true");
+            fx.check(caller, m.clone(), &uri, row.sample.body, &[], log)
+                .await;
+        }
         // A CSV upload into a collection every caller may read: its preview is the file.
         ("POST", "/api/admin/transfers") => {
             let uri = format!("/api/admin/transfers?collection={VAULT}");
@@ -4178,18 +4210,43 @@ async fn a_transfer_shows_its_data_to_its_creator_alone(
         .unwrap();
     drop(conn);
 
+    // A real dry run whose cell the import quotes in a row message: the Admin's file,
+    // under the same rule as the rest of its transfer.
+    let cell = fx.plant("transfer-cell");
+    let csv = format!("title,n\r\nok,{cell}\r\n");
+    let body = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"n.csv\"\r\n\r\n{csv}\r\n--b--\r\n"
+    );
+    let (status, json) =
+        fx.w.site
+            .send(&Method::POST, &uri, Some(&body), Some(&admin))
+            .await;
+    assert_eq!(status, 201, "{json}");
+    let quoted = id_of(&json);
+    let options = json!({"collection": VAULT, "mode": "create"}).to_string();
+    let dry = format!("/api/admin/transfers/{quoted}/dry-run");
+    let (status, json) =
+        fx.w.site
+            .send(&Method::POST, &dry, Some(&options), Some(&admin))
+            .await;
+    assert_eq!(status, 202, "{json}");
+    reviewed(&fx, &quoted).await;
+
     let mut labels: Vec<&str> = VIEWERS.to_vec();
     labels.extend(CURATORS);
     labels.extend(AUTHORS);
     let mut callers = pick(&fx, &labels);
     callers.push(admin_caller(&fx));
-    let at = format!("/api/admin/transfers/{id}");
-    let uris = [
-        at.clone(),
-        format!("{at}/rows"),
-        format!("{at}/report.csv"),
-        format!("{at}/file"),
-    ];
+    let mut uris = Vec::new();
+    for t in [&id, &quoted] {
+        let at = format!("/api/admin/transfers/{t}");
+        uris.extend([
+            at.clone(),
+            format!("{at}/rows"),
+            format!("{at}/report.csv"),
+            format!("{at}/file"),
+        ]);
+    }
     let mut log = Log::default();
     for caller in &callers {
         let admin = caller.sees == Sees::Admin;
@@ -4226,7 +4283,80 @@ async fn a_transfer_shows_its_data_to_its_creator_alone(
         "transfer-name",
         "transfer-key",
         "transfer-message",
+        "transfer-cell",
     ] {
         assert!(log.saw("Admin", place), "the Admin never saw {place}");
+    }
+
+    // A field its importer can't read: a cell of it that can't be read as its type is
+    // never quoted back, to the importer or anyone.
+    let schema = json!({"slug": "ledgered", "fields": [
+        {"name": "title", "type": "text"},
+        {"name": "cost", "type": "number", "access": hidden()}]});
+    fx.ok(Method::POST, "/api/admin/collections", schema).await;
+    let secret = "notanumber-kept-from-the-author";
+    let csv = format!("title,cost\r\nok,{secret}\r\n");
+    let body = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"c.csv\"\r\n\r\n{csv}\r\n--b--\r\n"
+    );
+    let author = fx.cookies["author"].clone();
+    let (status, json) =
+        fx.w.site
+            .send(
+                &Method::POST,
+                "/api/admin/transfers?collection=ledgered",
+                Some(&body),
+                Some(&author),
+            )
+            .await;
+    assert_eq!(status, 201, "{json}");
+    let theirs = id_of(&json);
+    let options = json!({"collection": "ledgered", "mode": "create"}).to_string();
+    let dry = format!("/api/admin/transfers/{theirs}/dry-run");
+    let (status, json) =
+        fx.w.site
+            .send(&Method::POST, &dry, Some(&options), Some(&author))
+            .await;
+    assert_eq!(status, 202, "{json}");
+    reviewed(&fx, &theirs).await;
+    let rows = format!("/api/admin/transfers/{theirs}/rows");
+    for who in [&author, &admin] {
+        let (status, json) = fx.w.site.send(&Method::GET, &rows, None, Some(who)).await;
+        assert_eq!(status, 200, "{json}");
+        assert_eq!(json["docs"][0]["outcome"], "failed", "{json}");
+        assert_eq!(json["docs"][0]["notes"][0]["path"], "cost", "{json}");
+        assert!(
+            !json.to_string().contains(secret),
+            "the cell was quoted: {json}"
+        );
+    }
+}
+
+/// Runs what's due on a worker over `fx`'s files until transfer `id`'s dry run is done.
+async fn reviewed(fx: &Fx, id: &str) {
+    let mut options = sample_options(fx.w.dir.path());
+    options.jobs.workers = 1;
+    let _worker = tachyon_api::router_with(fx.w.pool().clone(), options)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'import' AND state = 'queued'")
+            .execute(fx.w.pool())
+            .await
+            .unwrap();
+        let state: String = sqlx::query_scalar("SELECT state FROM transfers WHERE id = $1")
+            .bind(id.parse::<Uuid>().unwrap())
+            .fetch_one(fx.w.pool())
+            .await
+            .unwrap();
+        if state == "reviewed" {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the dry run never ended: {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

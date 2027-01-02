@@ -39,7 +39,7 @@ fn row(phase: &str, seq: i32) -> LedgerRow {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_fence_with_a_stale_attempt_updates_nothing(pool: PgPool) {
     let id = transfer(&pool, Uuid::now_v7()).await;
-    sqlx::query("UPDATE transfers SET attempt = 2 WHERE id = $1")
+    sqlx::query("UPDATE transfers SET attempt = 2, state = 'running' WHERE id = $1")
         .bind(id)
         .execute(&pool)
         .await
@@ -63,6 +63,12 @@ async fn a_fence_with_a_stale_attempt_updates_nothing(pool: PgPool) {
     let t = transfers::get(&pool, id).await.unwrap().unwrap();
     assert_eq!(t.progress["cursors"]["write"], 20);
     assert_eq!(t.counts, json!({"created": 4}), "counts add up");
+    sqlx::query("UPDATE transfers SET state = 'cancelled' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!fence(2, 30).await, "a cancelled transfer is fenced out");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -176,4 +182,54 @@ async fn rows_after_pages_by_key(pool: PgPool) {
         .flat_map(|i| [(i, "link".to_owned()), (i, "write".to_owned())])
         .collect();
     assert_eq!(seen, want);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_transfer_left_running_by_a_dead_job_fails_and_may_resume(pool: PgPool) {
+    let (stuck, alive) = (
+        transfer(&pool, Uuid::now_v7()).await,
+        transfer(&pool, Uuid::now_v7()).await,
+    );
+    let job = |state: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO jobs (id, tenant_id, kind, payload, run_at, state)
+                 VALUES ($1, $2, 'import', '{}', now(), $3)",
+            )
+            .bind(id)
+            .bind(tachyon_db::DEFAULT_TENANT)
+            .bind(state)
+            .execute(&pool)
+            .await
+            .unwrap();
+            id
+        }
+    };
+    let (dead, running) = (job("failed").await, job("running").await);
+    for (t, j) in [(stuck, dead), (alive, running)] {
+        sqlx::query(
+            r#"UPDATE transfers SET state = 'running', job_id = $2, expires_at = NULL,
+                   progress = '{"pass": "real"}' WHERE id = $1"#,
+        )
+        .bind(t)
+        .bind(j)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(transfers::recover_stuck(&pool, 7).await.unwrap(), 1);
+    let t = transfers::get(&pool, stuck).await.unwrap().unwrap();
+    assert_eq!(t.state, "failed");
+    assert!(t.expires_at.is_some(), "kept for a while, then swept");
+    assert!(t.plan.unwrap()["error"]["message"].is_string());
+    let t = transfers::get(&pool, alive).await.unwrap().unwrap();
+    assert_eq!(t.state, "running", "its job still runs it");
+    let resumed = in_tx::<_, DbError>(&pool, async |tx: &mut PgConnection| {
+        Ok(End::Commit(transfers::resume_in(tx, stuck, None).await?))
+    })
+    .await
+    .unwrap();
+    assert!(resumed);
 }

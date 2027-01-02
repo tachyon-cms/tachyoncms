@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM transfers\n           WHERE tenant_id = $1\n             AND ($2::uuid IS NULL OR created_by = $2)\n             AND ($3::text IS NULL OR kind = $3)\n             AND ($4::text IS NULL OR state = $4)\n             AND ($5::uuid IS NULL OR collection_id = $5)\n             AND (NOT $6 OR (kind = 'import' AND CASE options ->> 'mode'\n                                 WHEN 'create' THEN collection_id = ANY($7)\n                                 WHEN 'update' THEN collection_id = ANY($9)\n                                 WHEN 'upsert' THEN collection_id = ANY($7) AND collection_id = ANY($9)\n                                 ELSE collection_id = ANY($7) OR collection_id = ANY($9) END)\n                         OR (kind = 'export' AND collection_id = ANY($8)))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "924c0e548d39516beaefef97711dbbde8e7bc7360f95c924a9205e01a47192af"
+}

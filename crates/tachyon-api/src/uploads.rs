@@ -1974,6 +1974,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let spool = |name: &str, bytes: &[u8]| {
@@ -2025,6 +2026,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;

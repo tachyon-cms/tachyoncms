@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO transfer_rows (transfer_id, pass, phase, seq, line, source_key, outcome,\n                                      collection_id, document_id, notes, written_at)\n           SELECT $1, $2, u.*,\n                  CASE WHEN $2 = 'real' THEN\n                      (SELECT d.updated_at FROM documents d\n                       WHERE d.id = u.document_id AND d.collection_id = u.collection_id)\n                  END\n           FROM unnest($3::text[], $4::int[], $5::int[], $6::text[], $7::text[], $8::uuid[],\n                       $9::uuid[], $10::jsonb[])\n                AS u(phase, seq, line, source_key, outcome, collection_id, document_id, notes)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "TextArray",
+        "Int4Array",
+        "Int4Array",
+        "TextArray",
+        "TextArray",
+        "UuidArray",
+        "UuidArray",
+        "JsonbArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c8dabb78c1bccedc4b57a3b616275f68e80bed4936ca182bd23b1caac3365d1a"
+}

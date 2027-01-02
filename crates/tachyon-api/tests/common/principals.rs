@@ -257,7 +257,8 @@ pub struct World {
     n: AtomicUsize,
     /// The collection and global each row's requests make their documents in, by row.
     schemas: Mutex<HashMap<String, Schemas>>,
-    _dir: tempfile::TempDir,
+    /// Where the router's files and spools are: a worker on the same files reads them.
+    pub dir: tempfile::TempDir,
 }
 
 fn sha256(s: &str) -> [u8; 32] {
@@ -330,7 +331,7 @@ pub async fn world(pool: PgPool) -> World {
         dead: HashMap::new(),
         n: AtomicUsize::new(0),
         schemas: Mutex::default(),
-        _dir: dir,
+        dir,
     };
     world.site.admin = cookie(&world.session(admin).await.1);
     // Reads content, manages users: a role that isn't one of the four.
@@ -1370,6 +1371,13 @@ fn content(info: &RouteInfo, p: &P, caller: &Caller) -> Option<u16> {
                 refuse
             }
         }
+        // A one-shot import makes a transfer as an upload does, for someone signed in.
+        ("POST", "/api/{collection}/import") => match caller {
+            Caller::Nobody => 401,
+            _ if !scoped(Create) => 403,
+            _ if caller.grant(Create) == Grant::Yes => ok,
+            _ => refuse,
+        },
         // A transfer is its creator's and the Admins' (the row's is made by `doc_writer`),
         // and a key's only with its scope on the transfer's collection: `write` for an
         // import (`transfers::visible`). To anyone else it's missing.
@@ -1835,6 +1843,12 @@ pub const SUCCESS: &[(&str, &str, u16)] = &[
     ("GET", "/api/admin/transfers/{id}/rows", 200),
     ("GET", "/api/admin/transfers/{id}/report.csv", 200),
     ("GET", "/api/admin/transfers/{id}/file", 200),
+    ("POST", "/api/admin/transfers/{id}/dry-run", 202),
+    ("POST", "/api/admin/transfers/{id}/run", 202),
+    ("POST", "/api/admin/transfers/{id}/cancel", 200),
+    ("POST", "/api/admin/transfers/{id}/resume", 202),
+    ("POST", "/api/admin/transfers/{id}/undo", 200),
+    ("POST", "/api/{collection}/import", 202),
     ("GET", "/api/globals/{slug}", 200),
     ("PATCH", "/api/globals/{slug}", 200),
     ("POST", "/api/globals/{slug}/publish", 200),

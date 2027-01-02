@@ -454,6 +454,19 @@ impl Access {
         }
     }
 
+    /// The same caller as a new request sees them, nothing read yet: for each row of an
+    /// import, which fixes its own drafts flag (`write_copy`) as a request does.
+    pub(crate) fn fresh(&self) -> Access {
+        Access {
+            principal: self.principal.clone(),
+            user: self.user.clone(),
+            schemas: self.schemas.clone(),
+            drafts: OnceLock::new(),
+            linked: OnceLock::new(),
+            visible: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// Whether the caller may read every document of `c`: its read is an unconditional
     /// `Allow`, not a filter.
     pub(crate) fn reads_every_document(&self, c: &Collection) -> bool {
@@ -2596,6 +2609,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let viewer = builtin_roles()
@@ -2669,6 +2683,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let principal = Principal::User {
@@ -2716,6 +2731,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let posts = state.schemas.get("posts").unwrap();

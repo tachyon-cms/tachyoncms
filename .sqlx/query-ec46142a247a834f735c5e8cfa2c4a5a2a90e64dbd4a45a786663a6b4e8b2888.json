@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE transfers SET state = 'dry_running', options = $3, plan = $4, counts = '{}',\n               progress = '{\"pass\": \"dry\"}', attempt = attempt + 1, started_at = now(),\n               finished_at = NULL, expires_at = NULL\n           WHERE tenant_id = $1 AND id = $2 AND (undo_until IS NULL OR undo_until < now())\n             AND (state IN ('uploaded', 'reviewed')\n                  OR (state IN ('failed', 'cancelled')\n                      AND progress ->> 'pass' IS DISTINCT FROM 'real'))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ec46142a247a834f735c5e8cfa2c4a5a2a90e64dbd4a45a786663a6b4e8b2888"
+}

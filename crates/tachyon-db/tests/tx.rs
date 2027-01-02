@@ -139,3 +139,36 @@ async fn a_panic_drops_the_transaction_and_keeps_nothing(pool: PgPool) {
     assert!(free, "still locked once the connection went back");
     assert_eq!(n(&pool).await, 0);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_failed_savepoint_rolls_back_only_its_work(pool: PgPool) {
+    table(&pool).await;
+    let out = in_tx::<_, DbError>(&pool, async |tx| {
+        bump(tx).await?;
+        let failed = tachyon_db::tx::savepoint::<(), DbError>(tx, async |tx| {
+            bump(tx).await?;
+            sqlx::query("INSERT INTO t VALUES (1, 0)")
+                .execute(&mut *tx)
+                .await?;
+            Ok(())
+        })
+        .await;
+        assert!(matches!(failed, Err(DbError::Sqlx(_))), "{failed:?}");
+        // The transaction goes on, as the savepoint left it.
+        let kept = tachyon_db::tx::savepoint::<i32, DbError>(tx, async |tx| {
+            bump(tx).await?;
+            Ok(sqlx::query_scalar("SELECT n FROM t WHERE id = 1")
+                .fetch_one(&mut *tx)
+                .await?)
+        })
+        .await?;
+        Ok(End::Commit(kept))
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        out, 2,
+        "the failed savepoint's bump is gone, the others stay"
+    );
+    assert_eq!(n(&pool).await, 2);
+}

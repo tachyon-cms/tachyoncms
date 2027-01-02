@@ -327,7 +327,7 @@ fn clipped(s: &str) -> String {
 /// The IDs of the documents of collection `to` the caller may read whose slug is one of
 /// `slugs`, by slug: two where drafts share it, since no more are looked for. None when
 /// they can't read the collection or its slug field.
-async fn by_slug(
+pub(crate) async fn by_slug(
     conn: Option<&mut PgConnection>,
     state: &AppState,
     access: &Access,
@@ -1649,6 +1649,7 @@ mod tests {
             allow_id_on_create: false,
             trash_empty_after_days: 0,
             import: Default::default(),
+            imports: Default::default(),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let b = collections::create(&pool, &schema(json!({"slug": "b", "fields": []})))

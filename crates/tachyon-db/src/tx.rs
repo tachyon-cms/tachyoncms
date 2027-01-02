@@ -64,3 +64,38 @@ pub async fn roll_back<T>(tx: sqlx::Transaction<'_, sqlx::Postgres>, outcome: T)
     }
     outcome
 }
+
+/// Runs `work` in a savepoint on `conn`, inside the transaction it's in (P2): released
+/// when `work` succeeds, rolled back to when it fails, so a failure undoes `work` alone and
+/// the transaction goes on. Each savepoint that writes takes one of the 64 subtransaction
+/// ids a backend caches; a transaction running many should keep them well under that [M7].
+/// One name serves every level: Postgres takes the innermost savepoint of a name.
+pub async fn savepoint<T, E: From<DbError>>(
+    conn: &mut PgConnection,
+    work: impl AsyncFnOnce(&mut PgConnection) -> Result<T, E>,
+) -> Result<T, E> {
+    sqlx::query("SAVEPOINT tachyon_row")
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?;
+    match work(&mut *conn).await {
+        Ok(t) => {
+            sqlx::query("RELEASE SAVEPOINT tachyon_row")
+                .execute(&mut *conn)
+                .await
+                .map_err(DbError::from)?;
+            Ok(t)
+        }
+        Err(e) => {
+            sqlx::query("ROLLBACK TO SAVEPOINT tachyon_row")
+                .execute(&mut *conn)
+                .await
+                .map_err(DbError::from)?;
+            sqlx::query("RELEASE SAVEPOINT tachyon_row")
+                .execute(&mut *conn)
+                .await
+                .map_err(DbError::from)?;
+            Err(e)
+        }
+    }
+}

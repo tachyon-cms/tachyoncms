@@ -17,7 +17,7 @@ use crate::schemas::Schemas;
 use crate::uploads::taken_or_abandoned;
 
 /// A server over `pool` whose uploads spool and store under `dir`, with `schemas` made.
-async fn state(pool: &PgPool, dir: &std::path::Path, schemas: &[Value]) -> AppState {
+pub(crate) async fn state(pool: &PgPool, dir: &std::path::Path, schemas: &[Value]) -> AppState {
     for s in schemas {
         let schema: CollectionSchema = serde_json::from_value(s.clone()).unwrap();
         collections::create(pool, &schema).await.unwrap();
@@ -44,29 +44,30 @@ async fn state(pool: &PgPool, dir: &std::path::Path, schemas: &[Value]) -> AppSt
         allow_id_on_create: false,
         trash_empty_after_days: 0,
         import: Default::default(),
+        imports: Default::default(),
         admin: crate::admin::AdminState::unbuilt(),
     }
 }
 
 /// An Admin signed in, as the write core sees them.
-async fn admin(state: &AppState) -> Access {
+pub(crate) async fn admin(state: &AppState) -> Access {
     user(state, "ada@example.com", "admin").await
 }
 
 /// A new account with a built-in `role`, signed in, as the write core sees them.
-async fn user(state: &AppState, email: &str, role: &str) -> Access {
+pub(crate) async fn user(state: &AppState, email: &str, role: &str) -> Access {
     fresh(state, &principal(state, email, role).await).await
 }
 
 /// `p` as a new request sees them: nothing read yet, so not yet on drafts.
-async fn fresh(state: &AppState, p: &Principal) -> Access {
+pub(crate) async fn fresh(state: &AppState, p: &Principal) -> Access {
     Access::new(state, p.clone(), Reach::Everything)
         .await
         .unwrap()
 }
 
 /// A new account with a built-in `role`, signed in.
-async fn principal(state: &AppState, email: &str, role: &str) -> Principal {
+pub(crate) async fn principal(state: &AppState, email: &str, role: &str) -> Principal {
     let users = ensure_users_collection(&state.pool).await.unwrap();
     let new = NewAccount {
         email,
@@ -106,7 +107,7 @@ fn spooled(dir: &std::path::Path) -> Incoming {
     })
 }
 
-fn collection(state: &AppState, slug: &str) -> Arc<Collection> {
+pub(crate) fn collection(state: &AppState, slug: &str) -> Arc<Collection> {
     state.schemas.get(slug).unwrap()
 }
 

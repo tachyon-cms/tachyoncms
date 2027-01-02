@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE transfers SET attempt = attempt + 1, expires_at = NULL\n         WHERE tenant_id = $1 AND id = $2 AND state = $3\n         RETURNING attempt",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "transfers",
+            "name": "attempt"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4cfdf60cb390855f7603bcbd7eaf7e5d8ed091b57898c3ffcc1dee3f07224893"
+}

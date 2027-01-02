@@ -235,6 +235,22 @@ impl Site {
             .to_owned()
     }
 
+    /// Puts transfer `id` in `state` with `options`, as a run would have left it.
+    pub async fn transfer_state(&self, id: &str, state: &str, options: &Value) {
+        sqlx::query(
+            "UPDATE transfers SET state = $2, options = $3, plan = '{}',
+                 progress = CASE WHEN $2 = 'reviewed' THEN '{\"pass\": \"dry\"}'
+                                 ELSE '{\"pass\": \"real\"}' END::jsonb
+             WHERE id = $1",
+        )
+        .bind(id.parse::<uuid::Uuid>().unwrap())
+        .bind(state)
+        .bind(options)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
     pub async fn job(&self, kind: &str, state: &str) -> String {
         let job = NewJob {
             kind,
@@ -444,6 +460,17 @@ impl Site {
             assert_eq!(status, 201, "a transfer: {json}");
             made.transfer = json["id"].as_str().map(str::to_owned);
         }
+        let stages = [
+            (Need::Reviewed, "reviewed"),
+            (Need::Running, "running"),
+            (Need::Stopped, "failed"),
+        ];
+        for (_, state) in stages.into_iter().filter(|(need, _)| has(*need)) {
+            let options =
+                json!({"collection": made.collection.as_ref().unwrap(), "mode": "create"});
+            self.transfer_state(made.transfer.as_deref().unwrap(), state, &options)
+                .await;
+        }
         made
     }
 
@@ -516,6 +543,11 @@ pub fn sample_options(dir: &Path) -> Options {
         ("bucket".into(), Arc::new(client)),
     ]));
     Options {
+        // No worker runs a one-shot import here: it answers 202 at once.
+        import: tachyon_api::ImportConfig {
+            one_shot_wait: std::time::Duration::ZERO,
+            ..tachyon_api::ImportConfig::default()
+        },
         uploads: UploadsConfig {
             temp_dir: temp,
             storages: Arc::new(storages),

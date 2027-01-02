@@ -815,6 +815,13 @@ pub fn pause_next_create(id: Uuid) -> Arc<Pause> {
     pause_next("create", id)
 }
 
+/// Pauses the next undo of document `id`, once it's locked and judged unchanged, just
+/// before it's trashed.
+#[doc(hidden)]
+pub fn pause_next_undo(id: Uuid) -> Arc<Pause> {
+    pause_next("undo", id)
+}
+
 /// Pauses the next `kind` write of document `id` where it calls `paused`.
 pub(crate) fn pause_next(kind: &'static str, id: Uuid) -> Arc<Pause> {
     let pause = Arc::new(Pause::default());
@@ -857,34 +864,26 @@ pub async fn delete(
         false => no_params(raw.as_deref()).map(|()| None)?,
     };
     let check = lock_check(&headers)?;
-    let copy = access.write_copy(&c)?;
-    let guard = access
-        .write_guard(&state.pool, None, Action::Delete, &c, id)
-        .await?;
-    let actor = access.actor(Action::Delete, &c);
     // Folders never lock, so only the trash checks the header.
     match moving {
         Some(to) => {
+            let copy = access.write_copy(&c)?;
+            let guard = access
+                .write_guard(&state.pool, None, Action::Delete, &c, id)
+                .await?;
+            let actor = access.actor(Action::Delete, &c);
             folders::delete_moving(&state, &access, &c, id, to, actor, guard.as_ref(), copy)
                 .await?;
         }
         None => {
             let d = Doc { c: c.clone(), id };
+            let ctx = WriteCtx {
+                state: &state,
+                access: &access,
+            };
             let trashed = in_tx::<_, ApiError>(&state.pool, async |tx| {
-                // The documents row, then its lock [B9]: read before `delete_in` drops it.
-                if check.is_some() {
-                    documents::lock_for_delete_in(tx, c.id, id).await?;
-                }
-                let held = locks::holder(tx, check.as_ref(), &d).await?;
-                // The trash drops the document's lock too. Its own refusals come first, so a
-                // caller it refuses never learns who holds the lock.
-                documents::delete_in(tx, c.id, id, actor, guard.as_ref(), copy)
-                    .await
-                    .map_err(|e| delete_error(&access, e))?;
-                match held {
-                    Some(user) => Err(ApiError::Held(user)),
-                    None => Ok(End::Commit(())),
-                }
+                write::trash_in(tx, &ctx, &c, id, check.as_ref()).await?;
+                Ok(End::Commit(()))
             })
             .await;
             locks::named(&state, &access, &d, trashed).await?;

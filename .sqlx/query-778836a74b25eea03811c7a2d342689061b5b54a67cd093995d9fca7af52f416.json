@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE transfers SET progress = $4,\n               counts = counts || COALESCE((\n                   SELECT jsonb_object_agg(d.key, COALESCE((counts ->> d.key)::bigint, 0)\n                                                  + (d.value #>> '{}')::bigint)\n                   FROM jsonb_each($5) AS d), '{}')\n           WHERE tenant_id = $1 AND id = $2 AND attempt = $3\n             AND state IN ('dry_running', 'running')\n           RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "transfers",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "778836a74b25eea03811c7a2d342689061b5b54a67cd093995d9fca7af52f416"
+}

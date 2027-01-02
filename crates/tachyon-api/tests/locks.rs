@@ -1058,6 +1058,20 @@ async fn with_the_header_a_held_document_refuses(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn with_the_header_a_held_document_isnt_trashed(pool: PgPool) {
+    let p = posts(&pool).await;
+    token(&lock(&p.editor, "POST", &p.uri, None, None).await);
+    let doc = format!("/api/posts/{}", p.id);
+    let res = write(&p.editor2, "DELETE", &doc, None, &[IF_NOT_LOCKED]).await;
+    locked_by_editor(&res, p.editor_id);
+    assert_eq!(draft_title(&p.admin, &p.id).await, "Hi", "still there");
+    // Without the header it goes to the trash, lock and all.
+    let res = write(&p.editor2, "DELETE", &doc, None, &[]).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    assert_eq!(rows(&pool).await, 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_holders_token_writes(pool: PgPool) {
     let p = posts(&pool).await;
     let t = token(&lock(&p.editor, "POST", &p.uri, None, None).await);
