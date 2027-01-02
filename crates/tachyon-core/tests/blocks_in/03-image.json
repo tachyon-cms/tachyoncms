@@ -1,0 +1,53 @@
+{
+  "doc": {
+    "content": [
+      {
+        "attrs": {
+          "relationTo": "media",
+          "value": "0199d5c4-0000-7000-8000-000000000033"
+        },
+        "type": "upload"
+      },
+      {
+        "content": [
+          {
+            "text": "Lighthouse, ",
+            "type": "text"
+          },
+          {
+            "marks": [
+              {
+                "type": "italic"
+              }
+            ],
+            "text": "noon",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "attrs": {
+          "blockType": "html",
+          "fields": {
+            "code": "<img src=\"https://example.com/wp-content/uploads/2027/01/gone.jpg\" alt=\"Not brought in\">"
+          }
+        },
+        "type": "block"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "alignment:core/image": 1,
+    "element:img": 1,
+    "image-link:core/image": 1,
+    "size:core/image": 1
+  },
+  "seen": {
+    "core/image": [
+      2,
+      1
+    ]
+  }
+}

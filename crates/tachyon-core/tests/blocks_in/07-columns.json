@@ -1,0 +1,84 @@
+{
+  "doc": {
+    "content": [
+      {
+        "attrs": {
+          "blockType": "columns",
+          "fields": {
+            "columns": [
+              {
+                "content": {
+                  "content": [
+                    {
+                      "content": [
+                        {
+                          "text": "Left column.",
+                          "type": "text"
+                        }
+                      ],
+                      "type": "paragraph"
+                    }
+                  ],
+                  "type": "doc"
+                },
+                "width": "33.33%"
+              },
+              {
+                "content": {
+                  "content": [
+                    {
+                      "attrs": {
+                        "relationTo": "media",
+                        "value": "0199d5c4-0000-7000-8000-000000000032"
+                      },
+                      "type": "upload"
+                    },
+                    {
+                      "attrs": {
+                        "blockType": "embed",
+                        "fields": {
+                          "provider": "youtube",
+                          "url": "https://youtu.be/xyz"
+                        }
+                      },
+                      "type": "block"
+                    }
+                  ],
+                  "type": "doc"
+                },
+                "width": "66.66%"
+              }
+            ]
+          }
+        },
+        "type": "block"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "vertical-alignment:core/columns": 1
+  },
+  "seen": {
+    "core/column": [
+      2,
+      0
+    ],
+    "core/columns": [
+      1,
+      0
+    ],
+    "core/embed": [
+      1,
+      0
+    ],
+    "core/image": [
+      1,
+      0
+    ],
+    "core/paragraph": [
+      1,
+      0
+    ]
+  }
+}

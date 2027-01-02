@@ -9,6 +9,9 @@ use uuid::Uuid;
 use crate::schema::{BlockSource, Field, FieldKind};
 use crate::validate::{Errors, FieldError, slugify};
 
+#[cfg(test)]
+mod blocks_fuzz;
+pub mod blocks_in;
 mod html;
 #[cfg(test)]
 mod html_fuzz;

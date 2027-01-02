@@ -1,0 +1,99 @@
+{
+  "doc": {
+    "content": [
+      {
+        "content": [
+          {
+            "text": "Inside a group.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "text": "Over the cover",
+            "type": "text"
+          }
+        ],
+        "type": "heading"
+      },
+      {
+        "content": [
+          {
+            "text": "Beside the picture.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "attrs": {
+          "relationTo": "media",
+          "value": "0199d5c4-0000-7000-8000-000000000034"
+        },
+        "type": "upload"
+      },
+      {
+        "content": [
+          {
+            "text": "Row item.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "content": [
+          {
+            "text": "Stack item.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "background:core/cover": 1,
+    "colour:core/group": 1,
+    "layout:core/group": 1,
+    "layout:core/media-text": 1,
+    "overlay:core/cover": 1
+  },
+  "seen": {
+    "core/cover": [
+      1,
+      0
+    ],
+    "core/group": [
+      1,
+      0
+    ],
+    "core/heading": [
+      1,
+      0
+    ],
+    "core/media-text": [
+      1,
+      0
+    ],
+    "core/paragraph": [
+      4,
+      0
+    ],
+    "core/row": [
+      1,
+      0
+    ],
+    "core/stack": [
+      1,
+      0
+    ]
+  }
+}

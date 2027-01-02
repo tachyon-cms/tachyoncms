@@ -1,0 +1,37 @@
+{
+  "doc": {
+    "content": [
+      {
+        "attrs": {
+          "blockType": "gallery",
+          "fields": {
+            "images": [
+              "0199d5c4-0000-7000-8000-000000000032",
+              "0199d5c4-0000-7000-8000-000000000033"
+            ]
+          }
+        },
+        "type": "block"
+      },
+      {
+        "content": [
+          {
+            "text": "[contact-form-7 id=\"12\"]",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "shortcode:contact-form-7": 1
+  },
+  "seen": {
+    "core/shortcode": [
+      2,
+      0
+    ]
+  }
+}

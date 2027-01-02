@@ -1,0 +1,48 @@
+{
+  "doc": {
+    "content": [
+      {
+        "content": [
+          {
+            "text": "Before the break.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "content": [
+          {
+            "text": "After the break.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "dropped:core/more": 1,
+    "dropped:core/nextpage": 1,
+    "dropped:core/spacer": 1
+  },
+  "seen": {
+    "core/more": [
+      1,
+      0
+    ],
+    "core/nextpage": [
+      1,
+      0
+    ],
+    "core/paragraph": [
+      2,
+      0
+    ],
+    "core/spacer": [
+      1,
+      0
+    ]
+  }
+}

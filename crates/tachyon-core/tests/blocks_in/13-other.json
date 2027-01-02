@@ -1,0 +1,57 @@
+{
+  "doc": {
+    "content": [
+      {
+        "content": [
+          {
+            "text": "Classic text first.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "attrs": {
+          "blockType": "html",
+          "fields": {
+            "code": "<!-- wp:latest-posts {\"postsToShow\":3} /-->"
+          }
+        },
+        "type": "block"
+      },
+      {
+        "attrs": {
+          "blockType": "html",
+          "fields": {
+            "code": "<!-- wp:jetpack/slideshow {\"ids\":[50,51],\"effect\":\"slide\"} -->\n<div class=\"wp-block-jetpack-slideshow aligncenter\" data-effect=\"slide\"><div class=\"wp-block-jetpack-slideshow_container swiper-container\"></div></div>\n<!-- /wp:jetpack/slideshow -->"
+          }
+        },
+        "type": "block"
+      },
+      {
+        "content": [
+          {
+            "text": "Closing classic text.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "block:core/latest-posts": 1,
+    "block:jetpack/slideshow": 1
+  },
+  "seen": {
+    "core/latest-posts": [
+      1,
+      1
+    ],
+    "jetpack/slideshow": [
+      1,
+      1
+    ]
+  }
+}
