@@ -48,6 +48,130 @@ pub struct PullArgs {
     #[arg(long, value_name = "N", default_value_t = MAX_DOCS as u64,
           value_parser = clap::value_parser!(u64).range(1..=100_000_000))]
     pub max_documents: u64,
+    /// Pull only the documents this finds, as a list's `where` reads it:
+    /// field[operator]=value, like status[equals]=published or title[like]=launch. Repeat
+    /// to narrow it further. Needs one --collection.
+    #[arg(long = "where", value_name = "FILTER")]
+    pub filters: Vec<String>,
+    /// Write only these fields, with commas between, like title,summary; seo.title for one
+    /// inside a group. Not a field inside an array or blocks, which push writes back whole.
+    /// The slug field comes too, since it names the file. Needs one --collection.
+    #[arg(long, value_name = "FIELDS")]
+    pub fields: Option<String>,
+    /// The order to list in, as a list's `sort` reads it: a field, with `-` before it for
+    /// the other way round, like -publishedAt. Needs one --collection.
+    #[arg(long, value_name = "FIELD", allow_hyphen_values = true)]
+    pub sort: Option<String>,
+    /// Pull at most this many documents, the first in --sort's order. Needs one
+    /// --collection.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    pub limit: Option<u64>,
+}
+
+/// What `--where`, `--fields`, `--sort` and `--limit` ask of a collection's list.
+#[derive(Default)]
+pub struct Selection {
+    /// `&where…&sort…&select…`, as the working copies' list adds it.
+    query: String,
+    /// `&select…` alone, as the published copies' list adds it.
+    select: String,
+    /// The most documents to pull.
+    take: Option<usize>,
+    /// Some documents are left out, so files of others aren't leftovers.
+    filtered: bool,
+}
+
+/// The array or blocks field dotted `path` reaches inside, if it does, as `path` names it
+/// up to there. Only a group's fields are kept apart when pushed back.
+fn through_rows(fields: &[Field], path: &str) -> Option<String> {
+    let parts: Vec<&str> = path.split('.').collect();
+    let mut fields = data_fields(fields).into_owned();
+    for (n, part) in parts.iter().enumerate().take(parts.len() - 1) {
+        let f = fields.iter().find(|f| f.name == *part)?;
+        match &f.kind {
+            FieldKind::Group { fields: inner } => fields = data_fields(inner).into_owned(),
+            FieldKind::Array { .. } | FieldKind::Blocks { .. } => {
+                return Some(parts[..=n].join("."));
+            }
+            // Anything else has no fields: the server says so.
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// How `--where` is written, said when it isn't.
+const WHERE_FORM: &str = "write it as field[operator]=value, like status[equals]=published";
+
+impl Selection {
+    /// `args`' selection, checked for its form: the server judges the fields it names.
+    fn of(args: &PullArgs) -> Result<Self, Fatal> {
+        let mut sel = Selection {
+            take: args.limit.map(|n| n as usize),
+            filtered: !args.filters.is_empty() || args.limit.is_some(),
+            ..Selection::default()
+        };
+        for given in &args.filters {
+            let bad = || Fatal(format!("--where {given}: {WHERE_FORM}"));
+            let (key, value) = given.split_once('=').ok_or_else(bad)?;
+            // `where[title][equals]`, as a list's URL has it, reads the same.
+            let key = match key.strip_prefix("where") {
+                Some(rest) if rest.starts_with('[') => rest.to_owned(),
+                _ => match key.find('[') {
+                    Some(at) if at > 0 => format!("[{}]{}", &key[..at], &key[at..]),
+                    _ => return Err(bad()),
+                },
+            };
+            if !key.ends_with(']') {
+                return Err(bad());
+            }
+            let param = format!("&{}={}", encode(&format!("where{key}")), encode(value));
+            tachyon_core::query::parse_query(&param[1..]).map_err(|_| bad())?;
+            sel.query.push_str(&param);
+        }
+        if let Some(sort) = &args.sort {
+            if sort.is_empty() || sort == "-" {
+                return Err(Fatal(
+                    "--sort: name a field, like title or -publishedAt".into(),
+                ));
+            }
+            // The server refuses `after` with it, and pull pages by `after`.
+            if sort.strip_prefix('-').unwrap_or(sort) == "_publishAt" {
+                return Err(Fatal(format!(
+                    "--sort {sort}: the server pages that order by number only, and pull \
+                     pages by cursor; sort by another field"
+                )));
+            }
+            sel.query.push_str(&format!("&sort={}", encode(sort)));
+        }
+        if let Some(fields) = &args.fields {
+            for path in fields.split(',') {
+                let parts: Vec<&str> = path.split('.').collect();
+                if parts.iter().any(|p| p.is_empty()) {
+                    return Err(Fatal(format!(
+                        "--fields {fields}: name fields with commas between, like \
+                         title,summary or seo.title"
+                    )));
+                }
+                let key: String = parts.iter().map(|p| format!("[{p}]")).collect();
+                sel.select
+                    .push_str(&format!("&{}=true", encode(&format!("select{key}"))));
+            }
+        }
+        Ok(sel)
+    }
+
+    /// The first flag given, to name in a refusal.
+    fn flag(args: &PullArgs) -> Option<&'static str> {
+        [
+            (!args.filters.is_empty(), "--where"),
+            (args.fields.is_some(), "--fields"),
+            (args.sort.is_some(), "--sort"),
+            (args.limit.is_some(), "--limit"),
+        ]
+        .into_iter()
+        .find_map(|(given, flag)| given.then_some(flag))
+    }
 }
 
 /// How much one collection's listing may hold: `docs` documents and `budget` bytes once
@@ -443,6 +567,8 @@ impl<'a> Run<'a> {
 }
 
 async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
+    // Its form is checked before anything is sent.
+    let mut sel = Selection::of(args)?;
     let key = tachyon_core::env::env_value("TACHYON_API_KEY").map_err(Fatal)?;
     let (server, key) = client::key_and_server(&args.client, key)?;
     let client = client::connect(server, &key)?;
@@ -466,6 +592,55 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             )));
         }
     }
+    // A filter names one schema's fields, and `--limit` the first documents of one list.
+    if let Some(flag) = Selection::flag(args) {
+        match (collections.as_slice(), globals.as_slice()) {
+            _ if args.globals => {
+                return Err(Fatal(format!(
+                    "{flag} filters one collection and can't apply to globals; pull them \
+                     without it"
+                )));
+            }
+            ([c], []) => {
+                let r = &site.collections[*c];
+                if args.fields.is_some() && r.schema.upload.is_some() {
+                    return Err(Fatal(format!(
+                        "--fields: {c} is an upload collection, whose files need every field"
+                    )));
+                }
+                // Push writes an array or blocks field back whole: a field of its rows
+                // pulled alone would clear the others.
+                if let Some(fields) = &args.fields {
+                    for path in fields.split(',') {
+                        if let Some(rows) = through_rows(&r.schema.fields, path) {
+                            return Err(Fatal(format!(
+                                "--fields {path}: {rows} is a list of rows, which push writes \
+                                 back whole; pull all of {rows}, or leave it out"
+                            )));
+                        }
+                    }
+                }
+                // The slug names the file: without it, the file is named by its id.
+                if let Some(f) = r.schema.slug_field().filter(|_| args.fields.is_some()) {
+                    let key = encode(&format!("select[{}]", f.name));
+                    if !sel.select.contains(&format!("&{key}=")) {
+                        sel.select.push_str(&format!("&{key}=true"));
+                    }
+                }
+            }
+            ([], [g]) => {
+                return Err(Fatal(format!(
+                    "{flag} filters one collection: {g} is a global"
+                )));
+            }
+            _ => {
+                return Err(Fatal(format!(
+                    "{flag} filters one collection: name it with --collection"
+                )));
+            }
+        }
+    }
+    sel.query.push_str(&sel.select.clone());
     if args.collections.is_empty() {
         // Auth collections only when named (spec D3).
         collections = (site.collections.keys())
@@ -505,7 +680,8 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             run.fail_collection(&format!("{slug}: {why}"));
             continue;
         }
-        let docs = match list(&client, r, slug, Limits::of(args.max_documents as usize)).await {
+        let limits = Limits::of(args.max_documents as usize);
+        let docs = match list_by(&client, r, slug, limits, &sel).await {
             Ok(docs) => docs,
             Err(Why::Stop(f)) => return Err(f),
             Err(Why::File(why)) => {
@@ -696,7 +872,10 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             };
             run.save(&site, &rel, id, false, bytes.as_bytes());
         }
-        pulled.push(folder.to_owned());
+        // Files of the documents a filter leaves out aren't leftovers.
+        if !sel.filtered {
+            pulled.push(folder.to_owned());
+        }
     }
 
     if !globals.is_empty() {
@@ -1073,27 +1252,54 @@ pub type Copies = (Map<String, Value>, Option<Map<String, Value>>);
 /// the working copy (drafts where the key reads them), joined by id with the published
 /// copy. Where the collection has drafts the key can't read, the copy listed is the
 /// published one.
+#[cfg(test)]
 pub async fn list(
     client: &Client,
     r: &Remote,
     slug: &str,
     limits: Limits,
 ) -> Result<Vec<Copies>, Why> {
+    list_by(client, r, slug, limits, &Selection::default()).await
+}
+
+/// How many ids one published-copy lookup asks for: 50 fit in a URL with room to spare.
+const ID_BATCH: usize = 50;
+
+/// [`list`], narrowed by `sel`. The filter, order and limit judge the working copy; each
+/// document's published copy is read by id, so a filter matching a draft keeps the copy
+/// that says it's published.
+async fn list_by(
+    client: &Client,
+    r: &Remote,
+    slug: &str,
+    limits: Limits,
+    sel: &Selection,
+) -> Result<Vec<Copies>, Why> {
     let Limits { docs, budget } = limits;
     let mut held = 0;
-    let docs = pages(client, slug, draft_param(r), (&mut held, budget), docs).await?;
+    let first = format!("{}{}", draft_param(r), sel.query);
+    let docs = pages(client, slug, &first, (&mut held, budget), docs, sel.take).await?;
     // Joined by the id parsed, so two spellings of one id meet.
     let id = |d: &Map<String, Value>| d.get("id").and_then(Value::as_str).and_then(as_id);
     let mut published: Option<HashMap<Uuid, Map<String, Value>>> = None;
     if r.drafts {
-        let listed = pages(
-            client,
-            slug,
-            "&draft=false",
-            (&mut held, budget),
-            limits.docs,
-        )
-        .await?;
+        let published_list = format!("&draft=false{}", sel.select);
+        let listed = match sel.filtered {
+            false => {
+                let held = (&mut held, budget);
+                pages(client, slug, &published_list, held, limits.docs, None).await?
+            }
+            true => {
+                let ids: Vec<String> = docs.iter().filter_map(id).map(|u| u.to_string()).collect();
+                let mut listed = Vec::new();
+                for batch in ids.chunks(ID_BATCH) {
+                    let by_id = format!("{published_list}&where[id][in]={}", batch.join(","));
+                    let held = (&mut held, budget);
+                    listed.extend(pages(client, slug, &by_id, held, limits.docs, None).await?);
+                }
+                listed
+            }
+        };
         let by_id = listed.into_iter().filter_map(|d| Some((id(&d)?, d)));
         published = Some(by_id.collect());
     }
@@ -1143,20 +1349,23 @@ fn hold(held: &mut usize, n: usize, budget: usize, slug: &str) -> Result<(), Why
     Ok(())
 }
 
-/// Every page of `api/<slug>` with `draft` (spec D10, M12), each answer's [`weight`] added
-/// to `held`, which may not pass `budget`; at most `max` documents.
+/// Every page of `api/<slug>` with `draft` added to its query (spec D10, M12), each
+/// answer's [`weight`] added to `held`, which may not pass `budget`; at most `max`
+/// documents. With `take`, the first `take` of them, and no more asked for.
 async fn pages(
     client: &Client,
     slug: &str,
     draft: &str,
     (held, budget): (&mut usize, usize),
     max: usize,
+    take: Option<usize>,
 ) -> Result<Vec<Map<String, Value>>, Why> {
     let seg = client::segment(slug).map_err(|Fatal(why)| Why::File(why))?;
     let (mut out, mut limit, mut after) = (Vec::new(), PAGE, None::<String>);
     let mut seen = HashSet::new();
     loop {
-        let mut path = format!("api/{seg}?limit={limit}&depth=0{draft}");
+        let want = take.map_or(limit, |t| limit.min(t - out.len()));
+        let mut path = format!("api/{seg}?limit={want}&depth=0{draft}");
         if let Some(a) = &after {
             path.push_str(&format!("&after={}", encode(a)));
         }
@@ -1189,6 +1398,10 @@ async fn pages(
                     );
                 }
             }
+        }
+        if let Some(t) = take.filter(|t| out.len() >= *t) {
+            out.truncate(t);
+            return Ok(out);
         }
         if out.len() > max {
             return Err(format!(
@@ -2053,6 +2266,10 @@ mod tests {
             collections: vec![],
             globals: false,
             max_documents: MAX_DOCS as u64,
+            filters: vec![],
+            fields: None,
+            sort: None,
+            limit: None,
         };
         let Err(Fatal(why)) = rt.block_on(run(&args)) else {
             panic!("ran without a server");
