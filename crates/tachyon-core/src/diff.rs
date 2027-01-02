@@ -176,6 +176,8 @@ pub fn diff(
         || old.labels_or_default() != new.labels_or_default()
         || old.folders != new.folders
         || old.lock_documents != new.lock_documents
+        || old.import != new.import
+        || old.export != new.export
         || upload_options
     {
         changes.push(Change::CollectionOptionsChanged);
@@ -1111,6 +1113,15 @@ mod tests {
         let off = schema(json!({"slug": "posts", "fields": [], "lockDocuments": false}));
         let d = diff(&on, &off, &Renames::new()).unwrap();
         assert_eq!(d.changes, vec![Change::CollectionOptionsChanged]);
+        for option in ["import", "export"] {
+            let off = schema(json!({"slug": "posts", "fields": [], option: false}));
+            let d = diff(&on, &off, &Renames::new()).unwrap();
+            assert_eq!(
+                d.changes,
+                vec![Change::CollectionOptionsChanged],
+                "{option}"
+            );
+        }
     }
 
     #[test]

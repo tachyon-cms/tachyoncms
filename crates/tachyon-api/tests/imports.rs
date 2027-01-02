@@ -1954,3 +1954,45 @@ async fn the_list_judges_an_import_by_its_mode_as_its_page_does(pool: PgPool) {
     );
     assert_eq!(list["totalDocs"], 1);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn import_off_refuses_upload_and_one_shot(pool: PgPool) {
+    let site = site(&pool).await;
+    let schema = products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    // Uploaded and checked while import was on.
+    let id = import(&site, &site.admin, &ten(), &options, false).await;
+    let mut off = schema.clone();
+    off["import"] = json!(false);
+    ok(
+        &site.admin,
+        "PUT",
+        "/api/admin/collections/products",
+        Some(json!({"schema": off})),
+    )
+    .await;
+    let says = |res: &Res| {
+        assert_eq!(res.status, 403, "{}", res.json);
+        assert_eq!(res.json["detail"], "This collection doesn't allow import.");
+    };
+    let (kind, body) = common::multipart(Some(&ten()), "p.csv", None);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/admin/transfers?collection=products")
+        .header("content-type", kind);
+    says(&send_body(&site.admin, req, Body::from(body)).await);
+    let rows = json!({"rows": [{"title": "x"}], "options": {"mode": "create"}});
+    says(&call(&site.admin, "POST", "/api/products/import", Some(rows)).await);
+    says(&dry_run(&site.admin, &id, &options).await);
+    says(&run(&site.admin, &id).await);
+    assert_eq!(documents(&pool).await, 0);
+    // What it made is still theirs to read and remove.
+    let res = call(
+        &site.admin,
+        "DELETE",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 204, "{}", res.json);
+}

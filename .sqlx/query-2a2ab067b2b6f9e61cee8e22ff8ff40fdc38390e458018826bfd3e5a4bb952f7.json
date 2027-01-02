@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM transfers\n           WHERE tenant_id = $1 AND created_by = $2 AND kind = 'export'\n             AND state IN ('uploaded', 'running')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2a2ab067b2b6f9e61cee8e22ff8ff40fdc38390e458018826bfd3e5a4bb952f7"
+}

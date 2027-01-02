@@ -60,6 +60,7 @@ pub use collections::{SKIP_REFUSED, check_upload};
 #[doc(hidden)]
 pub use documents::{Pause, pause_next_create, pause_next_undo, pause_next_update};
 pub use error::ApiError;
+pub use export::{fail_export_after, pause_next_export_page};
 #[doc(hidden)]
 pub use import::batch::pause_next_batch;
 pub use jobs::{JobsConfig, RunningJobs};
@@ -101,6 +102,9 @@ pub(crate) struct AppState {
     pub import: Arc<ImportConfig>,
     /// One import runs at a time on this server [M6].
     pub imports: import::OneAtATime,
+    pub export: Arc<ExportConfig>,
+    /// The streamed exports under way, in all and by caller.
+    pub streams: export::Streams,
 }
 
 /// `[uploads]` and the `[storage.*]` they go to.
@@ -234,6 +238,29 @@ impl Default for ImportConfig {
     }
 }
 
+/// `[export]`: how many exports run at once, and how long an export's file is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportConfig {
+    /// Exports streamed at once by this server (`GET …/export`); `None` is a quarter of the
+    /// database pool, at least 1. Each holds a connection for a page at a time until it ends.
+    pub max_streams: Option<usize>,
+    /// Exports one caller (an account, a key, or a signed-out address) may have under way at
+    /// once: streams, and export jobs queued or running, each counted apart.
+    pub per_caller: usize,
+    /// Days an export's file is kept once it's made.
+    pub keep_days: i64,
+}
+
+impl Default for ExportConfig {
+    fn default() -> Self {
+        Self {
+            max_streams: None,
+            per_caller: 2,
+            keep_days: 2,
+        }
+    }
+}
+
 /// The longest `Options::trash_empty_after_days` honoured: a hundred years.
 pub const TRASH_MAX_DAYS: u32 = 36_500;
 
@@ -266,6 +293,7 @@ pub struct Options {
     /// Rate and in-flight limits; `Default` is the production limits.
     pub limits: LimitsConfig,
     pub import: ImportConfig,
+    pub export: ExportConfig,
 }
 
 /// Why the API couldn't start.
@@ -391,6 +419,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     let routes = routes.method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed });
     // Fixed at startup, as the storages are.
     let origins = options.uploads.storages.browser_origins();
+    let streams = options
+        .export
+        .max_streams
+        .unwrap_or_else(|| (pool.options().get_max_connections() as usize / 4).max(1));
     let state = AppState {
         pool,
         schemas,
@@ -411,6 +443,8 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         limits: limiter,
         import: Arc::new(options.import),
         imports: Default::default(),
+        streams: export::Streams::new(streams),
+        export: Arc::new(options.export),
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
@@ -490,7 +524,7 @@ fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
         .add(M::DELETE, "/api/admin/transfers/{id}", transfers::delete, Info::write(Who::SignedIn).needs(&[Transfer]))
         .add(M::GET, "/api/admin/transfers/{id}/rows", transfers::rows, Info::read(Who::SignedIn).needs(&[Transfer]))
         .add(M::GET, "/api/admin/transfers/{id}/report.csv", transfers::report, Info::read(Who::SignedIn).needs(&[Transfer]))
-        .add(M::GET, "/api/admin/transfers/{id}/file", transfers::file, Info::read(Who::SignedIn).needs(&[Transfer]))
+        .add(M::GET, "/api/admin/transfers/{id}/file", transfers::file, Info::read(Who::SignedIn).docs().needs(&[Transfer]))
         .add(M::POST, "/api/admin/transfers/{id}/dry-run", transfers::dry_run, Info::write(Who::SignedIn).needs(&[Transfer]).body(r#"{"collection": "{collection}", "mode": "create"}"#))
         .add(M::POST, "/api/admin/transfers/{id}/run", transfers::run, Info::write(Who::SignedIn).needs(&[Transfer, Reviewed]))
         .add(M::POST, "/api/admin/transfers/{id}/cancel", transfers::cancel, Info::write(Who::SignedIn).needs(&[Transfer, Running]))
@@ -528,6 +562,8 @@ fn api_routes() -> (Router<AppState>, Vec<RouteInfo>) {
         .add(M::POST, "/api/upload-instructions", uploads::upload_instructions, Info::write(Who::Rules).needs(&[UploadCollection]).body(r#"{"collectionSlug": "{collection}", "filename": "a.png", "mimeType": "image/png", "filesize": 1}"#))
         .add(M::POST, "/api/{collection}/upload-instructions", uploads::instructions_for, Info::write(Who::Rules).needs(&[UploadCollection]).body(r#"{"filename": "a.png", "mimeType": "image/png", "filesize": 1}"#))
         .add(M::POST, "/api/{collection}/import", transfers::import_rows, Info::write(Who::Rules).needs(&[Collection]).query("dryRun=true").body(r#"{"rows": [{"title": "hi"}], "options": {"mode": "create"}}"#))
+        .add(M::GET, "/api/{collection}/export", export::get, Info::read(Who::Rules).docs().needs(&[Collection]).query("format=json"))
+        .add(M::POST, "/api/{collection}/export", export::post, Info::write(Who::Rules).needs(&[Collection]).body(r#"{"format": "csv"}"#))
         .add(M::GET, "/api/{collection}/trash", trash::list, Info::read(Who::Rules).docs().needs(&[Collection]))
         .add(M::DELETE, "/api/{collection}/trash", trash::empty, Info::write(Who::Rules).needs(&[Collection]))
         .add(M::GET, "/api/{collection}/trash/{id}", trash::get_one, Info::read(Who::Rules).docs().needs(&[Trashed]))
@@ -1062,6 +1098,8 @@ mod tests {
             trash_empty_after_days: 0,
             import: Default::default(),
             imports: Default::default(),
+            export: Default::default(),
+            streams: export::Streams::new(1),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let fast = serve(|_| vec![response("200 OK", &["Content-Length: 2"], b"hi")]).await;

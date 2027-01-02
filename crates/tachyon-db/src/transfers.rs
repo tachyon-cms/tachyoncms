@@ -84,7 +84,10 @@ pub struct LedgerRow {
     pub notes: Option<Value>,
 }
 
-pub async fn insert(pool: &PgPool, t: &NewTransfer<'_>) -> Result<Uuid, DbError> {
+pub async fn insert<'e>(
+    conn: impl sqlx::PgExecutor<'e>,
+    t: &NewTransfer<'_>,
+) -> Result<Uuid, DbError> {
     let id = sqlx::query_scalar!(
         r#"INSERT INTO transfers (id, tenant_id, kind, format, collection_id, state, storage,
                                   key, filename, size, sha256, created_by, key_id, expires_at)
@@ -104,7 +107,7 @@ pub async fn insert(pool: &PgPool, t: &NewTransfer<'_>) -> Result<Uuid, DbError>
         t.created_by,
         t.key_id,
     )
-    .fetch_one(pool)
+    .fetch_one(conn)
     .await?;
     Ok(id)
 }
@@ -642,12 +645,17 @@ pub async fn finish(
 }
 
 /// Fails every transfer left running (or dry-running) whose job is no longer queued or
-/// running: its worker died on its last attempt, say. Kept `keep_days` from now, and
-/// resumable. How many.
-pub async fn recover_stuck(pool: &PgPool, keep_days: i32) -> Result<u64, DbError> {
+/// running: its worker died on its last attempt, say. Kept `keep_days` from now, an export
+/// `export_keep_days`; an import resumable. How many.
+pub async fn recover_stuck(
+    pool: &PgPool,
+    keep_days: i32,
+    export_keep_days: i32,
+) -> Result<u64, DbError> {
     let done = sqlx::query!(
         r#"UPDATE transfers t SET state = 'failed', finished_at = now(),
-               expires_at = now() + make_interval(days => $2),
+               expires_at = now() + make_interval(days => CASE WHEN kind = 'export' THEN $3::int
+                                                               ELSE $2::int END),
                plan = COALESCE(plan, '{}') || jsonb_build_object('error', jsonb_build_object(
                    'message', 'The run stopped before it finished.'))
            WHERE tenant_id = $1 AND state IN ('dry_running', 'running')
@@ -655,6 +663,7 @@ pub async fn recover_stuck(pool: &PgPool, keep_days: i32) -> Result<u64, DbError
                              WHERE j.id = t.job_id AND j.state IN ('queued', 'running'))"#,
         DEFAULT_TENANT,
         keep_days,
+        export_keep_days,
     )
     .execute(pool)
     .await?;
@@ -727,6 +736,99 @@ pub async fn begin_direct_in(
         id,
         options,
         plan,
+    )
+    .execute(tx)
+    .await?;
+    Ok(started.rows_affected() == 1)
+}
+
+/// What an export's file was made with (see `finish_export`).
+pub struct Made<'a> {
+    pub size: i64,
+    pub sha256: &'a [u8],
+    pub counts: &'a Value,
+    /// The digest of its maker's rights it was read with.
+    pub rights: &'a [u8],
+}
+
+/// Ends export run `attempt` of transfer `id` done, its file stored as `made` says, kept
+/// `keep_days` from now. False when the run no longer owns it (cancelled as it ended, say).
+pub async fn finish_export(
+    pool: &PgPool,
+    id: Uuid,
+    attempt: i32,
+    made: &Made<'_>,
+    keep_days: i32,
+) -> Result<bool, DbError> {
+    let done = sqlx::query!(
+        r#"UPDATE transfers SET state = 'done', size = $4, sha256 = $5, counts = $6,
+               rights = $8, finished_at = now(),
+               expires_at = now() + make_interval(days => $7)
+           WHERE tenant_id = $1 AND id = $2 AND attempt = $3 AND state = 'running'
+             AND kind = 'export'"#,
+        DEFAULT_TENANT,
+        id,
+        attempt,
+        made.size,
+        made.sha256,
+        made.counts,
+        keep_days,
+        made.rights,
+    )
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// The digest of its maker's rights export `id` was made with, if it has one.
+pub async fn rights(pool: &PgPool, id: Uuid) -> Result<Option<Vec<u8>>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT rights FROM transfers WHERE tenant_id = $1 AND id = $2",
+        DEFAULT_TENANT,
+        id,
+    )
+    .fetch_optional(pool)
+    .await?
+    .flatten())
+}
+
+/// How many exports `created_by` has waiting or running, counted in `tx` after taking a
+/// lock on `created_by`'s exports held until `tx` ends: two counts of one creator's can't
+/// both pass before either's export is recorded.
+pub async fn exports_under_way_in(tx: &mut PgConnection, created_by: Uuid) -> Result<i64, DbError> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('transfers.export:' || $1::text, 0))",
+    )
+    .bind(created_by)
+    .execute(&mut *tx)
+    .await?;
+    Ok(sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM transfers
+           WHERE tenant_id = $1 AND created_by = $2 AND kind = 'export'
+             AND state IN ('uploaded', 'running')"#,
+        DEFAULT_TENANT,
+        created_by,
+    )
+    .fetch_one(&mut *tx)
+    .await?)
+}
+
+/// Starts export transfer `id` from `uploaded`, with `options`: running, its attempt moved
+/// on, not expiring while it runs. An export has no pass: nothing may dry-run, run or
+/// resume it as an import. False when it isn't `uploaded`.
+pub async fn begin_export_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    options: &Value,
+) -> Result<bool, DbError> {
+    let started = sqlx::query!(
+        r#"UPDATE transfers SET state = 'running', options = $3, plan = '{}', counts = '{}',
+               progress = '{}', attempt = attempt + 1, started_at = now(),
+               finished_at = NULL, expires_at = NULL
+           WHERE tenant_id = $1 AND id = $2 AND state = 'uploaded' AND kind = 'export'"#,
+        DEFAULT_TENANT,
+        id,
+        options,
     )
     .execute(tx)
     .await?;

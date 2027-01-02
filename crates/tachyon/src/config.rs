@@ -61,6 +61,8 @@ pub struct Config {
     pub server: ServerSettings,
     #[serde(default)]
     pub import: ImportSettings,
+    #[serde(default)]
+    pub export: ExportSettings,
 }
 
 /// `[server]` in the config file (or `TACHYON_SERVER__*` in the environment).
@@ -217,6 +219,29 @@ impl Default for ImportSettings {
             max_media_files: d.max_media_files,
             keep_days: d.keep_days,
             storage: None,
+        }
+    }
+}
+
+/// `[export]` in the config file (or `TACHYON_EXPORT__*` in the environment).
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExportSettings {
+    /// Exports streamed at once; a quarter of the database pool unless set.
+    pub max_streams: Option<usize>,
+    /// Exports one caller may have under way at once, streamed and as jobs each.
+    pub per_caller: usize,
+    /// Days an export's file is kept, 1 to 3650.
+    pub keep_days: i64,
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        let d = tachyon_api::ExportConfig::default();
+        Self {
+            max_streams: d.max_streams,
+            per_caller: d.per_caller,
+            keep_days: d.keep_days,
         }
     }
 }
@@ -1357,6 +1382,29 @@ impl Config {
         })
     }
 
+    /// `[export]`, checked: `max_streams` and `per_caller` at least 1, `keep_days` 1 to 3650.
+    pub fn export_config(&self) -> Result<tachyon_api::ExportConfig, String> {
+        let e = &self.export;
+        if e.max_streams == Some(0) {
+            return Err("export.max_streams is 0; it has to be at least 1".into());
+        }
+        if e.per_caller < 1 {
+            return Err("export.per_caller is 0; it has to be at least 1".into());
+        }
+        if !(1..=ImportConfig::MAX_KEEP_DAYS).contains(&e.keep_days) {
+            return Err(format!(
+                "export.keep_days is {}; it has to be 1 to {}",
+                e.keep_days,
+                ImportConfig::MAX_KEEP_DAYS
+            ));
+        }
+        Ok(tachyon_api::ExportConfig {
+            max_streams: e.max_streams,
+            per_caller: e.per_caller,
+            keep_days: e.keep_days,
+        })
+    }
+
     /// Defaults, then the TOML file, then `TACHYON_*` environment variables, each of which
     /// can instead be `TACHYON_*_FILE` naming a file that holds it. With no
     /// `--config`, `tachyon.toml` is read if it exists; a file named with `--config` must exist.
@@ -1972,7 +2020,7 @@ mod tests {
             let err = Config::load(None).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, trash, storage, live_preview, limits, server, import"
+                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, trash, storage, live_preview, limits, server, import, export"
             );
             // A variable that isn't a setting, such as one for another tool, is left alone.
             jail.create_file(
@@ -2052,6 +2100,38 @@ mod tests {
             assert!(Config::load(None).is_err(), "a negative limit is refused");
             Ok(())
         });
+    }
+
+    #[test]
+    fn export_settings_default_and_parse() {
+        assert_eq!(
+            load("").export_config(),
+            Ok(tachyon_api::ExportConfig::default())
+        );
+        let e = load("[export]\nmax_streams = 3\nper_caller = 1\nkeep_days = 1")
+            .export_config()
+            .unwrap();
+        assert_eq!((e.max_streams, e.per_caller, e.keep_days), (Some(3), 1, 1));
+        for (toml, message) in [
+            (
+                "max_streams = 0",
+                "export.max_streams is 0; it has to be at least 1",
+            ),
+            (
+                "per_caller = 0",
+                "export.per_caller is 0; it has to be at least 1",
+            ),
+            (
+                "keep_days = 0",
+                "export.keep_days is 0; it has to be 1 to 3650",
+            ),
+        ] {
+            assert_eq!(
+                load(&format!("[export]\n{toml}")).export_config(),
+                Err(message.to_owned()),
+                "{toml}"
+            );
+        }
     }
 
     #[test]

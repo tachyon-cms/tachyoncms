@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT rights FROM transfers WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "rights",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "transfers",
+            "name": "rights"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "df5f801762bceafd92cac96d543cdbb1ba8f73bae74feb1eda0e58976205f4e8"
+}

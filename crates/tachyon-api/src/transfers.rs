@@ -103,6 +103,7 @@ pub async fn upload(
             if !import::may_import(&access, c, None) {
                 return Err(access.refuse());
             }
+            import::allowed(c)?;
         }
         None if !access.unscoped_admin() => {
             return Err(ApiError::Forbidden(
@@ -216,7 +217,7 @@ async fn keep_file(
 
 /// The storage transfer files go to, refused when browsers can read it straight from the
 /// bucket (`public_url`): a transfer file is read only through these routes.
-fn storage(state: &AppState) -> Result<Arc<Storage>, ApiError> {
+pub(crate) fn storage(state: &AppState) -> Result<Arc<Storage>, ApiError> {
     let name = state.import.storage_name();
     let storage = state
         .media
@@ -633,13 +634,29 @@ pub async fn report(
         .into_response())
 }
 
-/// `GET /api/admin/transfers/{id}/file`: the stored file, as a download.
+/// `GET /api/admin/transfers/{id}/file`: the stored file, as a download; an export's only
+/// while its collection allows export.
 pub async fn file(
     State(state): State<AppState>,
     principal: Principal,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let (t, _) = visible(&state, principal, &id).await?;
+    let (t, access) = visible(&state, principal, &id).await?;
+    // An export's file holds the collection's documents: none leaves once it's turned
+    // off, or its collection is gone, nor before its run is done (what's stored may be an
+    // earlier attempt's).
+    if t.kind == "export" {
+        let Some(c) = t.collection_id.and_then(|c| state.schemas.get_by_id(c)) else {
+            return Err(
+                ApiError::Conflict("The collection this exported is gone.".into()).coded("gone"),
+            );
+        };
+        crate::export::allowed(&c)?;
+        if t.state != "done" {
+            return Err(ApiError::Conflict("This export isn't done yet.".into()).coded("not_done"));
+        }
+        crate::export::still_fresh(&state, &t, &c, &access).await?;
+    }
     let storage = state.media.storages.get(&t.storage).ok_or_else(|| {
         ApiError::Unavailable(format!("storage `{}` isn't configured", t.storage))
     })?;
@@ -697,6 +714,7 @@ pub async fn dry_run(
     let actor = crate::jobs_api::actor(&principal);
     let (t, access) = visible(&state, principal, &id).await?;
     let actor = actor?;
+    import_only(&t)?;
     if t.kind != "import" || t.format == Format::Wxr.as_str() {
         return Err(ApiError::BadRequest(
             "Only a CSV or JSON import has a dry run here.".into(),
@@ -707,6 +725,7 @@ pub async fn dry_run(
     if !import::may_import(&access, &c, Some(options.mode)) {
         return Err(access.refuse());
     }
+    import::allowed(&c)?;
     if t.collection_id != Some(c.id) {
         return Err(ApiError::Validation(vec![FieldError {
             path: "collection".into(),
@@ -826,6 +845,7 @@ pub async fn import_rows(
     if !import::may_import(&access, &c, None) {
         return Err(access.refuse());
     }
+    import::allowed(&c)?;
     storage(&state)?;
     let (spool, options) = match crate::uploads::is_multipart(req.headers()) {
         true => {
@@ -991,7 +1011,7 @@ async fn rows_spool(
 }
 
 /// 202 `{transfer}` with transfer `id` as it is now.
-async fn accepted(
+pub(crate) async fn accepted(
     state: &AppState,
     access: &Access,
     id: Uuid,
@@ -1021,6 +1041,7 @@ pub async fn run(
     let actor = crate::jobs_api::actor(&principal);
     let (t, access) = visible(&state, principal, &id).await?;
     let actor = actor?;
+    import_only(&t)?;
     let stored: Option<Options> = t
         .options
         .clone()
@@ -1054,6 +1075,9 @@ pub async fn run(
         }
     }
     let c = t.collection_id.and_then(|id| state.schemas.get_by_id(id));
+    if let Some(c) = &c {
+        import::allowed(c)?;
+    }
     let plan = t.plan.clone().unwrap_or_default();
     if c.as_deref()
         .is_none_or(|c| import::schema_changed(c, &plan))
@@ -1093,7 +1117,11 @@ pub async fn cancel(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let (t, access) = visible(&state, principal, &id).await?;
-    let keep_days = i32::try_from(state.import.keep_days).unwrap_or(i32::MAX);
+    let keep_days = match t.kind.as_str() {
+        "export" => state.export.keep_days,
+        _ => state.import.keep_days,
+    };
+    let keep_days = i32::try_from(keep_days).unwrap_or(i32::MAX);
     let cancelled = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
         Ok(End::Commit(
             transfers::cancel_in(tx, t.id, keep_days).await?,
@@ -1121,6 +1149,7 @@ pub async fn resume(
     let actor = crate::jobs_api::actor(&principal);
     let (t, access) = visible(&state, principal, &id).await?;
     let actor = actor?;
+    import_only(&t)?;
     let real = t.progress.get("pass").and_then(Value::as_str) == Some("real");
     match t.state.as_str() {
         "running" | "dry_running" => return Err(running()),
@@ -1131,6 +1160,9 @@ pub async fn resume(
                     .coded("not_stopped"),
             );
         }
+    }
+    if let Some(c) = t.collection_id.and_then(|id| state.schemas.get_by_id(id)) {
+        import::allowed(&c)?;
     }
     let options: Option<Options> = t
         .options
@@ -1231,6 +1263,7 @@ pub async fn undo(
     let actor = crate::jobs_api::actor(&principal);
     let (t, access) = visible(&state, principal, &id).await?;
     let actor = actor?;
+    import_only(&t)?;
     // Held while it trashes, so no run or resume writes under it [S5].
     if let Some(now) = transfers::undo_begin(&state.pool, t.id).await? {
         return Err(match now.as_str() {
@@ -1389,6 +1422,17 @@ async fn undo_all(
     }
 }
 
+/// 400 unless transfer `t` is an import: an export is made once, by its own route, and
+/// has nothing to dry-run, run, resume or undo.
+fn import_only(t: &Transfer) -> Result<(), ApiError> {
+    match t.kind.as_str() {
+        "import" => Ok(()),
+        _ => Err(ApiError::BadRequest(
+            "An export doesn't run, resume or undo; export again instead.".into(),
+        )),
+    }
+}
+
 fn undoing() -> ApiError {
     ApiError::Conflict("An undo of this import is running; wait for it to end.".into())
         .coded("undoing")
@@ -1396,7 +1440,7 @@ fn undoing() -> ApiError {
 
 /// Records `action` on transfer `t` by `actor` from `client`, in `tx`: who started a pass
 /// or an undo, which needn't be who made the transfer, whose rights it runs with.
-async fn audited(
+pub(crate) async fn audited(
     tx: &mut PgConnection,
     actor: Actor,
     client: &Client,
@@ -1462,7 +1506,8 @@ const SWEPT_PER_RUN: i64 = 100;
 /// fails is logged and tried again next run. Returns how many went.
 pub(crate) async fn sweep(state: &AppState) -> usize {
     let keep_days = i32::try_from(state.import.keep_days).unwrap_or(i32::MAX);
-    match transfers::recover_stuck(&state.pool, keep_days).await {
+    let export_keep_days = i32::try_from(state.export.keep_days).unwrap_or(i32::MAX);
+    match transfers::recover_stuck(&state.pool, keep_days, export_keep_days).await {
         Ok(0) => {}
         Ok(n) => tracing::warn!(
             n,

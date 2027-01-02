@@ -530,3 +530,57 @@ async fn authors_publish_only_their_own_documents(pool: PgPool) {
     assert_eq!(live.status, 200, "{}", live.json);
     assert_eq!(live.json["title"], "visible");
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn access_reports_import_and_export(pool: PgPool) {
+    let (admin, _) = site(&pool).await;
+    let closed = json!({"slug": "closed", "import": false, "export": false,
+                        "fields": [{"name": "title", "type": "text"}]});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(&closed.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let answers = |app: Router| async move {
+        let res = send(&app, "GET", "/api/access", None).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        res.json
+    };
+    let both = |a: &Value, slug: &str| {
+        (
+            a["collections"][slug]["import"].clone(),
+            a["collections"][slug]["export"].clone(),
+        )
+    };
+    let a = answers(admin.clone()).await;
+    assert_eq!(both(&a, "posts"), (json!(true), json!(true)));
+    assert_eq!(
+        both(&a, "closed"),
+        (json!(false), json!(false)),
+        "the switches are off"
+    );
+    assert_eq!(
+        both(&a, "users"),
+        (json!(false), json!(true)),
+        "users never import"
+    );
+    assert!(a["globals"]["settings"].get("import").is_none(), "{a}");
+    let viewer = app_as(&pool, "viewer@example.com", "viewer").await;
+    let a = answers(viewer).await;
+    assert_eq!(
+        both(&a, "posts"),
+        (json!(false), json!(true)),
+        "a viewer reads, writes nothing"
+    );
+    assert_eq!(
+        both(&a, "users").1,
+        json!(false),
+        "a viewer can't list users: {a}"
+    );
+    let author = app_as(&pool, "author@example.com", "author").await;
+    let a = answers(author).await;
+    assert_eq!(both(&a, "posts"), (json!(true), json!(true)));
+}

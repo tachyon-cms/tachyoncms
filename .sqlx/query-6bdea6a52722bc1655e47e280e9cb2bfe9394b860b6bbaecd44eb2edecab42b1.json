@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE transfers SET state = 'done', size = $4, sha256 = $5, counts = $6,\n               rights = $8, finished_at = now(),\n               expires_at = now() + make_interval(days => $7)\n           WHERE tenant_id = $1 AND id = $2 AND attempt = $3 AND state = 'running'\n             AND kind = 'export'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int8",
+        "Bytea",
+        "Jsonb",
+        "Int4",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6bdea6a52722bc1655e47e280e9cb2bfe9394b860b6bbaecd44eb2edecab42b1"
+}
