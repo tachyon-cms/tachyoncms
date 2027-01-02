@@ -851,7 +851,10 @@ async fn users_export_never_has_credentials(pool: PgPool) {
         let words = ["password", "hash", "argon", "salt", "token", "$argon2"];
         for (i, word) in words.iter().enumerate() {
             // The message names the word by its place, not the body: that may hold it.
-            assert!(!text.contains(word), "the {format} export holds credential word {i}");
+            assert!(
+                !text.contains(word),
+                "the {format} export holds credential word {i}"
+            );
         }
         assert!(!text.contains("@example.com"), "no account's email: {text}");
     }
