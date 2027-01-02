@@ -1000,3 +1000,31 @@ async fn an_export_file_is_served_only_once_done_while_its_collection_is_there(p
         res.json
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_csv_read_at_depth_one_reimports_to_the_same_documents(pool: PgPool) {
+    let site = site(&pool).await;
+    every_kind(&site).await;
+    let before = things(&pool).await;
+    let csv = raw(&site.admin, "/api/things/export?depth=1").await;
+    let rows = rows_of(&csv.text());
+    let at = |name: &str| rows[0].iter().position(|h| h == name).unwrap();
+    let first = rows
+        .iter()
+        .find(|r| r[at("title")] == "'-dash first")
+        .unwrap();
+    assert_eq!(
+        first[at("brand.title")],
+        "Acme",
+        "the title beside the link"
+    );
+    assert!(
+        first[at("brand")].parse::<Uuid>().is_ok(),
+        "the link keeps its id: {}",
+        first[at("brand")]
+    );
+    assert_eq!(first[at("seller.title")], "Corner");
+    let counts = reimport(&site, "things", "things.csv", csv.body.as_ref().unwrap()).await;
+    assert_eq!(counts, json!({"unchanged": 2}), "{counts}");
+    assert_eq!(things(&pool).await, before);
+}

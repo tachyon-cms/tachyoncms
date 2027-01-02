@@ -65,9 +65,12 @@ enum Kind {
     /// Lists, rows, points and JSON: JSON, or with `lists=text` a list's values as text.
     List,
     Json,
-    /// A relationship or upload: its id, or a populated document's title, from `targets`.
-    Link(Vec<Arc<Collection>>),
-    /// An upload's populated file URL.
+    /// A relationship or upload: its id (with `relationTo` for a link to one of several
+    /// collections), populated or not, so the column imports back as the same link.
+    Link,
+    /// Beside a link read at depth 1 or more: a populated document's title, from `targets`.
+    Title(Vec<Arc<Collection>>),
+    /// Beside an upload read at depth 1 or more: its populated file URL.
     Url,
 }
 
@@ -150,33 +153,34 @@ fn fields_into(
             | FieldKind::Blocks { .. } => Kind::List,
             FieldKind::Boolean => Kind::Boolean,
             FieldKind::Json => Kind::Json,
-            FieldKind::Relationship { relation_to, .. } | FieldKind::Upload { relation_to, .. } => {
-                let targets = relation_to
-                    .targets()
-                    .iter()
-                    .filter_map(|t| schemas(t))
-                    .collect();
-                Kind::Link(targets)
-            }
+            FieldKind::Relationship { .. } | FieldKind::Upload { .. } => Kind::Link,
             _ => Kind::Plain,
         };
-        let url = matches!(f.kind, FieldKind::Upload { .. }) && depth > 0;
-        out.push(Column { name, path, kind });
-        if url {
-            let mut path = path_of(out);
-            let name = format!("{}.url", path.join("."));
-            path.push("url".into());
-            out.push(Column {
-                name,
-                path,
-                kind: Kind::Url,
-            });
+        let beside = |what: &str, kind: Kind| {
+            let mut at = path.clone();
+            at.push(what.into());
+            Column {
+                name: format!("{name}.{what}"),
+                path: at,
+                kind,
+            }
+        };
+        let mut extra = Vec::new();
+        if let (Some(link), true) = (f.kind.link(), depth > 0) {
+            let targets = link
+                .relation_to
+                .targets()
+                .iter()
+                .filter_map(|t| schemas(t))
+                .collect();
+            extra.push(beside("title", Kind::Title(targets)));
+            if matches!(f.kind, FieldKind::Upload { .. }) {
+                extra.push(beside("url", Kind::Url));
+            }
         }
+        out.push(Column { name, path, kind });
+        out.extend(extra);
     }
-}
-
-fn path_of(out: &[Column]) -> Vec<String> {
-    out.last().map(|c| c.path.clone()).unwrap_or_default()
 }
 
 impl Columns {
@@ -195,9 +199,9 @@ pub(crate) fn cells(cols: &Columns, doc: &Value, lists_text: bool) -> Vec<String
     cols.0
         .iter()
         .map(|col| {
-            // A `.url` column reads the upload's value, not a key of the document.
+            // A `.title` or `.url` column reads the link's value, not a key of the document.
             let at = match col.kind {
-                Kind::Url => value_at(doc, &col.path[..col.path.len() - 1]),
+                Kind::Title(_) | Kind::Url => value_at(doc, &col.path[..col.path.len() - 1]),
                 _ => value_at(doc, &col.path),
             };
             match at {
@@ -221,11 +225,16 @@ fn cell(kind: &Kind, v: &Value, lists_text: bool) -> String {
         (Kind::Number, Value::Number(n)) => n.to_string(),
         (Kind::Boolean, Value::Bool(b)) => b.to_string(),
         (Kind::List, Value::Array(items)) => list(items, lists_text),
-        (Kind::Link(targets), Value::Array(items)) => {
-            let items: Vec<Value> = items.iter().map(|v| link(targets, v)).collect();
+        (Kind::Link, Value::Array(items)) => {
+            let items: Vec<Value> = items.iter().map(link).collect();
             list(&items, lists_text)
         }
-        (Kind::Link(targets), v) => text(&link(targets, v)),
+        (Kind::Link, v) => text(&link(v)),
+        (Kind::Title(targets), Value::Array(items)) => {
+            let titles: Vec<Value> = items.iter().filter_map(|v| title(targets, v)).collect();
+            list(&titles, lists_text)
+        }
+        (Kind::Title(targets), v) => title(targets, v).map(|t| text(&t)).unwrap_or_default(),
         (Kind::Url, Value::Array(items)) => {
             let urls: Vec<Value> = items.iter().filter_map(url).collect();
             list(&urls, lists_text)
@@ -253,29 +262,38 @@ fn list(items: &[Value], text: bool) -> String {
     escape_cell(&out).into_owned()
 }
 
-/// A link as the list answered it, for a cell: an id stays an id; a populated document is
-/// its title (its id when it has none the caller reads); a link to one of several
-/// collections not populated stays `{relationTo, value}`, which says where it goes.
-fn link(targets: &[Arc<Collection>], v: &Value) -> Value {
-    let titled = |to: Option<&str>, doc: &Map<String, Value>| {
-        let target = match to {
-            Some(to) => targets.iter().find(|t| t.schema.slug == to),
-            None => targets.first(),
-        };
-        target
-            .and_then(|t| t.schema.title_of(doc))
-            .map(Value::from)
-            .or_else(|| doc.get("id").cloned())
-            .unwrap_or(Value::Null)
+/// A link as the list answered it, as its column holds it: its id, populated or not; a
+/// link to one of several collections as `{relationTo, value}` with the id as `value`,
+/// which says where it goes.
+fn link(v: &Value) -> Value {
+    let id = |v: &Value| match v {
+        Value::Object(doc) => doc.get("id").cloned().unwrap_or(Value::Null),
+        v => v.clone(),
     };
     match v {
-        Value::Object(o) if o.contains_key("relationTo") => match o.get("value") {
-            Some(Value::Object(doc)) => titled(o.get("relationTo").and_then(Value::as_str), doc),
-            _ => v.clone(),
-        },
-        Value::Object(doc) => titled(None, doc),
-        v => v.clone(),
+        Value::Object(o) if o.contains_key("relationTo") => {
+            json!({"relationTo": o.get("relationTo"), "value": o.get("value").map(id)})
+        }
+        v => id(v),
     }
+}
+
+/// A populated link's title: its target's first text field, as the caller reads it; none
+/// for a link that isn't populated, or whose title they can't read.
+fn title(targets: &[Arc<Collection>], v: &Value) -> Option<Value> {
+    let (to, doc) = match v {
+        Value::Object(o) if o.contains_key("relationTo") => (
+            o.get("relationTo").and_then(Value::as_str),
+            o.get("value")?.as_object()?,
+        ),
+        Value::Object(doc) => (None, doc),
+        _ => return None,
+    };
+    let target = match to {
+        Some(to) => targets.iter().find(|t| t.schema.slug == to),
+        None => targets.first(),
+    }?;
+    target.schema.title_of(doc).map(Value::from)
 }
 
 /// A populated upload's file URL.
@@ -990,18 +1008,17 @@ mod tests {
         // Read at depth 1, an upload has its URL beside its id.
         let cols = cols(&c, None, 1);
         let at = names(&cols).iter().position(|n| *n == "cover.url").unwrap();
-        assert_eq!(names(&cols)[at - 1], "cover");
+        assert_eq!(names(&cols)[at - 2], "cover");
         let doc = json!({"cover": {"id": "m1", "url": "/api/media/file/a.png"},
-                         "brand": {"id": "b1", "name": "Acme"}});
+                         "brand": {"id": "b1", "name": "=Acme"}});
         let row = cells(&cols, &doc, false);
-        assert_eq!(
-            row[at - 1],
-            "m1",
-            "a populated upload without a title is its id"
-        );
+        assert_eq!(row[at - 2], "m1", "a populated upload is still its id");
+        assert_eq!(row[at - 1], "", "no title it can read");
         assert_eq!(row[at], "/api/media/file/a.png");
         let brand = names(&cols).iter().position(|n| *n == "brand").unwrap();
-        assert_eq!(row[brand], "Acme", "a populated link is its title");
+        assert_eq!(names(&cols)[brand + 1], "brand.title");
+        assert_eq!(row[brand], "b1", "a populated link is still its id");
+        assert_eq!(row[brand + 1], "'=Acme", "its title beside it, escaped");
         // `select` keeps its columns and `id`.
         let select = Select::Include(tachyon_core::select::Tree(
             [("seo".to_owned(), None)].into_iter().collect(),
