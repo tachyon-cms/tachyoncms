@@ -73,6 +73,8 @@ pub(crate) const EARLIER: &str = "earlier";
 pub(crate) const MULTILINE: &str = "multiline";
 pub(crate) const MULTILINE_NOTE_LINES: u32 = 20;
 
+const NUL_CELL: &str = "This cell holds a NUL character, which can't be stored.";
+
 /// The column an import matches on when it's `id`, and the column a row's status is in.
 pub(crate) const ID: &str = "id";
 pub(crate) const STATUS: &str = "_status";
@@ -524,6 +526,11 @@ pub(crate) fn row_input(
                 let Some((_, cell)) = cells.iter().find(|(h, _)| h == column) else {
                     continue;
                 };
+                // Postgres stores no NUL: this cell would fail every write carrying it.
+                if cell.contains('\0') {
+                    take(column, path, Err(NUL_CELL.into()));
+                    continue;
+                }
                 let value = match &path.1 {
                     Target::Field(f) => from_cell(f, cell, tz, &mut notes),
                     Target::Id | Target::Status => {
@@ -919,6 +926,25 @@ mod tests {
         let (_, notes) =
             row_input(&m, &csv_row(&[("title", "a")]), &jiff::tz::TimeZone::UTC).unwrap();
         assert!(notes.is_empty(), "one line, no note: {notes:?}");
+    }
+
+    #[test]
+    fn a_nul_refuses_a_row_only_in_a_mapped_cell() {
+        let c = products();
+        let skip = BTreeMap::from([("extra".to_owned(), None)]);
+        let m = mapping(&c, &cols(&["title", "extra"]), &skip, false).unwrap();
+        let ok = csv_row(&[("title", "t"), ("extra", "a\0b")]);
+        let (body, _) = row_input(&m, &ok, &jiff::tz::TimeZone::UTC).unwrap();
+        assert_eq!(
+            body,
+            json!({"title": "t"}),
+            "the unmapped cell is never written"
+        );
+        let bad = csv_row(&[("title", "t\0"), ("extra", "x")]);
+        let errors = row_input(&m, &bad, &jiff::tz::TimeZone::UTC).unwrap_err();
+        assert_eq!(errors[0].path, "title");
+        assert!(errors[0].message.contains("NUL"), "{errors:?}");
+        assert!(!errors[0].message.contains('\0'), "{errors:?}");
     }
 
     #[test]

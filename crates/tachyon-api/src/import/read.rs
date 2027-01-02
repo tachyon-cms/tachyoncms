@@ -654,8 +654,9 @@ fn split_csv(bytes: &[u8], delimiter: u8) -> Option<Vec<Vec<u8>>> {
     }
 }
 
-/// Why a row holding a NUL character is refused: Postgres stores none, in text or JSON, so
-/// one would fail every write that carried it, a note quoting it included.
+/// Why a JSON row holding a NUL character is refused: Postgres stores none, in text or
+/// JSON, so one would fail every write that carried it, a note quoting it included. A CSV
+/// cell's is judged by `map::row_input`, only in a cell that's written.
 const NUL_ROW: &str = "This row holds a NUL character, which can't be stored.";
 
 const NUL_HEADER: &str = "The header row holds a NUL character.";
@@ -815,7 +816,6 @@ impl<R: BufRead> Rows<R> {
 
     fn cells(&self, bytes: &[u8]) -> RowCells {
         match self.format {
-            Format::Csv if bytes.contains(&0) => RowCells::Bad(NUL_ROW.into()),
             Format::Csv => self.csv_cells(bytes),
             _ => match serde_json::from_slice::<Value>(bytes) {
                 Ok(Value::Object(m)) => match m.iter().any(|(k, v)| k.contains('\0') || has_nul(v))
@@ -1340,6 +1340,8 @@ mod tests {
     #[test]
     fn a_nul_is_that_rows_error_and_fatal_in_a_header() {
         let bad = |got: &Result<SourceRow, ReadError>| matches!(&got.as_ref().unwrap().cells, RowCells::Bad(m) if m.contains("NUL"));
+        // A CSV cell's NUL is judged where it's mapped (`row_input`): one in a column
+        // that goes nowhere is never written.
         let got = all(
             b"a,b\nx\x00y,1\nz,2\n",
             Format::Csv,
@@ -1347,8 +1349,10 @@ mod tests {
             &Default::default(),
         );
         assert_eq!(got.len(), 2, "{got:?}");
-        assert!(bad(&got[0]), "{got:?}");
-        assert!(!bad(&got[1]));
+        assert_eq!(
+            got[0].as_ref().unwrap().cells,
+            csv_cells(&[("a", "x\0y"), ("b", "1")])
+        );
         let got = all(b"a\x00,b\nx,1\n", Format::Csv, b',', &Default::default());
         assert!(
             matches!(&got[..], [Err(ReadError::Fatal { line: 1, message })] if message.contains("NUL")),
