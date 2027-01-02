@@ -462,7 +462,8 @@ pub(crate) async fn stored_columns(
 /// Reads the source and writes it a batch at a time from the run's cursor, until the end,
 /// a fatal read error (the outer `Err`'s inner one), or a stop; at the end, the row from
 /// which a dry run's checks between rows stopped, if they did. An all-or-nothing import
-/// takes at most `atomic_rows` rows (P12), and its real run writes them all at once.
+/// takes at most `atomic_rows` rows and `atomic_bytes` of them (P12), and its real run
+/// writes them all at once.
 async fn read_and_write(
     state: &AppState,
     t: &Transfer,
@@ -479,20 +480,13 @@ async fn read_and_write(
     let delimiter = read::delimiter_byte(p.run.options.delimiter).unwrap_or(b',');
     let src = read::source(p.file.path(), p.gzip, cfg.max_file_size, bytes.clone())
         .map_err(|e| JobError::retry(Code::Fault, problem_text(e)))?;
-    let (tx, mut rx) =
-        tokio::sync::mpsc::channel::<Result<SourceRow, ReadError>>(cfg.batch_rows * 2);
-    let format = p.format;
-    let reading = tokio::task::spawn_blocking(move || {
-        for row in read::rows(src, format, delimiter, &cfg) {
-            if tx.blocking_send(row).is_err() {
-                return;
-            }
-        }
-    });
+    let rows = read::rows(src, p.format, delimiter, &cfg);
+    let (mut rx, budget, reading) = read_ahead(rows, READ_AHEAD_BYTES);
     let mut seen = seen_before(state, t, p, cursor).await?;
     let mut planned = plan::Planned::default();
     let atomic = p.run.options.atomic;
     let mut all: Vec<SourceRow> = Vec::new();
+    let mut atomic_bytes = 0u64;
     let outcome = loop {
         let mut batch: Vec<SourceRow> = Vec::new();
         let mut started = tokio::time::Instant::now();
@@ -508,7 +502,22 @@ async fn read_and_write(
                     tokio::time::timeout(left, rx.recv()).await
                 }
             };
+            // The row's out of the read-ahead: its bytes are free for the next.
+            let next = next.map(|got| got.map(|(row, _bytes)| row));
+            if let Ok(Some(Ok(row))) = &next {
+                atomic_bytes += row.size as u64;
+            }
             match next {
+                Ok(Some(Ok(row))) if atomic && atomic_bytes > state.import.atomic_bytes => {
+                    let n = state.import.atomic_bytes;
+                    fatal = Some(ReadError::Fatal {
+                        line: row.line,
+                        message: format!(
+                            "An all-or-nothing import takes at most {n} bytes of rows."
+                        ),
+                    });
+                    break;
+                }
                 Ok(Some(Ok(row))) if atomic && row.seq as usize > state.import.atomic_rows => {
                     let n = state.import.atomic_rows;
                     fatal = Some(ReadError::Fatal {
@@ -599,8 +608,48 @@ async fn read_and_write(
         }
     };
     drop(rx);
+    budget.close();
     let _ = reading.await;
     Ok(outcome)
+}
+
+/// Bytes of rows read ahead of the batch being written.
+const READ_AHEAD_BYTES: usize = 16 << 20;
+
+/// A row as read ahead, with the share of the read-ahead's bytes it holds until dropped.
+type Ahead = (
+    Result<SourceRow, ReadError>,
+    tokio::sync::OwnedSemaphorePermit,
+);
+
+/// Reads `rows` on a blocking thread ahead of the writes, never holding more than `budget`
+/// bytes of rows not yet taken (a row larger than it, alone): a count of rows would let
+/// `max_row_bytes` rows pile up. Close the semaphore once done with the receiver, so a read
+/// waiting on it ends.
+fn read_ahead(
+    rows: impl Iterator<Item = Result<SourceRow, ReadError>> + Send + 'static,
+    budget: usize,
+) -> (
+    tokio::sync::mpsc::UnboundedReceiver<Ahead>,
+    Arc<tokio::sync::Semaphore>,
+    tokio::task::JoinHandle<()>,
+) {
+    let sem = Arc::new(tokio::sync::Semaphore::new(budget));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Ahead>();
+    let (held, handle) = (sem.clone(), tokio::runtime::Handle::current());
+    let reading = tokio::task::spawn_blocking(move || {
+        for row in rows {
+            let size = row.as_ref().map_or(0, |r| r.size).clamp(1, budget);
+            let n = u32::try_from(size).unwrap_or(u32::MAX);
+            let Ok(permit) = handle.block_on(held.clone().acquire_many_owned(n)) else {
+                return;
+            };
+            if tx.send((row, permit)).is_err() {
+                return;
+            }
+        }
+    });
+    (rx, sem, reading)
 }
 
 /// The match keys of the rows a resumed run wrote before `cursor`, as its ledger has them,
@@ -679,4 +728,37 @@ pub(crate) fn mapped(m: &Mapping) -> BTreeMap<String, Option<String>> {
         .iter()
         .map(|(c, p)| (c.clone(), p.as_ref().map(map::FieldPath::dotted)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::read::RowCells;
+
+    fn row(seq: u32) -> Result<SourceRow, ReadError> {
+        Ok(SourceRow {
+            seq,
+            line: seq,
+            last_line: seq,
+            size: 8,
+            cells: RowCells::Csv(Vec::new()),
+        })
+    }
+
+    #[tokio::test]
+    async fn read_ahead_holds_no_more_than_its_bytes() {
+        let (mut rx, budget, reading) = read_ahead(vec![row(1), row(2), row(3)].into_iter(), 10);
+        let first = rx.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "a second 8-byte row doesn't fit in 10"
+        );
+        drop(first);
+        let second = rx.recv().await.unwrap();
+        assert_eq!(second.0.unwrap().seq, 2);
+        drop(rx);
+        budget.close();
+        reading.await.unwrap();
+    }
 }

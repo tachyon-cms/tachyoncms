@@ -22,14 +22,22 @@ thread_local! {
     static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// A value's SHA-256: what the planned set and the seen keys hold in its place, so a
+/// value costs 32 bytes however long it is (a cell runs to `max_row_bytes`).
+pub(crate) type Digest = [u8; 32];
+
+pub(crate) fn digest(value: &str) -> Digest {
+    Sha256::digest(value.as_bytes()).into()
+}
+
 /// What a dry run plans to write, across its batches, each of which rolls back [M3]: per
 /// collection, each unique field's values, and the id each planned document would get by
-/// match key or slug. At most `cap` entries in all (B5: memory only); past it nothing more
-/// is added, and `stopped_at` says from which row.
+/// match key or slug, each value by its `digest`. At most `cap` entries in all (B5: memory
+/// only); past it nothing more is added, and `stopped_at` says from which row.
 #[derive(Debug, Default)]
 pub(crate) struct Planned {
-    uniques: HashMap<(Uuid, String), HashSet<String>>,
-    pub(crate) ids: HashMap<(Uuid, String), Uuid>,
+    uniques: HashMap<(Uuid, String), HashSet<Digest>>,
+    pub(crate) ids: HashMap<(Uuid, Digest), Uuid>,
     /// The ids the map hands out, which only the rolled-back batches wrote.
     planned: HashSet<Uuid>,
     entries: usize,
@@ -78,10 +86,13 @@ impl Planned {
         for (field, v) in adds {
             match field {
                 Some(f) => {
-                    self.uniques.entry((c.id, f)).or_default().insert(v);
+                    self.uniques
+                        .entry((c.id, f))
+                        .or_default()
+                        .insert(digest(&v));
                 }
                 None => {
-                    self.ids.insert((c.id, v), id);
+                    self.ids.insert((c.id, digest(&v)), id);
                 }
             }
         }
@@ -91,12 +102,19 @@ impl Planned {
     pub(crate) fn clash(&self, c: &Collection, field: &str, value: &str) -> bool {
         self.uniques
             .get(&(c.id, field.to_owned()))
-            .is_some_and(|v| v.contains(value))
+            .is_some_and(|v| v.contains(&digest(value)))
     }
 
     /// The id a row planned earlier in collection `c` under match key or slug `key` gets.
     pub(crate) fn id_for(&self, c: &Collection, key: &str) -> Option<Uuid> {
-        self.ids.get(&(c.id, key.to_owned())).copied()
+        self.ids.get(&(c.id, digest(key))).copied()
+    }
+
+    /// The bytes its values take.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        let uniques: usize = self.uniques.values().map(|v| v.len() * 32).sum();
+        uniques + self.ids.len() * 32
     }
 
     /// Whether `id` is one only a rolled-back batch wrote.
@@ -128,19 +146,26 @@ pub(crate) fn ledger_key(key: &str) -> String {
 /// own checks.
 #[derive(Debug, Default)]
 pub(crate) struct SeenKeys {
-    lines: HashMap<String, u32>,
+    lines: HashMap<Digest, u32>,
 }
 
 impl SeenKeys {
     /// Notes `key` on `line`; the line it was first seen on if it was.
     pub(crate) fn see(&mut self, key: &str, line: u32, cap: usize) -> Option<u32> {
-        if let Some(first) = self.lines.get(key) {
+        let key = digest(key);
+        if let Some(first) = self.lines.get(&key) {
             return Some(*first);
         }
         if self.lines.len() < cap {
-            self.lines.insert(key.to_owned(), line);
+            self.lines.insert(key, line);
         }
         None
+    }
+
+    /// The bytes its keys take.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.lines.len() * 32
     }
 }
 
@@ -503,6 +528,26 @@ mod tests {
     }
 
     #[test]
+    fn a_long_value_costs_the_plan_and_the_seen_keys_a_hash_only() {
+        let c = schema(json!({"slug": "pages", "fields": [
+            {"name": "slug", "type": "slug", "unique": true},
+            {"name": "sku", "type": "text", "unique": true},
+        ]}));
+        let big = "v".repeat(1 << 20);
+        let mut p = Planned::default();
+        let id = Uuid::now_v7();
+        p.note(&c, 1, &json!({"slug": big, "sku": big}), Some(&big), id, 10);
+        assert!(p.held() <= 3 * 32, "{} bytes held", p.held());
+        assert!(p.clash(&c, "sku", &big));
+        assert!(!p.clash(&c, "sku", "v"));
+        assert_eq!(p.id_for(&c, &big), Some(id));
+        let mut seen = SeenKeys::default();
+        assert_eq!(seen.see(&big, 1, 10), None);
+        assert_eq!(seen.see(&big, 2, 10), Some(1));
+        assert!(seen.held() <= 32, "{} bytes held", seen.held());
+    }
+
+    #[test]
     fn the_planned_set_stops_at_its_cap() {
         let c = schema(json!({"slug": "pages", "fields": [
             {"name": "slug", "type": "slug", "unique": true},
@@ -654,7 +699,7 @@ mod tests {
         }
         let planned_id = Uuid::now_v7();
         let mut planned = Planned::default();
-        planned.ids.insert((brands.id, "fresh".into()), planned_id);
+        planned.ids.insert((brands.id, digest("fresh")), planned_id);
         let c = collection(&state, "products");
         let mut bodies = vec![
             json!({"brand": "acme", "also": ["zeta", ids["acme"].to_string()], "more": {"brand": "fresh"}}),

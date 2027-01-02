@@ -349,13 +349,14 @@ fn json_preview(read: impl Read, format: Format) -> Result<Value, ApiError> {
 
 /// One row of a source, as read: its position among the rows (from 1), the line it
 /// starts on as a person sees it in the file (a JSON array's element index, from 1), the
-/// line it ends on (past `line` only for a CSV row with a newline in a quoted cell), and
-/// its cells.
+/// line it ends on (past `line` only for a CSV row with a newline in a quoted cell), the
+/// bytes it was read from, and its cells.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SourceRow {
     pub seq: u32,
     pub line: u32,
     pub last_line: u32,
+    pub size: usize,
     pub cells: RowCells,
 }
 
@@ -708,14 +709,18 @@ impl<R: BufRead> Rows<R> {
             return Err(fatal(line, format!("This file has more than {n} rows.")));
         }
         self.seq += 1;
-        let cells = match piece.over {
-            true => RowCells::Bad(format!("This row is larger than {} bytes.", self.scan.cap)),
-            false => self.cells(&piece.bytes),
+        let (cells, size) = match piece.over {
+            true => (
+                RowCells::Bad(format!("This row is larger than {} bytes.", self.scan.cap)),
+                0,
+            ),
+            false => (self.cells(&piece.bytes), piece.bytes.len()),
         };
         Ok(Some(SourceRow {
             seq: self.seq,
             line,
             last_line,
+            size,
             cells,
         }))
     }
@@ -992,12 +997,14 @@ mod tests {
                     seq: 1,
                     line: 2,
                     last_line: 3,
+                    size: 18,
                     cells: csv_cells(&[("title", "a\r\nb"), ("price", "1.234,50")])
                 }),
                 Ok(SourceRow {
                     seq: 2,
                     line: 4,
                     last_line: 4,
+                    size: 4,
                     cells: csv_cells(&[("title", "c"), ("price", "2")])
                 }),
             ]

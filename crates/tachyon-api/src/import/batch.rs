@@ -1028,6 +1028,7 @@ mod tests {
                     seq: i,
                     line: i,
                     last_line: i,
+                    size: 0,
                     cells: RowCells::Json(cells.as_object().unwrap().clone()),
                 }
             })
@@ -1059,6 +1060,7 @@ mod tests {
                     seq: i,
                     line: i,
                     last_line: i,
+                    size: 0,
                     cells: RowCells::Json(cells.as_object().unwrap().clone()),
                 }
             })

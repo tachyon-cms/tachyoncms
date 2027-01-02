@@ -610,6 +610,7 @@ mod tests {
             seq: 1,
             line: 2,
             last_line: 2,
+            size: 0,
             cells: RowCells::Csv(
                 pairs
                     .iter()
@@ -859,6 +860,7 @@ mod tests {
             seq: 1,
             line: 1,
             last_line: 1,
+            size: 0,
             cells: RowCells::Json(
                 json!({"price": 3.5, "tags": ["x"], "seo": {"title": "s"}})
                     .as_object()
@@ -881,6 +883,7 @@ mod tests {
             seq: 101,
             line: 101,
             last_line: 101,
+            size: 0,
             cells: RowCells::Json(
                 json!({"title": "t", "price": 2})
                     .as_object()

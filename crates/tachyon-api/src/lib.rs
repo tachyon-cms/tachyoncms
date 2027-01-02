@@ -182,7 +182,10 @@ pub struct ImportConfig {
     pub inline_rows: usize,
     /// The most rows an all-or-nothing import takes.
     pub atomic_rows: usize,
-    /// Entries of one import's planned set and id map.
+    /// The most bytes of rows an all-or-nothing import takes: its real run holds them all
+    /// in memory at once.
+    pub atomic_bytes: u64,
+    /// Entries of one import's planned set and id map, at least `max_rows`.
     pub planned_entries: usize,
     pub media_concurrency: usize,
     pub max_media_bytes: u64,
@@ -219,6 +222,7 @@ impl Default for ImportConfig {
             batch_rows: 100,
             inline_rows: 500,
             atomic_rows: 5_000,
+            atomic_bytes: 64 << 20,
             planned_entries: 2_000_000,
             media_concurrency: 4,
             max_media_bytes: 20_000_000_000,

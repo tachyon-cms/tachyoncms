@@ -187,6 +187,9 @@ pub struct ImportSettings {
     pub batch_rows: usize,
     pub inline_rows: usize,
     pub atomic_rows: usize,
+    /// The rows of an all-or-nothing import, in bytes: `64MiB`.
+    pub atomic_bytes: String,
+    /// At least `max_rows`.
     pub planned_entries: usize,
     pub media_concurrency: usize,
     pub max_media_bytes: String,
@@ -207,6 +210,7 @@ impl Default for ImportSettings {
             batch_rows: d.batch_rows,
             inline_rows: d.inline_rows,
             atomic_rows: d.atomic_rows,
+            atomic_bytes: "64MiB".into(),
             planned_entries: d.planned_entries,
             media_concurrency: d.media_concurrency,
             max_media_bytes: "20GB".into(),
@@ -1317,6 +1321,14 @@ impl Config {
                 return Err(format!("import.{key} is 0; it has to be at least 1"));
             }
         }
+        // Past the planned set's entries, a dry run stops checking rows against the ones
+        // before them: a file at `max_rows` should never get there on match keys alone.
+        if (i.planned_entries as u64) < i.max_rows {
+            return Err(format!(
+                "import.planned_entries is {}; it has to be at least max_rows ({})",
+                i.planned_entries, i.max_rows
+            ));
+        }
         Ok(ImportConfig {
             max_file_size: size("max_file_size", &i.max_file_size)?,
             max_rows: i.max_rows,
@@ -1324,6 +1336,7 @@ impl Config {
             batch_rows: i.batch_rows,
             inline_rows: i.inline_rows,
             atomic_rows: i.atomic_rows,
+            atomic_bytes: size("atomic_bytes", &i.atomic_bytes)?,
             planned_entries: i.planned_entries,
             media_concurrency: i.media_concurrency,
             max_media_bytes: size("max_media_bytes", &i.max_media_bytes)?,
@@ -2050,6 +2063,14 @@ mod tests {
             (
                 "keep_days = 0",
                 "import.keep_days is 0; it has to be 1 to 3650",
+            ),
+            (
+                "planned_entries = 10\nmax_rows = 11",
+                "import.planned_entries is 10; it has to be at least max_rows (11)",
+            ),
+            (
+                "atomic_bytes = \"lots\"",
+                "import.atomic_bytes: `lots` isn't a size; use a number and B, KB, MB, GB, KiB, MiB or GiB, like 1GB",
             ),
             (
                 "max_rows = 0",

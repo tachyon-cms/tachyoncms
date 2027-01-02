@@ -653,6 +653,26 @@ async fn atomic_past_atomic_rows_is_refused(pool: PgPool) {
     );
 }
 
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn atomic_past_atomic_bytes_is_refused(pool: PgPool) {
+    let cfg = ImportConfig {
+        atomic_bytes: 100,
+        ..ImportConfig::default()
+    };
+    let site = site_with(&pool, cfg).await;
+    products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create", "atomic": true});
+    let id = upload(&site.admin, "products", "p.csv", &ten()).await;
+    assert_eq!(dry_run(&site.admin, &id, &options).await.status, 202);
+    common::run_due(&pool).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "failed", "{t}");
+    assert_eq!(
+        t["plan"]["error"]["message"],
+        "An all-or-nothing import takes at most 100 bytes of rows."
+    );
+}
+
 /// 120 products, three batches of 50 under `batched()`.
 fn many() -> Vec<u8> {
     let rows: Vec<String> = (1..=120).map(|i| format!("S-{i},Thing {i},{i}")).collect();
