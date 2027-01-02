@@ -556,58 +556,126 @@ impl TreeSink for Sink {
     }
 }
 
-/// Whether every tag in `src` has at most `MAX_ATTRS` attributes. The tokenizer checks
-/// each new attribute against the tag's others, the square of their number, and all of it
-/// inside one tag, before the arena sees any. So they're counted first, over-counted
-/// rather than under: each run of spaces or slashes in a tag may start one, and only a
-/// quote straight after `=` opens a value to skip.
-fn attrs_within_limit(src: &str) -> bool {
+/// The most attributes any tag in `src` may carry, or something past `MAX_ATTRS` once a
+/// tag is. The tokenizer checks each new attribute against the tag's others, the square
+/// of their number, all inside one tag and before the arena sees any, end tags included.
+/// So they're counted first, following the tokenizer's tag states.
+///
+/// A scan starts at every `<` before a letter, as the tokenizer may be in a comment or a
+/// script there, or in a tag that scan thinks is a quoted value: each tag the tokenizer
+/// reads is scanned from its own `<`. Scans meet in `seen`, which keeps the count each
+/// position and state was reached with; a scan stops where another got at least as far,
+/// as from there it counts what that one counts. So no byte is scanned more than once per
+/// state and count, and the answer is never less than a tag's true count.
+pub(super) fn max_attrs(src: &str) -> usize {
+    #[derive(Clone, Copy, PartialEq)]
+    enum S {
+        Name,
+        Before,
+        Attr,
+        After,
+        Value,
+        Double,
+        Single,
+        Unquoted,
+        AfterQuoted,
+        Slash,
+    }
+    const STATES: usize = 10;
     let b = src.as_bytes();
-    let mut i = 0;
-    // One pass: every loop moves `i` on, so it isn't counted in steps, as `find` isn't.
-    while let Some(p) = b[i..].iter().position(|&c| c == b'<') {
-        i += p + 1;
+    let ws = |c: u8| matches!(c, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r');
+    let mut seen: Vec<u8> = Vec::new();
+    let mut most = 0;
+    let mut from = 0;
+    // Not counted in steps: each (position, state, count) is visited once, as `find` is.
+    while let Some(p) = b[from..].iter().position(|&c| c == b'<') {
+        let lt = from + p;
+        from = lt + 1;
+        let mut i = lt + 1 + usize::from(b.get(lt + 1) == Some(&b'/'));
         if !b.get(i).is_some_and(u8::is_ascii_alphabetic) {
             continue;
         }
-        let mut seps = 0;
-        let mut gap = false;
-        while let Some(&c) = b.get(i) {
-            i += 1;
-            match c {
-                b'>' => break,
-                b' ' | b'\t' | b'\n' | b'\x0c' | b'\r' | b'/' => {
-                    if !gap {
-                        seps += 1;
-                        if seps > MAX_ATTRS {
-                            return false;
-                        }
-                    }
-                    gap = true;
-                    continue;
-                }
-                b'=' => {
-                    while b.get(i).is_some_and(|c| c.is_ascii_whitespace()) {
-                        i += 1;
-                    }
-                    if let Some(&q @ (b'"' | b'\'')) = b.get(i) {
-                        i = match b[i + 1..].iter().position(|&c| c == q) {
-                            Some(e) => i + e + 2,
-                            None => b.len(),
-                        };
-                    }
-                }
-                _ => {}
-            }
-            gap = false;
+        if seen.is_empty() {
+            seen = vec![0; (b.len() + 1) * STATES];
         }
+        let (mut s, mut n) = (S::Name, 0usize);
+        while i < b.len() {
+            let slot = &mut seen[i * STATES + s as usize];
+            if usize::from(*slot) > n {
+                break;
+            }
+            *slot = u8::try_from(n + 1).unwrap_or(u8::MAX);
+            let c = b[i];
+            i += 1;
+            let mut start = || {
+                n += 1;
+                S::Attr
+            };
+            s = match s {
+                _ if c == b'>' && !matches!(s, S::Double | S::Single) => break,
+                S::Name => match c {
+                    b'/' => S::Slash,
+                    c if ws(c) => S::Before,
+                    _ => S::Name,
+                },
+                S::Before => match c {
+                    c if ws(c) => S::Before,
+                    b'/' => S::Slash,
+                    _ => start(),
+                },
+                S::Attr => match c {
+                    b'=' => S::Value,
+                    b'/' => S::Slash,
+                    c if ws(c) => S::After,
+                    _ => S::Attr,
+                },
+                S::After => match c {
+                    c if ws(c) => S::After,
+                    b'/' => S::Slash,
+                    b'=' => S::Value,
+                    _ => start(),
+                },
+                S::Value => match c {
+                    c if ws(c) => S::Value,
+                    b'"' => S::Double,
+                    b'\'' => S::Single,
+                    _ => S::Unquoted,
+                },
+                S::Double | S::Single => {
+                    let q = if s == S::Double { b'"' } else { b'\'' };
+                    i = b[i - 1..]
+                        .iter()
+                        .position(|&x| x == q)
+                        .map_or(b.len(), |e| i + e);
+                    S::AfterQuoted
+                }
+                S::Unquoted => match c {
+                    c if ws(c) => S::Before,
+                    _ => S::Unquoted,
+                },
+                S::AfterQuoted => match c {
+                    c if ws(c) => S::Before,
+                    b'/' => S::Slash,
+                    _ => start(),
+                },
+                // A slash not before `>` is read again as the space between attributes.
+                S::Slash => {
+                    i -= 1;
+                    S::Before
+                }
+            };
+            if n > MAX_ATTRS {
+                return n;
+            }
+        }
+        most = most.max(n);
     }
-    true
+    most
 }
 
 /// `src` parsed as the inside of a `<body>`, or `None` past a limit.
 fn parse(src: &str) -> Option<Tree<DNode>> {
-    if !attrs_within_limit(src) {
+    if max_attrs(src) > MAX_ATTRS {
         return None;
     }
     let sink = Sink {
@@ -653,6 +721,24 @@ fn parse(src: &str) -> Option<Tree<DNode>> {
         }
     }
     Some(tree)
+}
+
+/// The most attributes an element of the parsed `src` carries, but for `html` and
+/// `body`, which gather those of every tag of their name; `None` past a limit.
+#[cfg(test)]
+pub(super) fn parsed_max_attrs(src: &str) -> Option<usize> {
+    let tree = parse(src)?;
+    Some(
+        tree.values()
+            .filter_map(|n| match n {
+                DNode::Element { name, attrs } if !matches!(&*name.local, "html" | "body") => {
+                    Some(attrs.len())
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0),
+    )
 }
 
 // ---------------------------------------------------------------------------------------

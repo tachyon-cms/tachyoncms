@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::html_in::{HtmlCtx, ImgRef, MAX_HTML, from_html};
+use super::html_in::{HtmlCtx, ImgRef, MAX_HTML, from_html, max_attrs, parsed_max_attrs};
 use super::markdown_fuzz::Rng;
 use super::{LinkRef, each_node, safe_href, validate};
 use crate::schema::{Field, FieldKind};
@@ -432,6 +432,46 @@ fn hostile_bodies_stay_bounded() {
             fill("<table><tr><td rowspan=1000>x</td></tr></table>"),
         ),
         ("lone urls", fill("https://youtu.be/x\n")),
+        (
+            "attributes on an end tag",
+            format!("</p {}>", numbered(usize::MAX, |i| format!("a{i} "))),
+        ),
+        (
+            "attributes glued by quotes",
+            format!(
+                "<p x=\"\"{}>",
+                numbered(usize::MAX, |i| format!("a{i}=\"\""))
+            ),
+        ),
+        (
+            "attributes glued by quotes on an end tag",
+            format!(
+                "</p x=\"\"{}>",
+                numbered(usize::MAX, |i| format!("a{i}=\"\""))
+            ),
+        ),
+        (
+            "a quote in a tag name",
+            format!("<p=\" {}>", numbered(usize::MAX, |i| format!("a{i} "))),
+        ),
+        (
+            "a quote in an unquoted value",
+            format!("<p x=y=\" {}>", numbered(usize::MAX, |i| format!("a{i} "))),
+        ),
+        (
+            "a quote the tokenizer reads in a comment",
+            format!(
+                "<!-- <p x=\" --><p {}>\"",
+                numbered(usize::MAX, |i| format!("a{i} "))
+            ),
+        ),
+        (
+            "a quote the tokenizer reads in a script",
+            format!(
+                "<script><p x=\"</script><p {}>\"",
+                numbered(usize::MAX, |i| format!("a{i} "))
+            ),
+        ),
         ("nulls", fill("\0")),
         ("carriage returns", fill("\r")),
     ];
@@ -447,4 +487,57 @@ fn hostile_bodies_stay_bounded() {
     // Past the size limit, and a bit past it in characters that take several bytes.
     check(&"x".repeat(MAX_HTML + 1), &kinds[0]);
     check(&"é".repeat(MAX_HTML / 2 + 1), &kinds[1]);
+}
+
+/// Random tags dense in what attribute parsing turns on (quotes, `=`, `/`, spaces, `<`,
+/// comments, scripts): the pre-scan never counts fewer attributes on a tag than the
+/// parser gives its element, so the tokenizer never meets a tag the scan let past.
+#[test]
+fn the_attribute_scan_never_counts_fewer_than_the_parser() {
+    const BITS: &[&str] = &[
+        "<p",
+        "<b",
+        "</p",
+        "</",
+        "<",
+        ">",
+        "/",
+        "/>",
+        " ",
+        "\n",
+        "=",
+        "\"",
+        "'",
+        "a",
+        "b",
+        "c",
+        "d",
+        "ab",
+        "=\"x\"",
+        "='y'",
+        "=z",
+        "<!--",
+        "-->",
+        "<!",
+        "<?",
+        "<script>",
+        "</script>",
+        "<style>",
+        "</style>",
+        "<svg>",
+        "<textarea>",
+        "</textarea>",
+        "<![CDATA[",
+        "]]>",
+        "<html",
+        "<body",
+    ];
+    let mut rng = Rng(0x6174_7472_7363);
+    for _ in 0..20_000 {
+        let html: String = (0..1 + rng.n(40)).map(|_| rng.pick(BITS)).collect();
+        let scanned = max_attrs(&html);
+        if let Some(parsed) = parsed_max_attrs(&html) {
+            assert!(scanned >= parsed, "{scanned} < {parsed} in {html:?}");
+        }
+    }
 }
