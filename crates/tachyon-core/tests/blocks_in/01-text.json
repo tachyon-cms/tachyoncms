@@ -1,0 +1,319 @@
+{
+  "doc": {
+    "content": [
+      {
+        "content": [
+          {
+            "text": "A ",
+            "type": "text"
+          },
+          {
+            "marks": [
+              {
+                "type": "bold"
+              }
+            ],
+            "text": "bold",
+            "type": "text"
+          },
+          {
+            "text": " start and a ",
+            "type": "text"
+          },
+          {
+            "marks": [
+              {
+                "attrs": {
+                  "doc": {
+                    "relationTo": "posts",
+                    "value": "0199d5c4-0000-7000-8000-0000000000a1"
+                  }
+                },
+                "type": "link"
+              }
+            ],
+            "text": "link home",
+            "type": "text"
+          },
+          {
+            "text": ".",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "attrs": {
+          "level": 3
+        },
+        "content": [
+          {
+            "text": "A heading",
+            "type": "text"
+          }
+        ],
+        "type": "heading"
+      },
+      {
+        "attrs": {
+          "start": 3
+        },
+        "content": [
+          {
+            "content": [
+              {
+                "content": [
+                  {
+                    "text": "Third",
+                    "type": "text"
+                  }
+                ],
+                "type": "paragraph"
+              }
+            ],
+            "type": "listItem"
+          },
+          {
+            "content": [
+              {
+                "content": [
+                  {
+                    "text": "Fourth",
+                    "type": "text"
+                  }
+                ],
+                "type": "paragraph"
+              },
+              {
+                "content": [
+                  {
+                    "content": [
+                      {
+                        "content": [
+                          {
+                            "text": "Nested",
+                            "type": "text"
+                          }
+                        ],
+                        "type": "paragraph"
+                      }
+                    ],
+                    "type": "listItem"
+                  }
+                ],
+                "type": "bulletList"
+              }
+            ],
+            "type": "listItem"
+          }
+        ],
+        "type": "orderedList"
+      },
+      {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "A quoted line.",
+                "type": "text"
+              }
+            ],
+            "type": "paragraph"
+          },
+          {
+            "content": [
+              {
+                "text": "Somebody",
+                "type": "text"
+              }
+            ],
+            "type": "paragraph"
+          }
+        ],
+        "type": "blockquote"
+      },
+      {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "Pulled out.",
+                "type": "text"
+              }
+            ],
+            "type": "paragraph"
+          },
+          {
+            "content": [
+              {
+                "text": "Someone else",
+                "type": "text"
+              }
+            ],
+            "type": "paragraph"
+          }
+        ],
+        "type": "blockquote"
+      },
+      {
+        "attrs": {
+          "language": "rust"
+        },
+        "content": [
+          {
+            "text": "fn main() {\n    println!(\"<hi>\");\n}",
+            "type": "text"
+          }
+        ],
+        "type": "codeBlock"
+      },
+      {
+        "content": [
+          {
+            "text": "kept\n  as written",
+            "type": "text"
+          }
+        ],
+        "type": "codeBlock"
+      },
+      {
+        "content": [
+          {
+            "content": [
+              {
+                "content": [
+                  {
+                    "content": [
+                      {
+                        "text": "Boat",
+                        "type": "text"
+                      }
+                    ],
+                    "type": "paragraph"
+                  }
+                ],
+                "type": "tableHeader"
+              },
+              {
+                "content": [
+                  {
+                    "content": [
+                      {
+                        "text": "Berth",
+                        "type": "text"
+                      }
+                    ],
+                    "type": "paragraph"
+                  }
+                ],
+                "type": "tableHeader"
+              }
+            ],
+            "type": "tableRow"
+          },
+          {
+            "content": [
+              {
+                "content": [
+                  {
+                    "content": [
+                      {
+                        "text": "Gull",
+                        "type": "text"
+                      }
+                    ],
+                    "type": "paragraph"
+                  }
+                ],
+                "type": "tableCell"
+              },
+              {
+                "content": [
+                  {
+                    "content": [
+                      {
+                        "text": "4",
+                        "type": "text"
+                      }
+                    ],
+                    "type": "paragraph"
+                  }
+                ],
+                "type": "tableCell"
+              }
+            ],
+            "type": "tableRow"
+          }
+        ],
+        "type": "table"
+      },
+      {
+        "content": [
+          {
+            "text": "The berths",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "type": "horizontalRule"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "alignment:core/heading": 1,
+    "alignment:core/paragraph": 1,
+    "colour:core/paragraph": 1,
+    "colour:core/pullquote": 1,
+    "colour:core/separator": 1,
+    "drop-cap:core/paragraph": 1,
+    "font:core/paragraph": 1,
+    "layout:core/table": 1,
+    "pullquote-style:core/pullquote": 1,
+    "unwrapped:cite": 2
+  },
+  "seen": {
+    "core/code": [
+      1,
+      0
+    ],
+    "core/heading": [
+      1,
+      0
+    ],
+    "core/list": [
+      2,
+      0
+    ],
+    "core/list-item": [
+      3,
+      0
+    ],
+    "core/paragraph": [
+      2,
+      0
+    ],
+    "core/preformatted": [
+      1,
+      0
+    ],
+    "core/pullquote": [
+      1,
+      0
+    ],
+    "core/quote": [
+      1,
+      0
+    ],
+    "core/separator": [
+      1,
+      0
+    ],
+    "core/table": [
+      1,
+      0
+    ]
+  }
+}

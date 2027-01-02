@@ -42,7 +42,7 @@ const WORK_BASE: usize = 1 << 20;
 /// How much input goes to the parser between checks of the limits.
 const CHUNK: usize = 4 << 10;
 /// How many attachment IDs one `[gallery]` may name.
-const GALLERY_IDS: usize = 1_000;
+pub(super) const GALLERY_IDS: usize = 1_000;
 
 /// An image in a body, for the import to match with a file it brought in (S9): the
 /// `src`, `alt` and `class` of an `<img>`, or an attachment ID from a `[gallery]`.
@@ -92,6 +92,16 @@ impl Losses {
         }
     }
 
+    /// Takes back `n` of `kind`, added before and no longer lost.
+    pub(super) fn take_back(&mut self, kind: &str, n: u64) {
+        if let Some(have) = self.0.get_mut(kind) {
+            *have = have.saturating_sub(n);
+            if *have == 0 {
+                self.0.remove(kind);
+            }
+        }
+    }
+
     pub fn merge(&mut self, other: Losses) {
         for (kind, n) in other.0 {
             self.add(&kind, n);
@@ -114,6 +124,96 @@ impl Losses {
 
 /// `html`, a post body, as a rich text value for `ctx.kind`, and what didn't carry over.
 pub fn from_html(html: &str, ctx: &HtmlCtx) -> (Value, Losses) {
+    convert(html, ctx, None)
+}
+
+/// Markup the block editor wrote for a block (S6), and what of it the block's own
+/// attributes explain, so S6 counts it from them rather than S5 from the markup.
+#[derive(Clone, Copy, Default)]
+pub(super) struct BlockMarkup<'a> {
+    /// The block's `className`.
+    pub class_name: &'a str,
+    /// The markup opens the block: its first element is the block's outer element.
+    pub opens: bool,
+    /// The block's attributes carry the style written on its outer element.
+    pub styled: bool,
+    /// The block has an `anchor`, written as its outer element's `id`.
+    pub anchor: bool,
+}
+
+/// `from_html` for markup the block editor wrote for a block (S6). On the block's outer
+/// element, the classes the editor generates (`wp-block-*`, `has-*`, `is-*`, `align*`,
+/// ...) and the block's `className` aren't losses, nor its style and `id` when the
+/// attributes explain them; inside it, only the editor's own element classes
+/// (`wp-block-*`, `wp-image-*`, `wp-element-*`, `has-inline-color`) are skipped. The
+/// `rel` the editor adds to a link opening in a new tab isn't a loss either. Anything an
+/// author wrote still is.
+pub(super) fn from_block_html(html: &str, ctx: &HtmlCtx, block: BlockMarkup) -> (Value, Losses) {
+    convert(html, ctx, Some(block))
+}
+
+/// Whether `token` is a class the editor writes inside a block, on its own elements.
+fn editor_class(token: &str) -> bool {
+    ["wp-block-", "wp-image-", "wp-element-"]
+        .iter()
+        .any(|p| token.starts_with(p))
+        || matches!(token, "has-inline-color" | "has-fixed-layout")
+}
+
+/// Whether a `class` attribute of `value` is all the editor's, for the block `b`: on the
+/// block's outer element, or on one of the editor's own elements inside it (one whose
+/// class names the block, `wp-block-button__link`), the classes it writes for the
+/// block's attributes; on any other element, only its element classes.
+fn editors_classes(value: &str, b: &BlockMarkup, outer: bool) -> bool {
+    let editors = outer
+        || value
+            .split_ascii_whitespace()
+            .any(|c| c.starts_with("wp-block-"));
+    value.split_ascii_whitespace().all(|c| match editors {
+        true => generated_class(c, b.class_name),
+        false => editor_class(c),
+    })
+}
+
+/// Whether `token` is a class the block editor writes on a block's outer element for
+/// its attributes.
+fn generated_class(token: &str, class_name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "wp-",
+        "has-",
+        "is-",
+        "align",
+        "size-",
+        "columns-",
+        "are-",
+        "blocks-gallery-",
+        "items-justified-",
+    ];
+    PREFIXES.iter().any(|p| token.starts_with(p))
+        || class_name.split_ascii_whitespace().any(|c| c == token)
+}
+
+/// `url` with the characters that could end an attribute or start a tag where it's
+/// written percent-encoded, as a URL may always carry them.
+pub(super) fn encode_quotes(url: &str) -> Cow<'_, str> {
+    if !url.contains(['"', '\'', '<', '>', '`']) {
+        return Cow::Borrowed(url);
+    }
+    let mut out = String::with_capacity(url.len() + 8);
+    for c in url.chars() {
+        match c {
+            '"' => out.push_str("%22"),
+            '\'' => out.push_str("%27"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '`' => out.push_str("%60"),
+            c => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn convert(html: &str, ctx: &HtmlCtx, block: Option<BlockMarkup>) -> (Value, Losses) {
     if html.len() > MAX_HTML {
         return whole(html, ctx, "too-large");
     }
@@ -136,6 +236,9 @@ pub fn from_html(html: &str, ctx: &HtmlCtx) -> (Value, Losses) {
         raw_as: raw_as(ctx.kind),
         losses,
         nodes: 0,
+        block,
+        wrapper_seen: false,
+        in_wrapper: false,
     };
     let body = dom.root().children().find(
         |n| matches!(n.value(), DNode::Element { name, .. } if name.local == local_name!("html")),
@@ -157,7 +260,7 @@ pub fn from_html(html: &str, ctx: &HtmlCtx) -> (Value, Losses) {
 }
 
 /// The whole of `html` as one raw node, lost as `kind`.
-fn whole(html: &str, ctx: &HtmlCtx, kind: &str) -> (Value, Losses) {
+pub(super) fn whole(html: &str, ctx: &HtmlCtx, kind: &str) -> (Value, Losses) {
     let mut losses = Losses::default();
     losses.add(kind, 1);
     let text = html.replace('\0', "\u{fffd}");
@@ -176,20 +279,20 @@ fn whole(html: &str, ctx: &HtmlCtx, kind: &str) -> (Value, Losses) {
 /// How markup with no node is kept: an `html` block when the field offers one, else a
 /// code block, else the markup as text. Both stand-ins show it, never run it.
 #[derive(Clone, Copy, PartialEq)]
-enum RawAs {
+pub(super) enum RawAs {
     Block,
     Code,
     Text,
 }
 
-fn allows(kind: &FieldKind, f: Feature) -> bool {
+pub(super) fn allows(kind: &FieldKind, f: Feature) -> bool {
     match kind {
         FieldKind::RichText { features, .. } => features.as_ref().is_none_or(|fs| fs.contains(&f)),
         _ => false,
     }
 }
 
-fn raw_as(kind: &FieldKind) -> RawAs {
+pub(super) fn raw_as(kind: &FieldKind) -> RawAs {
     let html_block = kind
         .block("html")
         .is_some_and(|b| b.fields.iter().any(|f| f.name == "code"));
@@ -202,7 +305,7 @@ fn raw_as(kind: &FieldKind) -> RawAs {
     }
 }
 
-fn raw_node(how: RawAs, markup: String) -> Value {
+pub(super) fn raw_node(how: RawAs, markup: String) -> Value {
     match how {
         RawAs::Block => {
             json!({"type": "block", "attrs": {"blockType": "html", "fields": {"code": markup}}})
@@ -960,8 +1063,11 @@ const PROVIDERS: &[(&str, &str)] = &[
 ];
 
 /// An `http(s)` URL a link or an embed may hold.
-fn web_url(url: &str) -> bool {
+/// No `"`, `'`, `<`, `>` or `` ` `` either: a URL only carries those encoded, and one
+/// written unescaped by a template could end an attribute.
+pub(super) fn web_url(url: &str) -> bool {
     safe_href(url)
+        && !url.contains(['"', '\'', '<', '>', '`'])
         && ["http://", "https://"].iter().any(|p| {
             url.get(..p.len())
                 .is_some_and(|h| h.eq_ignore_ascii_case(p))
@@ -969,7 +1075,7 @@ fn web_url(url: &str) -> bool {
 }
 
 /// The provider WordPress would embed `url` from, if it would.
-fn provider(url: &str) -> Option<&'static str> {
+pub(super) fn provider(url: &str) -> Option<&'static str> {
     if !web_url(url) {
         return None;
     }
@@ -998,6 +1104,12 @@ struct Conv<'c, 'a> {
     /// Nodes made so far, a little over what the output holds: past `MAX_NODES` the
     /// conversion gives up and the body is kept whole.
     nodes: usize,
+    /// Markup the block editor wrote, with the block's own `className` (`from_block_html`).
+    block: Option<BlockMarkup<'c>>,
+    /// Whether an element has been met yet, and whether the one being read is the first:
+    /// the block's outer element, whose style is the block's attributes.
+    wrapper_seen: bool,
+    in_wrapper: bool,
 }
 
 impl Conv<'_, '_> {
@@ -1068,6 +1180,13 @@ impl Conv<'_, '_> {
         self.block(flow, raw);
     }
 
+    /// Counts `n` when it's a comment, which the table or list it sits in drops.
+    fn lose_comment(&mut self, n: NodeRef<DNode>) {
+        if let DNode::Comment(_) = n.value() {
+            self.node(n, &mut Flow::default(), &mut Vec::new(), 0);
+        }
+    }
+
     fn node(&mut self, n: NodeRef<DNode>, flow: &mut Flow, marks: &mut Vec<Value>, depth: usize) {
         step();
         let (name, attrs) = match n.value() {
@@ -1097,8 +1216,11 @@ impl Conv<'_, '_> {
                 "code" => &["class"],
                 _ => &[],
             };
+            self.in_wrapper = self.block.is_some_and(|b| b.opens) && !self.wrapper_seen;
             self.dropped(attrs, read);
+            self.in_wrapper = false;
         }
+        self.wrapper_seen = true;
         match tag {
             "p" => {
                 self.flush(flow);
@@ -1159,7 +1281,8 @@ impl Conv<'_, '_> {
             "img" => self.image(n, attrs, flow, marks),
             "tcy-gallery" => self.gallery(n, attrs, flow, marks, depth),
             "tcy-embed" => {
-                let url = attr(attrs, "url").unwrap_or("").trim();
+                let url = encode_quotes(attr(attrs, "url").unwrap_or("").trim());
+                let url = &*url;
                 if !self.embed(flow, url) {
                     self.lose(match web_url(url) {
                         true => "shortcode:embed",
@@ -1189,10 +1312,17 @@ impl Conv<'_, '_> {
     /// as `attribute` anything else it doesn't `read`.
     fn dropped(&mut self, attrs: &[Attribute], read: &[&str]) {
         for a in attrs {
-            match &*a.name.local {
-                name if read.contains(&name) => {}
-                "style" => self.lose("style"),
-                "class" => self.lose("class"),
+            match (&*a.name.local, self.block) {
+                (name, _) if read.contains(&name) => {}
+                ("style", Some(b)) if self.in_wrapper && b.styled => {}
+                ("style", _) => self.lose("style"),
+                ("id", Some(b)) if self.in_wrapper && b.anchor => {}
+                ("class", Some(b)) if editors_classes(&a.value, &b, self.in_wrapper) => {}
+                ("class", _) => self.lose("class"),
+                ("rel", Some(_))
+                    if a.value
+                        .split_ascii_whitespace()
+                        .all(|r| matches!(r, "noopener" | "noreferrer")) => {}
                 _ => self.lose("attribute"),
             }
         }
@@ -1230,16 +1360,24 @@ impl Conv<'_, '_> {
         if href.is_empty() {
             return None;
         }
+        // The site's own pages are found by the href as written, then it's encoded.
+        let internal = (self.ctx.internal)(href);
+        let href = &*encode_quotes(href);
         let mut link = Map::new();
         let FieldKind::RichText { relation_to, .. } = self.ctx.kind else {
             return None;
         };
-        match (self.ctx.internal)(href) {
+        match internal {
             Some(LinkRef::Doc { collection, id }) if relation_to.contains(&collection) => {
                 link.insert(
                     "doc".into(),
                     json!({"relationTo": collection, "value": id.to_string()}),
                 );
+            }
+            // One of the site's pages, which this field can't link to: the old URL stays.
+            Some(LinkRef::Doc { .. }) if safe_href(href) => {
+                self.lose("internal-link");
+                link.insert("href".into(), href.into());
             }
             _ if safe_href(href) => {
                 link.insert("href".into(), href.into());
@@ -1436,7 +1574,11 @@ impl Conv<'_, '_> {
                     self.filled(item, depth + 2)
                 }
                 DNode::Text(t) if t.trim().is_empty() => continue,
-                DNode::Comment(_) | DNode::Doc | DNode::Other => continue,
+                DNode::Comment(_) => {
+                    self.node(item, &mut Flow::default(), &mut Vec::new(), depth);
+                    continue;
+                }
+                DNode::Doc | DNode::Other => continue,
                 _ => {
                     let mut f = Flow::default();
                     self.node(item, &mut f, &mut Vec::new(), depth + 2);
@@ -1528,12 +1670,17 @@ impl Conv<'_, '_> {
         for part in n.children() {
             step();
             let DNode::Element { name, .. } = part.value() else {
+                self.lose_comment(part);
                 continue;
             };
             match &*name.local {
                 "tr" => rows.push(part),
                 "thead" | "tbody" | "tfoot" => {
                     groups.push(part);
+                    for c in part.children() {
+                        step();
+                        self.lose_comment(c);
+                    }
                     rows.extend(part.children().filter(
                         |r| matches!(r.value(), DNode::Element { name, .. } if &*name.local == "tr"),
                     ));
@@ -1566,6 +1713,7 @@ impl Conv<'_, '_> {
                     return;
                 }
                 let DNode::Element { name, attrs } = cell.value() else {
+                    self.lose_comment(cell);
                     continue;
                 };
                 let t = match &*name.local {
@@ -1649,19 +1797,7 @@ impl Conv<'_, '_> {
         marks: &mut Vec<Value>,
         depth: usize,
     ) {
-        // The collection the block's `images` field holds files from: only those fit.
-        let holds = self
-            .ctx
-            .kind
-            .block("gallery")
-            .filter(|_| self.allows(Feature::Block))
-            .and_then(|b| b.fields.iter().find(|f| f.name == "images"))
-            .and_then(|f| match &f.kind {
-                FieldKind::Upload { relation_to, .. } if !relation_to.is_polymorphic() => {
-                    relation_to.targets().first().map(|t| (*t).to_owned())
-                }
-                _ => None,
-            });
+        let holds = gallery_holds(self.ctx.kind);
         let mut seen = std::collections::HashSet::new();
         let ids: Vec<u64> = attr(attrs, "ids")
             .unwrap_or("")
@@ -1741,6 +1877,20 @@ fn n_attrs<'t>(n: NodeRef<'t, DNode>) -> &'t [Attribute] {
         DNode::Element { attrs, .. } => attrs,
         _ => &[],
     }
+}
+
+/// The collection a `gallery` block's `images` field holds files from, when the field
+/// takes that block: only files from there fit.
+pub(super) fn gallery_holds(kind: &FieldKind) -> Option<String> {
+    kind.block("gallery")
+        .filter(|_| allows(kind, Feature::Block))
+        .and_then(|b| b.fields.iter().find(|f| f.name == "images"))
+        .and_then(|f| match &f.kind {
+            FieldKind::Upload { relation_to, .. } if !relation_to.is_polymorphic() => {
+                relation_to.targets().first().map(|t| (*t).to_owned())
+            }
+            _ => None,
+        })
 }
 
 fn embed_node(url: &str, provider: Option<&str>) -> Value {

@@ -17,7 +17,7 @@ use crate::schema::{Field, FieldKind};
 /// under 2s for the slowest.
 const BOUND: Duration = Duration::from_secs(30);
 
-fn field(extra: Value) -> FieldKind {
+pub(super) fn field(extra: Value) -> FieldKind {
     let mut def = json!({"name": "body", "type": "richText", "relationTo": ["posts", "media"],
         "blocks": [
             {"slug": "html", "fields": [{"name": "code", "type": "code", "language": "html"}]},
@@ -67,10 +67,17 @@ fn check(html: &str, kind: &FieldKind) {
         internal: &internal,
     };
     let (doc, losses) = from_html(html, &ctx);
+    assert_safe(&doc, &losses, kind, html);
+}
+
+/// What a conversion of `html` must give: a document that validates for `kind`, never
+/// the `invalid` stand-in, with every link and embed one a browser can only follow to a
+/// web page.
+pub(super) fn assert_safe(doc: &Value, losses: &super::Losses, kind: &FieldKind, html: &str) {
     let head = || html.chars().take(300).collect::<String>();
-    assert_eq!(validate(&doc, kind, "body"), Ok(()), "{}", head());
+    assert_eq!(validate(doc, kind, "body"), Ok(()), "{}", head());
     assert_eq!(losses.get("invalid"), 0, "{}", head());
-    each_node(&doc, &mut |n| {
+    each_node(doc, &mut |n| {
         for mark in n
             .get("marks")
             .and_then(Value::as_array)
@@ -230,7 +237,7 @@ const TEXTS: &[&str] = &[
 
 /// A random body of about `size` pieces: tags opened and closed in any order, voids,
 /// attributes, text, entities and shortcodes.
-fn random_html(rng: &mut Rng, size: usize) -> String {
+pub(super) fn random_html(rng: &mut Rng, size: usize) -> String {
     let mut out = String::new();
     let mut open: Vec<&str> = Vec::new();
     for _ in 0..size {

@@ -1,0 +1,51 @@
+{
+  "doc": {
+    "content": [
+      {
+        "attrs": {
+          "blockType": "embed",
+          "fields": {
+            "caption": "A film",
+            "provider": "vimeo",
+            "url": "https://vimeo.com/76979871"
+          }
+        },
+        "type": "block"
+      },
+      {
+        "attrs": {
+          "blockType": "embed",
+          "fields": {
+            "provider": "youtube",
+            "url": "https://www.youtube.com/watch?v=abc"
+          }
+        },
+        "type": "block"
+      },
+      {
+        "attrs": {
+          "blockType": "html",
+          "fields": {
+            "code": "<!-- wp:embed {\"url\":\"javascript:alert(1)\"} -->\n<figure class=\"wp-block-embed\"><div class=\"wp-block-embed__wrapper\">javascript:alert(1)</div></figure>\n<!-- /wp:embed -->"
+          }
+        },
+        "type": "block"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "aspect-ratio:core/embed": 1,
+    "unsafe-link": 1
+  },
+  "seen": {
+    "core-embed/youtube": [
+      1,
+      0
+    ],
+    "core/embed": [
+      2,
+      1
+    ]
+  }
+}
