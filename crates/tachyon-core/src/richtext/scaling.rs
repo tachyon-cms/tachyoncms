@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::html_in::MAX_HTML;
 use super::{
-    MAX_DEPTH, MAX_NODES, RenderCtx, UploadView, from_markdown, from_markdown_with_files,
-    restore_unseen, to_html, to_markdown, to_text, validate,
+    HtmlCtx, MAX_DEPTH, MAX_NODES, RenderCtx, UploadView, from_html, from_markdown,
+    from_markdown_with_files, restore_unseen, to_html, to_markdown, to_text, validate,
 };
 use crate::schema::{Field, FieldKind};
 
@@ -308,6 +309,34 @@ fn markdown_input_scales_with_its_input() {
     });
     guard("from_markdown_with_files", fit, |md| {
         assert!(from_markdown_with_files(md, &kind).is_ok());
+    });
+}
+
+/// From each shape's own HTML, cut at a tag's start to the 2 MiB a body may be at most,
+/// so the reader does the whole job rather than keeping the body whole.
+#[test]
+fn from_html_scales_linearly() {
+    let kind = kind();
+    let fit = |v: &Value| {
+        let html = render(|ctx| to_html(v, ctx));
+        match html.len() <= MAX_HTML {
+            true => html,
+            false => html[..html.as_bytes()[..MAX_HTML]
+                .iter()
+                .rposition(|&b| b == b'<')
+                .unwrap()]
+                .to_owned(),
+        }
+    };
+    let ctx = HtmlCtx {
+        kind: &kind,
+        images: &|_| None,
+        internal: &|_| None,
+    };
+    guard("from_html", fit, |html| {
+        let (doc, losses) = from_html(html, &ctx);
+        assert_eq!(losses.get("invalid"), 0);
+        assert!(validate(&doc, &kind, "body").is_ok());
     });
 }
 

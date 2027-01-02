@@ -1,0 +1,121 @@
+{
+  "doc": {
+    "content": [
+      {
+        "content": [
+          {
+            "text": "Styled span and font and mark.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "attrs": {
+          "blockType": "html",
+          "fields": {
+            "code": "<iframe src=\"https://www.youtube.com/embed/x\" width=\"560\"></iframe>"
+          }
+        },
+        "type": "block"
+      },
+      {
+        "attrs": {
+          "blockType": "html",
+          "fields": {
+            "code": "<script>alert(\"x\")</script>"
+          }
+        },
+        "type": "block"
+      },
+      {
+        "attrs": {
+          "blockType": "html",
+          "fields": {
+            "code": "<form action=\"/s\"><input name=\"q\"></form>"
+          }
+        },
+        "type": "block"
+      },
+      {
+        "content": [
+          {
+            "text": "Inside a div.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "attrs": {
+          "blockType": "html",
+          "fields": {
+            "code": "<video src=\"a.mp4\" onerror=\"alert(1)\"></video>"
+          }
+        },
+        "type": "block"
+      },
+      {
+        "content": [
+          {
+            "text": "An image",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "attrs": {
+          "relationTo": "media",
+          "value": "0199d5c4-0000-7000-8000-000000000007"
+        },
+        "type": "upload"
+      },
+      {
+        "content": [
+          {
+            "text": "inline.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "attrs": {
+          "blockType": "html",
+          "fields": {
+            "code": "<img src=\"https://example.com/b.jpg\" alt=\"B\">"
+          }
+        },
+        "type": "block"
+      },
+      {
+        "attrs": {
+          "blockType": "html",
+          "fields": {
+            "code": "<svg><circle r=\"1\"></circle></svg>"
+          }
+        },
+        "type": "block"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "attribute": 1,
+    "class": 2,
+    "element:form": 1,
+    "element:iframe": 1,
+    "element:img": 1,
+    "element:script": 1,
+    "element:svg": 1,
+    "element:video": 1,
+    "image-link": 1,
+    "more": 1,
+    "style": 2,
+    "unwrapped:div": 1,
+    "unwrapped:font": 1,
+    "unwrapped:mark": 1,
+    "unwrapped:span": 1
+  }
+}

@@ -1,0 +1,86 @@
+{
+  "doc": {
+    "content": [
+      {
+        "attrs": {
+          "relationTo": "media",
+          "value": "0199d5c4-0000-7000-8000-000000000007"
+        },
+        "type": "upload"
+      },
+      {
+        "content": [
+          {
+            "text": "A caption",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "attrs": {
+          "blockType": "gallery",
+          "fields": {
+            "images": [
+              "0199d5c4-0000-7000-8000-000000000007",
+              "0199d5c4-0000-7000-8000-000000000008"
+            ]
+          }
+        },
+        "type": "block"
+      },
+      {
+        "attrs": {
+          "blockType": "embed",
+          "fields": {
+            "provider": "vimeo",
+            "url": "https://vimeo.com/123"
+          }
+        },
+        "type": "block"
+      },
+      {
+        "attrs": {
+          "blockType": "embed",
+          "fields": {
+            "provider": "youtube",
+            "url": "https://www.youtube.com/watch?v=abc"
+          }
+        },
+        "type": "block"
+      },
+      {
+        "content": [
+          {
+            "text": "https://example.com/not-a-provider",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "content": [
+          {
+            "text": "[contact-form-7 id=\"1\" title=\"Contact\"]",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "content": [
+          {
+            "text": "[caption] is how you write a literal one.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "gallery-image": 1,
+    "shortcode:contact-form-7": 1
+  }
+}

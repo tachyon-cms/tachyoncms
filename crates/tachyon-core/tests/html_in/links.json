@@ -1,0 +1,125 @@
+{
+  "doc": {
+    "content": [
+      {
+        "content": [
+          {
+            "marks": [
+              {
+                "attrs": {
+                  "href": "https://example.com/a"
+                },
+                "type": "link"
+              }
+            ],
+            "text": "plain",
+            "type": "text"
+          },
+          {
+            "text": ", ",
+            "type": "text"
+          },
+          {
+            "marks": [
+              {
+                "attrs": {
+                  "href": "https://Example.com/b",
+                  "newTab": true
+                },
+                "type": "link"
+              }
+            ],
+            "text": "new tab",
+            "type": "text"
+          },
+          {
+            "text": ", ",
+            "type": "text"
+          },
+          {
+            "marks": [
+              {
+                "attrs": {
+                  "href": "/about"
+                },
+                "type": "link"
+              }
+            ],
+            "text": "site",
+            "type": "text"
+          },
+          {
+            "text": ", ",
+            "type": "text"
+          },
+          {
+            "marks": [
+              {
+                "attrs": {
+                  "href": "#top"
+                },
+                "type": "link"
+              }
+            ],
+            "text": "anchor",
+            "type": "text"
+          },
+          {
+            "text": ", ",
+            "type": "text"
+          },
+          {
+            "marks": [
+              {
+                "attrs": {
+                  "href": "mailto:a@example.com"
+                },
+                "type": "link"
+              }
+            ],
+            "text": "mail",
+            "type": "text"
+          },
+          {
+            "text": ", ",
+            "type": "text"
+          },
+          {
+            "marks": [
+              {
+                "attrs": {
+                  "doc": {
+                    "relationTo": "posts",
+                    "value": "0199d5c4-0000-7000-8000-0000000000a1"
+                  }
+                },
+                "type": "link"
+              }
+            ],
+            "text": "internal",
+            "type": "text"
+          },
+          {
+            "text": ", no href.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "content": [
+          {
+            "text": "js js2 vb data tab protocol-relative",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "attribute": 2,
+    "unsafe-link": 6
+  }
+}
