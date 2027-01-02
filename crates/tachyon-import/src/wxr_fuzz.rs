@@ -41,17 +41,33 @@ fn check(bytes: &[u8]) -> bool {
                 failed = true;
             }
             Ok(Item::Post(p)) => {
-                let fields = [&p.title, &p.content, &p.excerpt, &p.slug, &p.guid];
+                let fields = [
+                    &p.title,
+                    &p.content,
+                    &p.excerpt,
+                    &p.slug,
+                    &p.guid,
+                    &p.link,
+                    &p.author,
+                    &p.status,
+                    &p.post_type,
+                    &p.post_date,
+                    &p.post_date_gmt,
+                ];
                 assert!(fields.iter().all(|f| f.len() <= MAX_TEXT), "{}", head());
+                let pairs = |l: &[(String, String)]| -> usize {
+                    l.iter().map(|(k, v)| k.len() + v.len()).sum()
+                };
                 let kept: usize = fields.iter().map(|f| f.len()).sum::<usize>()
-                    + p.meta.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+                    + pairs(&p.meta)
+                    + pairs(&p.terms)
+                    + p.password.as_ref().map_or(0, String::len)
+                    + p.attachment_url.as_ref().map_or(0, String::len);
                 assert!(kept <= MAX_ITEM, "{}", head());
-                assert!(
-                    !p.content
-                        .contains(|c: char| c < ' ' && !"\t\n\r".contains(c)),
-                    "{}",
-                    head()
-                );
+                let control = |c: char| c < ' ' && !"\t\n\r".contains(c);
+                for f in [&p.content, &p.title, &p.slug, &p.status, &p.post_type] {
+                    assert!(!f.contains(control), "{}", head());
+                }
             }
             Ok(_) => {}
         }
@@ -92,6 +108,8 @@ fn random_mutations_never_panic_or_exceed_caps() {
         b"</channel>",
         b"<wp:postmeta>",
         b"<category domain=\"x\" nicename=\"%ff\">",
+        b"<wp:post_name>a%00b%0a</wp:post_name>",
+        b"<channel>",
         b"<?pi x?>",
         b"\"",
         b"=",
@@ -209,6 +227,31 @@ fn hostile_files_stay_bounded() {
         (
             "a dangling ampersand flood",
             wrap(&item(&format!("<title>{}</title>", "&".repeat(big))), false),
+            true,
+        ),
+        (
+            "an ampersand flood just under the cap in CDATA",
+            wrap(
+                &item(&format!(
+                    "<title><![CDATA[{}]]></title>",
+                    "&".repeat(MAX_TEXT - 64)
+                )),
+                false,
+            ),
+            false,
+        ),
+        (
+            "domains past the item cap",
+            wrap(
+                &item(
+                    &format!(
+                        "<category domain=\"{}\" nicename=\"x\"/>",
+                        "d".repeat(1 << 20)
+                    )
+                    .repeat(70),
+                ),
+                false,
+            ),
             true,
         ),
         (

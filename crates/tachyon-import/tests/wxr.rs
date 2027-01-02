@@ -444,3 +444,159 @@ fn unknown_post_types_come_back_as_such() {
     assert_eq!(mug.wp_id, 40);
     assert_eq!(mug.meta[0].0, "_price");
 }
+
+#[test]
+fn an_ampersand_flood_in_a_title_reads_in_linear_time() {
+    const MIB: usize = 1 << 20;
+    let start = std::time::Instant::now();
+    let x = wxr(
+        "1.2",
+        &item(&format!(
+            "<title><![CDATA[{}]]></title>",
+            "&".repeat(2 * MIB)
+        )),
+    );
+    let (items, failed, _) = read(x.as_bytes());
+    assert_eq!(failed, None);
+    assert_eq!(posts(&items)[0].title.len(), 2 * MIB);
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+}
+
+#[test]
+fn category_domains_count_toward_the_item_cap() {
+    const MIB: usize = 1 << 20;
+    let domain = "d".repeat(MIB);
+    let one = format!("<category domain=\"{domain}\" nicename=\"x\"/>");
+    let e = fails(&wxr("1.2", &item(&one.repeat(70))));
+    assert!(e.message.contains("64 MiB"), "{e:?}");
+}
+
+#[test]
+fn a_decoded_slug_keeps_no_control_characters() {
+    let x = wxr("1.2", &item("<wp:post_name>a%00b%0ac%09</wp:post_name>"));
+    let (items, failed, dropped) = read(x.as_bytes());
+    assert_eq!(failed, None);
+    assert_eq!(posts(&items)[0].slug, "ab\nc\t");
+    assert_eq!(dropped, 1);
+}
+
+#[test]
+fn a_channel_or_item_out_of_place_is_an_error() {
+    for inner in [
+        "<title>outer</title><wrap><channel><x/></channel></wrap>",
+        "<title>outer</title><wrap><channel><item><wp:post_id>2</wp:post_id></item></channel></wrap>",
+        "<item><wp:post_id>2</wp:post_id></item>",
+    ] {
+        let (items, failed, _) = read(wxr("1.2", &item(inner)).as_bytes());
+        assert!(posts(&items).is_empty(), "{inner}: no item yielded");
+        let e = failed.unwrap_or_else(|| panic!("no error for {inner}"));
+        assert_eq!(e.line, 8, "{e:?}");
+        assert!(e.message.contains("belongs"), "{e:?}");
+    }
+    let e = fails(&wxr(
+        "1.2",
+        "<wrap><item><wp:post_id>2</wp:post_id></item></wrap>",
+    ));
+    assert!(e.message.contains("belongs"), "{e:?}");
+}
+
+#[test]
+fn term_and_author_names_decode_entities_once() {
+    let x = wxr(
+        "1.2",
+        "<wp:author><wp:author_login> jo </wp:author_login>\
+         <wp:author_display_name><![CDATA[Jo &amp; Sam]]></wp:author_display_name></wp:author>\
+         <wp:category><wp:category_nicename> news </wp:category_nicename>\
+         <wp:cat_name><![CDATA[News &amp; Views]]></wp:cat_name></wp:category>\
+         <wp:tag><wp:tag_slug>t</wp:tag_slug><wp:tag_name>A &amp;amp; B</wp:tag_name></wp:tag>",
+    );
+    let (items, failed, _) = read(x.as_bytes());
+    assert_eq!(failed, None);
+    let mut seen = 0;
+    for i in &items {
+        match i {
+            Item::Author(a) => {
+                assert_eq!(
+                    (a.login.as_str(), a.display_name.as_str()),
+                    ("jo", "Jo & Sam")
+                );
+                seen += 1;
+            }
+            Item::Category(t) => {
+                assert_eq!(
+                    (t.nicename.as_str(), t.name.as_str()),
+                    ("news", "News & Views")
+                );
+                seen += 1;
+            }
+            Item::Tag(t) => {
+                assert_eq!(t.name, "A & B");
+                seen += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(seen, 3);
+}
+
+#[test]
+fn only_utf8_exports_are_read() {
+    let body = wxr("1.2", &item(""));
+    for enc in ["ISO-8859-1", "windows-1252", "UTF-16"] {
+        let e = fails(&body.replace("UTF-8", enc));
+        assert!(e.message.contains("only UTF-8"), "{enc}: {e:?}");
+    }
+    for enc in ["utf-8", "UTF8"] {
+        let (_, failed, _) = read(body.replace("UTF-8", enc).as_bytes());
+        assert_eq!(failed, None, "{enc}");
+    }
+    let bom = [&[0xef, 0xbb, 0xbf][..], body.as_bytes()].concat();
+    let (items, failed, _) = read(&bom);
+    assert_eq!(failed, None, "a UTF-8 BOM is fine");
+    assert_eq!(posts(&items).len(), 1);
+    for bom in [[0xff, 0xfe], [0xfe, 0xff]] {
+        let utf16: Vec<u8> = bom
+            .into_iter()
+            .chain(body.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let (items, failed, _) = read(&utf16);
+        assert!(items.is_empty());
+        let e = failed.unwrap();
+        assert_eq!(e.line, 1);
+        assert!(e.message.contains("only UTF-8"), "{e:?}");
+    }
+}
+
+#[test]
+fn scalar_fields_are_trimmed() {
+    let x = wxr(
+        "1.2",
+        "<item><wp:post_id> 7 </wp:post_id><wp:post_type>\n post \n</wp:post_type>\
+         <wp:status> publish </wp:status><wp:post_name> hello%20 </wp:post_name>\
+         <wp:post_date> 2024-01-02 03:04:05 </wp:post_date>\
+         <wp:post_date_gmt>\t2024-01-02 03:04:05\t</wp:post_date_gmt>\
+         <wp:attachment_url> https://e.com/a.jpg </wp:attachment_url>\
+         <guid isPermaLink=\"false\"> https://e.com/?p=7 </guid><link> https://e.com/h </link>\
+         <dc:creator><![CDATA[ jo ]]></dc:creator>\
+         <category domain=\" category \" nicename=\" news \">News</category></item>",
+    );
+    let (items, failed, _) = read(x.as_bytes());
+    assert_eq!(failed, None);
+    let p = posts(&items)[0];
+    assert_eq!(p.wp_id, 7);
+    assert_eq!(p.post_type, "post");
+    assert_eq!(p.status, "publish");
+    assert_eq!(p.slug, "hello ");
+    assert_eq!(p.post_date, "2024-01-02 03:04:05");
+    assert_eq!(p.post_date_gmt, "2024-01-02 03:04:05");
+    assert_eq!(p.attachment_url.as_deref(), Some("https://e.com/a.jpg"));
+    assert_eq!(p.guid, "https://e.com/?p=7");
+    assert_eq!(p.link, "https://e.com/h");
+    assert_eq!(p.author, "jo");
+    assert_eq!(p.terms, [("category".to_string(), "news".to_string())]);
+
+    let x = wxr("1.2", &item("<wp:attachment_url>  </wp:attachment_url>"));
+    let (items, _, _) = read(x.as_bytes());
+    assert_eq!(posts(&items)[0].attachment_url, None);
+}

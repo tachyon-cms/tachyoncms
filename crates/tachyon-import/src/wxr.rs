@@ -33,6 +33,10 @@ const SLACK: u64 = 64 << 10;
 const MAX_EVENT: u64 = MAX_TEXT as u64 + SLACK;
 const TOO_LONG: &str = "One piece of text or markup is longer than 16 MiB.";
 const NOT_WXR: &str = "This isn't a WordPress export: it has no `<rss>` with a `<channel>`.";
+const ITEM_TOO_BIG: &str = "One item holds more than 64 MiB of text.";
+const NOT_UTF8: &str = "This file isn't UTF-8, and only UTF-8 exports can be read.";
+/// The parser's buffer past this is let go after its event, not held for the whole file.
+const KEEP_BUF: usize = 1 << 20;
 
 /// The site the export came from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -222,11 +226,25 @@ impl<R: BufRead> Reader<R> {
         let mut buf = std::mem::take(&mut self.buf);
         buf.clear();
         let r = self.event(&mut buf);
+        if buf.capacity() > KEEP_BUF {
+            buf = Vec::new();
+        }
         self.buf = buf;
         r
     }
 
     fn event(&mut self, buf: &mut Vec<u8>) -> Result<(), String> {
+        if self.xml.buffer_position() == 0 {
+            let head = self
+                .xml
+                .get_mut()
+                .inner
+                .fill_buf()
+                .map_err(|e| malformed(&e))?;
+            if head.starts_with(&[0xff, 0xfe]) || head.starts_with(&[0xfe, 0xff]) {
+                return Err(NOT_UTF8.into());
+            }
+        }
         self.xml.get_mut().used = 0;
         let event = self.xml.read_event_into(buf).map_err(|e| {
             match self.xml.get_ref().used >= MAX_EVENT {
@@ -255,7 +273,17 @@ impl<R: BufRead> Reader<R> {
                 "This file has a DOCTYPE, which a WordPress export never has, so it isn't read."
                     .into(),
             ),
-            Event::Decl(_) | Event::PI(_) | Event::Comment(_) => Ok(()),
+            Event::Decl(d) => match d.encoding() {
+                Some(Ok(enc)) if !matches!(&*enc.to_ascii_lowercase(), "utf-8" | "utf8") => {
+                    Err(format!(
+                        "This file says it's {}, and only UTF-8 exports can be read.",
+                        head(&enc)
+                    ))
+                }
+                Some(Err(e)) => Err(malformed(&e)),
+                _ => Ok(()),
+            },
+            Event::PI(_) | Event::Comment(_) => Ok(()),
             Event::Eof => {
                 if let Some(open) = self.path.last() {
                     return Err(format!("The file ends before `</{open}>`."));
@@ -297,13 +325,33 @@ impl<R: BufRead> Reader<R> {
                 let value = a
                     .normalized_value(XmlVersion::Implicit1_0)
                     .map_err(|e| malformed(&e))?;
-                let value = clean(&value, &mut self.dropped).into_owned();
+                let value = clean(value.trim(), &mut self.dropped).into_owned();
                 match key {
                     "domain" => domain = Some(value),
                     _ => nicename = Some(value),
                 }
             }
         }
+        // `channel` and `item` only where WordPress writes them, so a record can't be
+        // ended early or replaced by one nested inside it.
+        let depth = self.path.len();
+        match name.as_str() {
+            "channel" if depth != 1 || parent != Some("rss") => {
+                return Err(
+                    "A `<channel>` is inside another element; it belongs directly in `<rss>`."
+                        .into(),
+                );
+            }
+            "item" if depth != 2 || parent != Some("channel") => {
+                return Err(
+                    "An `<item>` is inside another element; it belongs directly in `<channel>`."
+                        .into(),
+                );
+            }
+            _ => {}
+        }
+        // Prefixes such as `wp:` and `content:` are matched as written: WordPress always
+        // writes these, and the sniff has checked the namespace they stand for.
         match (parent, name.as_str()) {
             (None, "rss") if !self.rooted => self.rooted = true,
             (None, _) => return Err(NOT_WXR.into()),
@@ -336,9 +384,12 @@ impl<R: BufRead> Reader<R> {
                     if p.terms.len() >= MAX_LIST {
                         return Err(format!("One item has more than {MAX_LIST} terms."));
                     }
-                    self.kept += nicename.len();
-                    p.terms
-                        .push((domain.unwrap_or_else(|| "category".into()), nicename));
+                    let domain = domain.unwrap_or_else(|| "category".into());
+                    self.kept += domain.len() + nicename.len();
+                    if self.kept > MAX_ITEM {
+                        return Err(ITEM_TOO_BIG.into());
+                    }
+                    p.terms.push((domain, nicename));
                 }
             }
             (Some("item"), "wp:postmeta") => self.meta = Default::default(),
@@ -357,10 +408,11 @@ impl<R: BufRead> Reader<R> {
             n @ 2.. => self.path[n - 2].as_str(),
             _ => "",
         };
-        if parent == "rss" && name == "channel" {
+        let depth = self.path.len();
+        if depth == 1 && name == "channel" {
             return self.yield_site();
         }
-        if parent == "channel" && self.record.is_some() {
+        if depth == 2 && self.record.is_some() {
             let Some(record) = self.record.take() else {
                 return Ok(());
             };
@@ -374,12 +426,13 @@ impl<R: BufRead> Reader<R> {
         let mut keep = |s: String| -> Result<String, String> {
             *kept += s.len();
             match *kept > MAX_ITEM {
-                true => Err("One item holds more than 64 MiB of text.".into()),
+                true => Err(ITEM_TOO_BIG.into()),
                 false => Ok(s),
             }
         };
+        let trimmed = || text.trim().to_owned();
         match (&mut self.record, parent) {
-            (None, "channel") => {
+            (None, "channel") if depth == 2 => {
                 let SiteState::Open(site) = &mut self.site else {
                     return Ok(());
                 };
@@ -400,25 +453,33 @@ impl<R: BufRead> Reader<R> {
                 }
             }
             (Some(Item::Author(a)), "wp:author") => match name.as_str() {
-                "wp:author_login" => a.login = text,
-                "wp:author_email" => a.email = text,
-                "wp:author_display_name" => a.display_name = text,
+                "wp:author_login" => a.login = trimmed(),
+                "wp:author_email" => a.email = trimmed(),
+                "wp:author_display_name" => {
+                    a.display_name = clean(&decode_once(&text), &mut self.dropped).into()
+                }
                 _ => {}
             },
             (Some(Item::Category(t) | Item::Tag(t) | Item::Term(t)), _) => {
                 let field = match (parent, name.as_str()) {
                     ("wp:category", "wp:category_nicename")
                     | ("wp:tag", "wp:tag_slug")
-                    | ("wp:term", "wp:term_slug") => &mut t.nicename,
+                    | ("wp:term", "wp:term_slug") => {
+                        t.nicename = trimmed();
+                        return Ok(());
+                    }
                     ("wp:category", "wp:cat_name")
                     | ("wp:tag", "wp:tag_name")
-                    | ("wp:term", "wp:term_name") => &mut t.name,
+                    | ("wp:term", "wp:term_name") => {
+                        t.name = clean(&decode_once(&text), &mut self.dropped).into();
+                        return Ok(());
+                    }
                     ("wp:category", "wp:category_description")
                     | ("wp:tag", "wp:tag_description")
                     | ("wp:term", "wp:term_description") => &mut t.description,
                     ("wp:term", "wp:term_taxonomy") => &mut t.taxonomy,
                     ("wp:category", "wp:category_parent") | ("wp:term", "wp:term_parent") => {
-                        t.parent = Some(text).filter(|p| !p.is_empty());
+                        t.parent = Some(trimmed()).filter(|p| !p.is_empty());
                         return Ok(());
                     }
                     _ => return Ok(()),
@@ -427,35 +488,39 @@ impl<R: BufRead> Reader<R> {
             }
             (Some(Item::Post(p)), "item") => match name.as_str() {
                 "title" => p.title = keep(clean(&decode_once(&text), &mut self.dropped).into())?,
-                "link" => p.link = keep(text)?,
-                "guid" => p.guid = keep(text)?,
-                "dc:creator" => p.author = keep(text)?,
+                "link" => p.link = keep(trimmed())?,
+                "guid" => p.guid = keep(trimmed())?,
+                "dc:creator" => p.author = keep(trimmed())?,
                 "content:encoded" => p.content = keep(text)?,
                 "excerpt:encoded" => p.excerpt = keep(text)?,
                 "wp:post_id" => {
                     p.wp_id = number(&text, "wp:post_id")?;
                     self.has_id = true;
                 }
-                "wp:post_date" => p.post_date = keep(text)?,
-                "wp:post_date_gmt" => p.post_date_gmt = keep(text)?,
+                "wp:post_date" => p.post_date = keep(trimmed())?,
+                "wp:post_date_gmt" => p.post_date_gmt = keep(trimmed())?,
                 "wp:post_name" => {
+                    let raw = text.trim();
+                    // Decoding can bring back control characters the XML couldn't hold.
                     p.slug = keep(
-                        match percent_encoding::percent_decode_str(&text).decode_utf8() {
-                            Ok(s) => s.into_owned(),
-                            Err(_) => text,
+                        match percent_encoding::percent_decode_str(raw).decode_utf8() {
+                            Ok(s) => clean(&s, &mut self.dropped).into_owned(),
+                            Err(_) => raw.to_owned(),
                         },
                     )?
                 }
-                "wp:status" => p.status = keep(text)?,
+                "wp:status" => p.status = keep(trimmed())?,
                 "wp:post_parent" if !text.trim().is_empty() => {
                     p.parent = number(&text, "wp:post_parent")?
                 }
                 "wp:menu_order" if !text.trim().is_empty() => {
                     p.menu_order = number(&text, "wp:menu_order")?
                 }
-                "wp:post_type" => p.post_type = keep(text)?,
+                "wp:post_type" => p.post_type = keep(trimmed())?,
                 "wp:post_password" if !text.is_empty() => p.password = Some(keep(text)?),
-                "wp:attachment_url" if !text.is_empty() => p.attachment_url = Some(keep(text)?),
+                "wp:attachment_url" if !text.trim().is_empty() => {
+                    p.attachment_url = Some(keep(trimmed())?)
+                }
                 "wp:postmeta" => {
                     if p.meta.len() >= MAX_LIST {
                         return Err(format!("One item has more than {MAX_LIST} post meta."));
@@ -564,9 +629,11 @@ fn decode_once(s: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let resolved = rest[1..]
-            .find(';')
-            .filter(|&end| end <= 32)
+        // Bounded, so a run of `&` with no `;` stays linear.
+        let resolved = rest.as_bytes()[1..]
+            .iter()
+            .take(33)
+            .position(|&b| b == b';')
             .and_then(|end| {
                 let name = &rest[1..1 + end];
                 let c: Cow<str> = match BytesRef::new(name).resolve_char_ref() {
@@ -589,4 +656,22 @@ fn decode_once(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_event_doesnt_keep_its_buffer() {
+        let x = format!(
+            "<?xml version=\"1.0\"?><rss><channel><wp:wxr_version>1.2</wp:wxr_version>\
+             <item><wp:post_id>1</wp:post_id><content:encoded><![CDATA[{}]]></content:encoded>\
+             </item><item><wp:post_id>2</wp:post_id></item></channel></rss>",
+            "a".repeat(8 << 20)
+        );
+        let mut r = Reader::new(x.as_bytes());
+        while !matches!(r.next(), Some(Ok(Item::Post(p))) if p.wp_id == 2) {}
+        assert!(r.buf.capacity() <= 1 << 20, "{}", r.buf.capacity());
+    }
 }
