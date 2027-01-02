@@ -338,9 +338,10 @@ pub(crate) fn may_export(access: &Access, c: &Collection) -> bool {
 /// read) and their key's scopes, and every collection by id and schema version, which holds
 /// all its read rules, field rules and link targets. The rules are worked out from these
 /// alone, so two digests match only when the same export would read the same; the digest
-/// is of those inputs, not the filters made from them, whose order isn't fixed. Any schema
-/// change anywhere moves it: a false alarm costs an export made again, where a miss would
-/// hand out what's no longer theirs.
+/// is of those inputs, not the filters made from them, whose order isn't fixed. By
+/// design, any schema change in any collection, or a change to a profile value of theirs a
+/// rule reads, moves it and makes every file made before stale: a false alarm costs an
+/// export made again, where a miss would hand out what's no longer theirs.
 pub(crate) fn rights(access: &Access) -> Vec<u8> {
     let mut h = sha2::Sha256::new();
     let mut part = |s: String| {
@@ -438,17 +439,20 @@ fn fails_now(id: Uuid, read: usize) -> bool {
 }
 
 /// The exports streamed at once: at most so many on this server (`[export] max_streams`),
-/// and `[export] per_caller` for any one caller. A stream holds its place until its body
-/// ends or its client goes, not only until its answer starts.
+/// of which signed-out callers take at most half (at least 1), so signed-in ones always
+/// have room, and `[export] per_caller` for any one caller. A stream holds its place until
+/// its body ends or its client goes, not only until its answer starts.
 #[derive(Clone)]
 pub(crate) struct Streams {
     all: Arc<tokio::sync::Semaphore>,
+    signed_out: Arc<tokio::sync::Semaphore>,
     by: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 /// One stream's place, given back as it drops.
 pub(crate) struct Stream {
     _all: tokio::sync::OwnedSemaphorePermit,
+    _signed_out: Option<tokio::sync::OwnedSemaphorePermit>,
     by: Arc<Mutex<HashMap<String, usize>>>,
     who: String,
 }
@@ -469,17 +473,31 @@ impl Streams {
     pub(crate) fn new(most: usize) -> Self {
         Self {
             all: Arc::new(tokio::sync::Semaphore::new(most.max(1))),
+            signed_out: Arc::new(tokio::sync::Semaphore::new((most / 2).max(1))),
             by: Arc::default(),
         }
     }
 
-    /// A place for one more stream by `who`: 503 when the server streams as many as it
-    /// takes, 429 when `who` already streams `per_caller`, each with `Retry-After`.
-    fn take(&self, who: String, per_caller: usize) -> Result<Stream, ApiError> {
-        let all = self.all.clone().try_acquire_owned().map_err(|_| ApiError::Busy {
+    /// A place for one more stream by `who`, signed out or not: 503 when the server
+    /// streams as many as it takes (or, signed out, as many signed-out ones as it takes),
+    /// 429 when `who` already streams `per_caller`, each with `Retry-After`.
+    fn take(&self, who: String, signed_out: bool, per_caller: usize) -> Result<Stream, ApiError> {
+        let busy = || {
+            ApiError::Busy {
             detail: "This server is streaming as many exports as it takes; try again shortly, or export with POST.".into(),
             retry_after: 5,
-        })?;
+        }
+        };
+        let outside = match signed_out {
+            true => Some(
+                self.signed_out
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| busy())?,
+            ),
+            false => None,
+        };
+        let all = self.all.clone().try_acquire_owned().map_err(|_| busy())?;
         let mut by = self.by.lock().unwrap_or_else(|e| e.into_inner());
         let n = by.entry(who.clone()).or_default();
         if *n >= per_caller {
@@ -493,21 +511,21 @@ impl Streams {
         *n += 1;
         Ok(Stream {
             _all: all,
+            _signed_out: outside,
             by: self.by.clone(),
             who,
         })
     }
 }
 
-/// Who a stream counts against: its key, its account, or a signed-out caller's address.
-fn caller_of(access: &Access, client: &Client) -> String {
-    match (
-        access.key_id(),
-        access.caller().user.and_then(|u| u.get("id")),
-    ) {
-        (Some(key), _) => format!("key:{key}"),
-        (None, Some(user)) => format!("user:{user}"),
-        (None, None) => format!("ip:{}", client.ip),
+/// Who a stream counts against: its key, its account, or a signed-out caller's address as
+/// the rate limits bucket it (an IPv6 address by its /64), so one client can't step past
+/// `per_caller` by changing addresses within its own network; and whether it's signed out.
+fn caller_of(access: &Access, client: &Client) -> (String, bool) {
+    match (access.key_id(), access.identity()) {
+        (Some(key), _) => (format!("key:{key}"), false),
+        (None, Some(who)) => (format!("user:{}", who.user_id), false),
+        (None, None) => (format!("client:{}", client.key), true),
     }
 }
 
@@ -750,9 +768,10 @@ async fn stream(
     let (kind, ext) = media_type(export.format);
     let name = format!("{}.{ext}", c.schema.slug);
     // Held in the body's stream, so it's let go as the body ends or its client goes.
+    let (who, signed_out) = caller_of(&access, client);
     let place = state
         .streams
-        .take(caller_of(&access, client), state.export.per_caller)?;
+        .take(who, signed_out, state.export.per_caller)?;
     audit_stream(
         state,
         &access,

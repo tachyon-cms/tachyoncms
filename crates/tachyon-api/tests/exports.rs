@@ -1402,6 +1402,102 @@ async fn a_streamed_export_is_audited(pool: PgPool) {
     );
 }
 
+/// A signed-out GET of `products`' export from `peer`, read in a task of its own.
+async fn from_peer(app: &Router, peer: &str) -> tokio::task::JoinHandle<Raw> {
+    let peer: std::net::SocketAddr = peer.parse().unwrap();
+    let app = app.clone();
+    tokio::spawn(async move {
+        let req = Request::builder()
+            .uri("/api/products/export")
+            .extension(axum::extract::ConnectInfo(peer))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        let (status, headers) = (res.status(), res.headers().clone());
+        let body = res
+            .into_body()
+            .collect()
+            .await
+            .map(|b| b.to_bytes())
+            .map_err(|e| e.to_string());
+        Raw {
+            status,
+            headers,
+            body,
+        }
+    })
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_signed_out_caller_counts_by_its_network(pool: PgPool) {
+    let site = site_with(&pool, |o| {
+        o.export.max_streams = Some(8);
+        o.export.per_caller = 1;
+    })
+    .await;
+    products(&site, json!({})).await;
+    let c = many(&pool, "products", 150).await;
+    let pause = tachyon_api::pause_next_export_page(c);
+    let first = from_peer(&site.raw, "[2001:db8:1:1::1]:4000").await;
+    pause.reached().await;
+    // Another address in the same /64 is the same caller.
+    let second = from_peer(&site.raw, "[2001:db8:1:1::2]:4000")
+        .await
+        .await
+        .unwrap();
+    assert_eq!(second.status, 429);
+    // One in another /64 isn't.
+    let other = from_peer(&site.raw, "[2001:db8:1:2::1]:4000")
+        .await
+        .await
+        .unwrap();
+    assert_eq!(other.status, 200);
+    pause.resume();
+    assert!(first.await.unwrap().body.is_ok());
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn signed_out_streams_leave_room_for_signed_in_ones(pool: PgPool) {
+    let site = site_with(&pool, |o| o.export.max_streams = Some(2)).await;
+    products(&site, json!({})).await;
+    let c = many(&pool, "products", 150).await;
+    let pause = tachyon_api::pause_next_export_page(c);
+    let first = from_peer(&site.raw, "192.0.2.1:4000").await;
+    pause.reached().await;
+    // Half of the server's places go to signed-out callers, one here: the next is 503.
+    let second = from_peer(&site.raw, "198.51.100.1:4000")
+        .await
+        .await
+        .unwrap();
+    assert_eq!(second.status, 503);
+    assert!(second.headers.contains_key("retry-after"));
+    // A signed-in caller still gets the other.
+    assert_eq!(raw(&site.admin, "/api/products/export").await.status, 200);
+    pause.resume();
+    assert!(first.await.unwrap().body.is_ok());
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn parallel_export_jobs_keep_to_the_per_caller_cap(pool: PgPool) {
+    let site = site_with(&pool, |o| o.export.per_caller = 2).await;
+    products(&site, json!({})).await;
+    let asks = (0..8).map(|_| call(&site.admin, "POST", "/api/products/export", Some(json!({}))));
+    let answers = futures_util::future::join_all(asks).await;
+    let accepted = answers.iter().filter(|r| r.status == 202).count();
+    let refused = answers.iter().filter(|r| r.status == 429).count();
+    assert_eq!(
+        (accepted, refused),
+        (2, 6),
+        "{:?}",
+        answers.iter().map(|r| r.status).collect::<Vec<_>>()
+    );
+    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM transfers WHERE kind = 'export'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(recorded, 2, "a refused one leaves no record");
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn has_many_titles_line_up_with_their_ids(pool: PgPool) {
     let site = site(&pool).await;
@@ -1430,25 +1526,4 @@ async fn has_many_titles_line_up_with_their_ids(pool: PgPool) {
     let titles: Vec<Value> = serde_json::from_str(&rows[1][at("brands.title")]).unwrap();
     assert_eq!(ids.len(), titles.len(), "{ids:?} {titles:?}");
     assert_eq!(titles, [json!("shown"), Value::Null, json!("also")]);
-}
-
-#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn parallel_export_jobs_keep_to_the_per_caller_cap(pool: PgPool) {
-    let site = site_with(&pool, |o| o.export.per_caller = 2).await;
-    products(&site, json!({})).await;
-    let asks = (0..8).map(|_| call(&site.admin, "POST", "/api/products/export", Some(json!({}))));
-    let answers = futures_util::future::join_all(asks).await;
-    let accepted = answers.iter().filter(|r| r.status == 202).count();
-    let refused = answers.iter().filter(|r| r.status == 429).count();
-    assert_eq!(
-        (accepted, refused),
-        (2, 6),
-        "{:?}",
-        answers.iter().map(|r| r.status).collect::<Vec<_>>()
-    );
-    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM transfers WHERE kind = 'export'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(recorded, 2, "a refused one leaves no record");
 }
