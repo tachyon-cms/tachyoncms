@@ -84,5 +84,7 @@
     ],
     "type": "doc"
   },
-  "losses": {}
+  "losses": {
+    "attribute": 1
+  }
 }

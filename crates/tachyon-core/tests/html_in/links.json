@@ -119,6 +119,7 @@
     "type": "doc"
   },
   "losses": {
+    "attribute": 2,
     "unsafe-link": 6
   }
 }

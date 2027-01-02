@@ -65,8 +65,23 @@ pub struct HtmlCtx<'a> {
     pub internal: &'a dyn Fn(&str) -> Option<LinkRef>,
 }
 
-/// What a conversion couldn't carry over, counted by kind: `unsafe-link`,
-/// `element:iframe`, `shortcode:contact-form-7`, `feature:table` and so on.
+/// What a conversion couldn't carry over, counted by kind. The kinds:
+///
+/// - `unsafe-link`: a link or embed URL no browser should follow, dropped.
+/// - `style`, `class`, `attribute`: attributes dropped from elements that became nodes.
+/// - `unwrapped:<tag>`: an element whose content stayed without it (`span`, `div`, ...).
+/// - `element:<tag>`: an element with no node, kept as markup (`iframe`, `img`, `svg`).
+/// - `feature:<name>`: something the field doesn't allow, fallen back (`feature:table`).
+/// - `shortcode:<name>`: a shortcode left as text; `gallery-image`, a gallery's
+///   attachment that wasn't brought in or isn't in the gallery's collection.
+/// - `image-link`: a link around an image, lost with it.
+/// - `table-shape`: a table rich text can't hold (ragged rows), kept as markup.
+/// - `too-deep`: content nested past rich text's depth, kept as markup.
+/// - `no-html-block`: markup kept as a code block or text, the field having no `html`
+///   block.
+/// - `comment`: an HTML comment, dropped; `more`, WordPress's `<!--more-->` marker.
+/// - `too-large`: the body, past a limit, kept whole; `invalid`, the body kept whole as
+///   the conversion made something that wouldn't validate (a bug, if ever seen).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Losses(BTreeMap<String, u64>);
 
@@ -109,6 +124,10 @@ pub fn from_html(html: &str, ctx: &HtmlCtx) -> (Value, Losses) {
         .replace('\0', "\u{fffd}");
     let mut losses = Losses::default();
     let src = shortcodes(&src, &mut losses);
+    // Shortcodes grow a little as elements, and their escaping more: the cap holds after.
+    if src.len() > MAX_HTML {
+        return whole(html, ctx, "too-large");
+    }
     let Some(dom) = parse(&src) else {
         return whole(html, ctx, "too-large");
     };
@@ -142,18 +161,16 @@ fn whole(html: &str, ctx: &HtmlCtx, kind: &str) -> (Value, Losses) {
     let mut losses = Losses::default();
     losses.add(kind, 1);
     let text = html.replace('\0', "\u{fffd}");
-    let mut how = raw_as(ctx.kind);
-    loop {
-        let content = match text.is_empty() {
-            true => vec![],
-            false => vec![raw_node(how, text.clone())],
-        };
-        let doc = json!({"type": "doc", "content": content});
-        if how == RawAs::Text || super::validate(&doc, ctx.kind, "body").is_ok() {
+    for how in [raw_as(ctx.kind), RawAs::Text] {
+        if text.is_empty() {
+            break;
+        }
+        let doc = json!({"type": "doc", "content": [raw_node(how, text.clone())]});
+        if super::validate(&doc, ctx.kind, "body").is_ok() {
             return (doc, losses);
         }
-        how = RawAs::Text;
     }
+    (json!({"type": "doc", "content": []}), losses)
 }
 
 /// How markup with no node is kept: an `html` block when the field offers one, else a
@@ -216,9 +233,10 @@ fn shortcodes<'s>(src: &'s str, losses: &mut Losses) -> Cow<'s, str> {
     while let Some(at) = src[i..].find('[').map(|p| p + i) {
         step();
         i = at + 1;
-        if src[i..].starts_with('[') {
-            i += 1; // `[[name]]` is WordPress's escape for a literal shortcode
-            continue;
+        // `[[name]]` is WordPress's escape for a literal shortcode, shown as `[name]`.
+        let escaped = src[i..].starts_with('[');
+        if escaped {
+            i += 1;
         }
         let name_len = src[i..]
             .bytes()
@@ -238,6 +256,15 @@ fn shortcodes<'s>(src: &'s str, losses: &mut Losses) -> Cow<'s, str> {
         };
         bracket = Some(next);
         let Some(open_end) = next else { continue };
+        if escaped {
+            if src[open_end + 1..].starts_with(']') {
+                out.push_str(&src[copied..at]);
+                out.push_str(&src[at + 1..=open_end]);
+                copied = open_end + 2;
+                i = copied;
+            }
+            continue;
+        }
         let open = &src[at..=open_end];
         let closing = |name: &str, closes: &mut BTreeMap<&str, Option<usize>>| {
             let tag = match name {
@@ -251,7 +278,8 @@ fn shortcodes<'s>(src: &'s str, losses: &mut Losses) -> Cow<'s, str> {
         };
         let element = match name {
             "caption" | "wp_caption" => closing(name, &mut closes).map(|(c, len)| {
-                let inner = &src[open_end + 1..c];
+                // Shortcodes inside it are read too, once: it can't hold a whole caption.
+                let inner = shortcodes(&src[open_end + 1..c], losses);
                 (format!("<tcy-caption>{inner}</tcy-caption>"), c + len)
             }),
             "gallery" => {
@@ -1044,7 +1072,13 @@ impl Conv<'_, '_> {
         step();
         let (name, attrs) = match n.value() {
             DNode::Text(t) => return self.text(t, flow, marks),
-            DNode::Comment(_) => return self.lose("comment"),
+            // WordPress's excerpt marker, `<!--more-->`, is told apart for the import.
+            DNode::Comment(c) => {
+                return self.lose(match c.trim_start().starts_with("more") {
+                    true => "more",
+                    false => "comment",
+                });
+            }
             DNode::Element { name, attrs } => (name, attrs.as_slice()),
             DNode::Doc | DNode::Other => return,
         };
@@ -1055,13 +1089,15 @@ impl Conv<'_, '_> {
         // Markup kept as it is keeps its attributes; `img` and `code` classes are read.
         let known =
             MAPPED.contains(&tag) || INLINE_UNWRAP.contains(&tag) || BLOCK_UNWRAP.contains(&tag);
-        if known && tag != "img" {
-            if attr(attrs, "style").is_some() {
-                self.lose("style");
-            }
-            if tag != "code" && attr(attrs, "class").is_some() {
-                self.lose("class");
-            }
+        // A table counts its own once it's sure to be one; an image is S9's to judge.
+        if known && !matches!(tag, "img" | "table") {
+            let read: &[&str] = match tag {
+                "a" => &["href", "target"],
+                "ol" => &["start"],
+                "code" => &["class"],
+                _ => &[],
+            };
+            self.dropped(attrs, read);
         }
         match tag {
             "p" => {
@@ -1146,6 +1182,19 @@ impl Conv<'_, '_> {
                 self.flush(flow);
             }
             t => self.raw(flow, n, &format!("element:{t}")),
+        }
+    }
+
+    /// Counts what an element carries that the conversion drops: `style`, `class`, and
+    /// as `attribute` anything else it doesn't `read`.
+    fn dropped(&mut self, attrs: &[Attribute], read: &[&str]) {
+        for a in attrs {
+            match &*a.name.local {
+                name if read.contains(&name) => {}
+                "style" => self.lose("style"),
+                "class" => self.lose("class"),
+                _ => self.lose("attribute"),
+            }
         }
     }
 
@@ -1362,7 +1411,8 @@ impl Conv<'_, '_> {
             self.flush(flow);
             for item in n.children() {
                 match item.value() {
-                    DNode::Element { name, .. } if &*name.local == "li" => {
+                    DNode::Element { name, attrs } if &*name.local == "li" => {
+                        self.dropped(attrs, &[]);
                         self.children(item, flow, &mut Vec::new(), depth);
                     }
                     _ => self.node(item, flow, &mut Vec::new(), depth),
@@ -1381,7 +1431,10 @@ impl Conv<'_, '_> {
                 return;
             }
             let content = match item.value() {
-                DNode::Element { name, .. } if &*name.local == "li" => self.filled(item, depth + 2),
+                DNode::Element { name, attrs } if &*name.local == "li" => {
+                    self.dropped(attrs, &[]);
+                    self.filled(item, depth + 2)
+                }
                 DNode::Text(t) if t.trim().is_empty() => continue,
                 DNode::Comment(_) | DNode::Doc | DNode::Other => continue,
                 _ => {
@@ -1471,6 +1524,7 @@ impl Conv<'_, '_> {
         }
         let mut rows = Vec::new();
         let mut caption = Vec::new();
+        let mut groups = Vec::new();
         for part in n.children() {
             step();
             let DNode::Element { name, .. } = part.value() else {
@@ -1478,24 +1532,37 @@ impl Conv<'_, '_> {
             };
             match &*name.local {
                 "tr" => rows.push(part),
-                "thead" | "tbody" | "tfoot" => rows.extend(part.children().filter(
-                    |r| matches!(r.value(), DNode::Element { name, .. } if &*name.local == "tr"),
-                )),
+                "thead" | "tbody" | "tfoot" => {
+                    groups.push(part);
+                    rows.extend(part.children().filter(
+                        |r| matches!(r.value(), DNode::Element { name, .. } if &*name.local == "tr"),
+                    ));
+                }
                 "caption" => caption.push(part),
                 _ => {}
             }
         }
         for c in caption {
+            self.dropped(n_attrs(c), &[]);
             self.flush(flow);
             self.children(c, flow, &mut Vec::new(), depth);
             self.flush(flow);
         }
+        // What the cells lose counts only if the table stays one; kept as markup, it
+        // loses nothing but its shape.
+        let outside = std::mem::take(&mut self.losses);
+        self.dropped(n_attrs(n), &[]);
+        for g in groups {
+            self.dropped(n_attrs(g), &[]);
+        }
         let mut out_rows = Vec::new();
         for row in rows {
             step();
+            self.dropped(n_attrs(row), &[]);
             let mut cells = Vec::new();
             for cell in row.children() {
                 if self.over() {
+                    self.losses = outside;
                     return;
                 }
                 let DNode::Element { name, attrs } = cell.value() else {
@@ -1506,6 +1573,7 @@ impl Conv<'_, '_> {
                     "td" => "tableCell",
                     _ => continue,
                 };
+                self.dropped(attrs, &["colspan", "rowspan"]);
                 let mut node = json!({"type": t, "content": self.filled(cell, depth + 3)});
                 let mut spans = Map::new();
                 for k in ["colspan", "rowspan"] {
@@ -1528,15 +1596,18 @@ impl Conv<'_, '_> {
             }
         }
         if out_rows.is_empty() {
+            self.losses = outside;
             return;
         }
         let table = json!({"type": "table", "content": out_rows});
         // The shape rich text takes (every row as wide, no span past the last row) is the
         // validator's to judge; a table that misses it is kept as it was.
         let mut alone = json!({"type": "doc", "content": [table]});
+        let inside = std::mem::replace(&mut self.losses, outside);
         if super::validate(&alone, self.ctx.kind, "body").is_err() {
             return self.raw(flow, n, "table-shape");
         }
+        self.losses.merge(inside);
         let Value::Array(mut one) = alone["content"].take() else {
             return;
         };
@@ -1578,26 +1649,45 @@ impl Conv<'_, '_> {
         marks: &mut Vec<Value>,
         depth: usize,
     ) {
-        let block = self.allows(Feature::Block) && self.ctx.kind.block("gallery").is_some();
+        // The collection the block's `images` field holds files from: only those fit.
+        let holds = self
+            .ctx
+            .kind
+            .block("gallery")
+            .filter(|_| self.allows(Feature::Block))
+            .and_then(|b| b.fields.iter().find(|f| f.name == "images"))
+            .and_then(|f| match &f.kind {
+                FieldKind::Upload { relation_to, .. } if !relation_to.is_polymorphic() => {
+                    relation_to.targets().first().map(|t| (*t).to_owned())
+                }
+                _ => None,
+            });
+        let mut seen = std::collections::HashSet::new();
         let ids: Vec<u64> = attr(attrs, "ids")
             .unwrap_or("")
             .split(',')
             .filter_map(|s| s.trim().parse().ok())
+            .filter(|id| seen.insert(*id))
             .take(GALLERY_IDS)
             .collect();
         let mut images = Vec::new();
-        if block {
+        if let Some(holds) = holds {
             for id in &ids {
                 step();
                 let img = ImgRef {
                     id: Some(*id),
                     ..ImgRef::default()
                 };
-                if let Some(LinkRef::Doc { id, .. }) = (self.ctx.images)(&img) {
-                    images.push(Value::String(id.to_string()));
+                match (self.ctx.images)(&img) {
+                    Some(LinkRef::Doc { collection, id }) if collection == holds => {
+                        images.push(Value::String(id.to_string()));
+                    }
+                    _ => {}
                 }
             }
         }
+        // Each file counts toward the text's size, as a node would.
+        self.made(images.len());
         if images.is_empty() {
             self.lose("shortcode:gallery");
             return self.children(n, flow, marks, depth);

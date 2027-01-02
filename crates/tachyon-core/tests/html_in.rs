@@ -334,12 +334,12 @@ fn unknown_shortcodes_stay_as_text_counted_by_name() {
     assert_eq!(losses.iter().count(), 2, "{losses:?}");
     assert_eq!(
         doc["content"][2],
-        paragraph(json!([text("[x]y[/x] [[escaped]] [1] [ not one]")]))
+        paragraph(json!([text("[x]y[/x] [escaped] [1] [ not one]")]))
     );
 }
 
 #[test]
-fn headings_demote_and_missing_features_fall_back() {
+fn headings_become_paragraphs_and_missing_features_fall_back() {
     // Rich text fields turn headings on or off as a whole; there are no levels to drop to.
     let kind = field(json!({"features": ["bold", "block"]}));
     let (doc, losses) = convert_for(
@@ -404,5 +404,98 @@ fn spaces_at_line_ends_go_with_the_break() {
     );
     // An unclosed quote runs to the end of the body, as the tokenizer reads it.
     let (doc, _) = convert("<a href=\"x");
+    assert_eq!(validate(&doc, &full(), "body"), Ok(()));
+}
+
+fn gallery(ids: &[u64]) -> Value {
+    let ids: Vec<String> = ids.iter().map(|n| media(*n).to_string()).collect();
+    json!({"type": "block", "attrs": {"blockType": "gallery", "fields": {"images": ids}}})
+}
+
+#[test]
+fn a_gallery_holds_only_its_collections_files_once() {
+    // Attachment 8 is matched to a post, not a file: it can't go in a gallery of media.
+    let images = |img: &ImgRef| {
+        let collection = match img.id? {
+            7 => "media",
+            8 => "posts",
+            _ => return None,
+        };
+        Some(LinkRef::Doc {
+            collection: collection.into(),
+            id: media(img.id?),
+        })
+    };
+    let kind = full();
+    let ctx = HtmlCtx {
+        kind: &kind,
+        images: &images,
+        internal: &|_| None,
+    };
+    let (doc, losses) = from_html("[gallery ids=\"7,8,7,7\"]", &ctx);
+    assert_eq!(doc["content"], json!([gallery(&[7])]));
+    assert_eq!(losses.get("gallery-image"), 1, "{losses:?}");
+
+    // Repeated, a gallery can't grow a body past the node limit.
+    let one = format!("[gallery ids=\"{}\"]\n", vec!["7"; 1_000].join(","));
+    let (doc, _) = convert(&one);
+    assert_eq!(doc["content"], json!([gallery(&[7])]));
+    let many = format!(
+        "[gallery ids=\"{}\"]\n",
+        (0..1_000).map(|_| "7,8").collect::<Vec<_>>().join(",")
+    );
+    let body = many.repeat(30_000 / 2 + 1);
+    let body = &body[..body.len().min(tachyon_core::richtext::html_in::MAX_HTML)];
+    let (doc, _) = convert(body);
+    let images: usize = doc["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n.pointer("/attrs/fields/images").and_then(Value::as_array))
+        .map(Vec::len)
+        .sum();
+    assert!(images <= 50_000, "{images} images");
+}
+
+#[test]
+fn dropped_attributes_are_counted() {
+    let (_, losses) = convert(concat!(
+        r#"<table><tr><td style="x" class="y">a</td></tr></table>"#,
+        r#"<ul><li style="x">b</li></ul><p onclick="x" id="y">c</p>"#,
+        r#"<a href="/x" rel="nofollow" title="t">d</a>"#,
+    ));
+    assert_eq!(losses.get("style"), 2, "{losses:?}");
+    assert_eq!(losses.get("class"), 1, "{losses:?}");
+    assert_eq!(losses.get("attribute"), 4, "{losses:?}");
+}
+
+#[test]
+fn a_table_kept_as_markup_loses_only_its_shape() {
+    let (doc, losses) = convert(
+        r#"<table style="x"><tr><td><span>a</span></td></tr><tr><td>b</td><td>c</td></tr></table>"#,
+    );
+    assert_eq!(doc["content"][0]["attrs"]["blockType"], "html");
+    assert_eq!(losses.iter().collect::<Vec<_>>(), vec![("table-shape", 1)]);
+}
+
+#[test]
+fn shortcodes_in_a_caption_are_read_and_more_is_marked() {
+    let (doc, losses) = convert(
+        "[caption][embed]https://vimeo.com/1[/embed] Then [caption] and [x][/caption]\n\nA<!--more-->B<!-- note -->",
+    );
+    assert_eq!(losses.get("shortcode:caption"), 1, "{losses:?}");
+    assert_eq!(losses.get("shortcode:x"), 1, "{losses:?}");
+    assert_eq!(losses.get("more"), 1, "{losses:?}");
+    assert_eq!(losses.get("comment"), 1, "{losses:?}");
+    assert_eq!(doc["content"][0]["attrs"]["blockType"], "embed");
+}
+
+#[test]
+fn the_size_cap_holds_after_shortcodes_grow() {
+    // Each `"` in an embed's URL is six bytes as an attribute, twice over.
+    let unit = "[embed]https://vimeo.com/\"\"\"\"\"\"\"\"[/embed]\n";
+    let body = unit.repeat(tachyon_core::richtext::html_in::MAX_HTML / unit.len());
+    let (doc, losses) = convert(&body);
+    assert_eq!(losses.get("too-large"), 1, "{losses:?}");
     assert_eq!(validate(&doc, &full(), "body"), Ok(()));
 }
