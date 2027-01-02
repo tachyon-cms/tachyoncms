@@ -54,8 +54,8 @@ pub fn standard_block(slug: &str, media: &str, links: &[&str]) -> CollectionSche
 /// Whether `existing` can stand for `wanted`, so what S6 writes for `wanted` validates
 /// against it: the same kind; every field `wanted` has present with the same type, an
 /// upload or relationship to the same collections as one or many alike, a rich text
-/// field taking every block `wanted`'s does, the fields of arrays and groups alike; and
-/// no field `wanted` lacks that a row must carry.
+/// field taking every block `wanted`'s does and linking everywhere it does, the fields
+/// of arrays and groups alike; and no field `wanted` lacks that a row must carry.
 pub fn fits(existing: &CollectionSchema, wanted: &CollectionSchema) -> bool {
     existing.kind == wanted.kind && fields_fit(&existing.fields, &wanted.fields)
 }
@@ -103,8 +103,20 @@ fn kind_fits(have: &FieldKind, want: &FieldKind) -> bool {
                 ..
             },
         ) => h == w && hm == wm,
-        (K::RichText { blocks: h, .. }, K::RichText { blocks: w, .. }) => {
+        (
+            K::RichText {
+                blocks: h,
+                relation_to: hl,
+                ..
+            },
+            K::RichText {
+                blocks: w,
+                relation_to: wl,
+                ..
+            },
+        ) => {
             w.iter().all(|wb| h.iter().any(|hb| hb.slug() == wb.slug()))
+                && wl.iter().all(|l| hl.contains(l))
         }
         _ => true,
     }
@@ -298,6 +310,11 @@ mod tests {
                 {"name": "content", "type": "richText",
                  "blocks": [{"blockRef": "html"}]}]}]}));
         assert!(!fits(&narrow, &columns));
+        // Rich text that can't link where ours does: an old columns block linking only
+        // to files would keep every link to an imported page as its old URL.
+        let linked = standard_block("columns", "media", &["posts"]);
+        assert!(!fits(&columns, &linked));
+        assert!(fits(&linked, &columns));
         assert!(fits(&columns, &columns));
         // More than we need is fine.
         let wider = schema(json!({"slug": "embed", "kind": "block", "fields": [
