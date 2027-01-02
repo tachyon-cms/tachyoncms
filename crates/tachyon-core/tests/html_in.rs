@@ -269,6 +269,131 @@ fn a_huge_body_is_one_html_block() {
 }
 
 #[test]
+fn caption_gallery_and_embed_shortcodes() {
+    let (doc, losses) = convert(concat!(
+        r#"[caption id="attachment_7" width="300"]<img src="a.jpg" class="wp-image-7"> Sunset[/caption]"#,
+        "\n\n[gallery ids=\"7, 8,9\"]\n\n",
+        "[embed]https://vimeo.com/1[/embed]\n\n",
+        "https://youtu.be/x\n\n",
+        "before\nhttps://www.youtube.com/watch?v=y\nafter",
+    ));
+    let embed = |url: &str, p: &str| json!({"type": "block", "attrs": {"blockType": "embed", "fields": {"url": url, "provider": p}}});
+    assert_eq!(
+        doc["content"],
+        json!([
+            {"type": "upload", "attrs": {"relationTo": "media", "value": media(7).to_string()}},
+            paragraph(json!([text("Sunset")])),
+            {"type": "block", "attrs": {"blockType": "gallery", "fields": {"images": [
+                media(7).to_string(), media(8).to_string()]}}},
+            embed("https://vimeo.com/1", "vimeo"),
+            embed("https://youtu.be/x", "youtube"),
+            paragraph(json!([text("before")])),
+            embed("https://www.youtube.com/watch?v=y", "youtube"),
+            paragraph(json!([text("after")])),
+        ])
+    );
+    // Attachment 9 wasn't brought in.
+    assert_eq!(losses.get("gallery-image"), 1, "{losses:?}");
+
+    // A field without the blocks keeps the shortcodes as text, counted.
+    let plain = field(json!({"blocks": []}));
+    let (doc, losses) = convert_for(
+        "[gallery ids=\"7\"]\n\n[embed]https://vimeo.com/1[/embed]",
+        &plain,
+    );
+    assert_eq!(
+        doc["content"],
+        json!([
+            paragraph(json!([text("[gallery ids=\"7\"]")])),
+            paragraph(json!([text("[embed]https://vimeo.com/1[/embed]")]))
+        ])
+    );
+    assert_eq!(losses.get("shortcode:gallery"), 1);
+    assert_eq!(losses.get("shortcode:embed"), 1);
+
+    // An embed of a script URL is never a block.
+    let (doc, losses) = convert("[embed]javascript:alert(1)[/embed]");
+    assert_eq!(
+        doc["content"],
+        json!([paragraph(json!([text(
+            "[embed]javascript:alert(1)[/embed]"
+        )]))])
+    );
+    assert_eq!(losses.get("unsafe-link"), 1);
+}
+
+#[test]
+fn unknown_shortcodes_stay_as_text_counted_by_name() {
+    let (doc, losses) = convert(concat!(
+        "[contact-form-7 id=\"1\"]\n\n",
+        "[contact-form-7 id=\"2\"/]\n\n",
+        "[x]y[/x] [[escaped]] [1] [ not one]",
+    ));
+    assert_eq!(losses.get("shortcode:contact-form-7"), 2, "{losses:?}");
+    assert_eq!(losses.get("shortcode:x"), 1);
+    assert_eq!(losses.iter().count(), 2, "{losses:?}");
+    assert_eq!(
+        doc["content"][2],
+        paragraph(json!([text("[x]y[/x] [[escaped]] [1] [ not one]")]))
+    );
+}
+
+#[test]
+fn headings_demote_and_missing_features_fall_back() {
+    // Rich text fields turn headings on or off as a whole; there are no levels to drop to.
+    let kind = field(json!({"features": ["bold", "block"]}));
+    let (doc, losses) = convert_for(
+        concat!(
+            "<h1>Title</h1><table><tr><td>a</td></tr></table>",
+            "<ul><li>one</li><li><em>two</em></li></ul><pre>code</pre><hr>",
+            "<blockquote>quote</blockquote>a<br>b",
+        ),
+        &kind,
+    );
+    assert_eq!(validate(&doc, &kind, "body"), Ok(()));
+    assert_eq!(
+        doc["content"],
+        json!([
+            paragraph(json!([text("Title")])),
+            raw("<table><tbody><tr><td>a</td></tr></tbody></table>"),
+            paragraph(json!([text("one")])),
+            paragraph(json!([text("two")])),
+            paragraph(json!([text("code")])),
+            paragraph(json!([text("quote")])),
+            paragraph(json!([text("a b")])),
+        ])
+    );
+    for kind in [
+        "feature:heading",
+        "feature:table",
+        "feature:bulletList",
+        "feature:italic",
+        "feature:codeBlock",
+        "feature:horizontalRule",
+        "feature:blockquote",
+        "feature:hardBreak",
+    ] {
+        assert_eq!(losses.get(kind), 1, "{kind}: {losses:?}");
+    }
+
+    // Without an `html` block, markup with no node is a code block, else text.
+    let code = field(json!({"blocks": []}));
+    let (doc, losses) = convert_for("<iframe src=\"x\"></iframe>", &code);
+    assert_eq!(
+        doc["content"],
+        json!([{"type": "codeBlock", "attrs": {"language": "html"},
+            "content": [text("<iframe src=\"x\"></iframe>")]}])
+    );
+    assert_eq!(losses.get("no-html-block"), 1);
+    let bare = field(json!({"features": [], "blocks": []}));
+    let (doc, _) = convert_for("<iframe src=\"x\"></iframe>", &bare);
+    assert_eq!(
+        doc["content"],
+        json!([paragraph(json!([text("<iframe src=\"x\"></iframe>")]))])
+    );
+}
+
+#[test]
 fn spaces_at_line_ends_go_with_the_break() {
     let (doc, _) = convert("a \n  b<br> c\n\n<p>&nbsp;</p>");
     assert_eq!(

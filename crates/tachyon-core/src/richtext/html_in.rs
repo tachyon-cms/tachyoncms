@@ -1,5 +1,6 @@
 //! Classic HTML to rich text (S5): a post body as WordPress stores it, its paragraphs
-//! implied by blank lines and its markup, turned into the rich text a field holds.
+//! implied by blank lines, its markup and its shortcodes, turned into the rich text a
+//! field holds.
 //! What has no node is kept verbatim in an `html` block, and every loss is
 //! counted by kind. The result passes `validate` for the field, as a saved body must.
 //!
@@ -40,6 +41,8 @@ const WORK_PER_BYTE: usize = 64;
 const WORK_BASE: usize = 1 << 20;
 /// How much input goes to the parser between checks of the limits.
 const CHUNK: usize = 4 << 10;
+/// How many attachment IDs one `[gallery]` may name.
+const GALLERY_IDS: usize = 1_000;
 
 /// An image in a body, for the import to match with a file it brought in (S9): the
 /// `src`, `alt` and `class` of an `<img>`, or an attachment ID from a `[gallery]`.
@@ -104,7 +107,8 @@ pub fn from_html(html: &str, ctx: &HtmlCtx) -> (Value, Losses) {
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\0', "\u{fffd}");
-    let losses = Losses::default();
+    let mut losses = Losses::default();
+    let src = shortcodes(&src, &mut losses);
     let Some(dom) = parse(&src) else {
         return whole(html, ctx, "too-large");
     };
@@ -190,6 +194,129 @@ fn raw_node(how: RawAs, markup: String) -> Value {
             "content": [{"type": "text", "text": markup}]}),
         RawAs::Text => json!({"type": "paragraph", "content": [{"type": "text", "text": markup}]}),
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Shortcodes
+
+/// `src` with `[caption]`, `[gallery]` and `[embed]` turned into `tcy-*` elements the
+/// conversion knows, each holding its shortcode's text to fall back on; every other
+/// shortcode stays as text and is counted by name. One pass: each search for a closing
+/// tag or bracket either finds the one the pass then steps over, or is remembered as
+/// finding none.
+fn shortcodes<'s>(src: &'s str, losses: &mut Losses) -> Cow<'s, str> {
+    if !src.contains('[') {
+        return Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut bracket: Option<Option<usize>> = None; // the next `]` at or after `i`
+    let mut closes: BTreeMap<&str, Option<usize>> = BTreeMap::new(); // the last of each
+    let mut i = 0;
+    let mut copied = 0;
+    while let Some(at) = src[i..].find('[').map(|p| p + i) {
+        step();
+        i = at + 1;
+        if src[i..].starts_with('[') {
+            i += 1; // `[[name]]` is WordPress's escape for a literal shortcode
+            continue;
+        }
+        let name_len = src[i..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            .count();
+        let name = &src[i..i + name_len];
+        let after = src[i + name_len..].chars().next();
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+            || !matches!(after, Some(' ' | '\t' | '\n' | ']' | '/'))
+        {
+            continue;
+        }
+        let next = match bracket {
+            Some(Some(b)) if b >= i => Some(b),
+            Some(None) => None,
+            _ => src[i..].find(']').map(|p| p + i),
+        };
+        bracket = Some(next);
+        let Some(open_end) = next else { continue };
+        let open = &src[at..=open_end];
+        let closing = |name: &str, closes: &mut BTreeMap<&str, Option<usize>>| {
+            let tag = match name {
+                "caption" => "[/caption]",
+                "wp_caption" => "[/wp_caption]",
+                _ => "[/embed]",
+            };
+            let last = *closes.entry(tag).or_insert_with(|| src.rfind(tag));
+            last.filter(|&l| l > open_end)
+                .and_then(|_| src[open_end..].find(tag).map(|p| (p + open_end, tag.len())))
+        };
+        let element = match name {
+            "caption" | "wp_caption" => closing(name, &mut closes).map(|(c, len)| {
+                let inner = &src[open_end + 1..c];
+                (format!("<tcy-caption>{inner}</tcy-caption>"), c + len)
+            }),
+            "gallery" => {
+                let ids = shortcode_attr(open, "ids").unwrap_or_default();
+                Some((
+                    format!(
+                        "<tcy-gallery ids=\"{}\">{open}</tcy-gallery>",
+                        esc_attr(ids)
+                    ),
+                    open_end + 1,
+                ))
+            }
+            "embed" => closing(name, &mut closes).map(|(c, len)| {
+                let url = src[open_end + 1..c].trim();
+                let text = &src[at..c + len];
+                (
+                    format!("<tcy-embed url=\"{}\">{text}</tcy-embed>", esc_attr(url)),
+                    c + len,
+                )
+            }),
+            _ => None,
+        };
+        match element {
+            Some((markup, end)) => {
+                out.push_str(&src[copied..at]);
+                out.push_str(&markup);
+                copied = end;
+                i = end;
+            }
+            None => losses.add(&format!("shortcode:{name}"), 1),
+        }
+    }
+    out.push_str(&src[copied..]);
+    Cow::Owned(out)
+}
+
+/// The value of `name` in a shortcode's opening tag, quoted or not.
+fn shortcode_attr<'t>(open: &'t str, name: &str) -> Option<&'t str> {
+    let mut rest = open;
+    while let Some(p) = rest.find(name) {
+        let before = rest[..p].chars().next_back();
+        let tail = rest[p + name.len()..].trim_start();
+        rest = &rest[p + name.len()..];
+        if !before.is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let Some(value) = tail.strip_prefix('=').map(str::trim_start) else {
+            continue;
+        };
+        let quote = value.chars().next()?;
+        return Some(match quote {
+            '"' | '\'' => value[1..].split(quote).next().unwrap_or(""),
+            _ => value
+                .split(|c: char| c.is_whitespace() || c == ']')
+                .next()
+                .unwrap_or(""),
+        });
+    }
+    None
+}
+
+fn esc_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
 }
 
 // ---------------------------------------------------------------------------------------
@@ -684,7 +811,60 @@ const BLOCK_UNWRAP: &[&str] = &[
     "address",
     "hgroup",
     "li",
+    "tcy-caption",
 ];
+
+/// oEmbed providers WordPress embeds from a bare URL, by host, and the name stored.
+const PROVIDERS: &[(&str, &str)] = &[
+    ("youtube.com", "youtube"),
+    ("youtu.be", "youtube"),
+    ("vimeo.com", "vimeo"),
+    ("dailymotion.com", "dailymotion"),
+    ("dai.ly", "dailymotion"),
+    ("flickr.com", "flickr"),
+    ("flic.kr", "flickr"),
+    ("twitter.com", "twitter"),
+    ("x.com", "twitter"),
+    ("instagram.com", "instagram"),
+    ("soundcloud.com", "soundcloud"),
+    ("spotify.com", "spotify"),
+    ("mixcloud.com", "mixcloud"),
+    ("slideshare.net", "slideshare"),
+    ("speakerdeck.com", "speakerdeck"),
+    ("ted.com", "ted"),
+    ("tiktok.com", "tiktok"),
+    ("tumblr.com", "tumblr"),
+    ("reddit.com", "reddit"),
+    ("imgur.com", "imgur"),
+    ("issuu.com", "issuu"),
+    ("kickstarter.com", "kickstarter"),
+    ("scribd.com", "scribd"),
+    ("wordpress.tv", "wordpress-tv"),
+    ("videopress.com", "videopress"),
+    ("pocketcasts.com", "pocketcasts"),
+    ("pinterest.com", "pinterest"),
+];
+
+/// An `http(s)` URL a link or an embed may hold.
+fn web_url(url: &str) -> bool {
+    safe_href(url)
+        && ["http://", "https://"].iter().any(|p| {
+            url.get(..p.len())
+                .is_some_and(|h| h.eq_ignore_ascii_case(p))
+        })
+}
+
+/// The provider WordPress would embed `url` from, if it would.
+fn provider(url: &str) -> Option<&'static str> {
+    if !web_url(url) {
+        return None;
+    }
+    let host = url::Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
+    PROVIDERS
+        .iter()
+        .find(|(h, _)| host == *h || host.ends_with(&format!(".{h}")))
+        .map(|(_, name)| *name)
+}
 
 /// The blocks being made for one container, and the line of inline nodes not yet put in
 /// one: a paragraph, or a heading of `heading`'s level.
@@ -855,13 +1035,26 @@ impl Conv<'_, '_> {
             "pre" => self.pre(n, flow),
             "table" => self.table(n, flow, depth),
             "img" => self.image(n, attrs, flow, marks),
+            "tcy-gallery" => self.gallery(n, attrs, flow, marks, depth),
+            "tcy-embed" => {
+                let url = attr(attrs, "url").unwrap_or("").trim();
+                if !self.embed(flow, url) {
+                    self.lose(match web_url(url) {
+                        true => "shortcode:embed",
+                        false => "unsafe-link",
+                    });
+                    self.children(n, flow, marks, depth);
+                }
+            }
             "wbr" => {}
             t if INLINE_UNWRAP.contains(&t) => {
                 self.lose(&format!("unwrapped:{t}"));
                 self.children(n, flow, marks, depth);
             }
             t if BLOCK_UNWRAP.contains(&t) => {
-                self.lose(&format!("unwrapped:{t}"));
+                if t != "tcy-caption" {
+                    self.lose(&format!("unwrapped:{t}"));
+                }
                 self.flush(flow);
                 self.children(n, flow, marks, depth);
                 self.flush(flow);
@@ -1020,6 +1213,7 @@ impl Conv<'_, '_> {
     }
 
     /// Ends the line in progress: a paragraph or heading of it, unless it holds nothing.
+    /// A URL alone on a line WordPress would embed becomes an embed block.
     fn flush(&mut self, flow: &mut Flow) {
         flow.newlines = 0;
         let line = std::mem::take(&mut flow.line);
@@ -1037,6 +1231,20 @@ impl Conv<'_, '_> {
         let mut kept: Vec<Value> = Vec::new();
         for (i, mut segment) in segments.into_iter().enumerate() {
             trim_edges(&mut segment);
+            let lone_url = match segment.as_slice() {
+                [t] if t.get("marks").is_none() => t["text"].as_str(),
+                _ => None,
+            };
+            if let Some(url) = lone_url
+                && let Some(name) = provider(url)
+                && self.can_embed()
+            {
+                self.paragraph(flow, std::mem::take(&mut kept));
+                let url = url.to_owned();
+                self.made(1);
+                flow.out.push(embed_node(&url, Some(name)));
+                continue;
+            }
             if i > 0 && !kept.is_empty() {
                 kept.push(json!({"type": "hardBreak"}));
             }
@@ -1275,6 +1483,57 @@ impl Conv<'_, '_> {
             None => self.raw(flow, n, "element:img"),
         }
     }
+
+    fn gallery(
+        &mut self,
+        n: NodeRef<DNode>,
+        attrs: &[Attribute],
+        flow: &mut Flow,
+        marks: &mut Vec<Value>,
+        depth: usize,
+    ) {
+        let block = self.allows(Feature::Block) && self.ctx.kind.block("gallery").is_some();
+        let ids: Vec<u64> = attr(attrs, "ids")
+            .unwrap_or("")
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .take(GALLERY_IDS)
+            .collect();
+        let mut images = Vec::new();
+        if block {
+            for id in &ids {
+                step();
+                let img = ImgRef {
+                    id: Some(*id),
+                    ..ImgRef::default()
+                };
+                if let Some(LinkRef::Doc { id, .. }) = (self.ctx.images)(&img) {
+                    images.push(Value::String(id.to_string()));
+                }
+            }
+        }
+        if images.is_empty() {
+            self.lose("shortcode:gallery");
+            return self.children(n, flow, marks, depth);
+        }
+        self.losses
+            .add("gallery-image", (ids.len() - images.len()) as u64);
+        let node = json!({"type": "block", "attrs": {"blockType": "gallery", "fields": {"images": images}}});
+        self.block(flow, node);
+    }
+
+    fn can_embed(&self) -> bool {
+        self.allows(Feature::Block) && self.ctx.kind.block("embed").is_some()
+    }
+
+    /// An embed block for `url`, if the field takes one and the URL is a web page's.
+    fn embed(&mut self, flow: &mut Flow, url: &str) -> bool {
+        if !self.can_embed() || !web_url(url) {
+            return false;
+        }
+        self.block(flow, embed_node(url, provider(url)));
+        true
+    }
 }
 
 /// `line` without the breaks and blank text at its ends, and its end texts trimmed.
@@ -1306,4 +1565,12 @@ fn n_attrs<'t>(n: NodeRef<'t, DNode>) -> &'t [Attribute] {
         DNode::Element { attrs, .. } => attrs,
         _ => &[],
     }
+}
+
+fn embed_node(url: &str, provider: Option<&str>) -> Value {
+    let mut fields = json!({"url": url});
+    if let Some(p) = provider {
+        fields["provider"] = p.into();
+    }
+    json!({"type": "block", "attrs": {"blockType": "embed", "fields": fields}})
 }
