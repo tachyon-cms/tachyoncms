@@ -533,6 +533,13 @@ async fn read_and_write(
     let atomic = p.run.options.atomic;
     let mut all: Vec<SourceRow> = Vec::new();
     let mut atomic_bytes = 0u64;
+    // Rows over more than one line, counted in the progress, so a run taken over goes on
+    // from the count its cursor stands at.
+    let mut multiline = t
+        .progress
+        .get("multiline")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let outcome = loop {
         let mut batch: Vec<SourceRow> = Vec::new();
         let mut started = tokio::time::Instant::now();
@@ -578,6 +585,7 @@ async fn read_and_write(
                         if batch.is_empty() {
                             started = tokio::time::Instant::now();
                         }
+                        multiline += u64::from(row.last_line > row.line);
                         batch.push(row);
                     }
                 }
@@ -603,6 +611,7 @@ async fn read_and_write(
                 "cursors": {"write": rows.last().map_or(cursor, |r| u64::from(r.seq))},
                 "read": read,
                 "bytesRead": bytes.load(Ordering::Relaxed),
+                "multiline": multiline,
             });
             match write_batch(&p.run, rows, &progress, &mut planned).await? {
                 BatchEnd::Committed => {}
@@ -622,6 +631,7 @@ async fn read_and_write(
                 "cursors": {"write": read},
                 "read": read,
                 "bytesRead": bytes.load(Ordering::Relaxed),
+                "multiline": multiline,
             });
             break Ok(match write_atomic(&p.run, rows, &progress).await? {
                 Atomic::Written => Ok(None),
@@ -640,6 +650,7 @@ async fn read_and_write(
                 "read": read,
                 "total": read,
                 "bytesRead": bytes.load(Ordering::Relaxed),
+                "multiline": multiline,
             });
             let fenced = in_tx::<_, JobError>(&state.pool, async |tx: &mut PgConnection| {
                 let none = json!({});
@@ -762,6 +773,19 @@ async fn dry_plan(
     if let Some(n) = stopped_at {
         notes.push(format!("Checks between rows stopped at row {n}."));
     }
+    let multiline = t
+        .progress
+        .get("multiline")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if multiline > 0 {
+        notes.push(format!(
+            "{multiline} rows run over more than one line, with a line break in a quoted cell; \
+             those over {} lines have a note, in case a quote in them isn't closed.",
+            map::MULTILINE_NOTE_LINES
+        ));
+    }
+    plan["multiline"] = json!(multiline);
     plan["notes"] = json!(notes);
     plan["offsetless"] = json!(offsetless);
     plan["columns"] = json!(mapped(&p.run.mapping));

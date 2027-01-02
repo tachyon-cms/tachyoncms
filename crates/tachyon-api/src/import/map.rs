@@ -67,9 +67,11 @@ pub(crate) const OFFSETLESS: &str = "offsetless";
 pub(crate) const UNMAPPED: &str = "unmapped";
 /// A row note's code for a time in an hour the clocks repeat, read as the first of the two.
 pub(crate) const EARLIER: &str = "earlier";
-/// A row note's code for a CSV row that runs over more than one line: a quoted cell with
-/// newlines in it, or a quote left open that took the lines after it in.
+/// A row note's code for a CSV row that runs over more than `MULTILINE_NOTE_LINES` lines:
+/// a quote left open that took the lines after it in, likely, or a very long quoted cell.
+/// Rows over fewer lines (an address, a paragraph or two) are only counted in the plan.
 pub(crate) const MULTILINE: &str = "multiline";
+pub(crate) const MULTILINE_NOTE_LINES: u32 = 20;
 
 /// The column an import matches on when it's `id`, and the column a row's status is in.
 pub(crate) const ID: &str = "id";
@@ -508,7 +510,7 @@ pub(crate) fn row_input(
             return Err(vec![plan_error("", message.clone())]);
         }
         RowCells::Csv(cells) => {
-            if row.last_line > row.line {
+            if row.last_line - row.line >= MULTILINE_NOTE_LINES {
                 notes.push(RowNote {
                     code: MULTILINE,
                     message: format!(
@@ -905,9 +907,15 @@ mod tests {
         let mut row = csv_row(&[("title", "a\nb\nc")]);
         row.last_line = 4;
         let (_, notes) = row_input(&m, &row, &jiff::tz::TimeZone::UTC).unwrap();
+        assert!(
+            notes.is_empty(),
+            "a few lines is an address, say: {notes:?}"
+        );
+        row.last_line = 2 + MULTILINE_NOTE_LINES;
+        let (_, notes) = row_input(&m, &row, &jiff::tz::TimeZone::UTC).unwrap();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(notes[0].code, MULTILINE);
-        assert!(notes[0].message.contains("lines 2 to 4"), "{notes:?}");
+        assert!(notes[0].message.contains("lines 2 to 22"), "{notes:?}");
         let (_, notes) =
             row_input(&m, &csv_row(&[("title", "a")]), &jiff::tz::TimeZone::UTC).unwrap();
         assert!(notes.is_empty(), "one line, no note: {notes:?}");

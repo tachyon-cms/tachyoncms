@@ -1890,3 +1890,27 @@ async fn an_undo_cut_off_is_recorded_and_lets_the_transfer_go(pool: PgPool) {
     }
     panic!("the cut-off undo still holds the transfer");
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_plan_counts_rows_over_several_lines(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let file = b"sku,title,price\nS-1,\"One\nand a half\",1\nS-2,Two,2\nS-3,\"Three\nor\nso\",3\n";
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &site.admin, file, &options, false).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["plan"]["multiline"], 2, "{t}");
+    assert!(
+        t["plan"]["notes"]
+            .to_string()
+            .contains("2 rows run over more than one line"),
+        "{t}"
+    );
+    for r in ledger(&site.admin, &id, "dry").await {
+        assert_eq!(
+            r["notes"],
+            Value::Null,
+            "a row of a few lines has no note: {r}"
+        );
+    }
+}
