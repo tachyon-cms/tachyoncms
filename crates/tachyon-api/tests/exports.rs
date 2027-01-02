@@ -848,8 +848,10 @@ async fn users_export_never_has_credentials(pool: PgPool) {
         let got = raw(&site.admin, &format!("/api/users/export?format={format}")).await;
         assert_eq!(got.status, 200);
         let text = got.text().to_lowercase();
-        for secret in ["password", "hash", "argon", "salt", "token", "$argon2"] {
-            assert!(!text.contains(secret), "{format} holds {secret}: {text}");
+        let words = ["password", "hash", "argon", "salt", "token", "$argon2"];
+        for (i, word) in words.iter().enumerate() {
+            // The message names the word by its place, not the body: that may hold it.
+            assert!(!text.contains(word), "the {format} export holds credential word {i}");
         }
         assert!(!text.contains("@example.com"), "no account's email: {text}");
     }
@@ -1479,7 +1481,13 @@ async fn signed_out_streams_leave_room_for_signed_in_ones(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn parallel_export_jobs_keep_to_the_per_caller_cap(pool: PgPool) {
-    let site = site_with(&pool, |o| o.export.per_caller = 2).await;
+    // No worker: a finished export no longer counts as under way, so one that ran to its
+    // end before the last ask came in would let a third through.
+    let site = site_with(&pool, |o| {
+        o.export.per_caller = 2;
+        o.jobs.workers = 0;
+    })
+    .await;
     products(&site, json!({})).await;
     let asks = (0..8).map(|_| call(&site.admin, "POST", "/api/products/export", Some(json!({}))));
     let answers = futures_util::future::join_all(asks).await;
