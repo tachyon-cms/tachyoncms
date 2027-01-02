@@ -1401,3 +1401,33 @@ async fn a_streamed_export_is_audited(pool: PgPool) {
         "no cell data: {detail}"
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn has_many_titles_line_up_with_their_ids(pool: PgPool) {
+    let site = site(&pool).await;
+    // A brand the viewer can't read isn't populated, so it has no title to show.
+    let brands = json!({"slug": "brands", "access": {"read": {"name": {"not_equals": "hidden"}}},
+                        "fields": [{"name": "name", "type": "text"}]});
+    ok(&site.admin, "POST", "/api/admin/collections", Some(brands)).await;
+    let shown = add(&site.admin, "brands", json!({"name": "shown"})).await;
+    let hidden = add(&site.admin, "brands", json!({"name": "hidden"})).await;
+    let also = add(&site.admin, "brands", json!({"name": "also"})).await;
+    let things = json!({"slug": "things", "fields": [
+        {"name": "title", "type": "text"},
+        {"name": "brands", "type": "relationship", "relationTo": "brands", "hasMany": true}
+    ]});
+    ok(&site.admin, "POST", "/api/admin/collections", Some(things)).await;
+    add(
+        &site.admin,
+        "things",
+        json!({"title": "t", "brands": [shown, hidden, also]}),
+    )
+    .await;
+    let viewer = site.as_role("viewer@example.com", "viewer").await;
+    let rows = rows_of(&raw(&viewer, "/api/things/export?depth=1").await.text());
+    let at = |name: &str| rows[0].iter().position(|h| h == name).unwrap();
+    let ids: Vec<Value> = serde_json::from_str(&rows[1][at("brands")]).unwrap();
+    let titles: Vec<Value> = serde_json::from_str(&rows[1][at("brands.title")]).unwrap();
+    assert_eq!(ids.len(), titles.len(), "{ids:?} {titles:?}");
+    assert_eq!(titles, [json!("shown"), Value::Null, json!("also")]);
+}

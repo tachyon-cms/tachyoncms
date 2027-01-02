@@ -235,7 +235,12 @@ fn cell(kind: &Kind, v: &Value, lists_text: bool) -> String {
         }
         (Kind::Link, v) => text(&link(v)),
         (Kind::Title(targets), Value::Array(items)) => {
-            let titles: Vec<Value> = items.iter().filter_map(|v| title(targets, v)).collect();
+            // One slot per link, empty where there's no title to read, so the titles line
+            // up with the ids beside them.
+            let titles: Vec<Value> = items
+                .iter()
+                .map(|v| title(targets, v).unwrap_or(Value::Null))
+                .collect();
             list(&titles, lists_text)
         }
         (Kind::Title(targets), v) => title(targets, v).map(|t| text(&t)).unwrap_or_default(),
@@ -258,6 +263,7 @@ fn list(items: &[Value], text: bool) -> String {
             .iter()
             .map(|v| match v {
                 Value::String(s) => s.clone(),
+                Value::Null => String::new(),
                 v => v.to_string(),
             })
             .collect::<Vec<_>>()
