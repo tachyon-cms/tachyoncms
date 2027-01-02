@@ -855,7 +855,9 @@ tachyon content pull site --collection posts --where 'publishedAt[gte]=2026-12-0
   --sort -publishedAt --limit 20 --fields title,summary
 ```
 
-That's the twenty newest posts since the first of December, each file holding its title and summary (and its slug, which names the file). A filter judges the draft, and the published copy comes along whatever it says. Files of posts the filter left out stay as they are, with no `?` line. Push a file like that back and the fields it leaves out aren't touched.
+That's the twenty newest posts since the first of December, each file holding its title and summary (and its slug, which names the file). The filter judges the draft where your key reads drafts, and the published copy where it doesn't; either way a post's published copy comes along whatever it says. A draft hidden from your key still counts toward `--limit` and is skipped, so you can get fewer files than you asked for. Files of posts the filter left out stay as they are, with no `?` line.
+
+Push a file like that back and the fields it leaves out aren't touched. That holds for whole fields and for fields inside a group, like `seo.title`. An array or blocks field goes back whole, so pull refuses a path into one, like `sections.text`, rather than hand you a file that would clear the rest of each row.
 
 The [content as files](https://docs.tachyoncms.com/content-files) docs walk through every line push and pull print.
 

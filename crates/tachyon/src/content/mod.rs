@@ -45,7 +45,7 @@ pub struct PushArgs {
     #[arg(long)]
     pub upload_to: Option<String>,
     /// Find each file's document by this field instead of its slug: one the schema marks
-    /// unique, such as sku or email. A file's `id` is still tried first.
+    /// unique, such as sku. A file's `id` is still tried first.
     #[arg(long, value_name = "FIELD")]
     pub match_field: Option<String>,
     /// What to write: new documents only (create), documents here already only (update),
@@ -55,11 +55,19 @@ pub struct PushArgs {
 }
 
 /// `content push --mode`.
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Mode {
     Create,
     Update,
+    #[default]
     Upsert,
+}
+
+/// How push finds and picks documents: `--match-field` and `--mode`.
+#[derive(Clone, Copy, Default)]
+pub struct Matching<'a> {
+    pub field: Option<&'a str>,
+    pub mode: Mode,
 }
 
 /// Pushes `args.dir`: walk, read, match, resolve, compare, then write in rounds (spec D5,

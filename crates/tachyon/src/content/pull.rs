@@ -54,8 +54,8 @@ pub struct PullArgs {
     #[arg(long = "where", value_name = "FILTER")]
     pub filters: Vec<String>,
     /// Write only these fields, with commas between, like title,summary; seo.title for one
-    /// inside a group. The slug field comes too, since it names the file. Needs one
-    /// --collection.
+    /// inside a group. Not a field inside an array or blocks, which push writes back whole.
+    /// The slug field comes too, since it names the file. Needs one --collection.
     #[arg(long, value_name = "FIELDS")]
     pub fields: Option<String>,
     /// The order to list in, as a list's `sort` reads it: a field, with `-` before it for
@@ -79,6 +79,25 @@ pub struct Selection {
     take: Option<usize>,
     /// Some documents are left out, so files of others aren't leftovers.
     filtered: bool,
+}
+
+/// The array or blocks field dotted `path` reaches inside, if it does, as `path` names it
+/// up to there. Only a group's fields are kept apart when pushed back.
+fn through_rows(fields: &[Field], path: &str) -> Option<String> {
+    let parts: Vec<&str> = path.split('.').collect();
+    let mut fields = data_fields(fields).into_owned();
+    for (n, part) in parts.iter().enumerate().take(parts.len() - 1) {
+        let f = fields.iter().find(|f| f.name == *part)?;
+        match &f.kind {
+            FieldKind::Group { fields: inner } => fields = data_fields(inner).into_owned(),
+            FieldKind::Array { .. } | FieldKind::Blocks { .. } => {
+                return Some(parts[..=n].join("."));
+            }
+            // Anything else has no fields: the server says so.
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// How `--where` is written, said when it isn't.
@@ -115,6 +134,13 @@ impl Selection {
                 return Err(Fatal(
                     "--sort: name a field, like title or -publishedAt".into(),
                 ));
+            }
+            // The server refuses `after` with it, and pull pages by `after`.
+            if sort.strip_prefix('-').unwrap_or(sort) == "_publishAt" {
+                return Err(Fatal(format!(
+                    "--sort {sort}: the server pages that order by number only, and pull \
+                     pages by cursor; sort by another field"
+                )));
             }
             sel.query.push_str(&format!("&sort={}", encode(sort)));
         }
@@ -541,11 +567,12 @@ impl<'a> Run<'a> {
 }
 
 async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
+    // Its form is checked before anything is sent.
+    let mut sel = Selection::of(args)?;
     let key = tachyon_core::env::env_value("TACHYON_API_KEY").map_err(Fatal)?;
     let (server, key) = client::key_and_server(&args.client, key)?;
     let client = client::connect(server, &key)?;
     let access = client.first_contact().await?;
-    let mut sel = Selection::of(args)?;
     let site = load_site(&client, access).await?;
 
     let (mut collections, mut globals) = (Vec::new(), Vec::new());
@@ -568,12 +595,30 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
     // A filter names one schema's fields, and `--limit` the first documents of one list.
     if let Some(flag) = Selection::flag(args) {
         match (collections.as_slice(), globals.as_slice()) {
+            _ if args.globals => {
+                return Err(Fatal(format!(
+                    "{flag} filters one collection and can't apply to globals; pull them \
+                     without it"
+                )));
+            }
             ([c], []) => {
                 let r = &site.collections[*c];
                 if args.fields.is_some() && r.schema.upload.is_some() {
                     return Err(Fatal(format!(
                         "--fields: {c} is an upload collection, whose files need every field"
                     )));
+                }
+                // Push writes an array or blocks field back whole: a field of its rows
+                // pulled alone would clear the others.
+                if let Some(fields) = &args.fields {
+                    for path in fields.split(',') {
+                        if let Some(rows) = through_rows(&r.schema.fields, path) {
+                            return Err(Fatal(format!(
+                                "--fields {path}: {rows} is a list of rows, which push writes \
+                                 back whole; pull all of {rows}, or leave it out"
+                            )));
+                        }
+                    }
                 }
                 // The slug names the file: without it, the file is named by its id.
                 if let Some(f) = r.schema.slug_field().filter(|_| args.fields.is_some()) {

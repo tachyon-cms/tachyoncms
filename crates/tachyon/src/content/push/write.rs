@@ -162,7 +162,11 @@ pub async fn run(
     let (mut inputs, mut wants) =
         prepare(client, site, dir, inputs, upload_to, &mut uploads, &mut out).await?;
 
-    let mut matched = match_all(client, site, &inputs, args.match_field.as_deref()).await?;
+    let how = Matching {
+        field: args.match_field.as_deref(),
+        mode: args.mode,
+    };
+    let mut matched = match_all(client, site, &inputs, how).await?;
     // `--mode`: a file whose document is (or isn't) here already is left out, and said.
     for (i, m) in inputs.iter().zip(matched.iter_mut()) {
         let new = match m {
@@ -172,11 +176,31 @@ pub async fn run(
             Matched::Failed(_) | Matched::Skipped(_) => continue,
         };
         let why = match (args.mode, new) {
-            (Mode::Update, true) => "it's not here, and --mode update only changes what is",
-            (Mode::Create, false) => "it's here already, and --mode create only makes what isn't",
+            (Mode::Update, true) => NOT_HERE,
+            (Mode::Create, false) => HERE_ALREADY,
             _ => continue,
         };
         *m = Matched::Skipped(why.into());
+    }
+    // A document found by `--match-field` keeps its slug, unless the file sets one: the
+    // file's name didn't find it, so it doesn't rename it.
+    if how.field.is_some() {
+        for (i, m) in inputs.iter_mut().zip(&matched) {
+            if let Matched::Existing { id, stored, .. } = m
+                && i.slug_from_name
+                && i.id != Some(*id)
+                && let Some(f) = site
+                    .collections
+                    .get(&i.collection)
+                    .and_then(|r| r.schema.slug_field())
+            {
+                i.fields.remove(&f.name);
+                i.slug = stored
+                    .get(&f.name)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+        }
     }
     let key = |i: &Input| {
         (i.collection != "globals")

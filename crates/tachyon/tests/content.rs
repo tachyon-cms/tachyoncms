@@ -9875,8 +9875,9 @@ mod match_and_filter {
             (Some(old.as_str()), &json!("New"))
         );
         assert_eq!(docs[1]["sku"], "A1");
-        // What the file leaves out stays.
+        // What the file leaves out stays, the slug too: the file's name didn't find it.
         assert_eq!(docs[1]["colour"], "red");
+        assert_eq!(docs[1]["slug"], "old-name", "{docs:?}");
         assert_eq!(
             (&docs[0]["title"], &docs[0]["sku"]),
             (&json!("Fresh"), &json!("B2"))
@@ -10115,6 +10116,20 @@ mod match_and_filter {
                 "--fields filters one collection: settings is a global",
             ),
             (
+                &[
+                    "--collection",
+                    "posts",
+                    "--globals",
+                    "--where",
+                    "title[equals]=x",
+                ][..],
+                "--where filters one collection and can't apply to globals; pull them without it",
+            ),
+            (
+                &["--collection", "posts", "--sort", "-_publishAt"][..],
+                "--sort -_publishAt: the server pages that order by number only, and pull pages by cursor; sort by another field",
+            ),
+            (
                 &["--collection", "posts", "--fields", "title,,slug"][..],
                 "--fields title,,slug: name fields with commas between, like title,summary or seo.title",
             ),
@@ -10125,6 +10140,183 @@ mod match_and_filter {
             assert_eq!(run.stderr, format!("{why}\n"), "{args:?} {run:?}");
             assert!(files(empty.path()).is_empty(), "{args:?} {run:?}");
         }
+        // The form is checked before the server is asked anything.
+        let empty = tempfile::tempdir().unwrap();
+        let run = pull(1, &key, empty.path(), &["--where", "title"]).await;
+        assert_eq!(
+            (run.code, run.stderr.as_str()),
+            (
+                Some(2),
+                "--where title: write it as field[operator]=value, like status[equals]=published\n"
+            ),
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
+    /// Creates and publishes a post as the Admin: its id.
+    async fn published_post(admin: &support::Admin, body: Value) -> String {
+        let (status, res) = admin.send(Method::POST, "/api/posts", Some(body)).await;
+        assert_eq!(status, 201, "{res}");
+        let id = res["id"].as_str().unwrap().to_owned();
+        let at = format!("/api/posts/{id}/publish");
+        let (status, res) = admin.send(Method::POST, &at, None).await;
+        assert_eq!(status, 200, "{res}");
+        id
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_filtered_pull_joins_published_copies_past_one_batch(pool: PgPool) {
+        use super::pull_json::read;
+        let (port, admin, key) = site(pool).await;
+        for n in 0..60 {
+            published_post(
+                &admin,
+                json!({"title": format!("Bulk {n}"), "slug": format!("bulk-{n}")}),
+            )
+            .await;
+        }
+        published_post(&admin, json!({"title": "Other", "slug": "other"})).await;
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(
+            port,
+            &key,
+            dir.path(),
+            &["--collection", "posts", "--where", "title[like]=Bulk"],
+        )
+        .await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.lines().last(),
+            Some(&"pulled 60: 60 written, 0 failed"),
+            "{run:?}"
+        );
+        for n in 0..60 {
+            let doc = read(dir.path(), &format!("posts/bulk-{n}.json"));
+            assert_eq!(doc["_status"], "published", "{n}: {doc}");
+        }
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_where_value_is_sent_as_one_value(pool: PgPool) {
+        use super::pull_json::files;
+        let (port, admin, key) = site(pool).await;
+        published_post(&admin, json!({"title": "a&limit=1#b", "slug": "odd"})).await;
+        published_post(&admin, json!({"title": "a", "slug": "plain"})).await;
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(
+            port,
+            &key,
+            dir.path(),
+            &[
+                "--collection",
+                "posts",
+                "--where",
+                "title[equals]=a&limit=1#b",
+            ],
+        )
+        .await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(files(dir.path()), ["posts/odd.json"], "{run:?}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn two_files_sharing_a_match_value_both_fail(pool: PgPool) {
+        let (port, admin, key, _) = products(pool.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "products/one.json",
+            r#"{"sku": "C3", "title": "One"}"#,
+        );
+        put(
+            dir.path(),
+            "products/two.json",
+            r#"{"sku": "C3", "title": "Two"}"#,
+        );
+        // Both matching the one product by its sku fail too.
+        put(
+            dir.path(),
+            "products/three.json",
+            r#"{"sku": "A1", "title": "Three"}"#,
+        );
+        put(
+            dir.path(),
+            "products/four.json",
+            r#"{"sku": "A1", "title": "Four"}"#,
+        );
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &["--match-field", "sku"]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        for (file, other) in [
+            ("one", "two"),
+            ("two", "one"),
+            ("three", "four"),
+            ("four", "three"),
+        ] {
+            let line =
+                format!("✗ products/{file}.json: `products/{other}.json` names the same document");
+            assert!(run.stderr.contains(&line), "{line}: {run:?}");
+        }
+        assert_eq!(writes(&pool).await, before);
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn mode_create_skips_a_document_only_its_published_copy_finds(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "stock", "versions": {"drafts": true}, "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "sku", "type": "text", "unique": true},
+            ]}),
+        )
+        .await;
+        let body = json!({"slug": "thing", "sku": "S1"});
+        let (status, res) = admin.send(Method::POST, "/api/stock", Some(body)).await;
+        assert_eq!(status, 201, "{res}");
+        let id = res["id"].as_str().unwrap().to_owned();
+        let (status, res) = admin
+            .send(Method::POST, &format!("/api/stock/{id}/publish"), None)
+            .await;
+        assert_eq!(status, 200, "{res}");
+        let (status, res) = admin
+            .send(
+                Method::PATCH,
+                &format!("/api/stock/{id}"),
+                Some(json!({"sku": "S2"})),
+            )
+            .await;
+        assert_eq!(status, 200, "{res}");
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "stock/thing.json", r#"{"sku": "S1"}"#);
+        let before = writes(&pool).await;
+
+        let run = push(port, &key, dir.path(), &["--match-field", "sku"]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(
+            run.stderr.contains(&format!(
+                "published with sku S1 on {id}, whose draft has sku S2; push with `id:` to pick it"
+            )),
+            "{run:?}"
+        );
+        let run = push(
+            port,
+            &key,
+            dir.path(),
+            &["--match-field", "sku", "--mode", "create"],
+        )
+        .await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "! stock/thing.json: skipped; it's here already, and --mode create only makes what isn't\n",
+            "{run:?}"
+        );
+        assert_eq!(writes(&pool).await, before);
         admin.close().await;
     }
 
@@ -10149,6 +10341,27 @@ mod match_and_filter {
         assert_eq!(edited["title"], "New", "{edited}");
         assert_eq!(edited["_published"]["title"], "Old", "{edited}");
         assert!(edited["_published"].get("summary").is_none(), "{edited}");
+
+        // Inside an array or blocks, a field can't be pulled alone: push writes those
+        // back whole, so the rows' other fields would go.
+        for (path, field) in [("links.label", "links"), ("layout.heading", "layout")] {
+            let empty = tempfile::tempdir().unwrap();
+            let run = pull(
+                port,
+                &key,
+                empty.path(),
+                &["--collection", "pages", "--fields", path],
+            )
+            .await;
+            assert_eq!(run.code, Some(2), "{run:?}");
+            assert_eq!(
+                run.stderr,
+                format!(
+                    "--fields {path}: {field} is a list of rows, which push writes back whole; pull all of {field}, or leave it out\n"
+                ),
+                "{run:?}"
+            );
+        }
 
         // A nested field, by its dotted path.
         let run = pull(
