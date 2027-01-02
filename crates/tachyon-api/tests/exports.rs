@@ -1305,3 +1305,80 @@ async fn an_export_job_fails_when_its_makers_rights_change_mid_way(pool: PgPool)
         "Access changed during the export; export again."
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stream_past_the_time_limit_ends_unclean(pool: PgPool) {
+    let limit = std::time::Duration::from_millis(500);
+    let site = site_with(&pool, |o| o.request_timeout = Some(limit)).await;
+    products(&site, json!({})).await;
+    let c = many(&pool, "products", 150).await;
+    let started = std::time::Instant::now();
+    let (reading, pause) = held_stream(&site.admin, c).await;
+    // Held past the request's time limit, polled to it rather than slept on blindly.
+    while started.elapsed() <= limit + std::time::Duration::from_millis(50) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    pause.resume();
+    let got = reading.await.unwrap();
+    assert_eq!(got.status, 200);
+    assert!(
+        got.body.is_err(),
+        "a CSV cut off reads as an error, not as its end"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_is_refused_before_a_slug_is_looked_up(pool: PgPool) {
+    let site = site(&pool).await;
+    let other = json!({"slug": "other", "fields": [{"name": "title", "type": "text"}]});
+    ok(&site.admin, "POST", "/api/admin/collections", Some(other)).await;
+    let made = ok(
+        &site.admin,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "reader", "scopes": ["other:read"]})),
+    )
+    .await;
+    let app = common::with_key(site.raw.clone(), made["key"].as_str().unwrap());
+    for method in ["GET", "POST"] {
+        let body = (method == "POST").then(|| json!({}));
+        let res = call(&app, method, "/api/nothing-here/export", body).await;
+        assert_eq!(
+            res.status, 403,
+            "{method}: the same as for one that exists: {}",
+            res.json
+        );
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_streamed_export_is_audited(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!({})).await;
+    add(&site.admin, "products", json!({"title": "secret-cell"})).await;
+    assert_eq!(
+        raw(
+            &site.admin,
+            "/api/products/export?format=json&where[title][like]=sec"
+        )
+        .await
+        .status,
+        200
+    );
+    let (action, detail): (String, Value) =
+        sqlx::query_as("SELECT action, detail FROM audit_log WHERE action = 'export.stream'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(action, "export.stream");
+    assert_eq!(detail["collection"], "products", "{detail}");
+    assert_eq!(detail["format"], "json", "{detail}");
+    assert_eq!(
+        detail["params"]["where"]["title"]["like"], "sec",
+        "{detail}"
+    );
+    assert!(
+        !detail.to_string().contains("secret-cell"),
+        "no cell data: {detail}"
+    );
+}

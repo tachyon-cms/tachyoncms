@@ -694,7 +694,9 @@ fn query_of(raw: Option<&str>) -> Result<Map<String, Value>, ApiError> {
 /// the documents the list would answer the caller, every page of them, as CSV (with a byte
 /// order mark), a JSON array or NDJSON, streamed. A read that fails part-way, or runs past
 /// the request's time limit, cuts the answer off without its end, so no client takes part
-/// of an export for all of it [M18]; use `POST` for a big one.
+/// of an export for all of it [M18]; use `POST` for a big one. CSV and NDJSON have no end
+/// marker of their own: a client tells a cut-off one only by the transport's error, the
+/// chunked body's missing last chunk. A JSON array also ends with `]`.
 pub async fn get(
     State(state): State<AppState>,
     access: Access,
@@ -737,13 +739,23 @@ async fn stream(
     deadline: Option<Extension<Deadline>>,
 ) -> Result<Response, ApiError> {
     access.permit(Action::Read, &c)?;
-    let (p, export) = export_params(query_of(raw.as_deref())?, &c, &access)?;
+    let params = query_of(raw.as_deref())?;
+    let (p, export) = export_params(params.clone(), &c, &access)?;
     let (kind, ext) = media_type(export.format);
     let name = format!("{}.{ext}", c.schema.slug);
     // Held in the body's stream, so it's let go as the body ends or its client goes.
     let place = state
         .streams
         .take(caller_of(&access, client), state.export.per_caller)?;
+    audit_stream(
+        state,
+        &access,
+        client,
+        &c,
+        format_str(export.format),
+        params,
+    )
+    .await?;
     let mut pages = Pages::new(state, c, p, export, &access);
     // The first page before the answer starts, so a refusal is a problem, not a cut-off.
     // Every page as one list request reads it: one `Access`, its drafts choice made once.
@@ -777,6 +789,36 @@ async fn stream(
         Body::from_stream(body),
     )
         .into_response())
+}
+
+/// Records a signed-in caller's streamed export, as `export.stream`: the collection, the
+/// format and the parameters they sent, never a cell. A signed-out one reads only what's
+/// public, and isn't recorded, so visitors can't fill the log.
+async fn audit_stream(
+    state: &AppState,
+    access: &Access,
+    client: &Client,
+    c: &Collection,
+    format: &str,
+    params: Map<String, Value>,
+) -> Result<(), ApiError> {
+    let actor = match (access.key_id(), access.identity()) {
+        (Some(key), _) => tachyon_db::audit::Actor::Key(key),
+        (None, Some(who)) => tachyon_db::audit::Actor::User(who.user_id),
+        (None, None) => return Ok(()),
+    };
+    let entry = tachyon_db::audit::Entry {
+        actor,
+        action: "export.stream",
+        subject: Some(("collection", c.id)),
+        client: Some(client.ip).filter(|ip| !ip.is_unspecified()),
+        detail: json!({"collection": c.schema.slug, "format": format, "params": params}),
+    };
+    in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+        tachyon_db::audit::write(tx, &entry).await?;
+        Ok(End::Commit(()))
+    })
+    .await
 }
 
 /// The most an export job's parameters may hold: they're kept with its transfer.
@@ -814,9 +856,12 @@ pub async fn post(
         return Err(ApiError::Unauthorized("Sign in first.".into()));
     };
     let actor = crate::jobs_api::actor(&principal)?;
+    // A key's 403 before an unknown slug's 404, as `GET` and the list answer.
+    Access::new(&state, principal.clone(), Reach::Nothing)
+        .await?
+        .scope(Action::Read, &slug)?;
     let c = crate::documents::collection(&state, &slug)?;
     let access = Access::new(&state, principal, Reach::From(&c)).await?;
-    access.scope(Action::Read, &slug)?;
     allowed(&c)?;
     access.permit(Action::Read, &c)?;
     if body.len() > PARAMS_LIMIT {
