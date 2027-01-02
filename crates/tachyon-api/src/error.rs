@@ -177,6 +177,15 @@ impl From<DbError> for ApiError {
             {
                 Self::NotFound
             }
+            // Every connection busy past the pool's acquire timeout: this server is
+            // overloaded for now, as a full in-flight limit is, not broken.
+            DbError::Sqlx(sqlx::Error::PoolTimedOut) => {
+                tracing::warn!("no database connection came free in time; answered 503");
+                Self::Busy {
+                    detail: "The server is busy; try again shortly.".into(),
+                    retry_after: 5,
+                }
+            }
             DbError::Sqlx(e) => Self::Internal(e.to_string()),
         }
     }
@@ -500,6 +509,22 @@ mod tests {
     use super::*;
     use sqlx::PgPool;
     use tachyon_db::documents::MISSING_LINK;
+
+    /// A pool with no connection free in time is a server too busy for now, as a full
+    /// in-flight limit is: 503 with `Retry-After`, worth asking again, not a 500.
+    #[test]
+    fn a_pool_run_dry_is_busy_not_internal() {
+        let e = ApiError::from(DbError::Sqlx(sqlx::Error::PoolTimedOut));
+        assert!(matches!(e, ApiError::Busy { .. }), "{e:?}");
+        let res = e.into_response();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(res.headers().contains_key("retry-after"));
+        let closed = ApiError::from(DbError::Sqlx(sqlx::Error::PoolClosed));
+        assert!(
+            matches!(closed, ApiError::Internal(_)),
+            "a closed pool is ours to fix"
+        );
+    }
 
     #[tokio::test]
     async fn a_long_list_of_errors_is_sent_capped() {

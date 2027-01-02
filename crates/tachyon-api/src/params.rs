@@ -653,7 +653,114 @@ fn list_params_of(
     allowed: &[&str],
     trash: bool,
 ) -> Result<ListParams, ApiError> {
-    let params = params(raw, allowed)?;
+    list_params_from(params(raw, allowed)?, c, access, trash)
+}
+
+/// How an export (S4) writes what it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportFormat {
+    Csv,
+    Json,
+    Ndjson,
+}
+
+/// An export's own parameters, beside the list's.
+pub(crate) struct Export {
+    pub format: ExportFormat,
+    /// `lists=text`: lists as plain text, not JSON, in a CSV.
+    pub lists_text: bool,
+    /// The most rows it writes; all of them when `None`.
+    pub limit: Option<i64>,
+    /// Where it starts: the rows before `(page - 1) * limit` are skipped.
+    pub offset: i64,
+}
+
+/// What an export reads at a time: a list's largest page.
+pub(crate) const EXPORT_PAGE: i64 = MAX_LIMIT;
+
+/// The parameters of an export (S4), `params` as `parse_query` nests a query: the list's
+/// `where`, `sort`, `select` and `draft`, read as a list reads them, and its own `format`
+/// (`csv`, `json` or `ndjson`), `richText` (`json`, `markdown` or `text`), `lists` (`json`
+/// or `text`), `depth` (0 unless given, at most 2), `limit` (every row unless given) and
+/// `page` (which needs `limit`). The list's parameters come back set to read it a page at a
+/// time, from the start, with no join fields in a CSV.
+pub(crate) fn export_params(
+    mut params: Map<String, Value>,
+    c: &Collection,
+    access: &Access,
+) -> Result<(ListParams, Export), ApiError> {
+    const OWN: &[&str] = &["format", "richText", "lists", "depth", "limit", "page"];
+    const LIST: &[&str] = &["where", "sort", "select", "draft"];
+    if let Some(unknown) = params
+        .keys()
+        .find(|k| !OWN.contains(&k.as_str()) && !LIST.contains(&k.as_str()))
+    {
+        return Err(bad(format!("unknown query parameter `{unknown}`")));
+    }
+    let format = match single(&params, "format")? {
+        None | Some("csv") => ExportFormat::Csv,
+        Some("json") => ExportFormat::Json,
+        Some("ndjson") => ExportFormat::Ndjson,
+        Some(_) => return Err(bad("format must be csv, json or ndjson")),
+    };
+    let rich = match single(&params, "richText")? {
+        None | Some("json") => Format::Json,
+        Some("markdown") => Format::Markdown,
+        Some("text") => Format::Text,
+        Some(_) => return Err(bad("richText must be json, markdown or text")),
+    };
+    let lists_text = match single(&params, "lists")? {
+        None | Some("json") => false,
+        Some("text") => true,
+        Some(_) => return Err(bad("lists must be json or text")),
+    };
+    let depth = match single(&params, "depth")? {
+        None => 0,
+        Some(s) => s
+            .parse::<u8>()
+            .ok()
+            .filter(|d| *d <= 2)
+            .ok_or_else(|| bad("depth must be 0, 1 or 2"))?,
+    };
+    let limit = number(&params, "limit")?;
+    if limit.is_some_and(|l| l < 1) {
+        return Err(bad("limit must be at least 1"));
+    }
+    let page = number(&params, "page")?;
+    let offset = match (page, limit) {
+        (None, _) => 0,
+        (Some(p), _) if p < 1 => return Err(bad("page must be at least 1")),
+        (Some(_), None) => return Err(bad("page needs a limit")),
+        (Some(p), Some(l)) => (p - 1)
+            .checked_mul(l)
+            .ok_or_else(|| bad("page is too large"))?,
+    };
+    for k in OWN {
+        params.remove(*k);
+    }
+    let mut p = list_params_from(params, c, access, false)?;
+    p.depth = depth;
+    p.format = rich;
+    p.limit = EXPORT_PAGE;
+    if format == ExportFormat::Csv {
+        p.joins = Joins::Off;
+    }
+    let export = Export {
+        format,
+        lists_text,
+        limit,
+        offset,
+    };
+    Ok((p, export))
+}
+
+/// `list_params_of` on parameters already checked against what the route takes.
+fn list_params_from(
+    params: Map<String, Value>,
+    c: &Collection,
+    access: &Access,
+    trash: bool,
+) -> Result<ListParams, ApiError> {
     draft(&params, c, access)?;
 
     let limit = number(&params, "limit")?.unwrap_or(DEFAULT_LIMIT);

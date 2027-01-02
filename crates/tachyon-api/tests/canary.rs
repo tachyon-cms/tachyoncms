@@ -1818,7 +1818,35 @@ async fn fixtures(pool: PgPool) -> Fx {
         ),
     ]);
     fx.callers = callers;
+    // An export the Admin's job wrote: every canary of `vault` the Admin reads, in a file
+    // only the Admin may download.
+    let export = exported(
+        &fx,
+        &fx.w.site.admin.clone(),
+        json!({"format": "json", "draft": true, "depth": 2}),
+    )
+    .await;
+    fx.transfers.push(export);
+    // And the curator's, for its callers to download (the sweep's proof it read answers).
+    let curator = fx.cookies["curator"].clone();
+    let export = exported(&fx, &curator, json!({"format": "csv", "draft": true})).await;
+    fx.transfers.push(export);
     fx
+}
+
+/// An export of `vault` that `writer` asks for with `params`, its job run to the end: the
+/// transfer's id.
+async fn exported(fx: &Fx, writer: &str, params: Value) -> String {
+    let uri = format!("/api/{VAULT}/export");
+    let body = params.to_string();
+    let (status, json) =
+        fx.w.site
+            .send(&Method::POST, &uri, Some(&body), Some(writer))
+            .await;
+    assert_eq!(status, 202, "an export: {json}");
+    let id = json["transfer"]["id"].as_str().unwrap().to_owned();
+    until_state(fx, &id, "export", "done").await;
+    id
 }
 
 /// Makes `fx.docs` `j1`, `j2` and `j3`, and two failed publish jobs with canaries in them:
@@ -1891,7 +1919,16 @@ async fn fail_jobs(fx: &mut Fx) {
     let dir = tempfile::tempdir().unwrap();
     let mut options = sample_options(dir.path());
     options.jobs.workers = 1;
-    let worker = tachyon_api::router_with(pool.clone(), options)
+    // A pool of its own, closed below: a router's workers run until their pool closes, not
+    // until the router drops, and one left on the fixtures' pool would go on claiming every
+    // job the tests queue after, in a temp dir deleted with `dir`.
+    let connect = (*pool.connect_options()).clone();
+    let worker_pool = PgPoolOptions::new()
+        .max_connections(10)
+        .connect_with(connect)
+        .await
+        .unwrap();
+    let worker = tachyon_api::router_with(worker_pool.clone(), options)
         .await
         .unwrap();
     // Polled to a deadline a loaded machine won't meet by accident.
@@ -1911,6 +1948,7 @@ async fn fail_jobs(fx: &mut Fx) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     drop(worker);
+    worker_pool.close().await;
     assert!(
         failed.len() == 2 && failed.iter().all(|(_, state)| state == "failed"),
         "the jobs never failed: {failed:?}"
@@ -2023,6 +2061,27 @@ fn reads(fx: &Fx, row: &RouteInfo) -> Vec<(String, Option<String>)> {
             ));
             get(uris)
         }
+        // An export reads as the list does: every field shape, populated and not, as each
+        // format writes it.
+        "/api/{collection}/export" => get([VAULT, REL, MEDIA, SHAPES, DERIVED]
+            .iter()
+            .flat_map(|c| {
+                with(
+                    &format!("/api/{c}/export"),
+                    &[
+                        "",
+                        "format=json",
+                        "format=ndjson&draft=true",
+                        "depth=2&draft=true",
+                        "depth=1&lists=text",
+                        "richText=markdown&format=json&depth=2",
+                        "richText=text&draft=true",
+                        "select[title]=true&draft=true",
+                    ],
+                )
+            })
+            .collect()),
+        "/api/users/export" => get(with("/api/users/export", &["", "format=json&depth=2"])),
         "/api/{collection}/trash" => get([VAULT, REL, MEDIA]
             .iter()
             .flat_map(|c| {
@@ -2503,6 +2562,14 @@ async fn write(fx: &Fx, row: &RouteInfo, caller: &Caller, log: &mut Log) {
         // transfer it made, and no worker runs it.
         ("POST", "/api/{collection}/import") => {
             let uri = format!("/api/{VAULT}/import?dryRun=true");
+            fx.check(caller, m.clone(), &uri, row.sample.body, &[], log)
+                .await;
+        }
+        // An export job of a collection every caller may read: it answers the transfer it
+        // made, and no worker runs it (`an_export_file_holds_only_what_its_maker_reads`
+        // reads the files such jobs write).
+        ("POST", "/api/{collection}/export") => {
+            let uri = format!("/api/{VAULT}/export");
             fx.check(caller, m.clone(), &uri, row.sample.body, &[], log)
                 .await;
         }
@@ -4334,29 +4401,124 @@ async fn a_transfer_shows_its_data_to_its_creator_alone(
 
 /// Runs what's due on a worker over `fx`'s files until transfer `id`'s dry run is done.
 async fn reviewed(fx: &Fx, id: &str) {
+    until_state(fx, id, "import", "reviewed").await;
+}
+
+/// Runs `kind` jobs on a worker over `fx`'s files until transfer `id` is in `want`.
+async fn until_state(fx: &Fx, id: &str, kind: &str, want: &str) {
+    until_all(fx, &[id.to_owned()], kind, want).await;
+}
+
+/// Runs `kind` jobs on one worker over `fx`'s files until every transfer of `ids` is in
+/// `want`. The worker has a pool of its own, closed once they're there, so it runs nothing
+/// after: the sweep counts on no worker running what it queues. The pool has room for the
+/// worker beside what every router starts with (its schema listener, index heal, sweeps),
+/// so a job never waits on a connection they hold.
+async fn until_all(fx: &Fx, ids: &[String], kind: &str, want: &str) {
     let mut options = sample_options(fx.w.dir.path());
     options.jobs.workers = 1;
-    let _worker = tachyon_api::router_with(fx.w.pool().clone(), options)
+    let connect = (*fx.w.pool().connect_options()).clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(10)
+        .connect_with(connect)
         .await
         .unwrap();
+    let _worker = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    let ids: Vec<Uuid> = ids.iter().map(|id| id.parse().unwrap()).collect();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'import' AND state = 'queued'")
+        sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = $1 AND state = 'queued'")
+            .bind(kind)
             .execute(fx.w.pool())
             .await
             .unwrap();
-        let state: String = sqlx::query_scalar("SELECT state FROM transfers WHERE id = $1")
-            .bind(id.parse::<Uuid>().unwrap())
-            .fetch_one(fx.w.pool())
-            .await
-            .unwrap();
-        if state == "reviewed" {
-            return;
+        let states: Vec<(Uuid, String, Option<String>)> =
+            sqlx::query_as("SELECT id, state, plan->>'error' FROM transfers WHERE id = ANY($1)")
+                .bind(&ids)
+                .fetch_all(fx.w.pool())
+                .await
+                .unwrap();
+        let behind: Vec<_> = states.iter().filter(|(_, s, _)| s != want).collect();
+        if states.len() == ids.len() && behind.is_empty() {
+            break;
         }
         assert!(
             Instant::now() < deadline,
-            "the dry run never ended: {state}"
+            "transfers never got to {want}: {behind:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    pool.close().await;
+}
+
+/// An export job writes what its maker may read, as they read it when it runs, into a file
+/// only they (and Admins) download. Each caller who may read `vault` exports it in every
+/// format, drafts and links included, and reads back the file: none holds a canary they
+/// may not see, and the Admin's holds what it reads.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_export_file_holds_only_what_its_maker_reads(
+    opts: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let fx = fixtures(common::heavy(opts, connect).await).await;
+    let mut labels: Vec<&str> = vec!["Viewer", "Bearer(viewer)"];
+    labels.extend(CURATORS);
+    labels.extend(AUTHORS);
+    let mut callers = pick(&fx, &labels);
+    callers.push(admin_caller(&fx));
+    let mut log = Log::default();
+    let uri = format!("/api/{VAULT}/export");
+    // Every caller's exports asked for first, then run by one worker, as a server would.
+    let mut made = Vec::new();
+    for caller in &callers {
+        for params in [
+            json!({"format": "csv", "draft": true, "depth": 2}),
+            json!({"format": "json", "draft": true, "depth": 2, "richText": "markdown"}),
+            json!({"format": "ndjson", "depth": 1, "lists": "text"}),
+        ] {
+            let body = params.to_string();
+            let raw = fx
+                .check(caller, Method::POST, &uri, Some(&body), &[], &mut log)
+                .await;
+            // A read-only key may read, but not make a transfer that writes a file.
+            if raw.status != StatusCode::ACCEPTED {
+                assert!(
+                    [401, 403].contains(&raw.status.as_u16()),
+                    "POST {uri} as {}: {}",
+                    caller.label,
+                    raw.status
+                );
+                continue;
+            }
+            made.push((
+                caller,
+                raw.json()["transfer"]["id"].as_str().unwrap().to_owned(),
+            ));
+        }
+    }
+    let ids: Vec<String> = made.iter().map(|(_, id)| id.clone()).collect();
+    let started = Instant::now();
+    until_all(&fx, &ids, "export", "done").await;
+    // Small exports of a few documents each: a worker gets through them in moments.
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{} exports took {:?}",
+        ids.len(),
+        started.elapsed()
+    );
+    for (caller, id) in &made {
+        let file = format!("/api/admin/transfers/{id}/file");
+        let raw = fx
+            .check(caller, Method::GET, &file, None, &[], &mut log)
+            .await;
+        assert_eq!(raw.status, 200, "GET {file} as {}", caller.label);
+    }
+    log.assert_clean("an export's file");
+    let admin_saw = log.seen.iter().filter(|(who, _)| who == "Admin").count();
+    assert!(
+        admin_saw > 10,
+        "the Admin's exports hold the canaries it reads: {admin_saw}"
+    );
 }

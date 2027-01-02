@@ -193,8 +193,9 @@ async fn extra(world: &World) -> Extra {
 
 /// Paths a generic row would share with `users`'s own routes if its collection were
 /// `users`: those go to the users routes, not to the row.
-const USERS_ROUTES: [(&str, &str); 6] = [
+const USERS_ROUTES: [(&str, &str); 7] = [
     ("GET", "/api/{collection}"),
+    ("GET", "/api/{collection}/export"),
     ("POST", "/api/{collection}"),
     ("GET", "/api/{collection}/access"),
     ("GET", "/api/{collection}/{id}"),

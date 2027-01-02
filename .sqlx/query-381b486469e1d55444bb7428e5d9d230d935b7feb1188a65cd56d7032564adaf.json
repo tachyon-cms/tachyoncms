@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE transfers SET state = 'running', options = $3, plan = '{}', counts = '{}',\n               progress = '{}', attempt = attempt + 1, started_at = now(),\n               finished_at = NULL, expires_at = NULL\n           WHERE tenant_id = $1 AND id = $2 AND state = 'uploaded' AND kind = 'export'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "381b486469e1d55444bb7428e5d9d230d935b7feb1188a65cd56d7032564adaf"
+}

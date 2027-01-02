@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE transfers t SET state = 'failed', finished_at = now(),\n               expires_at = now() + make_interval(days => CASE WHEN kind = 'export' THEN $3::int\n                                                               ELSE $2::int END),\n               plan = COALESCE(plan, '{}') || jsonb_build_object('error', jsonb_build_object(\n                   'message', 'The run stopped before it finished.'))\n           WHERE tenant_id = $1 AND state IN ('dry_running', 'running')\n             AND NOT EXISTS (SELECT 1 FROM jobs j\n                             WHERE j.id = t.job_id AND j.state IN ('queued', 'running'))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fe2776ac19171dc7d85c438747e411f3b5f366c8f6d08d6866376ebf942030ff"
+}

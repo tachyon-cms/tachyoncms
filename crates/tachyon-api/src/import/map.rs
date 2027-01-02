@@ -305,27 +305,31 @@ fn quoted(cell: &str) -> String {
     format!("\"{out}\"")
 }
 
-/// A CSV cell as it was before export escaped it [M18]: one leading `'` goes only before
-/// a formula trigger, or before another `'` and a trigger.
-fn unescape(cell: &str) -> &str {
-    let trigger = |c: Option<char>| matches!(c, Some('=' | '+' | '-' | '@' | '\t' | '\r'));
-    let Some(rest) = cell.strip_prefix('\'') else {
-        return cell;
-    };
-    let mut chars = rest.chars();
-    let first = chars.next();
-    match trigger(first) || (first == Some('\'') && trigger(chars.next())) {
-        true => rest,
-        false => cell,
+/// A CSV cell as it was before export escaped it [M18]: one leading `'` goes only from a
+/// cell that is then any number of `'` and a formula trigger, as `escape_cell` quotes one.
+pub(crate) fn unescape(cell: &str) -> &str {
+    match cell.strip_prefix('\'') {
+        Some(rest) if crate::export::formula_like(rest) => rest,
+        _ => cell,
     }
 }
 
-/// Whether a field takes a JSON value from a CSV cell: lists, rows, points and JSON.
+/// Whether a field takes a JSON value from a CSV cell: lists, rows, points and JSON, and a
+/// link to one of several collections, which says which as `{relationTo, value}`.
 fn takes_json(kind: &FieldKind) -> bool {
     match kind {
         FieldKind::Text { has_many, .. } | FieldKind::Number { has_many, .. } => *has_many,
         FieldKind::Select { multiple, .. } => *multiple,
-        FieldKind::Relationship { has_many, .. } | FieldKind::Upload { has_many, .. } => *has_many,
+        FieldKind::Relationship {
+            has_many,
+            relation_to,
+            ..
+        }
+        | FieldKind::Upload {
+            has_many,
+            relation_to,
+            ..
+        } => *has_many || relation_to.targets().len() > 1,
         FieldKind::Array { .. }
         | FieldKind::Blocks { .. }
         | FieldKind::Json
@@ -822,6 +826,8 @@ mod tests {
         for (cell, stored) in [
             ("'=x", "=x"),
             ("''=x", "'=x"),
+            ("'''=x", "''=x"),
+            ("''x", "''x"),
             ("'hello", "'hello"),
             ("'-5", "-5"),
             ("=x", "=x"),

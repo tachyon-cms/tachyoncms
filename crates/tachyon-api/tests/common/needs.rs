@@ -548,6 +548,12 @@ pub fn sample_options(dir: &Path) -> Options {
             one_shot_wait: std::time::Duration::ZERO,
             ..tachyon_api::ImportConfig::default()
         },
+        // Every swept caller streams exports at once, and asks for many export jobs.
+        export: tachyon_api::ExportConfig {
+            max_streams: Some(256),
+            per_caller: 1_000,
+            ..tachyon_api::ExportConfig::default()
+        },
         uploads: UploadsConfig {
             temp_dir: temp,
             storages: Arc::new(storages),

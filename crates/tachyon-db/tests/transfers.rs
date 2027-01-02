@@ -219,7 +219,7 @@ async fn a_transfer_left_running_by_a_dead_job_fails_and_may_resume(pool: PgPool
         .await
         .unwrap();
     }
-    assert_eq!(transfers::recover_stuck(&pool, 7).await.unwrap(), 1);
+    assert_eq!(transfers::recover_stuck(&pool, 7, 2).await.unwrap(), 1);
     let t = transfers::get(&pool, stuck).await.unwrap().unwrap();
     assert_eq!(t.state, "failed");
     assert!(t.expires_at.is_some(), "kept for a while, then swept");
@@ -232,4 +232,36 @@ async fn a_transfer_left_running_by_a_dead_job_fails_and_may_resume(pool: PgPool
     .await
     .unwrap();
     assert!(resumed);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stuck_export_is_kept_for_the_export_days(pool: PgPool) {
+    let (import, export) = (
+        transfer(&pool, Uuid::now_v7()).await,
+        transfer(&pool, Uuid::now_v7()).await,
+    );
+    for (t, kind) in [(import, "import"), (export, "export")] {
+        sqlx::query(
+            "UPDATE transfers SET kind = $2, state = 'running', job_id = NULL, expires_at = NULL
+             WHERE id = $1",
+        )
+        .bind(t)
+        .bind(kind)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(transfers::recover_stuck(&pool, 7, 2).await.unwrap(), 2);
+    let days = async |id: Uuid| -> f64 {
+        sqlx::query_scalar(
+            "SELECT (extract(epoch FROM expires_at - finished_at) / 86400)::float8
+             FROM transfers WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert!((days(import).await - 7.0).abs() < 0.01);
+    assert!((days(export).await - 2.0).abs() < 0.01);
 }

@@ -49,6 +49,7 @@ pub(crate) fn routes() -> (Router<AppState>, Vec<RouteInfo>) {
         .add(M::GET, "/api/users", super::users::list, Info::read(Who::Users).docs())
         .add(M::POST, "/api/users", super::users::create, Info::write(Who::Users).docs().body(r#"{"email": "ed@example.com", "name": "Ed", "password": "correct horse battery", "role": "editor"}"#))
         // Before `/api/users/{id}`'s fallback could read "access" as an id.
+        .add(M::GET, "/api/users/export", crate::export::users, Info::read(Who::Users).docs())
         .add(M::GET, "/api/users/access", crate::access::users_report, Info::read(Who::Rules).needs(&[User]).query("ids={id}"))
         .add(M::GET, "/api/users/{id}", super::users::get, Info::read(Who::OwnOrUsers).docs().needs(&[User]))
         .add(M::PATCH, "/api/users/{id}", super::users::update, Info::write(Who::OwnOrUsers).docs().needs(&[User]).body(r#"{"name": "Ed"}"#))
@@ -474,6 +475,8 @@ mod tests {
             trash_empty_after_days: 0,
             import: Default::default(),
             imports: Default::default(),
+            export: Default::default(),
+            streams: crate::export::Streams::new(1),
             admin: crate::admin::AdminState::unbuilt(),
         }
     }
