@@ -1468,3 +1468,62 @@ async fn undo_of_a_paused_import_keeps_a_document_changed_since(pool: PgPool) {
         "{res}"
     );
 }
+
+/// Times a generated 100k-row CSV through its dry run and its real run, at the batch size
+/// `TACHYON_TIME_BATCH_ROWS` gives (200 unset). Run by hand, in release:
+/// `TACHYON_TIME_BATCH_ROWS=100 cargo test --release -p tachyon-api --test imports
+/// -- --ignored --nocapture time_a_100k_row_import`.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+#[ignore = "a timing, run by hand"]
+async fn time_a_100k_row_import(pool: PgPool) {
+    const ROWS: usize = 100_000;
+    let batch_rows = std::env::var("TACHYON_TIME_BATCH_ROWS")
+        .map_or(200, |v| v.parse().expect("a number of rows"));
+    let site = site_with(
+        &pool,
+        ImportConfig {
+            batch_rows,
+            ..ImportConfig::default()
+        },
+    )
+    .await;
+    products(&site, json!([])).await;
+    let mut file = "sku,title,price\n".to_owned();
+    for i in 1..=ROWS {
+        file.push_str(&format!("S-{i},Thing number {i},{}\n", i % 1000));
+    }
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = upload(&site.admin, "products", "p.csv", file.as_bytes()).await;
+    let until = async |state: &str| {
+        loop {
+            due_now(&pool).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let t = transfer(&site.admin, &id).await;
+            if t["state"] == state {
+                return;
+            }
+            assert!(
+                matches!(
+                    t["state"].as_str(),
+                    Some("uploaded" | "dry_running" | "reviewed" | "running")
+                ),
+                "{t}"
+            );
+        }
+    };
+    let start = std::time::Instant::now();
+    assert_eq!(dry_run(&site.admin, &id, &options).await.status, 202);
+    until("reviewed").await;
+    let dry = start.elapsed();
+    let start = std::time::Instant::now();
+    assert_eq!(run(&site.admin, &id).await.status, 202);
+    until("done").await;
+    let real = start.elapsed();
+    assert_eq!(documents(&pool).await, ROWS as i64);
+    eprintln!(
+        "batch_rows {batch_rows}: dry run {:.1} s, real run {:.1} s ({:.0} rows/s)",
+        dry.as_secs_f64(),
+        real.as_secs_f64(),
+        ROWS as f64 / real.as_secs_f64()
+    );
+}
