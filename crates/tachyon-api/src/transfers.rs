@@ -19,6 +19,7 @@ use sqlx::PgConnection;
 use tachyon_core::FieldError;
 use tachyon_core::auth::Action;
 use tachyon_core::uploads::content_disposition;
+use tachyon_db::audit::{self, Actor, Entry};
 use tachyon_db::transfers::{self, LedgerRow, ListFilter, NewTransfer, Transfer};
 use tachyon_db::{DEFAULT_TENANT, End, in_tx};
 use tachyon_media::storage::{Storage, Storages};
@@ -27,6 +28,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::access::{Access, Reach};
+use crate::auth::client::Client;
 use crate::auth::principal::Principal;
 use crate::export::escape_cell;
 use crate::import::map::{Options, mapping};
@@ -683,11 +685,14 @@ fn changed(message: &str) -> ApiError {
 pub async fn dry_run(
     State(state): State<AppState>,
     principal: Principal,
+    client: Client,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let caller = principal.identity().map(|i| i.user_id);
+    let actor = crate::jobs_api::actor(&principal);
     let (t, access) = visible(&state, principal, &id).await?;
+    let actor = actor?;
     if t.kind != "import" || t.format == Format::Wxr.as_str() {
         return Err(ApiError::BadRequest(
             "Only a CSV or JSON import has a dry run here.".into(),
@@ -714,6 +719,7 @@ pub async fn dry_run(
             return Ok(End::Rollback(false));
         }
         import::queue(tx, &t, Pass::Dry, by, key).await?;
+        audited(tx, actor, &client, "transfer.dry_run", &t).await?;
         Ok(End::Commit(true))
     })
     .await?;
@@ -1003,11 +1009,14 @@ async fn accepted(
 pub async fn run(
     State(state): State<AppState>,
     principal: Principal,
+    client: Client,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let caller = principal.identity().map(|i| i.user_id);
+    let actor = crate::jobs_api::actor(&principal);
     let (t, access) = visible(&state, principal, &id).await?;
+    let actor = actor?;
     let stored: Option<Options> = t
         .options
         .clone()
@@ -1056,6 +1065,7 @@ pub async fn run(
             return Ok(End::Rollback(false));
         }
         import::queue(tx, &t, Pass::Real, by, key).await?;
+        audited(tx, actor, &client, "transfer.run", &t).await?;
         Ok(End::Commit(true))
     })
     .await?;
@@ -1100,10 +1110,13 @@ pub async fn cancel(
 pub async fn resume(
     State(state): State<AppState>,
     principal: Principal,
+    client: Client,
     Path(id): Path<String>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let caller = principal.identity().map(|i| i.user_id);
+    let actor = crate::jobs_api::actor(&principal);
     let (t, access) = visible(&state, principal, &id).await?;
+    let actor = actor?;
     let real = t.progress.get("pass").and_then(Value::as_str) == Some("real");
     match t.state.as_str() {
         "running" | "dry_running" => return Err(running()),
@@ -1171,6 +1184,7 @@ pub async fn resume(
             return Ok(End::Rollback(false));
         }
         import::queue(tx, &t, Pass::Real, by, key).await?;
+        audited(tx, actor, &client, "transfer.resume", &t).await?;
         Ok(End::Commit(true))
     })
     .await?;
@@ -1200,12 +1214,15 @@ pub struct UndoQuery {
 pub async fn undo(
     State(state): State<AppState>,
     principal: Principal,
+    client: Client,
     Path(id): Path<String>,
     query: Result<Query<UndoQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Query(q) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let force = q.force.unwrap_or(false);
+    let actor = crate::jobs_api::actor(&principal);
     let (t, access) = visible(&state, principal, &id).await?;
+    let actor = actor?;
     // Held while it trashes, so no run or resume writes under it [S5].
     if let Some(now) = transfers::undo_begin(&state.pool, t.id).await? {
         return Err(match now.as_str() {
@@ -1216,6 +1233,11 @@ pub async fn undo(
     let undone = undo_all(&state, &t, &access, force).await;
     transfers::undo_end(&state.pool, t.id).await?;
     let (trashed, refused) = undone?;
+    in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+        audited(tx, actor, &client, "transfer.undo", &t).await?;
+        Ok(End::Commit(()))
+    })
+    .await?;
     let mut titles: HashMap<Uuid, Value> = HashMap::new();
     for (c, doc, _) in &refused {
         if let Some(read) = access.title_readable(c) {
@@ -1326,6 +1348,26 @@ async fn undo_all(
 fn undoing() -> ApiError {
     ApiError::Conflict("An undo of this import is running; wait for it to end.".into())
         .coded("undoing")
+}
+
+/// Records `action` on transfer `t` by `actor` from `client`, in `tx`: who started a pass
+/// or an undo, which needn't be who made the transfer, whose rights it runs with.
+async fn audited(
+    tx: &mut PgConnection,
+    actor: Actor,
+    client: &Client,
+    action: &str,
+    t: &Transfer,
+) -> Result<(), ApiError> {
+    let entry = Entry {
+        actor,
+        action,
+        subject: Some(("transfer", t.id)),
+        client: Some(client.ip).filter(|ip| !ip.is_unspecified()),
+        detail: json!({"kind": t.kind, "collection": t.collection_id, "createdBy": t.created_by}),
+    };
+    audit::write(tx, &entry).await?;
+    Ok(())
 }
 
 fn running() -> ApiError {

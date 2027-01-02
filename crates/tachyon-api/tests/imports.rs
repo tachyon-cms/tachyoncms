@@ -1807,3 +1807,51 @@ async fn an_import_takes_the_rights_its_mode_needs(pool: PgPool) {
     .await;
     assert_eq!(res.status, 403, "one-shot create: {}", res.json);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_audit_log_names_who_started_each_pass(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let editor = site.as_role("editor@example.com", "editor").await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &editor, &csv_of(&["S-1,One,1"]), &options, false).await;
+    // An Admin runs and undoes the editor's import: the rights stay the editor's, the
+    // record names the Admin.
+    assert_eq!(run(&site.admin, &id).await.status, 202);
+    common::run_due(&pool).await;
+    ok(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/undo"),
+        None,
+    )
+    .await;
+    let user = async |email: &str| -> Uuid {
+        sqlx::query_scalar("SELECT user_id FROM accounts WHERE email = $1")
+            .bind(email)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let (admin, by) = (user(ADMIN).await, user("editor@example.com").await);
+    let rows: Vec<(String, String, Uuid, Value)> = sqlx::query_as(
+        "SELECT action, actor_type, actor_id, detail FROM audit_log WHERE subject_id = $1 ORDER BY id",
+    )
+    .bind(id.parse::<Uuid>().unwrap())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let seen: Vec<(&str, Uuid)> = rows.iter().map(|r| (r.0.as_str(), r.2)).collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("transfer.dry_run", by),
+            ("transfer.run", admin),
+            ("transfer.undo", admin),
+        ]
+    );
+    for r in &rows {
+        assert_eq!(r.1, "user");
+        assert_eq!(r.3["createdBy"], json!(by), "{r:?}");
+    }
+}

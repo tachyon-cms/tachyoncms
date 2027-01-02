@@ -329,7 +329,8 @@ pub(crate) enum Atomic {
 /// Writes every row of an all-or-nothing import in one fenced transaction with no
 /// savepoints [M7]. On the first refused row it rolls back, then checks every row as a dry
 /// batch would, so the ledger names each failure (the rest `skipped`, since none was
-/// written).
+/// written). Long by design: every row it writes, up to `atomic_rows`, stays locked until
+/// the one commit, and others' saves of them wait (each under `lock_timeout`) that long.
 pub(crate) async fn write_atomic(
     run: &Run,
     mut rows: Vec<PreparedRow>,
@@ -448,6 +449,9 @@ fn note_planned(run: &Run, planned: &mut Planned, rows: &[PreparedRow], done: &[
 /// Replays `rows` in chunks of `chunk`, each its own fenced transaction with each row in a
 /// savepoint, so a refused row is recorded as failed and the rest write. A lock trouble in
 /// a chunk replays from that chunk row by row; row by row, it's the job's `Retry` [M13].
+/// Only each single wait on another's lock stops at `lock_timeout` (5 s): a chunk whose
+/// every row waits just short of it holds the rows it already wrote up to `chunk` × 5 s,
+/// as a whole batch's transaction can for `batch_rows` × 5 s.
 async fn replay(
     run: &Run,
     access: &Access,

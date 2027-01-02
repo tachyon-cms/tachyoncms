@@ -308,7 +308,7 @@ pub async fn cancel(
 }
 
 /// Who `principal`, authorized, is in the audit log.
-fn actor(principal: &Principal) -> Result<Actor, ApiError> {
+pub(crate) fn actor(principal: &Principal) -> Result<Actor, ApiError> {
     Ok(match principal {
         Principal::Key { key, .. } => Actor::Key(*key),
         p => Actor::User(
