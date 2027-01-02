@@ -1027,6 +1027,7 @@ mod tests {
                 SourceRow {
                     seq: i,
                     line: i,
+                    last_line: i,
                     cells: RowCells::Json(cells.as_object().unwrap().clone()),
                 }
             })
@@ -1057,6 +1058,7 @@ mod tests {
                 SourceRow {
                     seq: i,
                     line: i,
+                    last_line: i,
                     cells: RowCells::Json(cells.as_object().unwrap().clone()),
                 }
             })

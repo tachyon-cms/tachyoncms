@@ -1527,3 +1527,61 @@ async fn time_a_100k_row_import(pool: PgPool) {
         ROWS as f64 / real.as_secs_f64()
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_nul_in_a_row_is_that_rows_error_and_the_import_ends_done(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "upsert", "matchField": "sku"});
+    let file = csv_of(&["S-1,One,1", "S-\u{0}2,Two,2", "S-3,Thr\u{0}ee,3"]);
+    let id = import(&site, &site.admin, &file, &options, true).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["counts"], json!({"created": 1, "failed": 2}), "{t}");
+    for r in ledger(&site.admin, &id, "real").await {
+        assert!(!r.to_string().contains("\\u0000"), "{r}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_nul_in_a_column_name_or_the_options_is_refused_not_a_fault(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let json_file = br#"[{"sku":"S-1","ti\u0000tle":"One"}]"#;
+    let id = upload(&site.admin, "products", "p.json", json_file).await;
+    let res = dry_run(
+        &site.admin,
+        &id,
+        &json!({"collection": "products", "mode": "create"}),
+    )
+    .await;
+    assert_eq!(res.status, 422, "{}", res.json);
+    assert!(res.json.to_string().contains("NUL"), "{}", res.json);
+    let id = upload(&site.admin, "products", "p.csv", &csv_of(&["S-1,One,1"])).await;
+    let options =
+        json!({"collection": "products", "mode": "create", "map": {"title\u{0}": "title"}});
+    let res = dry_run(&site.admin, &id, &options).await;
+    assert_eq!(res.status, 400, "{}", res.json);
+    assert!(res.json.to_string().contains("NUL"), "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_nul_in_a_transfer_query_is_refused_not_a_fault(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let id = upload(&site.admin, "products", "p.csv", &csv_of(&["S-1,One,1"])).await;
+    for uri in [
+        "/api/admin/transfers?state=%00".to_owned(),
+        "/api/admin/transfers?kind=%00".to_owned(),
+        "/api/admin/transfers?collection=%00".to_owned(),
+        format!("/api/admin/transfers/{id}/rows?outcome=%00"),
+        format!("/api/admin/transfers/{id}/report.csv?outcome=%00"),
+    ] {
+        let res = call(&site.admin, "GET", &uri, None).await;
+        assert!(
+            !res.status.is_server_error(),
+            "{uri}: {} {}",
+            res.status,
+            res.json
+        );
+    }
+}

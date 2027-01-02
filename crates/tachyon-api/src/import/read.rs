@@ -348,12 +348,14 @@ fn json_preview(read: impl Read, format: Format) -> Result<Value, ApiError> {
 }
 
 /// One row of a source, as read: its position among the rows (from 1), the line it
-/// starts on as a person sees it in the file (a JSON array's element index, from 1), and
+/// starts on as a person sees it in the file (a JSON array's element index, from 1), the
+/// line it ends on (past `line` only for a CSV row with a newline in a quoted cell), and
 /// its cells.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SourceRow {
     pub seq: u32,
     pub line: u32,
+    pub last_line: u32,
     pub cells: RowCells,
 }
 
@@ -400,11 +402,15 @@ pub(crate) fn rows<R: BufRead>(
     }
 }
 
-/// One row's bytes as scanned: kept up to the cap, and whether it went past it.
+/// One row's bytes as scanned: kept up to the cap, and whether it went past it; the line
+/// it ends on; and, when the input ended inside a quoted field, the line that quote
+/// opened on.
 struct Piece {
     bytes: Vec<u8>,
     line: u32,
+    last: u32,
     over: bool,
+    unclosed: Option<u32>,
 }
 
 /// The bytes of a source, a row at a time, with the physical line it's on.
@@ -461,13 +467,20 @@ impl<R: BufRead> Scan<R> {
         let mut piece = Piece {
             bytes: Vec::new(),
             line: self.line,
+            last: self.line,
             over: false,
+            unclosed: None,
         };
         let mut state = Field::Start;
+        let mut opened = self.line;
         let mut any = false;
         loop {
             let buf = self.src.fill_buf()?;
             if buf.is_empty() {
+                piece.last = self.line;
+                if matches!(state, Field::Quoted) {
+                    piece.unclosed = Some(opened);
+                }
                 return Ok(any.then_some(piece));
             }
             any = true;
@@ -488,7 +501,11 @@ impl<R: BufRead> Scan<R> {
                 state = match (state, b) {
                     (Field::Quoted, b'"') => Field::QuoteInQuoted,
                     (Field::Quoted, _) => Field::Quoted,
-                    (Field::Start | Field::QuoteInQuoted, b'"') => Field::Quoted,
+                    (Field::Start, b'"') => {
+                        opened = self.line;
+                        Field::Quoted
+                    }
+                    (Field::QuoteInQuoted, b'"') => Field::Quoted,
                     (_, b'\n') => {
                         used = i + 1;
                         ended = true;
@@ -506,6 +523,7 @@ impl<R: BufRead> Scan<R> {
             Self::keep(&mut piece, kept, self.cap);
             self.src.consume(used);
             if ended {
+                piece.last = self.line - 1;
                 return Ok(Some(piece));
             }
         }
@@ -534,7 +552,9 @@ impl<R: BufRead> Scan<R> {
         let mut piece = Piece {
             bytes: Vec::new(),
             line: self.line,
+            last: self.line,
             over: false,
+            unclosed: None,
         };
         let (mut depth, mut in_str, mut esc) = (0usize, false, false);
         loop {
@@ -633,6 +653,22 @@ fn split_csv(bytes: &[u8], delimiter: u8) -> Option<Vec<Vec<u8>>> {
     }
 }
 
+/// Why a row holding a NUL character is refused: Postgres stores none, in text or JSON, so
+/// one would fail every write that carried it, a note quoting it included.
+const NUL_ROW: &str = "This row holds a NUL character, which can't be stored.";
+
+const NUL_HEADER: &str = "The header row holds a NUL character.";
+
+/// Whether `v` holds a NUL character in any string or key.
+pub(crate) fn has_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(a) => a.iter().any(has_nul),
+        Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
+        _ => false,
+    }
+}
+
 /// Whether a record holds nothing: an empty line, or a lone `\r`.
 fn blank(bytes: &[u8]) -> bool {
     bytes.iter().all(|b| *b == b'\r')
@@ -663,9 +699,9 @@ impl<R: BufRead> Rows<R> {
         let Some(piece) = piece else {
             return Ok(None);
         };
-        let line = match self.format {
-            Format::Json => self.seq + 1,
-            _ => piece.line,
+        let (line, last_line) = match self.format {
+            Format::Json => (self.seq + 1, self.seq + 1),
+            _ => (piece.line, piece.last),
         };
         if u64::from(self.seq) >= self.max_rows {
             let n = self.max_rows;
@@ -679,6 +715,7 @@ impl<R: BufRead> Rows<R> {
         Ok(Some(SourceRow {
             seq: self.seq,
             line,
+            last_line,
             cells,
         }))
     }
@@ -693,6 +730,10 @@ impl<R: BufRead> Rows<R> {
             else {
                 return Ok(None);
             };
+            if let Some(opened) = piece.unclosed {
+                let message = format!("A quote opened on line {opened} is never closed.");
+                return Err(fatal(opened, message));
+            }
             if !piece.over && blank(&piece.bytes) {
                 continue;
             }
@@ -710,6 +751,9 @@ impl<R: BufRead> Rows<R> {
                 let Ok(name) = String::from_utf8(cell) else {
                     return Err(fatal(piece.line, "The header row isn't UTF-8."));
                 };
+                if name.contains('\0') {
+                    return Err(fatal(piece.line, NUL_HEADER));
+                }
                 let name = (!name.is_empty()).then_some(name);
                 if let Some(n) = &name
                     && headers.iter().flatten().any(|h| h == n)
@@ -735,14 +779,30 @@ impl<R: BufRead> Rows<R> {
     }
 
     fn json_piece(&mut self) -> Result<Option<Piece>, ReadError> {
-        if self.closed {
-            return Ok(None);
-        }
         let line = self.scan.line;
+        if self.closed {
+            // Nothing but whitespace may follow the array: anything else is a second
+            // value, or a file cut and pasted together, that would go unread.
+            return match self.scan.next_byte().map_err(|e| unreadable(line, &e))? {
+                None => Ok(None),
+                Some(_) => Err(fatal(
+                    self.scan.line,
+                    "There's more after the JSON array's closing `]`.",
+                )),
+            };
+        }
         match self.scan.element().map_err(|e| unreadable(line, &e))? {
             None => Err(fatal(self.seq + 1, "The JSON array isn't closed.")),
             Some((piece, ends)) => {
                 self.closed = ends == Ends::Close;
+                // `[{..},]`: a trailing comma before the `]` holds no element.
+                if self.closed
+                    && self.seq > 0
+                    && !piece.over
+                    && piece.bytes.iter().all(u8::is_ascii_whitespace)
+                {
+                    return self.json_piece();
+                }
                 Ok(Some(piece))
             }
         }
@@ -750,9 +810,14 @@ impl<R: BufRead> Rows<R> {
 
     fn cells(&self, bytes: &[u8]) -> RowCells {
         match self.format {
+            Format::Csv if bytes.contains(&0) => RowCells::Bad(NUL_ROW.into()),
             Format::Csv => self.csv_cells(bytes),
             _ => match serde_json::from_slice::<Value>(bytes) {
-                Ok(Value::Object(m)) => RowCells::Json(m),
+                Ok(Value::Object(m)) => match m.iter().any(|(k, v)| k.contains('\0') || has_nul(v))
+                {
+                    true => RowCells::Bad(NUL_ROW.into()),
+                    false => RowCells::Json(m),
+                },
                 Ok(_) => RowCells::Bad("This row isn't a JSON object.".into()),
                 Err(e) => RowCells::Bad(format!("This row isn't JSON: {e}")),
             },
@@ -926,11 +991,13 @@ mod tests {
                 Ok(SourceRow {
                     seq: 1,
                     line: 2,
+                    last_line: 3,
                     cells: csv_cells(&[("title", "a\r\nb"), ("price", "1.234,50")])
                 }),
                 Ok(SourceRow {
                     seq: 2,
                     line: 4,
+                    last_line: 4,
                     cells: csv_cells(&[("title", "c"), ("price", "2")])
                 }),
             ]
@@ -1187,5 +1254,116 @@ mod tests {
             matches!(got.last(), Some(Err(ReadError::Fatal { .. }))),
             "an unclosed array: {got:?}"
         );
+    }
+
+    #[test]
+    fn a_quote_never_closed_is_fatal_at_its_line() {
+        let got = all(
+            b"a,b\nx,1\ny,\"open\nz,3\nw,4\n",
+            Format::Csv,
+            b',',
+            &Default::default(),
+        );
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(
+            got[0].as_ref().unwrap().cells,
+            csv_cells(&[("a", "x"), ("b", "1")])
+        );
+        assert_eq!(
+            got[1],
+            Err(ReadError::Fatal {
+                line: 3,
+                message: "A quote opened on line 3 is never closed.".into()
+            })
+        );
+        let got = all(b"a,\"b\nc,d\n", Format::Csv, b',', &Default::default());
+        assert!(
+            matches!(&got[..], [Err(ReadError::Fatal { line: 1, .. })]),
+            "in the header too: {got:?}"
+        );
+    }
+
+    #[test]
+    fn a_row_running_over_several_lines_says_where_it_ends() {
+        let got = all(
+            b"a,b\nx,\"1\ny,2\nz,3\"\nw,4\n",
+            Format::Csv,
+            b',',
+            &Default::default(),
+        );
+        let seen: Vec<(u32, u32)> = got
+            .iter()
+            .map(|r| r.as_ref().unwrap())
+            .map(|r| (r.line, r.last_line))
+            .collect();
+        assert_eq!(seen, vec![(2, 4), (5, 5)]);
+    }
+
+    #[test]
+    fn anything_after_a_json_arrays_close_is_fatal() {
+        let got = all(
+            b"[{\"a\":1}] {\"b\":2}",
+            Format::Json,
+            b',',
+            &Default::default(),
+        );
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(matches!(got[0].as_ref().unwrap().cells, RowCells::Json(_)));
+        assert!(
+            matches!(&got[1], Err(ReadError::Fatal { message, .. }) if message.contains("after the JSON array")),
+            "{got:?}"
+        );
+        let got = all(b"[{\"a\":1}]]", Format::Json, b',', &Default::default());
+        assert!(
+            matches!(got.last(), Some(Err(ReadError::Fatal { .. }))),
+            "{got:?}"
+        );
+        let got = all(
+            b"[{\"a\":1}]\n  \n",
+            Format::Json,
+            b',',
+            &Default::default(),
+        );
+        assert_eq!(got.len(), 1, "whitespace after it is fine: {got:?}");
+        let got = all(b"[{\"a\":1},\n]", Format::Json, b',', &Default::default());
+        assert_eq!(got.len(), 1, "a trailing comma adds no row: {got:?}");
+        assert!(got[0].is_ok());
+    }
+
+    #[test]
+    fn a_nul_is_that_rows_error_and_fatal_in_a_header() {
+        let bad = |got: &Result<SourceRow, ReadError>| matches!(&got.as_ref().unwrap().cells, RowCells::Bad(m) if m.contains("NUL"));
+        let got = all(
+            b"a,b\nx\x00y,1\nz,2\n",
+            Format::Csv,
+            b',',
+            &Default::default(),
+        );
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(bad(&got[0]), "{got:?}");
+        assert!(!bad(&got[1]));
+        let got = all(b"a\x00,b\nx,1\n", Format::Csv, b',', &Default::default());
+        assert!(
+            matches!(&got[..], [Err(ReadError::Fatal { line: 1, message })] if message.contains("NUL")),
+            "{got:?}"
+        );
+        for json in [
+            &br#"[{"a":"x\u0000y"}, {"a":"ok"}]"#[..],
+            br#"[{"a\u0000":1}, {"a":"ok"}]"#,
+            br#"[{"a":{"b":["\u0000"]}}, {"a":"ok"}]"#,
+        ] {
+            let got = all(json, Format::Json, b',', &Default::default());
+            assert_eq!(got.len(), 2, "{got:?}");
+            assert!(bad(&got[0]), "{got:?}");
+            assert!(!bad(&got[1]));
+        }
+        let got = all(
+            b"{\"a\":\"\\u0000\"}\n{\"a\":1}\n",
+            Format::Ndjson,
+            b',',
+            &Default::default(),
+        );
+        assert!(bad(&got[0]), "{got:?}");
+        assert!(!bad(&got[1]));
     }
 }

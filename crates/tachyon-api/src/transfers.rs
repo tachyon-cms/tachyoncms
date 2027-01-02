@@ -352,6 +352,8 @@ pub async fn list(
     };
     let Query(q) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let (page, limit) = page_of(q.page, q.limit, 100)?;
+    one_of("kind", q.kind.as_deref(), &["import", "export"])?;
+    one_of("state", q.state.as_deref(), STATES)?;
     let access = Access::new(&state, principal, Reach::EveryRule).await?;
     let admin = access.caller().admin;
     let all = state.schemas.all();
@@ -427,6 +429,40 @@ fn pass_of(t: &Transfer, pass: Option<String>) -> Result<String, ApiError> {
     }
 }
 
+/// A transfer's states, and a ledger row's outcomes, as the database holds them.
+const STATES: &[&str] = &[
+    "uploaded",
+    "dry_running",
+    "reviewed",
+    "running",
+    "paused",
+    "done",
+    "failed",
+    "cancelled",
+];
+const OUTCOMES: &[&str] = &[
+    "created",
+    "updated",
+    "unchanged",
+    "kept",
+    "skipped",
+    "failed",
+    "would_create",
+    "would_update",
+];
+
+/// 400 unless `value`, when sent, is one of `allowed`: a filter only ever names one, and
+/// anything else (a NUL included, which Postgres refuses) is the caller's mistake.
+fn one_of(name: &str, value: Option<&str>, allowed: &[&str]) -> Result<(), ApiError> {
+    match value {
+        Some(v) if !allowed.contains(&v) => Err(ApiError::BadRequest(format!(
+            "`{name}` is one of {}",
+            allowed.join(", ")
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// The most of a message a report carries: a cell value quoted in it is cut to this.
 const MESSAGE_CHARS: usize = 200;
 
@@ -457,6 +493,7 @@ pub async fn rows(
     let Query(q) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let (page, limit) = page_of(q.page, q.limit, 100)?;
     let pass = pass_of(&t, q.pass)?;
+    one_of("outcome", q.outcome.as_deref(), OUTCOMES)?;
     let (rows, total) =
         transfers::rows(&state.pool, t.id, &pass, q.outcome.as_deref(), page, limit).await?;
     let docs: Vec<Value> = rows
@@ -542,6 +579,7 @@ pub async fn report(
     let (t, _) = visible(&state, principal, &id).await?;
     let Query(q) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let pass = pass_of(&t, q.pass)?;
+    one_of("outcome", q.outcome.as_deref(), OUTCOMES)?;
     let header = Bytes::from_static(b"line,key,outcome,document,field,message\r\n");
     // The cursor is the last row sent, `(seq, phase)`; `None` once the ledger's read.
     let start: Option<Option<(i32, String)>> = Some(None);
@@ -682,14 +720,18 @@ pub async fn dry_run(
     accepted(&state, &access, t.id).await
 }
 
-/// An import's options from a body: 400 when they can't be read, or name a delimiter that
-/// isn't `,`, `;` or tab. `collection` is `into`'s when they leave it out.
+/// An import's options from a body: 400 when they can't be read, hold a NUL character, or
+/// name a delimiter that isn't `,`, `;` or tab. `collection` is `into`'s when they leave it out.
 fn options_of(
     body: Result<Value, serde_json::Error>,
     into: Option<&str>,
 ) -> Result<Options, ApiError> {
     let bad = |e: String| ApiError::BadRequest(format!("The options can't be read: {e}"));
     let mut body = body.map_err(|e| bad(e.to_string()))?;
+    // Options are stored as JSON, which Postgres refuses with a NUL in it.
+    if read::has_nul(&body) {
+        return Err(bad("they hold a NUL character".into()));
+    }
     if let (Some(slug), Value::Object(o)) = (into, &mut body) {
         o.entry("collection").or_insert_with(|| slug.into());
     }

@@ -67,6 +67,9 @@ pub(crate) const OFFSETLESS: &str = "offsetless";
 pub(crate) const UNMAPPED: &str = "unmapped";
 /// A row note's code for a time in an hour the clocks repeat, read as the first of the two.
 pub(crate) const EARLIER: &str = "earlier";
+/// A row note's code for a CSV row that runs over more than one line: a quoted cell with
+/// newlines in it, or a quote left open that took the lines after it in.
+pub(crate) const MULTILINE: &str = "multiline";
 
 /// The column an import matches on when it's `id`, and the column a row's status is in.
 pub(crate) const ID: &str = "id";
@@ -505,6 +508,15 @@ pub(crate) fn row_input(
             return Err(vec![plan_error("", message.clone())]);
         }
         RowCells::Csv(cells) => {
+            if row.last_line > row.line {
+                notes.push(RowNote {
+                    code: MULTILINE,
+                    message: format!(
+                        "This row runs over lines {} to {}; if it shouldn't, a quote in it isn't closed.",
+                        row.line, row.last_line
+                    ),
+                });
+            }
             for (column, path) in &m.columns {
                 let Some(path) = path else { continue };
                 let Some((_, cell)) = cells.iter().find(|(h, _)| h == column) else {
@@ -597,6 +609,7 @@ mod tests {
         SourceRow {
             seq: 1,
             line: 2,
+            last_line: 2,
             cells: RowCells::Csv(
                 pairs
                     .iter()
@@ -845,6 +858,7 @@ mod tests {
         let row = SourceRow {
             seq: 1,
             line: 1,
+            last_line: 1,
             cells: RowCells::Json(
                 json!({"price": 3.5, "tags": ["x"], "seo": {"title": "s"}})
                     .as_object()
@@ -866,6 +880,7 @@ mod tests {
         let row = SourceRow {
             seq: 101,
             line: 101,
+            last_line: 101,
             cells: RowCells::Json(
                 json!({"title": "t", "price": 2})
                     .as_object()
@@ -878,6 +893,21 @@ mod tests {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(notes[0].code, UNMAPPED);
         assert!(notes[0].message.contains("\"price\""), "{notes:?}");
+    }
+
+    #[test]
+    fn a_row_over_several_lines_has_a_note_saying_so() {
+        let c = products();
+        let m = mapping(&c, &cols(&["title"]), &BTreeMap::new(), false).unwrap();
+        let mut row = csv_row(&[("title", "a\nb\nc")]);
+        row.last_line = 4;
+        let (_, notes) = row_input(&m, &row, &jiff::tz::TimeZone::UTC).unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].code, MULTILINE);
+        assert!(notes[0].message.contains("lines 2 to 4"), "{notes:?}");
+        let (_, notes) =
+            row_input(&m, &csv_row(&[("title", "a")]), &jiff::tz::TimeZone::UTC).unwrap();
+        assert!(notes.is_empty(), "one line, no note: {notes:?}");
     }
 
     #[test]

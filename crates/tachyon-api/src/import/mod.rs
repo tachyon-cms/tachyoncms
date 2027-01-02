@@ -422,7 +422,7 @@ async fn sniff_file(path: &std::path::Path) -> Result<(Format, bool), ApiError> 
 
 /// A source's columns as its preview has them, a CSV's header read with `delimiter` (or
 /// the guess) or the keys of a JSON source's first 100 objects, and the delimiter a CSV
-/// is read with.
+/// is read with. 422 when a name holds a NUL character.
 pub(crate) async fn columns_of(
     path: &std::path::Path,
     format: Format,
@@ -434,7 +434,15 @@ pub(crate) async fn columns_of(
     let preview = tokio::task::spawn_blocking(move || read::preview(&path, format, gzip, d))
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))??;
-    Ok(read::columns_in(&preview))
+    let (columns, delimiter) = read::columns_in(&preview);
+    // A column's name goes into the stored plan, which Postgres would refuse.
+    if columns.iter().any(|c| c.contains('\0')) {
+        return Err(ApiError::Validation(vec![tachyon_core::FieldError {
+            path: "file".into(),
+            message: "A column name in this file holds a NUL character.".into(),
+        }]));
+    }
+    Ok((columns, delimiter))
 }
 
 /// The columns of transfer `t`'s file, read from its first 8 MiB with `delimiter` (or the
