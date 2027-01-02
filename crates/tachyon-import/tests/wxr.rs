@@ -477,8 +477,8 @@ fn a_decoded_slug_keeps_no_control_characters() {
     let x = wxr("1.2", &item("<wp:post_name>a%00b%0ac%09</wp:post_name>"));
     let (items, failed, dropped) = read(x.as_bytes());
     assert_eq!(failed, None);
-    assert_eq!(posts(&items)[0].slug, "ab\nc\t");
-    assert_eq!(dropped, 1);
+    assert_eq!(posts(&items)[0].slug, "abc");
+    assert_eq!(dropped, 3);
 }
 
 #[test]

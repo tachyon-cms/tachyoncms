@@ -501,13 +501,15 @@ impl<R: BufRead> Reader<R> {
                 "wp:post_date_gmt" => p.post_date_gmt = keep(trimmed())?,
                 "wp:post_name" => {
                     let raw = text.trim();
-                    // Decoding can bring back control characters the XML couldn't hold.
-                    p.slug = keep(
-                        match percent_encoding::percent_decode_str(raw).decode_utf8() {
-                            Ok(s) => clean(&s, &mut self.dropped).into_owned(),
-                            Err(_) => raw.to_owned(),
-                        },
-                    )?
+                    let decoded = match percent_encoding::percent_decode_str(raw).decode_utf8() {
+                        Ok(s) => s.into_owned(),
+                        Err(_) => raw.to_owned(),
+                    };
+                    // A slug is one line of a URL: decoding can bring back control
+                    // characters, and none of them (newline and tab included) belong in it.
+                    let slug: String = decoded.chars().filter(|c| !c.is_control()).collect();
+                    self.dropped += (decoded.chars().count() - slug.chars().count()) as u64;
+                    p.slug = keep(slug)?
                 }
                 "wp:status" => p.status = keep(trimmed())?,
                 "wp:post_parent" if !text.trim().is_empty() => {

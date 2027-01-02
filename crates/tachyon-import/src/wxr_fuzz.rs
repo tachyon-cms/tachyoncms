@@ -65,9 +65,10 @@ fn check(bytes: &[u8]) -> bool {
                     + p.attachment_url.as_ref().map_or(0, String::len);
                 assert!(kept <= MAX_ITEM, "{}", head());
                 let control = |c: char| c < ' ' && !"\t\n\r".contains(c);
-                for f in [&p.content, &p.title, &p.slug, &p.status, &p.post_type] {
+                for f in [&p.content, &p.title, &p.status, &p.post_type] {
                     assert!(!f.contains(control), "{}", head());
                 }
+                assert!(!p.slug.contains(char::is_control), "{}", head());
             }
             Ok(_) => {}
         }

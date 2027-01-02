@@ -39,7 +39,8 @@ const PREVIEW_BYTES: u64 = 8 << 20;
 const PREVIEW_ROWS: usize = 5;
 /// Objects a JSON preview takes its columns from.
 const PREVIEW_KEYS_FROM: usize = 100;
-/// Post types a WordPress export's preview counts apart; the rest count as `other`.
+/// Post types a WordPress export's preview counts apart; items of the rest count in
+/// `otherTypes`, kept out of `counts` so no real post type can share its name.
 const PREVIEW_TYPES: usize = 100;
 /// The longest post type name a preview shows, in bytes.
 const PREVIEW_TYPE_LEN: usize = 64;
@@ -153,6 +154,7 @@ pub(crate) fn preview(path: &Path, format: Format, gzip: bool) -> Result<Value, 
 fn wxr_preview(read: impl BufRead) -> Result<Value, ApiError> {
     let mut site = wxr::Site::default();
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut other_types = 0u64;
     for item in wxr::Reader::new(read) {
         match item {
             Ok(wxr::Item::Site(s)) => site = s,
@@ -161,9 +163,10 @@ fn wxr_preview(read: impl BufRead) -> Result<Value, ApiError> {
                 let mut key = p.post_type;
                 key.truncate(key.floor_char_boundary(PREVIEW_TYPE_LEN));
                 if counts.len() >= PREVIEW_TYPES && !counts.contains_key(&key) {
-                    key = "other".into();
+                    other_types += 1;
+                } else {
+                    *counts.entry(key).or_default() += 1
                 }
-                *counts.entry(key).or_default() += 1
             }
             Ok(_) => {}
             Err(e) => {
@@ -176,7 +179,7 @@ fn wxr_preview(read: impl BufRead) -> Result<Value, ApiError> {
     }
     Ok(
         json!({"title": site.title, "baseUrl": site.base_site_url, "version": site.version,
-        "counts": counts}),
+        "counts": counts, "otherTypes": other_types}),
     )
 }
 
@@ -401,6 +404,7 @@ mod tests {
             "version": "1.2",
             "counts": {"attachment": 4, "page": 5, "post": 10, "product": 1,
                 "revision": 1, "wp_block": 1},
+            "otherTypes": 0,
         });
         assert_eq!(preview_of(xml, Format::Wxr), want);
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -428,8 +432,8 @@ mod tests {
         );
         let p = preview_of(xml.as_bytes(), Format::Wxr);
         let counts = p["counts"].as_object().unwrap();
-        assert_eq!(counts.len(), 101);
-        assert_eq!(counts["other"], 51);
+        assert_eq!(counts.len(), 100);
+        assert_eq!(p["otherTypes"], 51);
         assert!(counts.keys().all(|k| k.len() <= 64));
 
         let items: String = [item(&long), item("post")].concat();
