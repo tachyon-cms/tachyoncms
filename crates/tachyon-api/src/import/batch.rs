@@ -547,6 +547,12 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Set, a batch's lookups are refused, as a refusal the write core gave would be.
+    pub(crate) static REFUSE_LOOKUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
 async fn note_subxacts(tx: &mut PgConnection) {
     let got: Option<(i32, bool)> = sqlx::query_as(
         "SELECT s.subxact_count, s.subxact_overflowed
@@ -740,6 +746,13 @@ async fn lookups(
     let c = &run.c;
     let o = &run.options;
     la.write_copy(c).map_err(|e| classify(e, None))?;
+    #[cfg(test)]
+    if REFUSE_LOOKUPS.with(std::cell::Cell::get) {
+        return Err(classify(
+            ApiError::Forbidden("Lookups refused.".into()),
+            None,
+        ));
+    }
     if let (Some(field), true) = (&o.match_field, o.mode != Mode::Create) {
         let values: Vec<Value> = rows
             .iter()
@@ -954,12 +967,11 @@ mod tests {
     use crate::import::read::RowCells;
     use crate::write::tests::{collection, principal, state};
 
-    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-    async fn a_replayed_batch_never_overflows_the_subtransaction_cache(pool: PgPool) {
-        let dir = tempfile::tempdir().unwrap();
+    /// A running import into `products` (title, price) and its run.
+    async fn running(pool: &PgPool, dir: &std::path::Path) -> Run {
         let schema = json!({"slug": "products", "fields": [
             {"name": "title", "type": "text"}, {"name": "price", "type": "number"}]});
-        let state = state(&pool, dir.path(), &[schema]).await;
+        let state = state(pool, dir, &[schema]).await;
         let c = collection(&state, "products");
         let who = principal(&state, "ada@example.com", "admin").await;
         let id = Uuid::now_v7();
@@ -976,16 +988,16 @@ mod tests {
             created_by: who.identity().unwrap().user_id,
             key_id: None,
         };
-        transfers::insert(&pool, &t).await.unwrap();
+        transfers::insert(pool, &t).await.unwrap();
         sqlx::query("UPDATE transfers SET state = 'running', attempt = 1 WHERE id = $1")
             .bind(id)
-            .execute(&pool)
+            .execute(pool)
             .await
             .unwrap();
         let columns = vec!["title".to_owned(), "price".to_owned()];
         let options: Options =
             serde_json::from_value(json!({"collection": "products", "mode": "create"})).unwrap();
-        let run = Run {
+        Run {
             state: state.clone(),
             transfer: id,
             attempt: 1,
@@ -997,7 +1009,14 @@ mod tests {
             key_id: None,
             tz: TimeZone::UTC,
             format: "json",
-        };
+        }
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_replayed_batch_never_overflows_the_subtransaction_cache(pool: PgPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let run = running(&pool, dir.path()).await;
+        let id = run.transfer;
         let source: Vec<SourceRow> = (1..=50u32)
             .map(|i| {
                 let price = match i {
@@ -1026,5 +1045,44 @@ mod tests {
         assert!(count <= 50, "{count} subtransactions");
         let t = transfers::get(&pool, id).await.unwrap().unwrap();
         assert_eq!(t.counts, json!({"created": 49, "failed": 1}));
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_refusal_in_the_lookups_ends_the_import_at_once(pool: PgPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let run = running(&pool, dir.path()).await;
+        let source: Vec<SourceRow> = (1..=3u32)
+            .map(|i| {
+                let cells = json!({"title": format!("t{i}"), "price": i});
+                SourceRow {
+                    seq: i,
+                    line: i,
+                    cells: RowCells::Json(cells.as_object().unwrap().clone()),
+                }
+            })
+            .collect();
+        let rows = prepare_rows(&run, source, &mut SeenKeys::default());
+        let progress = json!({"pass": "real", "cursors": {"write": 3}});
+        REFUSE_LOOKUPS.with(|r| r.set(true));
+        let end = write_batch(&run, rows, &progress, &mut Planned::default()).await;
+        REFUSE_LOOKUPS.with(|r| r.set(false));
+        assert_eq!(
+            end.unwrap(),
+            BatchEnd::Ended("Lookups refused.".into()),
+            "no retry, no replay row by row"
+        );
+        let t = transfers::get(&pool, run.transfer).await.unwrap().unwrap();
+        assert_eq!(t.counts, json!({}), "nothing counted");
+        let (ledger, _) = transfers::rows(&pool, run.transfer, "real", None, 1, 10)
+            .await
+            .unwrap();
+        assert!(ledger.is_empty(), "nothing in the ledger: {ledger:?}");
+        let docs: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM documents WHERE collection_id = $1")
+                .bind(run.c.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(docs, 0, "nothing written");
     }
 }
