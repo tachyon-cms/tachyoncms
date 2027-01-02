@@ -23,7 +23,7 @@ use uuid::Uuid;
 use super::files::{self, Entry, Walk};
 use super::out::shown;
 use super::uploads::{self, Outcome, Uploads};
-use super::{Remote, Site, as_id, draft_param, front_matter};
+use super::{Matching, Mode, PushArgs, Remote, Site, as_id, draft_param, front_matter};
 use crate::client::{self, Client, Exit, Failure, Fatal, Method};
 
 use compare::*;

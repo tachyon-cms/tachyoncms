@@ -44,6 +44,30 @@ pub struct PushArgs {
     /// The upload collection local images go to, where a field takes files from several.
     #[arg(long)]
     pub upload_to: Option<String>,
+    /// Find each file's document by this field instead of its slug: one the schema marks
+    /// unique, such as sku. A file's `id` is still tried first.
+    #[arg(long, value_name = "FIELD")]
+    pub match_field: Option<String>,
+    /// What to write: new documents only (create), documents here already only (update),
+    /// or both. Files left out are skipped with a line.
+    #[arg(long, value_enum, default_value_t = Mode::Upsert)]
+    pub mode: Mode,
+}
+
+/// `content push --mode`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Mode {
+    Create,
+    Update,
+    #[default]
+    Upsert,
+}
+
+/// How push finds and picks documents: `--match-field` and `--mode`.
+#[derive(Clone, Copy, Default)]
+pub struct Matching<'a> {
+    pub field: Option<&'a str>,
+    pub mode: Mode,
 }
 
 /// Pushes `args.dir`: walk, read, match, resolve, compare, then write in rounds (spec D5,
@@ -106,16 +130,41 @@ async fn run(args: &PushArgs) -> Result<Exit, Fatal> {
             .is_some_and(|r| r.schema.upload.is_some())
     };
     let walked = files::walk(&args.dir, &only, &is_upload)?;
-    push::run(
-        &client,
-        &site,
-        &args.dir,
-        walked,
-        args.dry_run,
-        args.publish,
-        args.upload_to.as_deref(),
-    )
-    .await
+    if let Some(f) = &args.match_field {
+        // Every collection folder pushed must hold `f` unique: a field that two documents
+        // may share could match a file to the wrong one. Uploads match by their file.
+        let pushed: std::collections::BTreeSet<&str> = (walked.entries.iter())
+            .filter_map(|e| match e {
+                files::Entry::Document { collection, .. } => Some(collection.as_str()),
+                _ => None,
+            })
+            .collect();
+        for c in pushed {
+            let Some(r) = site.collections.get(c) else {
+                continue;
+            };
+            let field = r.schema.data().iter().find(|d| d.name == *f);
+            if !field.is_some_and(|d| d.unique) {
+                let why = match field {
+                    Some(_) => format!("{f} isn't a unique field of {c}"),
+                    None => format!("{c} has no field {f}"),
+                };
+                let unique: Vec<&str> = (r.schema.data().iter())
+                    .filter(|d| d.unique)
+                    .map(|d| d.name.as_str())
+                    .collect();
+                let hint = match unique.as_slice() {
+                    [] => format!("{c} has no unique field to match on"),
+                    u => format!(
+                        "match on a field the schema marks unique, such as {}",
+                        u.join(" or ")
+                    ),
+                };
+                return Err(Fatal(format!("--match-field {f}: {why}; {hint}")));
+            }
+        }
+    }
+    push::run(&client, &site, walked, args).await
 }
 
 /// A collection or global the key can see.
