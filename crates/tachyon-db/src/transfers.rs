@@ -351,6 +351,29 @@ pub async fn insert_rows_in(
     Ok(())
 }
 
+/// When transfer `id`'s ledger row `(pass, phase, seq)` was written, in `tx`: the time
+/// its batch's transaction began, which is the `updated_at` it gave the row's document.
+/// `None` for a row written before the ledger kept it, or for no such row.
+pub async fn written_at_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    pass: &str,
+    phase: &str,
+    seq: i32,
+) -> Result<Option<OffsetDateTime>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT written_at FROM transfer_rows
+         WHERE transfer_id = $1 AND pass = $2 AND phase = $3 AND seq = $4",
+        id,
+        pass,
+        phase,
+        seq,
+    )
+    .fetch_optional(tx)
+    .await?
+    .flatten())
+}
+
 /// Deletes transfer `id`'s ledger rows of `pass`.
 pub async fn delete_rows_in(tx: &mut PgConnection, id: Uuid, pass: &str) -> Result<(), DbError> {
     sqlx::query!(

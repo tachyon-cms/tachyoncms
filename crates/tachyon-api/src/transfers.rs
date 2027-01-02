@@ -1132,7 +1132,7 @@ pub struct UndoQuery {
 
 /// `POST /api/admin/transfers/{id}/undo`: moves every document this import created to the
 /// Trash, one by one, as the caller may delete each [A8]; updates stay (each has a version
-/// to restore). One changed since the import finished is refused, "changed since the
+/// to restore). One changed since the import wrote it is refused, "changed since the
 /// import", unless `?force=true`: someone's later work isn't trashed unasked. Answers
 /// `{trashed, refused: [{id, title, message}]}`, a title only where the caller may read it.
 /// One already gone counts as neither.
@@ -1177,10 +1177,18 @@ pub async fn undo(
             };
             let check = crate::params::LockCheck { token: None };
             let done = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
-                if let (false, Some(finished)) = (force, t.finished_at) {
+                // The import's own write time, not the transfer's end: a paused one
+                // has none, and a later edit made mid-import counts too.
+                let written = match force {
+                    true => None,
+                    false => transfers::written_at_in(tx, t.id, "real", &r.phase, r.seq)
+                        .await?
+                        .or(t.finished_at),
+                };
+                if let Some(written) = written {
                     let copy = a.write_copy(&c)?;
                     let now = tachyon_db::documents::get(&mut *tx, c.id, doc, copy).await?;
-                    if now.updated_at > finished {
+                    if now.updated_at > written {
                         return Err(ApiError::Conflict(
                             "This document changed since the import; undo with force to trash it anyway."
                                 .into(),

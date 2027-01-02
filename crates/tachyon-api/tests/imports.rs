@@ -1413,3 +1413,58 @@ async fn long_keys_that_start_alike_stay_apart_across_a_resume(pool: PgPool) {
     );
     assert_eq!(documents(&pool).await, 119);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn undo_of_a_paused_import_keeps_a_document_changed_since(pool: PgPool) {
+    let site = site_with(&pool, batched()).await;
+    let mut schema = products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &site.admin, &many(), &options, false).await;
+    let (first, second) = (
+        tachyon_api::pause_next_batch(id.parse().unwrap()),
+        tachyon_api::pause_next_batch(id.parse().unwrap()),
+    );
+    assert_eq!(run(&site.admin, &id).await.status, 202);
+    due_now(&pool).await;
+    first.reached().await;
+    first.resume();
+    second.reached().await;
+    // Someone edits S-2, which the first batch wrote, while the import goes on; then a
+    // schema change pauses it.
+    sqlx::query(
+        "UPDATE documents SET updated_at = now() + interval '1 minute' WHERE draft ->> 'sku' = 'S-2'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    schema["fields"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "colour", "type": "text"}));
+    ok(
+        &site.admin,
+        "PUT",
+        "/api/admin/collections/products",
+        Some(json!({"schema": schema})),
+    )
+    .await;
+    second.resume();
+    common::run_due(&pool).await;
+    assert_eq!(documents(&pool).await, 50, "the first batch only");
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "paused", "{t}");
+    assert_eq!(t["finishedAt"], Value::Null, "{t}");
+    let uri = format!("/api/admin/transfers/{id}/undo");
+    let res = ok(&site.admin, "POST", &uri, None).await;
+    assert_eq!(res["trashed"], 49, "{res}");
+    let refused = res["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 1, "{res}");
+    assert_eq!(refused[0]["title"], "Thing 2");
+    assert!(
+        refused[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("changed since the import"),
+        "{res}"
+    );
+}
