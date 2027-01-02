@@ -1431,3 +1431,24 @@ async fn has_many_titles_line_up_with_their_ids(pool: PgPool) {
     assert_eq!(ids.len(), titles.len(), "{ids:?} {titles:?}");
     assert_eq!(titles, [json!("shown"), Value::Null, json!("also")]);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn parallel_export_jobs_keep_to_the_per_caller_cap(pool: PgPool) {
+    let site = site_with(&pool, |o| o.export.per_caller = 2).await;
+    products(&site, json!({})).await;
+    let asks = (0..8).map(|_| call(&site.admin, "POST", "/api/products/export", Some(json!({}))));
+    let answers = futures_util::future::join_all(asks).await;
+    let accepted = answers.iter().filter(|r| r.status == 202).count();
+    let refused = answers.iter().filter(|r| r.status == 429).count();
+    assert_eq!(
+        (accepted, refused),
+        (2, 6),
+        "{:?}",
+        answers.iter().map(|r| r.status).collect::<Vec<_>>()
+    );
+    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM transfers WHERE kind = 'export'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(recorded, 2, "a refused one leaves no record");
+}

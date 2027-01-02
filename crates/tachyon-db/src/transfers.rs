@@ -84,7 +84,10 @@ pub struct LedgerRow {
     pub notes: Option<Value>,
 }
 
-pub async fn insert(pool: &PgPool, t: &NewTransfer<'_>) -> Result<Uuid, DbError> {
+pub async fn insert<'e>(
+    conn: impl sqlx::PgExecutor<'e>,
+    t: &NewTransfer<'_>,
+) -> Result<Uuid, DbError> {
     let id = sqlx::query_scalar!(
         r#"INSERT INTO transfers (id, tenant_id, kind, format, collection_id, state, storage,
                                   key, filename, size, sha256, created_by, key_id, expires_at)
@@ -104,7 +107,7 @@ pub async fn insert(pool: &PgPool, t: &NewTransfer<'_>) -> Result<Uuid, DbError>
         t.created_by,
         t.key_id,
     )
-    .fetch_one(pool)
+    .fetch_one(conn)
     .await?;
     Ok(id)
 }
@@ -789,8 +792,16 @@ pub async fn rights(pool: &PgPool, id: Uuid) -> Result<Option<Vec<u8>>, DbError>
     .flatten())
 }
 
-/// How many exports `created_by` has waiting or running.
-pub async fn exports_under_way(pool: &PgPool, created_by: Uuid) -> Result<i64, DbError> {
+/// How many exports `created_by` has waiting or running, counted in `tx` after taking a
+/// lock on `created_by`'s exports held until `tx` ends: two counts of one creator's can't
+/// both pass before either's export is recorded.
+pub async fn exports_under_way_in(tx: &mut PgConnection, created_by: Uuid) -> Result<i64, DbError> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('transfers.export:' || $1::text, 0))",
+    )
+    .bind(created_by)
+    .execute(&mut *tx)
+    .await?;
     Ok(sqlx::query_scalar!(
         r#"SELECT count(*) AS "n!" FROM transfers
            WHERE tenant_id = $1 AND created_by = $2 AND kind = 'export'
@@ -798,7 +809,7 @@ pub async fn exports_under_way(pool: &PgPool, created_by: Uuid) -> Result<i64, D
         DEFAULT_TENANT,
         created_by,
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?)
 }
 

@@ -893,17 +893,7 @@ pub async fn post(
     }
     let (_, export) = export_params(options.clone(), &c, &access)?;
     crate::transfers::storage(&state)?;
-    let most = state.export.per_caller;
-    if transfers::exports_under_way(&state.pool, created_by).await?
-        >= i64::try_from(most).unwrap_or(i64::MAX)
-    {
-        return Err(ApiError::TooManyRequests {
-            detail: format!(
-                "You have {most} exports waiting or running already; wait for one to finish."
-            ),
-            retry_after: 30,
-        });
-    }
+    let most = i64::try_from(state.export.per_caller).unwrap_or(i64::MAX);
     let id = Uuid::now_v7();
     let key = format!("_transfers/{DEFAULT_TENANT}/{id}");
     let (_, ext) = media_type(export.format);
@@ -921,16 +911,27 @@ pub async fn post(
         created_by,
         key_id: access.key_id(),
     };
-    transfers::insert(&state.pool, &new).await?;
-    let t = transfers::get(&state.pool, id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
     let key_id = access.key_id();
     let options = Value::Object(options);
+    // Counted, recorded, started and queued in one transaction, under a lock on the
+    // creator's exports: two at once can't both pass the count, and one that fails leaves
+    // no record behind to count against them.
     in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+        if transfers::exports_under_way_in(tx, created_by).await? >= most {
+            return Err(ApiError::TooManyRequests {
+                detail: format!(
+                    "You have {most} exports waiting or running already; wait for one to finish."
+                ),
+                retry_after: 30,
+            });
+        }
+        transfers::insert(&mut *tx, &new).await?;
         if !transfers::begin_export_in(tx, id, &options).await? {
             return Err(ApiError::Internal("a new export wouldn't start".into()));
         }
+        let t = transfers::get(&mut *tx, id)
+            .await?
+            .ok_or_else(|| ApiError::Internal("a new export went".into()))?;
         let job = NewJob {
             kind: KIND,
             document_id: None,
