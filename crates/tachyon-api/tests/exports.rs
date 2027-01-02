@@ -32,6 +32,11 @@ impl Site {
 }
 
 async fn site(pool: &PgPool) -> Site {
+    site_with(pool, |_| {}).await
+}
+
+/// `site`, with `options` as `change` leaves them.
+async fn site_with(pool: &PgPool, change: impl FnOnce(&mut Options)) -> Site {
     let dir = tempfile::tempdir().unwrap();
     let spool = dir.path().join("spool");
     std::fs::create_dir_all(&spool).unwrap();
@@ -52,6 +57,8 @@ async fn site(pool: &PgPool) -> Site {
         },
         ..Options::default()
     };
+    let mut options = options;
+    change(&mut options);
     let raw = tachyon_api::router_with(pool.clone(), options)
         .await
         .unwrap();
@@ -1027,4 +1034,167 @@ async fn a_csv_read_at_depth_one_reimports_to_the_same_documents(pool: PgPool) {
     let counts = reimport(&site, "things", "things.csv", csv.body.as_ref().unwrap()).await;
     assert_eq!(counts, json!({"unchanged": 2}), "{counts}");
     assert_eq!(things(&pool).await, before);
+}
+
+/// Starts a streamed export of `products` as `app`, held before its second page: the
+/// request, reading its body, and the pause.
+async fn held_stream(
+    app: &Router,
+    c: Uuid,
+) -> (tokio::task::JoinHandle<Raw>, Arc<tachyon_api::Pause>) {
+    let pause = tachyon_api::pause_next_export_page(c);
+    let app = app.clone();
+    let reading = tokio::spawn(async move { raw(&app, "/api/products/export").await });
+    pause.reached().await;
+    (reading, pause)
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn streams_are_capped_for_the_server_and_each_caller(pool: PgPool) {
+    let site = site_with(&pool, |o| {
+        o.export.max_streams = Some(2);
+        o.export.per_caller = 1;
+    })
+    .await;
+    products(&site, json!({})).await;
+    let c = many(&pool, "products", 150).await;
+    let editor = site.as_role("editor@example.com", "editor").await;
+    let viewer = site.as_role("viewer@example.com", "viewer").await;
+    let (first, pause) = held_stream(&site.admin, c).await;
+    // The same caller's second: 429, while one of theirs streams.
+    let res = call(&site.admin, "GET", "/api/products/export?format=json", None).await;
+    assert_eq!(res.status, 429, "{}", res.json);
+    assert!(res.headers.contains_key("retry-after"));
+    // Another caller's takes the server's last place; a third caller gets 503.
+    let (second, pause2) = held_stream(&editor, c).await;
+    let res = call(&viewer, "GET", "/api/products/export?format=json", None).await;
+    assert_eq!(res.status, 503, "{}", res.json);
+    assert!(res.headers.contains_key("retry-after"));
+    pause.resume();
+    pause2.resume();
+    assert!(first.await.unwrap().body.is_ok());
+    assert!(second.await.unwrap().body.is_ok());
+    // Each place went back as its body ended.
+    assert_eq!(raw(&viewer, "/api/products/export").await.status, 200);
+    assert_eq!(raw(&site.admin, "/api/products/export").await.status, 200);
+
+    // A client that goes mid-stream gives its place back too.
+    let (gone, _pause) = held_stream(&viewer, c).await;
+    gone.abort();
+    let _ = gone.await;
+    assert_eq!(raw(&viewer, "/api/products/export").await.status, 200);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_caller_has_few_export_jobs_waiting_at_once(pool: PgPool) {
+    let site = site_with(&pool, |o| o.export.per_caller = 1).await;
+    products(&site, json!({})).await;
+    let res = call(&site.admin, "POST", "/api/products/export", Some(json!({}))).await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    let res = call(&site.admin, "POST", "/api/products/export", Some(json!({}))).await;
+    assert_eq!(res.status, 429, "{}", res.json);
+    let editor = site.as_role("editor@example.com", "editor").await;
+    let res = call(&editor, "POST", "/api/products/export", Some(json!({}))).await;
+    assert_eq!(res.status, 202, "another caller's own: {}", res.json);
+    common::run_due(&pool).await;
+    let res = call(&site.admin, "POST", "/api/products/export", Some(json!({}))).await;
+    assert_eq!(res.status, 202, "once theirs is done: {}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_export_job_waits_for_a_running_import(pool: PgPool) {
+    let site = site_with(&pool, |o| o.jobs.workers = 2).await;
+    products(&site, json!({})).await;
+    let csv: String = std::iter::once("title\n".to_owned())
+        .chain((0..300).map(|i| format!("t{i}\n")))
+        .collect();
+    let id = upload(&site.admin, "products", "p.csv", csv.as_bytes()).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let res = call(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/dry-run"),
+        Some(options),
+    )
+    .await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    common::run_due(&pool).await;
+    let pause = tachyon_api::pause_next_batch(id.parse().unwrap());
+    let res = call(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/run"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    pause.reached().await;
+    let res = call(&site.admin, "POST", "/api/products/export", Some(json!({}))).await;
+    let export = res.json["transfer"]["id"].as_str().unwrap().to_owned();
+    // The other worker takes the export, finds the bulk slot taken and puts it off.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (attempts, later): (i32, bool) = sqlx::query_as(
+            "SELECT attempts, run_at > now() + interval '10 seconds' FROM jobs WHERE kind = 'export'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if later {
+            assert_eq!(attempts, 0, "a wait spends no attempt");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the export was never put off"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    pause.resume();
+    common::run_due(&pool).await;
+    let t = ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{export}"),
+        None,
+    )
+    .await;
+    assert_eq!(t["state"], "done", "{t}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_export_job_stops_at_the_file_size_cap(pool: PgPool) {
+    let site = site_with(&pool, |o| o.import.max_file_size = 2_000).await;
+    products(&site, json!({})).await;
+    many(&pool, "products", 150).await;
+    let res = call(&site.admin, "POST", "/api/products/export", Some(json!({}))).await;
+    let id = res.json["transfer"]["id"].as_str().unwrap().to_owned();
+    common::run_due(&pool).await;
+    let t = ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(t["state"], "failed", "{t}");
+    assert_eq!(
+        t["plan"]["error"]["message"],
+        "This export is larger than 2000 bytes; narrow it with `where` or `limit`."
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_export_file_is_kept_for_export_keep_days(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!({})).await;
+    let id = done_export(&site).await;
+    let days: f64 = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM expires_at - finished_at) / 86400)::float8 FROM transfers WHERE id = $1",
+    )
+    .bind(id.parse::<Uuid>().unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!((days - 2.0).abs() < 0.01, "{days}");
 }

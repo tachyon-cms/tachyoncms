@@ -763,6 +763,19 @@ pub async fn finish_export(
     Ok(done.rows_affected() == 1)
 }
 
+/// How many exports `created_by` has waiting or running.
+pub async fn exports_under_way(pool: &PgPool, created_by: Uuid) -> Result<i64, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM transfers
+           WHERE tenant_id = $1 AND created_by = $2 AND kind = 'export'
+             AND state IN ('uploaded', 'running')"#,
+        DEFAULT_TENANT,
+        created_by,
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Starts export transfer `id` from `uploaded`, with `options`: running, its attempt moved
 /// on, not expiring while it runs. An export has no pass: nothing may dry-run, run or
 /// resume it as an import. False when it isn't `uploaded`.

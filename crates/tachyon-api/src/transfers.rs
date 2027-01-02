@@ -1116,7 +1116,11 @@ pub async fn cancel(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let (t, access) = visible(&state, principal, &id).await?;
-    let keep_days = i32::try_from(state.import.keep_days).unwrap_or(i32::MAX);
+    let keep_days = match t.kind.as_str() {
+        "export" => state.export.keep_days,
+        _ => state.import.keep_days,
+    };
+    let keep_days = i32::try_from(keep_days).unwrap_or(i32::MAX);
     let cancelled = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
         Ok(End::Commit(
             transfers::cancel_in(tx, t.id, keep_days).await?,

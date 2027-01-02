@@ -2622,6 +2622,8 @@ mod tests {
             trash_empty_after_days: 0,
             import: Default::default(),
             imports: Default::default(),
+            export: Default::default(),
+            streams: crate::export::Streams::new(1),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let viewer = builtin_roles()
@@ -2696,6 +2698,8 @@ mod tests {
             trash_empty_after_days: 0,
             import: Default::default(),
             imports: Default::default(),
+            export: Default::default(),
+            streams: crate::export::Streams::new(1),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let principal = Principal::User {
@@ -2744,6 +2748,8 @@ mod tests {
             trash_empty_after_days: 0,
             import: Default::default(),
             imports: Default::default(),
+            export: Default::default(),
+            streams: crate::export::Streams::new(1),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let posts = state.schemas.get("posts").unwrap();

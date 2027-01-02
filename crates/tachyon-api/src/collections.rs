@@ -1492,6 +1492,8 @@ mod tests {
             trash_empty_after_days: 0,
             import: Default::default(),
             imports: Default::default(),
+            export: Default::default(),
+            streams: crate::export::Streams::new(1),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let request = json!({

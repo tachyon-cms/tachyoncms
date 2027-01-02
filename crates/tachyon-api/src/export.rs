@@ -359,6 +359,80 @@ fn fails_now(id: Uuid, read: usize) -> bool {
     }
 }
 
+/// The exports streamed at once: at most so many on this server (`[export] max_streams`),
+/// and `[export] per_caller` for any one caller. A stream holds its place until its body
+/// ends or its client goes, not only until its answer starts.
+#[derive(Clone)]
+pub(crate) struct Streams {
+    all: Arc<tokio::sync::Semaphore>,
+    by: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+/// One stream's place, given back as it drops.
+pub(crate) struct Stream {
+    _all: tokio::sync::OwnedSemaphorePermit,
+    by: Arc<Mutex<HashMap<String, usize>>>,
+    who: String,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let mut by = self.by.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = by.get_mut(&self.who) {
+            *n -= 1;
+            if *n == 0 {
+                by.remove(&self.who);
+            }
+        }
+    }
+}
+
+impl Streams {
+    pub(crate) fn new(most: usize) -> Self {
+        Self {
+            all: Arc::new(tokio::sync::Semaphore::new(most.max(1))),
+            by: Arc::default(),
+        }
+    }
+
+    /// A place for one more stream by `who`: 503 when the server streams as many as it
+    /// takes, 429 when `who` already streams `per_caller`, each with `Retry-After`.
+    fn take(&self, who: String, per_caller: usize) -> Result<Stream, ApiError> {
+        let all = self.all.clone().try_acquire_owned().map_err(|_| ApiError::Busy {
+            detail: "This server is streaming as many exports as it takes; try again shortly, or export with POST.".into(),
+            retry_after: 5,
+        })?;
+        let mut by = self.by.lock().unwrap_or_else(|e| e.into_inner());
+        let n = by.entry(who.clone()).or_default();
+        if *n >= per_caller {
+            return Err(ApiError::TooManyRequests {
+                detail: format!(
+                    "You're streaming {per_caller} exports already; wait for one to end."
+                ),
+                retry_after: 5,
+            });
+        }
+        *n += 1;
+        Ok(Stream {
+            _all: all,
+            by: self.by.clone(),
+            who,
+        })
+    }
+}
+
+/// Who a stream counts against: its key, its account, or a signed-out caller's address.
+fn caller_of(access: &Access, client: &Client) -> String {
+    match (
+        access.key_id(),
+        access.caller().user.and_then(|u| u.get("id")),
+    ) {
+        (Some(key), _) => format!("key:{key}"),
+        (None, Some(user)) => format!("user:{user}"),
+        (None, None) => format!("ip:{}", client.ip),
+    }
+}
+
 /// An export under way: what it reads next, and what it has written.
 pub(crate) struct Pages {
     state: AppState,
@@ -552,6 +626,7 @@ fn query_of(raw: Option<&str>) -> Result<Map<String, Value>, ApiError> {
 pub async fn get(
     State(state): State<AppState>,
     access: Access,
+    client: Client,
     path: Result<Path<String>, PathRejection>,
     deadline: Option<Extension<Deadline>>,
     RawQuery(raw): RawQuery,
@@ -561,7 +636,7 @@ pub async fn get(
     access.scope(Action::Read, &slug)?;
     let c = crate::documents::collection(&state, &slug)?;
     allowed(&c)?;
-    stream(&state, access, c, raw, deadline).await
+    stream(&state, access, &client, c, raw, deadline).await
 }
 
 /// `GET /api/users/export`: the user profiles the users list answers, exported as any
@@ -570,6 +645,7 @@ pub async fn get(
 pub async fn users(
     State(state): State<AppState>,
     principal: Principal,
+    client: Client,
     deadline: Option<Extension<Deadline>>,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
@@ -577,12 +653,13 @@ pub async fn users(
     let users = crate::documents::any_collection(&state, tachyon_db::auth::USERS)?;
     allowed(&users)?;
     let access = Access::new(&state, principal, Reach::From(&users)).await?;
-    stream(&state, access, users, raw, deadline).await
+    stream(&state, access, &client, users, raw, deadline).await
 }
 
 async fn stream(
     state: &AppState,
     access: Access,
+    client: &Client,
     c: Arc<Collection>,
     raw: Option<String>,
     deadline: Option<Extension<Deadline>>,
@@ -591,24 +668,30 @@ async fn stream(
     let (p, export) = export_params(query_of(raw.as_deref())?, &c, &access)?;
     let (kind, ext) = media_type(export.format);
     let name = format!("{}.{ext}", c.schema.slug);
+    // Held in the body's stream, so it's let go as the body ends or its client goes.
+    let place = state
+        .streams
+        .take(caller_of(&access, client), state.export.per_caller)?;
     let mut pages = Pages::new(state, c, p, export, &access);
     // The first page before the answer starts, so a refusal is a problem, not a cut-off.
     // Every page as one list request reads it: one `Access`, its drafts choice made once.
     let first = pages.next(&access).await?;
     let until = deadline.map(|Extension(Deadline(at))| at);
-    let rest =
-        futures_util::stream::try_unfold((pages, access), move |(mut pages, access)| async move {
+    let rest = futures_util::stream::try_unfold(
+        (pages, access, place),
+        move |(mut pages, access, place)| async move {
             if until.is_some_and(|at| tokio::time::Instant::now() >= at) {
                 return Err(std::io::Error::other(
                     "the export ran past the request's time limit; export it with POST",
                 ));
             }
             match pages.next(&access).await {
-                Ok(Some(bytes)) => Ok(Some((bytes, (pages, access)))),
+                Ok(Some(bytes)) => Ok(Some((bytes, (pages, access, place)))),
                 Ok(None) => Ok(None),
                 Err(e) => Err(std::io::Error::other(format!("{e:?}"))),
             }
-        });
+        },
+    );
     let body = futures_util::stream::iter(first.map(Ok)).chain(rest);
     Ok((
         [
@@ -644,7 +727,7 @@ fn as_query(v: Value) -> Value {
 
 /// `POST /api/{collection}/export` with `GET`'s parameters as a JSON object: checked as
 /// `GET` checks them, then written to a transfer file by a job, as the caller and their
-/// key may read the list page by page as it runs, and kept `[import] keep_days`, to
+/// key may read the list page by page as it runs, and kept `[export] keep_days`, to
 /// download from `GET /api/admin/transfers/{id}/file`. Answers 202 `{transfer}` with
 /// `Location`; `counts.rows` says how many rows it wrote once it's done.
 pub async fn post(
@@ -687,6 +770,17 @@ pub async fn post(
     }
     let (_, export) = export_params(options.clone(), &c, &access)?;
     crate::transfers::storage(&state)?;
+    let most = state.export.per_caller;
+    if transfers::exports_under_way(&state.pool, created_by).await?
+        >= i64::try_from(most).unwrap_or(i64::MAX)
+    {
+        return Err(ApiError::TooManyRequests {
+            detail: format!(
+                "You have {most} exports waiting or running already; wait for one to finish."
+            ),
+            retry_after: 30,
+        });
+    }
     let id = Uuid::now_v7();
     let key = format!("_transfers/{DEFAULT_TENANT}/{id}");
     let (_, ext) = media_type(export.format);
@@ -747,12 +841,19 @@ pub(crate) async fn run(state: &AppState, job: &Job) -> Result<(), JobError> {
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<Uuid>().ok())
         .ok_or_else(|| JobError::permanent(Code::Invalid, "the job names no transfer"))?;
+    // Imports' one slot, before its lease or transfer is touched: bulk work takes one
+    // worker at a time, so publishes and media jobs always have the rest [M6].
+    let Ok(_turn) = state.imports.0.clone().try_acquire_owned() else {
+        return Err(JobError::Postpone {
+            after: crate::import::WAIT_TURN,
+        });
+    };
     let leased = keep_leased(state, job, LEASE).await?;
     if leased.lost() {
         return Ok(());
     }
     if let Some(attempt) = transfers::take_over(&state.pool, id, "running").await? {
-        let keep_days = i32::try_from(state.import.keep_days).unwrap_or(i32::MAX);
+        let keep_days = i32::try_from(state.export.keep_days).unwrap_or(i32::MAX);
         if let Err(why) = write(state, id, attempt, &leased).await? {
             let plan = json!({"error": {"message": why, "line": null}});
             transfers::finish(
@@ -863,6 +964,12 @@ async fn write(
         };
         hash.update(&bytes);
         size += bytes.len() as u64;
+        let cap = state.import.max_file_size;
+        if size > cap {
+            return Ok(Err(format!(
+                "This export is larger than {cap} bytes; narrow it with `where` or `limit`."
+            )));
+        }
         out.write_all(&bytes)
             .await
             .map_err(|e| JobError::retry(Code::Storage, format!("can't spool an export: {e}")))?;
@@ -890,7 +997,7 @@ async fn write(
         .put_file(&t.key, spool.path(), kind)
         .await
         .map_err(|e| JobError::retry(Code::Storage, format!("can't store an export: {e}")))?;
-    let keep_days = i32::try_from(state.import.keep_days).unwrap_or(i32::MAX);
+    let keep_days = i32::try_from(state.export.keep_days).unwrap_or(i32::MAX);
     let size = i64::try_from(size).unwrap_or(i64::MAX);
     let sha256 = hash.finalize().to_vec();
     let counts = json!({"rows": rows});

@@ -99,7 +99,7 @@ const PLAN_PROBLEMS: i64 = 1_000;
 /// The one import this server runs at a time [M6]: imports are long and write-heavy, and
 /// two workers share a small pool, so a second waits its turn.
 #[derive(Clone)]
-pub(crate) struct OneAtATime(Arc<tokio::sync::Semaphore>);
+pub(crate) struct OneAtATime(pub(crate) Arc<tokio::sync::Semaphore>);
 
 impl Default for OneAtATime {
     fn default() -> Self {
@@ -108,7 +108,7 @@ impl Default for OneAtATime {
 }
 
 /// How long an import waits for its turn before it's tried again.
-const WAIT_TURN: Duration = Duration::from_secs(30);
+pub(crate) const WAIT_TURN: Duration = Duration::from_secs(30);
 
 /// Which run: the dry run, whose batches always roll back, or the real one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

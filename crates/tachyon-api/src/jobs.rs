@@ -480,6 +480,8 @@ mod tests {
             trash_empty_after_days: 0,
             import: Default::default(),
             imports: Default::default(),
+            export: Default::default(),
+            streams: crate::export::Streams::new(1),
             admin: crate::admin::AdminState::unbuilt(),
         }
     }
@@ -720,6 +722,8 @@ mod tests {
             trash_empty_after_days: 0,
             import: Default::default(),
             imports: Default::default(),
+            export: Default::default(),
+            streams: crate::export::Streams::new(1),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let job = jobs::claim(&pool, lease, &Retention::default())
@@ -776,6 +780,8 @@ mod tests {
             trash_empty_after_days: 0,
             import: Default::default(),
             imports: Default::default(),
+            export: Default::default(),
+            streams: crate::export::Streams::new(1),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let job = jobs::claim(&pool, lease, &Retention::default())
@@ -827,6 +833,8 @@ mod tests {
             trash_empty_after_days: 0,
             import: Default::default(),
             imports: Default::default(),
+            export: Default::default(),
+            streams: crate::export::Streams::new(1),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let job = jobs::claim(&pool, lease, &Retention::default())
@@ -893,6 +901,8 @@ mod tests {
             trash_empty_after_days: 0,
             import: Default::default(),
             imports: Default::default(),
+            export: Default::default(),
+            streams: crate::export::Streams::new(1),
             admin: crate::admin::AdminState::unbuilt(),
         };
         let job = jobs::claim(&pool, LEASE, &Retention::default())
