@@ -1308,12 +1308,31 @@ async fn an_export_job_fails_when_its_makers_rights_change_mid_way(pool: PgPool)
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_stream_past_the_time_limit_ends_unclean(pool: PgPool) {
-    let limit = std::time::Duration::from_millis(500);
-    let site = site_with(&pool, |o| o.request_timeout = Some(limit)).await;
+    // Set up at the usual time limit, which a loaded machine's schema change can need;
+    // only the export is sent to a server on the same database with a short one.
+    let site = site(&pool).await;
     products(&site, json!({})).await;
     let c = many(&pool, "products", 150).await;
+    let made = ok(
+        &site.admin,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "exporter", "scopes": ["products:read"]})),
+    )
+    .await;
+    let limit = std::time::Duration::from_secs(1);
+    let short = Options {
+        request_timeout: Some(limit),
+        jobs: JobsConfig {
+            workers: 0,
+            ..Default::default()
+        },
+        ..Options::default()
+    };
+    let short = tachyon_api::router_with(pool.clone(), short).await.unwrap();
+    let short = common::with_key(short, made["key"].as_str().unwrap());
     let started = std::time::Instant::now();
-    let (reading, pause) = held_stream(&site.admin, c).await;
+    let (reading, pause) = held_stream(&short, c).await;
     // Held past the request's time limit, polled to it rather than slept on blindly.
     while started.elapsed() <= limit + std::time::Duration::from_millis(50) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
