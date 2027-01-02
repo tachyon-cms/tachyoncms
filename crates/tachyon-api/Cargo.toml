@@ -34,6 +34,7 @@ sqlx.workspace = true
 tachyon-admin.workspace = true
 tachyon-core.workspace = true
 tachyon-db.workspace = true
+tachyon-import.workspace = true
 tachyon-media.workspace = true
 tokio.workspace = true
 thiserror.workspace = true

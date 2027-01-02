@@ -3705,6 +3705,7 @@ dependencies = [
  "tachyon-admin",
  "tachyon-core",
  "tachyon-db",
+ "tachyon-import",
  "tachyon-media",
  "tempfile",
  "thiserror",
@@ -3757,6 +3758,9 @@ dependencies = [
 name = "tachyon-import"
 version = "0.7.0"
 dependencies = [
+ "dhat",
+ "percent-encoding",
+ "quick-xml 0.43.0",
  "serde_json",
  "tachyon-core",
 ]
