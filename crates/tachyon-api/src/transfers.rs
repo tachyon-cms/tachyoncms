@@ -1506,7 +1506,8 @@ const SWEPT_PER_RUN: i64 = 100;
 /// fails is logged and tried again next run. Returns how many went.
 pub(crate) async fn sweep(state: &AppState) -> usize {
     let keep_days = i32::try_from(state.import.keep_days).unwrap_or(i32::MAX);
-    match transfers::recover_stuck(&state.pool, keep_days).await {
+    let export_keep_days = i32::try_from(state.export.keep_days).unwrap_or(i32::MAX);
+    match transfers::recover_stuck(&state.pool, keep_days, export_keep_days).await {
         Ok(0) => {}
         Ok(n) => tracing::warn!(
             n,

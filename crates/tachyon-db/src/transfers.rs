@@ -642,12 +642,17 @@ pub async fn finish(
 }
 
 /// Fails every transfer left running (or dry-running) whose job is no longer queued or
-/// running: its worker died on its last attempt, say. Kept `keep_days` from now, and
-/// resumable. How many.
-pub async fn recover_stuck(pool: &PgPool, keep_days: i32) -> Result<u64, DbError> {
+/// running: its worker died on its last attempt, say. Kept `keep_days` from now, an export
+/// `export_keep_days`; an import resumable. How many.
+pub async fn recover_stuck(
+    pool: &PgPool,
+    keep_days: i32,
+    export_keep_days: i32,
+) -> Result<u64, DbError> {
     let done = sqlx::query!(
         r#"UPDATE transfers t SET state = 'failed', finished_at = now(),
-               expires_at = now() + make_interval(days => $2),
+               expires_at = now() + make_interval(days => CASE WHEN kind = 'export' THEN $3::int
+                                                               ELSE $2::int END),
                plan = COALESCE(plan, '{}') || jsonb_build_object('error', jsonb_build_object(
                    'message', 'The run stopped before it finished.'))
            WHERE tenant_id = $1 AND state IN ('dry_running', 'running')
@@ -655,6 +660,7 @@ pub async fn recover_stuck(pool: &PgPool, keep_days: i32) -> Result<u64, DbError
                              WHERE j.id = t.job_id AND j.state IN ('queued', 'running'))"#,
         DEFAULT_TENANT,
         keep_days,
+        export_keep_days,
     )
     .execute(pool)
     .await?;
