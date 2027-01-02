@@ -665,10 +665,11 @@ fn what_an_author_wrote_in_block_markup_is_counted() {
     );
     // The paragraph's own class and style are its attributes, counted once.
     assert_eq!(losses.get("class:core/paragraph"), 1);
-    // The link's rel and title, and the span's class and style, are the author's.
+    // The link's rel and title, and the span's class and style, are the author's; so
+    // is the paragraph's style, which no attribute of the block explains.
     assert_eq!(losses.get("attribute"), 2);
     assert_eq!(losses.get("class"), 1);
-    assert_eq!(losses.get("style"), 1);
+    assert_eq!(losses.get("style"), 2);
     // A new tab's rel is what the editor writes for `target`.
     let (_, losses, _) = convert(
         "<!-- wp:paragraph --><p><a href=\"/x\" target=\"_blank\" rel=\"noreferrer noopener\">a</a></p>\
@@ -734,4 +735,115 @@ fn a_child_that_wont_fit_is_kept_alone() {
     );
     assert_eq!(losses.get("unfit:core/embed"), 1);
     assert_eq!(losses.get("unfit:core/group"), 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// The outer element's exemption
+
+#[test]
+fn only_the_markup_that_opens_a_block_is_its_outer_element() {
+    let (_, losses, _) = convert(
+        "<!-- wp:group --><div class=\"wp-block-group\"><!-- wp:paragraph --><p>a</p>\
+         <!-- /wp:paragraph --><p style=\"color:red\" class=\"is-author wp-x\">stray</p></div>\
+         <!-- /wp:group -->",
+    );
+    assert_eq!(losses.get("style"), 1);
+    assert_eq!(losses.get("class"), 1);
+    let (_, losses, _) = convert(
+        "<!-- wp:quote --><blockquote class=\"wp-block-quote\"><!-- wp:paragraph --><p>q</p>\
+         <!-- /wp:paragraph --><cite style=\"color:red\">Me</cite></blockquote><!-- /wp:quote -->",
+    );
+    assert_eq!(losses.get("style"), 1);
+}
+
+#[test]
+fn an_outer_style_no_attribute_explains_is_counted() {
+    let (_, losses, _) = convert(
+        "<!-- wp:paragraph --><p style=\"color:red;font-size:40px\">x</p><!-- /wp:paragraph -->",
+    );
+    assert_eq!(losses.get("style"), 1);
+    // Explained by its attributes, it's counted once, from them.
+    let (_, losses, _) = convert(
+        "<!-- wp:paragraph {\"style\":{\"color\":{\"text\":\"red\"}}} --><p style=\"color:red\">x</p>\
+         <!-- /wp:paragraph -->",
+    );
+    assert_eq!(losses.get("style"), 0);
+    assert_eq!(losses.get("colour:core/paragraph"), 1);
+    let (_, losses, _) = convert(
+        "<!-- wp:group {\"style\":{\"background\":{\"backgroundImage\":{\"url\":\"https://x.test/a.jpg\"}}}} -->\
+         <div class=\"wp-block-group\" style=\"background-image:url('https://x.test/a.jpg')\">\
+         <!-- wp:paragraph --><p>a</p><!-- /wp:paragraph --></div><!-- /wp:group -->",
+    );
+    assert_eq!(losses.get("background:core/group"), 1);
+    let (_, losses, _) = convert(
+        "<!-- wp:paragraph {\"style\":{\"elements\":{\"link\":{\"color\":{\"text\":\"red\"}}}}} -->\
+         <p class=\"has-link-color\">a</p><!-- /wp:paragraph -->",
+    );
+    assert_eq!(losses.get("colour:core/paragraph"), 1);
+    let (_, losses, _) = convert(
+        "<!-- wp:paragraph {\"style\":{\"madeUp\":{\"x\":1}}} --><p>a</p><!-- /wp:paragraph -->",
+    );
+    assert_eq!(losses.get("style:core/paragraph"), 1);
+}
+
+#[test]
+fn editor_class_prefixes_are_only_skipped_on_the_outer_element() {
+    let (_, losses, _) = convert(
+        "<!-- wp:paragraph --><p class=\"has-text-align-center\">a <strong class=\"has-red\">c</strong> \
+         <em class=\"alignme\">d</em> <a class=\"wp-block-button__link wp-element-button\" href=\"/x\">e</a> \
+         <mark class=\"has-inline-color\">f</mark></p><!-- /wp:paragraph -->",
+    );
+    assert_eq!(losses.get("class"), 2);
+}
+
+#[test]
+fn an_anchor_is_counted_once() {
+    let (_, losses, _) = convert(
+        "<!-- wp:heading {\"anchor\":\"top\"} --><h2 class=\"wp-block-heading\" id=\"top\">T</h2>\
+         <!-- /wp:heading -->",
+    );
+    assert_eq!(losses.get("anchor:core/heading"), 1);
+    assert_eq!(losses.get("attribute"), 0);
+}
+
+#[test]
+fn markup_between_columns_becoming_a_column_is_counted() {
+    let (doc, losses, _) = convert(
+        "<!-- wp:columns --><div class=\"wp-block-columns\"><!-- wp:column --><div class=\"wp-block-column\">\
+         <p>a</p></div><!-- /wp:column --><p>between</p><!-- wp:column --><div class=\"wp-block-column\">\
+         <p>b</p></div><!-- /wp:column --></div><!-- /wp:columns -->",
+    );
+    assert_eq!(
+        doc["content"][0]["attrs"]["fields"]["columns"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(losses.get("layout:core/columns"), 1);
+}
+
+#[test]
+fn an_internal_link_is_found_by_the_href_as_written() {
+    let kind = full();
+    let internal = |h: &str| {
+        (h == "https://old.example.com/it's/").then(|| LinkRef::Doc {
+            collection: "posts".into(),
+            id: Uuid::parse_str(POST).unwrap(),
+        })
+    };
+    let ctx = HtmlCtx {
+        kind: &kind,
+        images: &|_| None,
+        internal: &internal,
+    };
+    let (doc, _, _) = from_blocks(
+        "<p><a href=\"https://old.example.com/it's/\">a</a></p>",
+        &ctx,
+        &reusable,
+    );
+    assert_eq!(
+        doc["content"][0]["content"][0]["marks"][0]["attrs"]["doc"]["value"],
+        POST
+    );
 }

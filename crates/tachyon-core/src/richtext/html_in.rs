@@ -127,16 +127,56 @@ pub fn from_html(html: &str, ctx: &HtmlCtx) -> (Value, Losses) {
     convert(html, ctx, None)
 }
 
-/// `from_html` for markup the block editor wrote from a block's attributes (S6), which
-/// counts those attributes itself: the classes it generates (`wp-block-*`, `has-*`,
-/// `is-*`, `align*`, ...) and the block's own `class_name`, the style on the block's
-/// outer element, and the `rel` it adds to a link opening in a new tab aren't losses
-/// here. Anything an author wrote still is.
-pub(super) fn from_block_html(html: &str, ctx: &HtmlCtx, class_name: &str) -> (Value, Losses) {
-    convert(html, ctx, Some(class_name))
+/// Markup the block editor wrote for a block (S6), and what of it the block's own
+/// attributes explain, so S6 counts it from them rather than S5 from the markup.
+#[derive(Clone, Copy, Default)]
+pub(super) struct BlockMarkup<'a> {
+    /// The block's `className`.
+    pub class_name: &'a str,
+    /// The markup opens the block: its first element is the block's outer element.
+    pub opens: bool,
+    /// The block's attributes carry the style written on its outer element.
+    pub styled: bool,
+    /// The block has an `anchor`, written as its outer element's `id`.
+    pub anchor: bool,
 }
 
-/// Whether `token` is a class the block editor writes for a block's attributes.
+/// `from_html` for markup the block editor wrote for a block (S6). On the block's outer
+/// element, the classes the editor generates (`wp-block-*`, `has-*`, `is-*`, `align*`,
+/// ...) and the block's `className` aren't losses, nor its style and `id` when the
+/// attributes explain them; inside it, only the editor's own element classes
+/// (`wp-block-*`, `wp-image-*`, `wp-element-*`, `has-inline-color`) are skipped. The
+/// `rel` the editor adds to a link opening in a new tab isn't a loss either. Anything an
+/// author wrote still is.
+pub(super) fn from_block_html(html: &str, ctx: &HtmlCtx, block: BlockMarkup) -> (Value, Losses) {
+    convert(html, ctx, Some(block))
+}
+
+/// Whether `token` is a class the editor writes inside a block, on its own elements.
+fn editor_class(token: &str) -> bool {
+    ["wp-block-", "wp-image-", "wp-element-"]
+        .iter()
+        .any(|p| token.starts_with(p))
+        || matches!(token, "has-inline-color" | "has-fixed-layout")
+}
+
+/// Whether a `class` attribute of `value` is all the editor's, for the block `b`: on the
+/// block's outer element, or on one of the editor's own elements inside it (one whose
+/// class names the block, `wp-block-button__link`), the classes it writes for the
+/// block's attributes; on any other element, only its element classes.
+fn editors_classes(value: &str, b: &BlockMarkup, outer: bool) -> bool {
+    let editors = outer
+        || value
+            .split_ascii_whitespace()
+            .any(|c| c.starts_with("wp-block-"));
+    value.split_ascii_whitespace().all(|c| match editors {
+        true => generated_class(c, b.class_name),
+        false => editor_class(c),
+    })
+}
+
+/// Whether `token` is a class the block editor writes on a block's outer element for
+/// its attributes.
 fn generated_class(token: &str, class_name: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "wp-",
@@ -173,7 +213,7 @@ pub(super) fn encode_quotes(url: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn convert(html: &str, ctx: &HtmlCtx, block: Option<&str>) -> (Value, Losses) {
+fn convert(html: &str, ctx: &HtmlCtx, block: Option<BlockMarkup>) -> (Value, Losses) {
     if html.len() > MAX_HTML {
         return whole(html, ctx, "too-large");
     }
@@ -1065,7 +1105,7 @@ struct Conv<'c, 'a> {
     /// conversion gives up and the body is kept whole.
     nodes: usize,
     /// Markup the block editor wrote, with the block's own `className` (`from_block_html`).
-    block: Option<&'c str>,
+    block: Option<BlockMarkup<'c>>,
     /// Whether an element has been met yet, and whether the one being read is the first:
     /// the block's outer element, whose style is the block's attributes.
     wrapper_seen: bool,
@@ -1176,7 +1216,7 @@ impl Conv<'_, '_> {
                 "code" => &["class"],
                 _ => &[],
             };
-            self.in_wrapper = self.block.is_some() && !self.wrapper_seen;
+            self.in_wrapper = self.block.is_some_and(|b| b.opens) && !self.wrapper_seen;
             self.dropped(attrs, read);
             self.in_wrapper = false;
         }
@@ -1274,12 +1314,10 @@ impl Conv<'_, '_> {
         for a in attrs {
             match (&*a.name.local, self.block) {
                 (name, _) if read.contains(&name) => {}
-                ("style", Some(_)) if self.in_wrapper => {}
+                ("style", Some(b)) if self.in_wrapper && b.styled => {}
                 ("style", _) => self.lose("style"),
-                ("class", Some(own))
-                    if a.value
-                        .split_ascii_whitespace()
-                        .all(|c| generated_class(c, own)) => {}
+                ("id", Some(b)) if self.in_wrapper && b.anchor => {}
+                ("class", Some(b)) if editors_classes(&a.value, &b, self.in_wrapper) => {}
                 ("class", _) => self.lose("class"),
                 ("rel", Some(_))
                     if a.value
@@ -1322,12 +1360,14 @@ impl Conv<'_, '_> {
         if href.is_empty() {
             return None;
         }
+        // The site's own pages are found by the href as written, then it's encoded.
+        let internal = (self.ctx.internal)(href);
         let href = &*encode_quotes(href);
         let mut link = Map::new();
         let FieldKind::RichText { relation_to, .. } = self.ctx.kind else {
             return None;
         };
-        match (self.ctx.internal)(href) {
+        match internal {
             Some(LinkRef::Doc { collection, id }) if relation_to.contains(&collection) => {
                 link.insert(
                     "doc".into(),

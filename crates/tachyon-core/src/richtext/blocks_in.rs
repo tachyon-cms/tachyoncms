@@ -21,8 +21,8 @@ use std::sync::LazyLock;
 use serde_json::{Map, Value, json};
 
 use super::html_in::{
-    GALLERY_IDS, HtmlCtx, ImgRef, Losses, MAX_HTML, RawAs, allows, encode_quotes, from_block_html,
-    from_html, gallery_holds, provider, raw_as, raw_node, web_url, whole,
+    BlockMarkup, GALLERY_IDS, HtmlCtx, ImgRef, Losses, MAX_HTML, RawAs, allows, encode_quotes,
+    from_block_html, from_html, gallery_holds, provider, raw_as, raw_node, web_url, whole,
 };
 use super::{Feature, LinkRef, MAX_NODES, lower_schemes, step, validate};
 use crate::schema::{BlockDef, FieldKind};
@@ -530,6 +530,19 @@ fn set(attrs: &Map<String, Value>, k: &str) -> bool {
         .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)) && v != "")
 }
 
+/// What of `b`'s markup its attributes explain; `opens` when the markup opens it.
+fn markup(b: &WpBlock, opens: bool) -> BlockMarkup<'_> {
+    BlockMarkup {
+        class_name: class_name(b),
+        opens,
+        // What the editor writes as the outer element's style: `style`, and the sizes.
+        styled: ["style", "width", "height", "minHeight"]
+            .iter()
+            .any(|k| set(&b.attrs, k)),
+        anchor: set(&b.attrs, "anchor"),
+    }
+}
+
 fn class_name(b: &WpBlock) -> &str {
     b.attrs
         .get("className")
@@ -645,15 +658,21 @@ impl Conv<'_> {
 
     /// Markup through S5, its nodes added to `out`; `parent` is the block it sits in,
     /// whose attributes explain the classes and style the editor wrote.
-    fn html(&mut self, h: &str, ctx: &HtmlCtx, parent: Option<&WpBlock>, out: &mut Vec<Value>) {
+    fn html(
+        &mut self,
+        h: &str,
+        ctx: &HtmlCtx,
+        parent: Option<(&WpBlock, bool)>,
+        out: &mut Vec<Value>,
+    ) {
         if h.trim().is_empty() {
             return;
         }
         let (doc, losses) = match parent {
-            Some(b) => from_block_html(h, ctx, class_name(b)),
+            Some((b, opens)) => from_block_html(h, ctx, markup(b, opens)),
             None => from_html(h, ctx),
         };
-        self.merge(losses, parent.map(|b| b.name.as_str()));
+        self.merge(losses, parent.map(|(b, _)| b.name.as_str()));
         if let Value::Object(mut doc) = doc
             && let Some(Value::Array(content)) = doc.remove("content")
         {
@@ -672,10 +691,10 @@ impl Conv<'_> {
         top: bool,
         out: &mut Vec<Value>,
     ) {
-        for chunk in chunks {
+        for (i, chunk) in chunks.iter().enumerate() {
             step();
             match chunk {
-                Chunk::Html(h) => self.html(h, ctx, parent, out),
+                Chunk::Html(h) => self.html(h, ctx, parent.map(|p| (p, i == 0)), out),
                 Chunk::Block(b) => self.block(src, b, ctx, depth + 1, top, out),
             }
         }
@@ -838,7 +857,7 @@ impl Conv<'_> {
                     self.lose_in("size", name);
                 }
                 let html = self.flatten(b, &mut others);
-                self.html(&html, &sub, Some(b), out);
+                self.html(&html, &sub, Some((b, true)), out);
                 Mapped::Done
             }
             "gallery" => self.gallery(src, b, ctx, depth, top, out),
@@ -869,7 +888,7 @@ impl Conv<'_> {
             "block" => self.shared(b, ctx, depth, top, out),
             _ => {
                 let html = self.flatten(b, &mut others);
-                self.html(&html, ctx, Some(b), out);
+                self.html(&html, ctx, Some((b, true)), out);
                 Mapped::Done
             }
         };
@@ -914,12 +933,30 @@ impl Conv<'_> {
     fn attr_losses(&mut self, b: &WpBlock) {
         let a = &b.attrs;
         let style = |k: &str| a.get("style").and_then(|s| s.get(k)).is_some();
+        // Style keys counted below; any other is counted as `style`.
+        const STYLE_KEYS: &[&str] = &[
+            "color",
+            "elements",
+            "typography",
+            "spacing",
+            "border",
+            "dimensions",
+            "shadow",
+            "background",
+        ];
+        let other_style = a
+            .get("style")
+            .and_then(Value::as_object)
+            .is_some_and(|o| o.keys().any(|k| !STYLE_KEYS.contains(&k.as_str())));
         let any = |ks: &[&str]| ks.iter().any(|k| set(a, k));
         let mut lost: Vec<&str> = Vec::new();
         if any(&["align", "textAlign", "justification"]) {
             lost.push("alignment");
         }
-        if any(&["textColor", "backgroundColor", "gradient", "borderColor"]) || style("color") {
+        if any(&["textColor", "backgroundColor", "gradient", "borderColor"])
+            || style("color")
+            || style("elements")
+        {
             lost.push("colour");
         }
         if any(&["fontSize", "fontFamily"]) || style("typography") {
@@ -928,7 +965,7 @@ impl Conv<'_> {
         if a.get("dropCap") == Some(&Value::Bool(true)) {
             lost.push("drop-cap");
         }
-        if set(a, "layout") {
+        if set(a, "layout") || set(a, "hasFixedLayout") {
             lost.push("layout");
         }
         if set(a, "verticalAlignment") {
@@ -939,6 +976,9 @@ impl Conv<'_> {
             .any(|k| style(k))
         {
             lost.push("spacing");
+        }
+        if style("background") {
+            lost.push("background");
         }
         if set(a, "anchor") {
             lost.push("anchor");
@@ -954,7 +994,7 @@ impl Conv<'_> {
                 _ => custom = true,
             }
         }
-        if variant {
+        if variant || other_style {
             lost.push("style");
         }
         if custom {
@@ -972,13 +1012,13 @@ impl Conv<'_> {
         }
         if !b.inner.iter().any(|c| matches!(c, Chunk::Block(_))) {
             let html = own_html(b);
-            return self.html(&html, ctx, Some(b), out);
+            return self.html(&html, ctx, Some((b, true)), out);
         }
         let mut kids = Vec::new();
         for chunk in &b.inner {
             step();
             match chunk {
-                Chunk::Html(h) => self.html(strip_quote_tags(h), ctx, Some(b), &mut kids),
+                Chunk::Html(h) => self.html(strip_quote_tags(h), ctx, Some((b, false)), &mut kids),
                 Chunk::Block(n) => self.block(src, n, ctx, depth + 1, false, &mut kids),
             }
         }
@@ -1014,12 +1054,18 @@ impl Conv<'_> {
             self.lose_in("whitespace", &b.name);
         }
         let body = body.replace("\r\n", "\n").replace('\n', "<br>");
-        self.html(&format!("<p>{body}</p>"), ctx, Some(b), out);
+        self.html(&format!("<p>{body}</p>"), ctx, Some((b, false)), out);
     }
 
     /// The text of markup `html`, a caption or a button, read for `block`: marks dropped
     /// and counted (`marks` names the loss), anything but text dropped and counted.
-    fn text_of(&mut self, html: &str, ctx: &HtmlCtx, b: &WpBlock, marks: &str) -> (String, Value) {
+    fn text_of(
+        &mut self,
+        html: &str,
+        ctx: &HtmlCtx,
+        (b, opens): (&WpBlock, bool),
+        marks: &str,
+    ) -> (String, Value) {
         let (doc, losses) = from_block_html(
             html,
             &HtmlCtx {
@@ -1027,7 +1073,7 @@ impl Conv<'_> {
                 images: &|_| None,
                 internal: ctx.internal,
             },
-            class_name(b),
+            markup(b, opens),
         );
         // What wasn't text is counted once, as `content`, not as each element it was.
         let mut kept = Losses::default();
@@ -1053,7 +1099,12 @@ impl Conv<'_> {
     /// The caption of `b` from the last `<figcaption>` in its own markup `own`.
     fn caption(&mut self, own: &str, b: &WpBlock, ctx: &HtmlCtx) -> Option<String> {
         let (_, inner) = figcaption(own)?;
-        let (text, _) = self.text_of(&format!("<p>{}</p>", &own[inner]), ctx, b, "caption-format");
+        let (text, _) = self.text_of(
+            &format!("<p>{}</p>", &own[inner]),
+            ctx,
+            (b, false),
+            "caption-format",
+        );
         (!text.is_empty()).then_some(text)
     }
 
@@ -1146,7 +1197,7 @@ impl Conv<'_> {
             if let Some((whole, _)) = figcaption(&own) {
                 own.replace_range(whole, "");
             }
-            self.html(&own, ctx, Some(b), out);
+            self.html(&own, ctx, Some((b, true)), out);
         }
         for n in others {
             self.block(src, n, ctx, depth + 1, top, out);
@@ -1212,7 +1263,7 @@ impl Conv<'_> {
     ) -> Option<Value> {
         let has = |f: &str| sub.iter().any(|s| s.name == f);
         let html = self.flatten(n, others);
-        let (text, doc) = self.text_of(&html, ctx, n, "text-format");
+        let (text, doc) = self.text_of(&html, ctx, (n, true), "text-format");
         let mut links: Vec<Value> = Vec::new();
         super::each_node(&doc, &mut |node| {
             for m in node["marks"].as_array().into_iter().flatten() {
@@ -1284,7 +1335,7 @@ impl Conv<'_> {
         }
         // The frame the editor writes around buttons holds nothing; anything else stays.
         if b.name == "core/buttons" {
-            self.html(&own_html(b), ctx, Some(b), out);
+            self.html(&own_html(b), ctx, Some((b, true)), out);
         }
         for n in others {
             self.block(src, n, ctx, depth + 1, top, out);
@@ -1323,12 +1374,18 @@ impl Conv<'_> {
             internal: ctx.internal,
         };
         let mut rows = Vec::new();
-        for chunk in &b.inner {
+        for (i, chunk) in b.inner.iter().enumerate() {
             step();
             let mut content = Vec::new();
             let mut row = Map::new();
             match chunk {
-                Chunk::Html(h) => self.html(h, &inner, Some(b), &mut content),
+                Chunk::Html(h) => {
+                    self.html(h, &inner, Some((b, i == 0)), &mut content);
+                    // Markup between columns is a column of its own.
+                    if i > 0 && !content.is_empty() {
+                        self.lose_in("layout", &b.name);
+                    }
+                }
                 Chunk::Block(n)
                     if n.name == "core/column" && !n.whole && depth < MAX_BLOCK_DEPTH =>
                 {
@@ -1425,11 +1482,11 @@ impl Conv<'_> {
             images: &images,
             internal: ctx.internal,
         };
-        for chunk in &b.inner {
+        for (i, chunk) in b.inner.iter().enumerate() {
             step();
             match chunk {
-                Chunk::Html(h) if cover => self.cover_html(h, ctx, b, out),
-                Chunk::Html(h) => self.html(h, &media, Some(b), out),
+                Chunk::Html(h) if cover => self.cover_html(h, ctx, (b, i == 0), out),
+                Chunk::Html(h) => self.html(h, &media, Some((b, i == 0)), out),
                 Chunk::Block(n) => self.block(src, n, ctx, depth + 1, top, out),
             }
         }
@@ -1438,7 +1495,13 @@ impl Conv<'_> {
     /// A cover's own markup through S5, its background left out: the image or video the
     /// editor wrote from the cover's `url` and the span that dims it (counted, as
     /// `background` and `overlay`, from its attributes).
-    fn cover_html(&mut self, h: &str, ctx: &HtmlCtx, b: &WpBlock, out: &mut Vec<Value>) {
+    fn cover_html(
+        &mut self,
+        h: &str,
+        ctx: &HtmlCtx,
+        (b, opens): (&WpBlock, bool),
+        out: &mut Vec<Value>,
+    ) {
         const MARK: &str = "wp-block-cover__";
         if h.trim().is_empty() {
             return;
@@ -1455,7 +1518,7 @@ impl Conv<'_> {
             images: &images,
             internal: ctx.internal,
         };
-        let (doc, mut losses) = from_block_html(h, &sub, class_name(b));
+        let (doc, mut losses) = from_block_html(h, &sub, markup(b, opens));
         let Value::Object(mut doc) = doc else { return };
         let Some(Value::Array(content)) = doc.remove("content") else {
             return;

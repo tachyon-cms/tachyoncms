@@ -270,6 +270,7 @@
     "colour:core/separator": 1,
     "drop-cap:core/paragraph": 1,
     "font:core/paragraph": 1,
+    "layout:core/table": 1,
     "pullquote-style:core/pullquote": 1,
     "unwrapped:cite": 2
   },
