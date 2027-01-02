@@ -1605,3 +1605,163 @@ async fn a_nul_in_a_transfer_query_is_refused_not_a_fault(pool: PgPool) {
         );
     }
 }
+
+/// A real import of `many()` paused after its first batch of 50; its id.
+async fn paused_after_one_batch(site: &Site) -> String {
+    let mut schema = products(site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(site, &site.admin, &many(), &options, false).await;
+    let (first, second) = (
+        tachyon_api::pause_next_batch(id.parse().unwrap()),
+        tachyon_api::pause_next_batch(id.parse().unwrap()),
+    );
+    assert_eq!(run(&site.admin, &id).await.status, 202);
+    due_now(&site.pool).await;
+    first.reached().await;
+    first.resume();
+    second.reached().await;
+    schema["fields"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "colour", "type": "text"}));
+    ok(
+        &site.admin,
+        "PUT",
+        "/api/admin/collections/products",
+        Some(json!({"schema": schema})),
+    )
+    .await;
+    second.resume();
+    common::run_due(&site.pool).await;
+    assert_eq!(transfer(&site.admin, &id).await["state"], "paused");
+    id
+}
+
+/// The id of the document the first created ledger row of `id` names.
+async fn first_created(site: &Site, id: &str) -> Uuid {
+    let rows = ledger(&site.admin, id, "real").await;
+    let r = rows.iter().find(|r| r["outcome"] == "created").unwrap();
+    r["document"].as_str().unwrap().parse().unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn undo_holds_a_document_from_its_check_to_its_trashing(pool: PgPool) {
+    let site = site_with(&pool, batched()).await;
+    let id = paused_after_one_batch(&site).await;
+    let doc = first_created(&site, &id).await;
+    let pause = tachyon_api::pause_next_undo(doc);
+    let (app, uri) = (
+        site.admin.clone(),
+        format!("/api/admin/transfers/{id}/undo"),
+    );
+    let undo = tokio::spawn(async move { call(&app, "POST", &uri, None).await });
+    pause.reached().await;
+    // Someone saves the document after undo found it unchanged: the save waits.
+    let edit = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            sqlx::query(
+                "UPDATE documents SET updated_at = now() + interval '1 minute' WHERE id = $1",
+            )
+            .bind(doc)
+            .execute(&pool)
+            .await
+            .unwrap();
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !edit.is_finished(),
+        "the save went between undo's check and its trashing"
+    );
+    pause.resume();
+    let res = undo.await.unwrap();
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["trashed"], 50, "{}", res.json);
+    edit.await.unwrap();
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_import_cant_resume_while_its_undo_runs(pool: PgPool) {
+    let site = site_with(&pool, batched()).await;
+    let id = paused_after_one_batch(&site).await;
+    let doc = first_created(&site, &id).await;
+    let pause = tachyon_api::pause_next_undo(doc);
+    let (app, uri) = (
+        site.admin.clone(),
+        format!("/api/admin/transfers/{id}/undo"),
+    );
+    let undo = tokio::spawn(async move { call(&app, "POST", &uri, None).await });
+    pause.reached().await;
+    let resume = format!("/api/admin/transfers/{id}/resume");
+    let res = call(&site.admin, "POST", &resume, None).await;
+    assert_eq!(res.status, 409, "{}", res.json);
+    assert_eq!(res.json["code"], "undoing", "{}", res.json);
+    let again = call(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/undo"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        again.status, 409,
+        "a second undo waits its turn: {}",
+        again.json
+    );
+    assert_eq!(again.json["code"], "undoing");
+    pause.resume();
+    assert_eq!(undo.await.unwrap().json["trashed"], 50);
+    let res = call(&site.admin, "POST", &resume, None).await;
+    assert_eq!(res.status, 202, "once undo's done it may: {}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn undo_refuses_a_document_whose_write_time_isnt_known(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &site.admin, &csv_of(&["S-1,One,1"]), &options, true).await;
+    sqlx::query("UPDATE transfer_rows SET written_at = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE transfers SET finished_at = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let uri = format!("/api/admin/transfers/{id}/undo");
+    let res = ok(&site.admin, "POST", &uri, None).await;
+    assert_eq!(res["trashed"], 0, "{res}");
+    assert_eq!(res["refused"].as_array().unwrap().len(), 1, "{res}");
+    let res = ok(&site.admin, "POST", &format!("{uri}?force=true"), None).await;
+    assert_eq!(res["trashed"], 1, "{res}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_ledger_row_is_timed_by_its_documents_write(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    import(
+        &site,
+        &site.admin,
+        &csv_of(&["S-1,One,1", "S-2,Two,2"]),
+        &options,
+        true,
+    )
+    .await;
+    let dry: i64 = count(
+        &pool,
+        "SELECT count(*) FROM transfer_rows WHERE pass = 'dry' AND written_at IS NOT NULL",
+    )
+    .await;
+    assert_eq!(dry, 0, "a dry run wrote nothing");
+    let off: i64 = count(
+        &pool,
+        "SELECT count(*) FROM transfer_rows r JOIN documents d ON d.id = r.document_id
+         WHERE r.pass = 'real' AND r.written_at IS DISTINCT FROM d.updated_at",
+    )
+    .await;
+    assert_eq!(off, 0);
+}

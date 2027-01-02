@@ -58,7 +58,7 @@ pub use admin::{AdminFile, AdminFiles};
 pub use auth::{AuthConfig, AuthState};
 pub use collections::{SKIP_REFUSED, check_upload};
 #[doc(hidden)]
-pub use documents::{Pause, pause_next_create, pause_next_update};
+pub use documents::{Pause, pause_next_create, pause_next_undo, pause_next_update};
 pub use error::ApiError;
 #[doc(hidden)]
 pub use import::batch::pause_next_batch;

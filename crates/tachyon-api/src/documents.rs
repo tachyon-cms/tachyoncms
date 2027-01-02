@@ -815,6 +815,13 @@ pub fn pause_next_create(id: Uuid) -> Arc<Pause> {
     pause_next("create", id)
 }
 
+/// Pauses the next undo of document `id`, once it's locked and judged unchanged, just
+/// before it's trashed.
+#[doc(hidden)]
+pub fn pause_next_undo(id: Uuid) -> Arc<Pause> {
+    pause_next("undo", id)
+}
+
 /// Pauses the next `kind` write of document `id` where it calls `paused`.
 pub(crate) fn pause_next(kind: &'static str, id: Uuid) -> Arc<Pause> {
     let pause = Arc::new(Pause::default());

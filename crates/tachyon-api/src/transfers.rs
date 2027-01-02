@@ -712,6 +712,9 @@ pub async fn dry_run(
     })
     .await?;
     if !started {
+        if transfers::undoing(&state.pool, t.id).await? {
+            return Err(undoing());
+        }
         return Err(match t.state.as_str() {
             "running" | "dry_running" => running(),
             _ => ApiError::Conflict("This import has run; resume it instead.".into()).coded("ran"),
@@ -1049,6 +1052,9 @@ pub async fn run(
     })
     .await?;
     if !started {
+        if transfers::undoing(&state.pool, t.id).await? {
+            return Err(undoing());
+        }
         return Err(changed(
             "There's no finished dry run to run. Dry-run again.",
         ));
@@ -1161,6 +1167,9 @@ pub async fn resume(
     })
     .await?;
     if !resumed {
+        if transfers::undoing(&state.pool, t.id).await? {
+            return Err(undoing());
+        }
         return Err(running());
     }
     accepted(&state, &access, t.id).await
@@ -1189,80 +1198,16 @@ pub async fn undo(
     let Query(q) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let force = q.force.unwrap_or(false);
     let (t, access) = visible(&state, principal, &id).await?;
-    if matches!(t.state.as_str(), "running" | "dry_running") {
-        return Err(running());
+    // Held while it trashes, so no run or resume writes under it [S5].
+    if let Some(now) = transfers::undo_begin(&state.pool, t.id).await? {
+        return Err(match now.as_str() {
+            "running" | "dry_running" => running(),
+            _ => undoing(),
+        });
     }
-    let mut trashed = 0u64;
-    let mut refused: Vec<(Arc<Collection>, Uuid, String)> = Vec::new();
-    let mut after: Option<(i32, String)> = None;
-    loop {
-        let page = transfers::rows_after(
-            &state.pool,
-            t.id,
-            "real",
-            Some("created"),
-            after.as_ref().map(|(s, p)| (*s, p.as_str())),
-            REPORT_PAGE,
-        )
-        .await?;
-        for r in &page {
-            let (Some(cid), Some(doc)) = (r.collection_id, r.document_id) else {
-                continue;
-            };
-            let Some(c) = state.schemas.get_by_id(cid) else {
-                continue;
-            };
-            let a = access.fresh();
-            let ctx = crate::write::WriteCtx {
-                state: &state,
-                access: &a,
-            };
-            let check = crate::params::LockCheck { token: None };
-            let done = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
-                // The import's own write time, not the transfer's end: a paused one
-                // has none, and a later edit made mid-import counts too.
-                let written = match force {
-                    true => None,
-                    false => transfers::written_at_in(tx, t.id, "real", &r.phase, r.seq)
-                        .await?
-                        .or(t.finished_at),
-                };
-                if let Some(written) = written {
-                    let copy = a.write_copy(&c)?;
-                    let now = tachyon_db::documents::get(&mut *tx, c.id, doc, copy).await?;
-                    if now.updated_at > written {
-                        return Err(ApiError::Conflict(
-                            "This document changed since the import; undo with force to trash it anyway."
-                                .into(),
-                        )
-                        .coded("changed"));
-                    }
-                }
-                crate::write::trash_in(tx, &ctx, &c, doc, Some(&check)).await?;
-                Ok(End::Commit(()))
-            })
-            .await;
-            let d = crate::versions::Doc {
-                c: c.clone(),
-                id: doc,
-            };
-            match crate::locks::named(&state, &a, &d, done).await {
-                Ok(()) => trashed += 1,
-                Err(ApiError::NotFound) => {}
-                Err(e) => {
-                    let (_, problem) = e.problem();
-                    let message = problem["detail"]
-                        .as_str()
-                        .unwrap_or("This document can't be moved to the Trash.");
-                    refused.push((c.clone(), doc, message.to_owned()));
-                }
-            }
-        }
-        match page.last() {
-            Some(r) if page.len() as i64 == REPORT_PAGE => after = Some((r.seq, r.phase.clone())),
-            _ => break,
-        }
-    }
+    let undone = undo_all(&state, &t, &access, force).await;
+    transfers::undo_end(&state.pool, t.id).await?;
+    let (trashed, refused) = undone?;
     let mut titles: HashMap<Uuid, Value> = HashMap::new();
     for (c, doc, _) in &refused {
         if let Some(read) = access.title_readable(c) {
@@ -1280,6 +1225,99 @@ pub async fn undo(
         .map(|(_, doc, message)| json!({"id": doc, "title": titles.get(doc), "message": message}))
         .collect();
     Ok(Json(json!({"trashed": trashed, "refused": refused})))
+}
+
+/// Undo's work, while it holds transfer `t`: each created document trashed, or why not.
+async fn undo_all(
+    state: &AppState,
+    t: &Transfer,
+    access: &Access,
+    force: bool,
+) -> Result<(u64, Vec<(Arc<Collection>, Uuid, String)>), ApiError> {
+    let mut trashed = 0u64;
+    let mut refused: Vec<(Arc<Collection>, Uuid, String)> = Vec::new();
+    let mut after: Option<(i32, String)> = None;
+    loop {
+        transfers::undo_renew(&state.pool, t.id).await?;
+        let page = transfers::rows_after(
+            &state.pool,
+            t.id,
+            "real",
+            Some("created"),
+            after.as_ref().map(|(s, p)| (*s, p.as_str())),
+            REPORT_PAGE,
+        )
+        .await?;
+        for r in &page {
+            let (Some(cid), Some(doc)) = (r.collection_id, r.document_id) else {
+                continue;
+            };
+            let Some(c) = state.schemas.get_by_id(cid) else {
+                continue;
+            };
+            let a = access.fresh();
+            let ctx = crate::write::WriteCtx { state, access: &a };
+            let check = crate::params::LockCheck { token: None };
+            let done = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+                if !force {
+                    // Locked before it's judged, so no save lands between the two [S4].
+                    tachyon_db::documents::lock_for_delete_in(tx, c.id, doc).await?;
+                    // The import's own write time, not the transfer's end: a paused one
+                    // has none, and a later edit made mid-import counts too.
+                    let written = transfers::written_at_in(tx, t.id, "real", &r.phase, r.seq)
+                        .await?
+                        .or(t.finished_at);
+                    let copy = a.write_copy(&c)?;
+                    let now = tachyon_db::documents::get(&mut *tx, c.id, doc, copy).await?;
+                    match written {
+                        Some(w) if now.updated_at <= w => {}
+                        Some(_) => {
+                            return Err(ApiError::Conflict(
+                                "This document changed since the import; undo with force to trash it anyway."
+                                    .into(),
+                            )
+                            .coded("changed"));
+                        }
+                        None => {
+                            return Err(ApiError::Conflict(
+                                "When the import wrote this document isn't known; undo with force to trash it anyway."
+                                    .into(),
+                            )
+                            .coded("changed"));
+                        }
+                    }
+                }
+                crate::documents::paused("undo", doc).await;
+                crate::write::trash_in(tx, &ctx, &c, doc, Some(&check)).await?;
+                Ok(End::Commit(()))
+            })
+            .await;
+            let d = crate::versions::Doc {
+                c: c.clone(),
+                id: doc,
+            };
+            match crate::locks::named(state, &a, &d, done).await {
+                Ok(()) => trashed += 1,
+                Err(ApiError::NotFound) => {}
+                Err(e) => {
+                    let (_, problem) = e.problem();
+                    let message = problem["detail"]
+                        .as_str()
+                        .unwrap_or("This document can't be moved to the Trash.");
+                    refused.push((c.clone(), doc, message.to_owned()));
+                }
+            }
+        }
+        match page.last() {
+            Some(r) if page.len() as i64 == REPORT_PAGE => after = Some((r.seq, r.phase.clone())),
+            _ => return Ok((trashed, refused)),
+        }
+    }
+}
+
+fn undoing() -> ApiError {
+    ApiError::Conflict("An undo of this import is running; wait for it to end.".into())
+        .coded("undoing")
 }
 
 fn running() -> ApiError {

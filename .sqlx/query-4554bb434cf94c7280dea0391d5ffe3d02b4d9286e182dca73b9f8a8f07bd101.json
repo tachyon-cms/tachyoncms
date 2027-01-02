@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT undo_until > now() AS \"held!\" FROM transfers\n           WHERE tenant_id = $1 AND id = $2 AND undo_until IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "held!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4554bb434cf94c7280dea0391d5ffe3d02b4d9286e182dca73b9f8a8f07bd101"
+}
