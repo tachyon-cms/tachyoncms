@@ -1,0 +1,47 @@
+{
+  "doc": {
+    "content": [
+      {
+        "attrs": {
+          "blockType": "gallery",
+          "fields": {
+            "caption": "The harbour & market",
+            "images": [
+              "0199d5c4-0000-7000-8000-000000000032",
+              "0199d5c4-0000-7000-8000-000000000034"
+            ]
+          }
+        },
+        "type": "block"
+      },
+      {
+        "attrs": {
+          "blockType": "gallery",
+          "fields": {
+            "images": [
+              "0199d5c4-0000-7000-8000-000000000033",
+              "0199d5c4-0000-7000-8000-000000000032"
+            ]
+          }
+        },
+        "type": "block"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "columns:core/gallery": 1,
+    "crop:core/gallery": 1,
+    "gallery-image": 1
+  },
+  "seen": {
+    "core/gallery": [
+      2,
+      0
+    ],
+    "core/image": [
+      3,
+      0
+    ]
+  }
+}

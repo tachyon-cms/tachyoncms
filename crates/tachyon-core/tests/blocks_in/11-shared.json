@@ -1,0 +1,62 @@
+{
+  "doc": {
+    "content": [
+      {
+        "content": [
+          {
+            "text": "Like this? ",
+            "type": "text"
+          },
+          {
+            "marks": [
+              {
+                "type": "bold"
+              }
+            ],
+            "text": "Subscribe",
+            "type": "text"
+          },
+          {
+            "text": " for more.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      },
+      {
+        "attrs": {
+          "blockType": "html",
+          "fields": {
+            "code": "<!-- wp:block {\"ref\":31} /-->"
+          }
+        },
+        "type": "block"
+      },
+      {
+        "attrs": {
+          "blockType": "html",
+          "fields": {
+            "code": "<!-- wp:block {\"ref\":99} /-->"
+          }
+        },
+        "type": "block"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "shared-block": 2,
+    "shared-block-loop": 1,
+    "shared-block-missing": 1
+  },
+  "seen": {
+    "core/block": [
+      4,
+      3
+    ],
+    "core/paragraph": [
+      1,
+      0
+    ]
+  }
+}

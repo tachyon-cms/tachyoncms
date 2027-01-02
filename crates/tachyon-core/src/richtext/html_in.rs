@@ -42,7 +42,7 @@ const WORK_BASE: usize = 1 << 20;
 /// How much input goes to the parser between checks of the limits.
 const CHUNK: usize = 4 << 10;
 /// How many attachment IDs one `[gallery]` may name.
-const GALLERY_IDS: usize = 1_000;
+pub(super) const GALLERY_IDS: usize = 1_000;
 
 /// An image in a body, for the import to match with a file it brought in (S9): the
 /// `src`, `alt` and `class` of an `<img>`, or an attachment ID from a `[gallery]`.
@@ -157,7 +157,7 @@ pub fn from_html(html: &str, ctx: &HtmlCtx) -> (Value, Losses) {
 }
 
 /// The whole of `html` as one raw node, lost as `kind`.
-fn whole(html: &str, ctx: &HtmlCtx, kind: &str) -> (Value, Losses) {
+pub(super) fn whole(html: &str, ctx: &HtmlCtx, kind: &str) -> (Value, Losses) {
     let mut losses = Losses::default();
     losses.add(kind, 1);
     let text = html.replace('\0', "\u{fffd}");
@@ -176,20 +176,20 @@ fn whole(html: &str, ctx: &HtmlCtx, kind: &str) -> (Value, Losses) {
 /// How markup with no node is kept: an `html` block when the field offers one, else a
 /// code block, else the markup as text. Both stand-ins show it, never run it.
 #[derive(Clone, Copy, PartialEq)]
-enum RawAs {
+pub(super) enum RawAs {
     Block,
     Code,
     Text,
 }
 
-fn allows(kind: &FieldKind, f: Feature) -> bool {
+pub(super) fn allows(kind: &FieldKind, f: Feature) -> bool {
     match kind {
         FieldKind::RichText { features, .. } => features.as_ref().is_none_or(|fs| fs.contains(&f)),
         _ => false,
     }
 }
 
-fn raw_as(kind: &FieldKind) -> RawAs {
+pub(super) fn raw_as(kind: &FieldKind) -> RawAs {
     let html_block = kind
         .block("html")
         .is_some_and(|b| b.fields.iter().any(|f| f.name == "code"));
@@ -202,7 +202,7 @@ fn raw_as(kind: &FieldKind) -> RawAs {
     }
 }
 
-fn raw_node(how: RawAs, markup: String) -> Value {
+pub(super) fn raw_node(how: RawAs, markup: String) -> Value {
     match how {
         RawAs::Block => {
             json!({"type": "block", "attrs": {"blockType": "html", "fields": {"code": markup}}})
@@ -960,7 +960,7 @@ const PROVIDERS: &[(&str, &str)] = &[
 ];
 
 /// An `http(s)` URL a link or an embed may hold.
-fn web_url(url: &str) -> bool {
+pub(super) fn web_url(url: &str) -> bool {
     safe_href(url)
         && ["http://", "https://"].iter().any(|p| {
             url.get(..p.len())
@@ -969,7 +969,7 @@ fn web_url(url: &str) -> bool {
 }
 
 /// The provider WordPress would embed `url` from, if it would.
-fn provider(url: &str) -> Option<&'static str> {
+pub(super) fn provider(url: &str) -> Option<&'static str> {
     if !web_url(url) {
         return None;
     }
@@ -1649,19 +1649,7 @@ impl Conv<'_, '_> {
         marks: &mut Vec<Value>,
         depth: usize,
     ) {
-        // The collection the block's `images` field holds files from: only those fit.
-        let holds = self
-            .ctx
-            .kind
-            .block("gallery")
-            .filter(|_| self.allows(Feature::Block))
-            .and_then(|b| b.fields.iter().find(|f| f.name == "images"))
-            .and_then(|f| match &f.kind {
-                FieldKind::Upload { relation_to, .. } if !relation_to.is_polymorphic() => {
-                    relation_to.targets().first().map(|t| (*t).to_owned())
-                }
-                _ => None,
-            });
+        let holds = gallery_holds(self.ctx.kind);
         let mut seen = std::collections::HashSet::new();
         let ids: Vec<u64> = attr(attrs, "ids")
             .unwrap_or("")
@@ -1741,6 +1729,20 @@ fn n_attrs<'t>(n: NodeRef<'t, DNode>) -> &'t [Attribute] {
         DNode::Element { attrs, .. } => attrs,
         _ => &[],
     }
+}
+
+/// The collection a `gallery` block's `images` field holds files from, when the field
+/// takes that block: only files from there fit.
+pub(super) fn gallery_holds(kind: &FieldKind) -> Option<String> {
+    kind.block("gallery")
+        .filter(|_| allows(kind, Feature::Block))
+        .and_then(|b| b.fields.iter().find(|f| f.name == "images"))
+        .and_then(|f| match &f.kind {
+            FieldKind::Upload { relation_to, .. } if !relation_to.is_polymorphic() => {
+                relation_to.targets().first().map(|t| (*t).to_owned())
+            }
+            _ => None,
+        })
 }
 
 fn embed_node(url: &str, provider: Option<&str>) -> Value {

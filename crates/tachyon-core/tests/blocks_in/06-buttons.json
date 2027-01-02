@@ -1,0 +1,44 @@
+{
+  "doc": {
+    "content": [
+      {
+        "attrs": {
+          "blockType": "buttons",
+          "fields": {
+            "buttons": [
+              {
+                "newTab": true,
+                "text": "Get in touch",
+                "url": "https://example.com/contact/"
+              },
+              {
+                "text": "Unsafe"
+              },
+              {
+                "text": "No link"
+              }
+            ]
+          }
+        },
+        "type": "block"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "colour:core/button": 1,
+    "layout:core/buttons": 1,
+    "style:core/button": 1,
+    "unsafe-link": 1
+  },
+  "seen": {
+    "core/button": [
+      3,
+      0
+    ],
+    "core/buttons": [
+      1,
+      0
+    ]
+  }
+}

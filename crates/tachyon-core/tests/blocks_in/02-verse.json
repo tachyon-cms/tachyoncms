@@ -1,0 +1,56 @@
+{
+  "doc": {
+    "content": [
+      {
+        "content": [
+          {
+            "text": "Salt on the ",
+            "type": "text"
+          },
+          {
+            "marks": [
+              {
+                "type": "italic"
+              }
+            ],
+            "text": "rope",
+            "type": "text"
+          },
+          {
+            "text": ",",
+            "type": "text"
+          },
+          {
+            "type": "hardBreak"
+          },
+          {
+            "text": "tide on the stone.",
+            "type": "text"
+          },
+          {
+            "type": "hardBreak"
+          },
+          {
+            "type": "hardBreak"
+          },
+          {
+            "text": "And the gulls.",
+            "type": "text"
+          }
+        ],
+        "type": "paragraph"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {
+    "font:core/verse": 1,
+    "whitespace:core/verse": 1
+  },
+  "seen": {
+    "core/verse": [
+      1,
+      0
+    ]
+  }
+}

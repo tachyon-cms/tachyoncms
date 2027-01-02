@@ -1,0 +1,23 @@
+{
+  "doc": {
+    "content": [
+      {
+        "attrs": {
+          "blockType": "html",
+          "fields": {
+            "code": "<div class=\"raw\">Raw <b>HTML</b> &amp; a <script>alert(1)</script></div>"
+          }
+        },
+        "type": "block"
+      }
+    ],
+    "type": "doc"
+  },
+  "losses": {},
+  "seen": {
+    "core/html": [
+      1,
+      1
+    ]
+  }
+}
