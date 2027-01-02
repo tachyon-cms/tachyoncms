@@ -1,12 +1,14 @@
 //! What an uploaded source file is, and its preview: gzip by its magic bytes, then the
 //! format by its first bytes once uncompressed [M20], archives refused [A9].
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use flate2::read::MultiGzDecoder;
 use serde::de::{DeserializeSeed, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
+use tachyon_import::wxr;
 
 use crate::ApiError;
 
@@ -131,13 +133,39 @@ pub(crate) fn check_gzip(path: &Path, cap: u64) -> Result<(), ApiError> {
 /// What a person sees before mapping: `{columns, rows}` with the first five rows. A CSV's
 /// columns are its header and each row a list of cells in their order; JSON's columns are
 /// the keys of its first 100 objects, in the order first seen, and each row an object.
+/// A WordPress export's is its site and item counts by post type, from the whole file: a
+/// gzipped one has passed `check_gzip` first.
 pub(crate) fn preview(path: &Path, format: Format, gzip: bool) -> Result<Value, ApiError> {
+    if format == Format::Wxr {
+        return wxr_preview(BufReader::new(open(path, gzip)?));
+    }
     let read = open(path, gzip)?.take(PREVIEW_BYTES);
     match format {
         Format::Csv => csv_preview(BufReader::new(read)),
-        Format::Json | Format::Ndjson => json_preview(read, format),
-        Format::Wxr => Err(ApiError::Internal("a WXR preview isn't made here".into())),
+        _ => json_preview(read, format),
     }
+}
+
+fn wxr_preview(read: impl BufRead) -> Result<Value, ApiError> {
+    let mut site = wxr::Site::default();
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for item in wxr::Reader::new(read) {
+        match item {
+            Ok(wxr::Item::Site(s)) => site = s,
+            Ok(wxr::Item::Post(p)) => *counts.entry(p.post_type).or_default() += 1,
+            Ok(_) => {}
+            Err(e) => {
+                return Err(ApiError::Validation(vec![tachyon_core::FieldError {
+                    path: "file".into(),
+                    message: format!("This WordPress export can't be read: {e}"),
+                }]));
+            }
+        }
+    }
+    Ok(
+        json!({"title": site.title, "baseUrl": site.base_site_url, "version": site.version,
+        "counts": counts}),
+    )
 }
 
 fn csv_preview(mut read: impl BufRead) -> Result<Value, ApiError> {
@@ -350,5 +378,26 @@ mod tests {
         );
         let p = preview_of(many.as_bytes(), Format::Json);
         assert_eq!(p["columns"].as_array().unwrap().len(), 100);
+    }
+
+    #[test]
+    fn a_wxr_preview_is_the_site_and_counts_by_type() {
+        let xml = include_bytes!("../../../tachyon-import/tests/fixtures/small.xml");
+        let want = json!({
+            "title": "Harbour Notes",
+            "baseUrl": "https://example.com",
+            "version": "1.2",
+            "counts": {"attachment": 4, "page": 5, "post": 10, "product": 1,
+                "revision": 1, "wp_block": 1},
+        });
+        assert_eq!(preview_of(xml, Format::Wxr), want);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&gz(xml)).unwrap();
+        assert_eq!(preview(file.path(), Format::Wxr, true).unwrap(), want);
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&xml[..xml.len() / 2]).unwrap();
+        let e = preview(file.path(), Format::Wxr, false).unwrap_err();
+        assert_eq!(e.problem().0.as_u16(), 422);
     }
 }
