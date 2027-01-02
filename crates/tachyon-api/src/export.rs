@@ -41,17 +41,21 @@ use crate::{ApiError, AppState, Deadline};
 
 /// A text cell as a spreadsheet may open it safely (#238): one starting `=`, `+`, `-`, `@`,
 /// tab or carriage return, which a spreadsheet would run as a formula, gets a leading `'`;
-/// so does one already starting `'` and one of those, so an import that strips one `'`
-/// gets back exactly what was exported [M18]. Numbers aren't text cells: `-5` stays.
+/// so does one starting any number of `'` and then one of those, so an import that strips
+/// one `'` from such a cell gets back exactly what was exported [M18]. Numbers aren't text
+/// cells: `-5` stays.
 pub(crate) fn escape_cell(s: &str) -> Cow<'_, str> {
-    let trigger = |c: Option<char>| matches!(c, Some('=' | '+' | '-' | '@' | '\t' | '\r'));
-    let mut chars = s.chars();
-    let first = chars.next();
-    if trigger(first) || (first == Some('\'') && trigger(chars.next())) {
-        Cow::Owned(format!("'{s}"))
-    } else {
-        Cow::Borrowed(s)
+    match formula_like(s) {
+        true => Cow::Owned(format!("'{s}")),
+        false => Cow::Borrowed(s),
     }
+}
+
+/// Whether `s` is any number of `'`, then a formula trigger: what `escape_cell` quotes, and
+/// an import's `unescape` unquotes once.
+pub(crate) fn formula_like(s: &str) -> bool {
+    s.trim_start_matches('\'')
+        .starts_with(['=', '+', '-', '@', '\t', '\r'])
 }
 
 /// How a column's values become cells.
@@ -964,6 +968,33 @@ mod tests {
         cols.0.iter().map(|c| c.name.as_str()).collect()
     }
 
+    /// Every cell of up to six characters drawn from quotes, triggers and plain text reads
+    /// back, through an import's `unescape`, as it was before `escape_cell`.
+    #[test]
+    fn escape_and_unescape_are_inverses() {
+        let alphabet = ['\'', '=', '-', '\t', 'x', ' '];
+        let mut cells = vec![String::new()];
+        for _ in 0..6 {
+            let longer: Vec<String> = cells
+                .iter()
+                .flat_map(|c| alphabet.iter().map(move |a| format!("{c}{a}")))
+                .collect();
+            cells.extend(longer);
+        }
+        cells.sort();
+        cells.dedup();
+        for cell in &cells {
+            let escaped = escape_cell(cell);
+            assert_eq!(
+                crate::import::map::unescape(&escaped),
+                cell,
+                "{cell:?} as {escaped:?}"
+            );
+            let trigger = cell.trim_start_matches('\'').starts_with(['=', '-', '\t']);
+            assert_eq!(escaped.len() > cell.len(), trigger, "{cell:?}");
+        }
+    }
+
     #[test]
     fn a_negative_number_is_not_escaped() {
         let c = products();
@@ -1072,6 +1103,9 @@ mod tests {
             ("\tx", "'\tx"),
             ("\rx", "'\rx"),
             ("'=x", "''=x"),
+            ("''=x", "'''=x"),
+            ("'''-x", "''''-x"),
+            ("''x", "''x"),
             ("'x", "'x"),
             ("x", "x"),
             ("", ""),
