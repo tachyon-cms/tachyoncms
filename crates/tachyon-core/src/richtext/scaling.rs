@@ -369,3 +369,78 @@ fn hidden_links_go_back_without_scanning_the_whole_line() {
     assert!(steps <= 12 * n, "{steps} steps for {n} links");
     assert!(took < BOUND, "took {took:?}");
 }
+
+/// Block bodies of the shapes whose reading could go quadratic (S6), at `n` blocks and
+/// half that: twice the blocks, about twice the steps, inside `BOUND`.
+#[test]
+fn from_blocks_scales_linearly() {
+    use super::blocks_in::{MAX_BLOCK_DEPTH, from_blocks};
+    let std_blocks = json!([
+        {"slug": "html", "fields": [{"name": "code", "type": "code", "language": "html"}]},
+        {"slug": "columns", "fields": [{"name": "columns", "type": "array", "fields": [
+            {"name": "width", "type": "text"},
+            {"name": "content", "type": "richText", "relationTo": ["posts"],
+             "blocks": [{"slug": "html", "fields": [{"name": "code", "type": "code"}]}]}]}]}
+    ]);
+    let kind = serde_json::from_value::<Field>(json!({"name": "body", "type": "richText",
+        "relationTo": ["posts"], "blocks": std_blocks}))
+    .unwrap()
+    .kind;
+    let ctx = HtmlCtx {
+        kind: &kind,
+        images: &|_| None,
+        internal: &|_| None,
+    };
+    let reusable = |id: u64| {
+        (id == 1).then(|| "<!-- wp:paragraph --><p>s</p><!-- /wp:paragraph -->".to_owned())
+    };
+    type Body = fn(usize) -> String;
+    let shapes: &[(&str, Body)] = &[
+        ("nested groups", |n| {
+            let deep = MAX_BLOCK_DEPTH + 1;
+            let one = "<!-- wp:group -->".repeat(deep)
+                + "<!-- wp:paragraph --><p>x</p><!-- /wp:paragraph -->"
+                + &"<!-- /wp:group -->".repeat(deep);
+            one.repeat(n / (deep + 1))
+        }),
+        ("columns", |n| {
+            "<!-- wp:columns --><!-- wp:column --><!-- wp:paragraph --><p>x</p>\
+             <!-- /wp:paragraph --><!-- /wp:column --><!-- /wp:columns -->"
+                .repeat(n / 3)
+        }),
+        ("quotes", |n| {
+            "<!-- wp:quote --><blockquote><!-- wp:paragraph --><p>x</p><!-- /wp:paragraph -->\
+             </blockquote><!-- /wp:quote -->"
+                .repeat(n / 2)
+        }),
+        ("shared refs", |n| {
+            "<!-- wp:block {\"ref\":1} /-->".repeat(n)
+        }),
+        ("stray closers", |n| {
+            "<!-- wp:group -->".repeat(n / 2) + &"<!-- /wp:quote -->".repeat(n / 2)
+        }),
+    ];
+    for (name, shape) in shapes {
+        let n = 20_000;
+        let op = |body: &String| {
+            let (doc, losses, _) = from_blocks(body, &ctx, &reusable);
+            assert_eq!(losses.get("invalid"), 0, "{name}");
+            assert_eq!(losses.get("too-large"), 0, "{name}");
+            assert!(validate(&doc, &kind, "body").is_ok(), "{name}");
+        };
+        let full = shape(n);
+        let (took, steps) = measure(&full, &op, 1);
+        let (_, half) = measure(&shape(n / 2), &op, 1);
+        eprintln!("from_blocks on {name}: {took:?} (steps: {steps}, half: {half})");
+        assert!(
+            steps <= 2 * half + 64,
+            "{name}: {half} steps at half size, {steps} at full"
+        );
+        assert!(
+            steps <= 64 * full.len(),
+            "{name}: {steps} steps for {} bytes",
+            full.len()
+        );
+        assert!(took < BOUND, "{name} took {took:?}");
+    }
+}

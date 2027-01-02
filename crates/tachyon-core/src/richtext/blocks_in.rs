@@ -9,17 +9,20 @@
 //! delimiter the pass then steps over or is remembered as finding none, attribute JSON is
 //! capped at `MAX_ATTRS_JSON` and read once, blocks nest at most `MAX_BLOCK_DEPTH` deep
 //! (deeper ones are kept whole, as their markup), and a body of more than `MAX_BLOCKS`
-//! blocks is kept whole. The tree is built on a heap stack, never by recursion.
+//! blocks is kept whole. The tree is built on a heap stack, never by recursion. The tree
+//! holds each block's attributes as parsed JSON for as long as it lives: up to about 20
+//! times the body's size for a body of nothing but small attribute objects.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use serde_json::{Map, Value, json};
 
 use super::html_in::{
-    GALLERY_IDS, HtmlCtx, ImgRef, Losses, MAX_HTML, RawAs, allows, from_html, gallery_holds,
-    provider, raw_as, raw_node, web_url, whole,
+    GALLERY_IDS, HtmlCtx, ImgRef, Losses, MAX_HTML, RawAs, allows, encode_quotes, from_block_html,
+    from_html, gallery_holds, provider, raw_as, raw_node, web_url, whole,
 };
 use super::{Feature, LinkRef, MAX_NODES, lower_schemes, step, validate};
 use crate::schema::{BlockDef, FieldKind};
@@ -297,6 +300,20 @@ const SHARED_BYTES: usize = MAX_HTML;
 /// How deep shared blocks may hold one another.
 const SHARED_DEPTH: usize = 8;
 
+/// Blocks that are HTML at heart and nest inside one another's markup (a list's items,
+/// a list in an item): read with their parent as one piece of markup. Any other block
+/// inside them is mapped on its own, after them.
+const HEART: &[&str] = &[
+    "core/paragraph",
+    "core/heading",
+    "core/list",
+    "core/list-item",
+    "core/code",
+    "core/preformatted",
+    "core/table",
+    "core/separator",
+];
+
 /// Every block name a body held, with how many there were and how many of those were
 /// kept as markup rather than mapped: what the import's review sums up (S6).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -329,10 +346,19 @@ impl BlockSummary {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The markup of each block that gave no node and counted no loss, for the fuzz's
+    /// check that nothing with text in it goes missing unsaid.
+    pub(super) static SILENT: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// `content`, a block editor body, as a rich text value for `ctx.kind`, what didn't carry
 /// over, and the blocks it held. `reusable` gives a shared block's (`wp_block` item's)
-/// content by its ID. Each row of S6's table maps as it says; the loss kinds beyond S5's
-/// (`Losses`) name the block they came from, as `<what>:<block>`:
+/// content by its ID; it's asked once per ID. Each row of S6's table maps as it says;
+/// the loss kinds beyond S5's (`Losses`) name the block they came from, as
+/// `<what>:<block>`:
 ///
 /// - `alignment`, `colour`, `font`, `drop-cap`, `layout`, `vertical-alignment`,
 ///   `spacing`, `style` (an `is-style-*` variant), `class` (a custom class), `anchor`:
@@ -340,20 +366,29 @@ impl BlockSummary {
 /// - `pullquote-style`, `whitespace` (a verse's spaces past its line breaks), `size` and
 ///   `image-link` (an image's), `columns` and `crop` (a gallery's), `aspect-ratio` (an
 ///   embed's), `background` and `overlay` (a cover's), `width` (a column's, unreadable),
-///   `caption-format` (a caption's marks, kept as plain text).
-/// - `block:<name>`: a block with no node, kept as its markup; `dropped:<name>`: `more`,
-///   `nextpage` and `spacer`, which rich text has no use for; `unfit:<name>`: a block
-///   whose mapping the field wouldn't take (nested too deep, a caption too long), kept
-///   as its markup.
+///   `caption-format` (a caption's marks, kept as plain text), `content` (what a caption
+///   or a button held beyond text, such as an image), `text-format` (a button's marks),
+///   `extra-link` (a button's links past its first), `empty` (a button with nothing in
+///   it).
+/// - `block:<name>`: a block with no node, kept as its markup; `kept:<name>`: a block the
+///   field has no node for (no `gallery` block, say, or no image brought in), kept as its
+///   markup; `dropped:<name>`: `more`, `nextpage` and `spacer`, which rich text has no
+///   use for; `unfit:<name>`: a block whose mapping the field wouldn't take (nested too
+///   deep, a caption too long), kept as its markup. A block kept as its markup counts
+///   only why, not what its mapping would have lost.
 /// - `shared-block`: a shared block inlined, no longer shared; `shared-block-missing`,
 ///   `shared-block-loop` (one holding itself, or nested past `SHARED_DEPTH`) and
 ///   `too-large:core/block` (past `SHARED_BYTES`): kept as its comment.
+/// - `internal-link`: a link to one of the site's pages the field (or a button's URL)
+///   can't link to as a document, kept as its old URL.
 /// - And the parser's (`parse_blocks`).
 pub fn from_blocks(
     content: &str,
     ctx: &HtmlCtx,
     reusable: &dyn Fn(u64) -> Option<String>,
 ) -> (Value, Losses, BlockSummary) {
+    #[cfg(test)]
+    SILENT.with(|s| s.borrow_mut().clear());
     let kept_whole = |kind: &str| {
         let (doc, losses) = whole(content, ctx, kind);
         (doc, losses, BlockSummary::default())
@@ -371,6 +406,8 @@ pub fn from_blocks(
         summary: BlockSummary::default(),
         shared_left: SHARED_BYTES,
         expanding: Vec::new(),
+        shared: HashMap::new(),
+        journal: Vec::new(),
     };
     let mut out = Vec::new();
     let mut nodes = 0;
@@ -379,8 +416,10 @@ pub fn from_blocks(
         let before = out.len();
         match chunk {
             Chunk::Html(h) => conv.html(h, ctx, None, &mut out),
-            Chunk::Block(b) => conv.block(content, b, ctx, 1, &mut out),
+            Chunk::Block(b) => conv.block(content, b, ctx, 1, true, &mut out),
         }
+        // Nothing this far out can be taken back.
+        conv.journal.clear();
         nodes += out[before..].iter().map(count).sum::<usize>();
         if nodes > MAX_NODES {
             return kept_whole("too-large");
@@ -410,7 +449,8 @@ fn is_raw(node: &Value) -> bool {
     node["type"] == "block" && node["attrs"]["blockType"] == "html"
 }
 
-/// A rich text kind with every feature, for reading a button's link and text.
+/// A rich text kind with every feature but files and blocks, links to no collection:
+/// what a caption or a button is read as before its text is taken.
 static ANY: LazyLock<FieldKind> = LazyLock::new(|| FieldKind::RichText {
     features: None,
     relation_to: Vec::new(),
@@ -418,16 +458,23 @@ static ANY: LazyLock<FieldKind> = LazyLock::new(|| FieldKind::RichText {
     upload: None,
 });
 
-/// Losses S5 counts on markup the block editor wrote from the block's own attributes
-/// (which are counted instead), or that it wrote around what it holds.
-const NOISE: &[&str] = &[
-    "class",
-    "style",
-    "attribute",
-    "unwrapped:div",
-    "unwrapped:figure",
-    "unwrapped:figcaption",
-];
+/// Losses S5 counts on the elements the block editor wraps a block's content in.
+const NOISE: &[&str] = &["unwrapped:div", "unwrapped:figure", "unwrapped:figcaption"];
+
+/// A shared block asked for: its content, or why it can't be inlined.
+enum Shared {
+    Body(Rc<str>),
+    Missing,
+    /// Past what the budget had left.
+    Large,
+}
+
+/// What mapping a block came to.
+enum Mapped {
+    Done,
+    /// Keep the block as its markup, counting this loss (none when it's been counted).
+    Keep(Option<String>),
+}
 
 struct Conv<'r> {
     reusable: &'r dyn Fn(u64) -> Option<String>,
@@ -437,6 +484,10 @@ struct Conv<'r> {
     shared_left: usize,
     /// The shared blocks being inlined, outermost first.
     expanding: Vec<u64>,
+    shared: HashMap<u64, Shared>,
+    /// Every loss counted since the body's block being mapped began, so a block kept as
+    /// its markup after all can take back what its mapping counted.
+    journal: Vec<(String, u64)>,
 }
 
 /// `ctx`, with every image it's asked about given the attachment ID `id` when the
@@ -479,54 +530,130 @@ fn set(attrs: &Map<String, Value>, k: &str) -> bool {
         .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)) && v != "")
 }
 
-/// The text of `doc`'s text nodes, a break as a space, and whether any carried marks.
-fn plain(v: &Value, out: &mut String, marked: &mut bool) {
+fn class_name(b: &WpBlock) -> &str {
+    b.attrs
+        .get("className")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+/// What `plain` read: the text, whether any of it carried marks, whether anything but
+/// text was left out.
+#[derive(Default)]
+struct Plain {
+    text: String,
+    marked: bool,
+    dropped: bool,
+}
+
+/// The text of `v`'s paragraphs, headings, quotes and lists, a break as a space.
+fn plain(v: &Value, out: &mut Plain) {
     match v["type"].as_str() {
         Some("text") => {
-            out.push_str(v["text"].as_str().unwrap_or(""));
-            *marked |= v.get("marks").is_some();
+            out.text.push_str(v["text"].as_str().unwrap_or(""));
+            out.marked |= v.get("marks").is_some();
+            return;
         }
-        Some("hardBreak") => out.push(' '),
-        Some("paragraph" | "heading") if !out.is_empty() => out.push(' '),
-        _ => {}
+        Some("hardBreak") => return out.text.push(' '),
+        Some("paragraph" | "heading") if !out.text.is_empty() => out.text.push(' '),
+        Some(
+            "doc" | "paragraph" | "heading" | "blockquote" | "bulletList" | "orderedList"
+            | "listItem",
+        ) => {}
+        _ => {
+            out.dropped = true;
+            return;
+        }
     }
     for child in v["content"].as_array().into_iter().flatten() {
         step();
-        plain(child, out, marked);
+        plain(child, out);
     }
 }
 
+/// `h` without the `<figure>` and `<blockquote>` tags a quote's own markup opens and
+/// closes with: the quote is its own node.
+fn strip_quote_tags(h: &str) -> &str {
+    let mut h = h.trim();
+    loop {
+        step();
+        let before = h.len();
+        for tag in ["<blockquote", "<figure"] {
+            if h.starts_with(tag)
+                && let Some(end) = h.find('>')
+            {
+                h = h[end + 1..].trim_start();
+            }
+        }
+        for tag in ["</blockquote>", "</figure>"] {
+            if let Some(rest) = h.strip_suffix(tag) {
+                h = rest.trim_end();
+            }
+        }
+        if h.len() == before {
+            return h;
+        }
+    }
+}
+
+/// Where the last `<figcaption>` in `own` is: its whole element and its content.
+fn figcaption(own: &str) -> Option<(Range<usize>, Range<usize>)> {
+    let at = own.rfind("<figcaption")?;
+    let open = at + own[at..].find('>')? + 1;
+    let close = open + own[open..].find("</figcaption>")?;
+    Some((at..close + "</figcaption>".len(), open..close))
+}
+
+/// `b`'s own markup, outside the blocks it holds, in one piece.
+fn own_html(b: &WpBlock) -> String {
+    b.inner
+        .iter()
+        .filter_map(|c| match c {
+            Chunk::Html(h) => Some(h.as_str()),
+            Chunk::Block(_) => None,
+        })
+        .collect()
+}
+
 impl Conv<'_> {
+    fn add(&mut self, kind: &str, n: u64) {
+        if n > 0 {
+            self.losses.add(kind, n);
+            self.journal.push((kind.to_owned(), n));
+        }
+    }
+
     fn lose(&mut self, kind: &str) {
-        self.losses.add(kind, 1);
+        self.add(kind, 1);
     }
 
     fn lose_in(&mut self, what: &str, block: &str) {
         self.lose(&format!("{what}:{block}"));
     }
 
-    /// `losses` from S5, for markup inside `block` when there is one: the noise the block
-    /// editor writes is left out, and a lost image link is named for the block.
+    /// `losses` from S5, for markup inside `block` when there is one: the wrappers the
+    /// block editor writes are left out, and a lost image link is named for the block.
     fn merge(&mut self, losses: Losses, block: Option<&str>) {
-        let Some(block) = block else {
-            return self.losses.merge(losses);
-        };
         for (kind, n) in losses.iter() {
-            match kind {
-                k if NOISE.contains(&k) => {}
-                "image-link" => self.losses.add(&format!("image-link:{block}"), n),
-                k => self.losses.add(k, n),
+            match (kind, block) {
+                (k, Some(_)) if NOISE.contains(&k) => {}
+                ("image-link", Some(block)) => self.add(&format!("image-link:{block}"), n),
+                (k, _) => self.add(k, n),
             }
         }
     }
 
-    /// Markup through S5, its nodes added to `out`; `block` is the block it sits in.
-    fn html(&mut self, h: &str, ctx: &HtmlCtx, block: Option<&str>, out: &mut Vec<Value>) {
+    /// Markup through S5, its nodes added to `out`; `parent` is the block it sits in,
+    /// whose attributes explain the classes and style the editor wrote.
+    fn html(&mut self, h: &str, ctx: &HtmlCtx, parent: Option<&WpBlock>, out: &mut Vec<Value>) {
         if h.trim().is_empty() {
             return;
         }
-        let (doc, losses) = from_html(h, ctx);
-        self.merge(losses, block);
+        let (doc, losses) = match parent {
+            Some(b) => from_block_html(h, ctx, class_name(b)),
+            None => from_html(h, ctx),
+        };
+        self.merge(losses, parent.map(|b| b.name.as_str()));
         if let Value::Object(mut doc) = doc
             && let Some(Value::Array(content)) = doc.remove("content")
         {
@@ -534,57 +661,98 @@ impl Conv<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn chunks(
         &mut self,
         src: &str,
         chunks: &[Chunk],
         ctx: &HtmlCtx,
         depth: usize,
-        block: Option<&str>,
+        parent: Option<&WpBlock>,
+        top: bool,
         out: &mut Vec<Value>,
     ) {
         for chunk in chunks {
             step();
             match chunk {
-                Chunk::Html(h) => self.html(h, ctx, block, out),
-                Chunk::Block(b) => self.block(src, b, ctx, depth + 1, out),
+                Chunk::Html(h) => self.html(h, ctx, parent, out),
+                Chunk::Block(b) => self.block(src, b, ctx, depth + 1, top, out),
             }
         }
     }
 
     /// `b`, read from `src`, at `depth` (the body's own blocks are 1 deep), added to `out`.
-    /// One of the body's own blocks is checked against the field on its own, so one the
-    /// field won't take is kept as its markup, not the whole body.
-    fn block(&mut self, src: &str, b: &WpBlock, ctx: &HtmlCtx, depth: usize, out: &mut Vec<Value>) {
+    /// A block whose nodes go straight into a document (`top`) is checked against that
+    /// document's field on its own, so one the field won't take is kept as its markup
+    /// alone, not with the blocks around it.
+    fn block(
+        &mut self,
+        src: &str,
+        b: &WpBlock,
+        ctx: &HtmlCtx,
+        depth: usize,
+        top: bool,
+        out: &mut Vec<Value>,
+    ) {
         self.summary.saw(&b.name);
         let before = out.len();
-        let mut kept = if b.whole {
-            true
+        let mark = self.journal.len();
+        let keep = if b.whole {
+            Some(None)
         } else if depth > MAX_BLOCK_DEPTH {
-            self.lose("too-deep");
-            true
+            Some(Some("too-deep".to_owned()))
         } else {
-            self.map(src, b, ctx, depth, out)
-        };
-        if kept {
-            self.keep(src, b, ctx, out);
-        }
-        if depth == 1 && !kept {
-            let alone = json!({"type": "doc", "content": out[before..].to_vec()});
-            if validate(&alone, ctx.kind, "body").is_err() {
-                out.truncate(before);
-                self.lose_in("unfit", &b.name);
-                self.keep(src, b, ctx, out);
-                kept = true;
+            match self.map(src, b, ctx, depth, top, out) {
+                Mapped::Done => None,
+                Mapped::Keep(why) => Some(why),
             }
-        }
+        };
+        let kept = match keep {
+            Some(why) => {
+                self.fall_back(src, b, ctx, out, before, mark, why);
+                true
+            }
+            None if top && out.len() > before => {
+                let alone = json!({"type": "doc", "content": out[before..].to_vec()});
+                let unfit = validate(&alone, ctx.kind, "body").is_err();
+                if unfit {
+                    let why = format!("unfit:{}", b.name);
+                    self.fall_back(src, b, ctx, out, before, mark, Some(why));
+                }
+                unfit
+            }
+            None => false,
+        };
         if kept || out[before..].iter().any(is_raw) {
             self.summary.kept(&b.name);
         }
+        #[cfg(test)]
+        if out.len() == before && self.journal.len() == mark {
+            SILENT.with(|s| s.borrow_mut().push(src[b.span.clone()].to_owned()));
+        }
     }
 
-    /// `b` as its original markup.
-    fn keep(&mut self, src: &str, b: &WpBlock, ctx: &HtmlCtx, out: &mut Vec<Value>) {
+    /// `b` as its original markup, in place of what its mapping added since `before` and
+    /// counted since `mark`, with `why` counted instead.
+    #[allow(clippy::too_many_arguments)]
+    fn fall_back(
+        &mut self,
+        src: &str,
+        b: &WpBlock,
+        ctx: &HtmlCtx,
+        out: &mut Vec<Value>,
+        before: usize,
+        mark: usize,
+        why: Option<String>,
+    ) {
+        out.truncate(before);
+        for (kind, n) in self.journal.drain(mark..) {
+            step();
+            self.losses.take_back(&kind, n);
+        }
+        if let Some(why) = why {
+            self.lose(&why);
+        }
         let how = raw_as(ctx.kind);
         if how != RawAs::Block {
             self.lose("no-html-block");
@@ -592,16 +760,16 @@ impl Conv<'_> {
         out.push(raw_node(how, src[b.span.clone()].replace('\0', "\u{fffd}")));
     }
 
-    /// `b` mapped as S6's table says, into `out`; `true` when it should be kept as its
-    /// markup instead (and nothing was added).
+    /// `b` mapped as S6's table says, into `out`.
     fn map(
         &mut self,
         src: &str,
         b: &WpBlock,
         ctx: &HtmlCtx,
         depth: usize,
+        top: bool,
         out: &mut Vec<Value>,
-    ) -> bool {
+    ) -> Mapped {
         let name = b.name.as_str();
         let short = match name.strip_prefix("core/") {
             Some(s) => s,
@@ -610,7 +778,7 @@ impl Conv<'_> {
         };
         if matches!(short, "more" | "nextpage" | "spacer") {
             self.lose_in("dropped", name);
-            return false;
+            return Mapped::Done;
         }
         let mapped = matches!(
             short,
@@ -642,12 +810,20 @@ impl Conv<'_> {
                 | "block"
         );
         if !mapped {
-            self.lose(&format!("block:{name}"));
-            return true;
+            return Mapped::Keep(Some(format!("block:{name}")));
         }
         self.attr_losses(b);
-        match short {
-            "verse" => self.verse(src, b, ctx, out),
+        let mut others = Vec::new();
+        let done = match short {
+            "quote" | "pullquote" => {
+                self.quote(src, b, ctx, depth, out);
+                Mapped::Done
+            }
+            "verse" => {
+                let html = self.flatten(b, &mut others);
+                self.verse(&html, b, ctx, out);
+                Mapped::Done
+            }
             "image" => {
                 let images = with_id(ctx, u64_attr(&b.attrs, "id"));
                 let sub = HtmlCtx {
@@ -661,18 +837,20 @@ impl Conv<'_> {
                 {
                     self.lose_in("size", name);
                 }
-                let html = self.flatten(src, b);
-                self.html(&html, &sub, Some(name), out);
+                let html = self.flatten(b, &mut others);
+                self.html(&html, &sub, Some(b), out);
+                Mapped::Done
             }
-            "gallery" => return self.gallery(b, ctx, out),
-            "embed" => return self.embed(b, ctx, out),
-            "buttons" | "button" => return self.buttons(src, b, ctx, out),
-            "columns" => return self.columns(src, b, ctx, depth, out),
+            "gallery" => self.gallery(src, b, ctx, depth, top, out),
+            "embed" => self.embed(b, ctx, out),
+            "buttons" | "button" => self.buttons(src, b, ctx, depth, top, out),
+            "columns" => self.columns(src, b, ctx, depth, out),
             "column" | "group" | "cover" | "media-text" | "row" | "stack" => {
-                self.unwrap(src, b, ctx, depth, out);
+                self.unwrap(src, b, ctx, depth, top, out);
+                Mapped::Done
             }
             "html" => {
-                let markup = self.flatten(src, b);
+                let markup = self.flatten(b, &mut others);
                 let markup = markup.trim_matches(|c| c == '\n' || c == '\r');
                 if !markup.trim().is_empty() {
                     let how = raw_as(ctx.kind);
@@ -681,46 +859,53 @@ impl Conv<'_> {
                     }
                     out.push(raw_node(how, markup.replace('\0', "\u{fffd}")));
                 }
+                Mapped::Done
             }
             "shortcode" => {
-                let html = self.flatten(src, b);
+                let html = self.flatten(b, &mut others);
                 self.html(&html, ctx, None, out);
+                Mapped::Done
             }
-            "block" => return self.shared(b, ctx, depth, out),
+            "block" => self.shared(b, ctx, depth, top, out),
             _ => {
-                if short == "pullquote" {
-                    self.lose_in("pullquote-style", name);
-                }
-                let html = self.flatten(src, b);
-                self.html(&html, ctx, Some(name), out);
+                let html = self.flatten(b, &mut others);
+                self.html(&html, ctx, Some(b), out);
+                Mapped::Done
+            }
+        };
+        if matches!(done, Mapped::Done) {
+            for n in others {
+                self.block(src, n, ctx, depth + 1, top, out);
             }
         }
-        false
+        done
     }
 
-    /// What `b` holds as one piece of markup, the blocks inside it read as the markup
-    /// they wrote: what S6 sends through S5 for the blocks that are HTML at heart.
-    fn flatten(&mut self, src: &str, b: &WpBlock) -> String {
+    /// What `b` holds as one piece of markup, the HTML-at-heart blocks inside it read as
+    /// the markup they wrote; any other block inside it goes in `others`, to be mapped
+    /// on its own.
+    fn flatten<'b>(&mut self, b: &'b WpBlock, others: &mut Vec<&'b WpBlock>) -> String {
         let mut out = String::new();
-        self.flatten_into(src, b, &mut out);
+        self.flatten_into(b, &mut out, others);
         out
     }
 
-    fn flatten_into(&mut self, src: &str, b: &WpBlock, out: &mut String) {
+    fn flatten_into<'b>(
+        &mut self,
+        b: &'b WpBlock,
+        out: &mut String,
+        others: &mut Vec<&'b WpBlock>,
+    ) {
         for chunk in &b.inner {
             step();
             match chunk {
                 Chunk::Html(h) => out.push_str(h),
-                Chunk::Block(n) => {
+                Chunk::Block(n) if !n.whole && HEART.contains(&n.name.as_str()) => {
                     self.summary.saw(&n.name);
-                    if n.whole {
-                        self.summary.kept(&n.name);
-                        out.push_str(&src[n.span.clone()]);
-                    } else {
-                        self.attr_losses(n);
-                        self.flatten_into(src, n, out);
-                    }
+                    self.attr_losses(n);
+                    self.flatten_into(n, out, others);
                 }
+                Chunk::Block(n) => others.push(n),
             }
         }
     }
@@ -758,10 +943,9 @@ impl Conv<'_> {
         if set(a, "anchor") {
             lost.push("anchor");
         }
-        let classes = a.get("className").and_then(Value::as_str).unwrap_or("");
         let mut variant = false;
         let mut custom = false;
-        for c in classes.split_ascii_whitespace() {
+        for c in class_name(b).split_ascii_whitespace() {
             step();
             match c {
                 c if c.starts_with("is-style-") => variant = true,
@@ -781,9 +965,36 @@ impl Conv<'_> {
         }
     }
 
+    /// A quote or pullquote: a blockquote of what it holds, the blocks inside mapped.
+    fn quote(&mut self, src: &str, b: &WpBlock, ctx: &HtmlCtx, depth: usize, out: &mut Vec<Value>) {
+        if b.name == "core/pullquote" {
+            self.lose_in("pullquote-style", &b.name);
+        }
+        if !b.inner.iter().any(|c| matches!(c, Chunk::Block(_))) {
+            let html = own_html(b);
+            return self.html(&html, ctx, Some(b), out);
+        }
+        let mut kids = Vec::new();
+        for chunk in &b.inner {
+            step();
+            match chunk {
+                Chunk::Html(h) => self.html(strip_quote_tags(h), ctx, Some(b), &mut kids),
+                Chunk::Block(n) => self.block(src, n, ctx, depth + 1, false, &mut kids),
+            }
+        }
+        if kids.is_empty() {
+            return;
+        }
+        if allows(ctx.kind, Feature::Blockquote) {
+            out.push(json!({"type": "blockquote", "content": kids}));
+        } else {
+            self.lose("feature:blockquote");
+            out.extend(kids);
+        }
+    }
+
     /// A verse: its lines as one paragraph with hard breaks, its marks kept.
-    fn verse(&mut self, src: &str, b: &WpBlock, ctx: &HtmlCtx, out: &mut Vec<Value>) {
-        let html = self.flatten(src, b);
+    fn verse(&mut self, html: &str, b: &WpBlock, ctx: &HtmlCtx, out: &mut Vec<Value>) {
         let trimmed = html.trim();
         let body = match trimmed
             .get(..4)
@@ -803,63 +1014,81 @@ impl Conv<'_> {
             self.lose_in("whitespace", &b.name);
         }
         let body = body.replace("\r\n", "\n").replace('\n', "<br>");
-        self.html(&format!("<p>{body}</p>"), ctx, Some(&b.name), out);
+        self.html(&format!("<p>{body}</p>"), ctx, Some(b), out);
     }
 
-    /// The text of the last `<figcaption>` in `b`'s own markup, marks dropped (counted).
-    fn caption(&mut self, b: &WpBlock) -> Option<String> {
-        let own: String = b
-            .inner
-            .iter()
-            .filter_map(|c| match c {
-                Chunk::Html(h) => Some(h.as_str()),
-                Chunk::Block(_) => None,
-            })
-            .collect();
-        let at = own.rfind("<figcaption")?;
-        let open = at + own[at..].find('>')? + 1;
-        let close = open + own[open..].find("</figcaption>")?;
-        let (doc, _) = from_html(
-            &format!("<p>{}</p>", &own[open..close]),
+    /// The text of markup `html`, a caption or a button, read for `block`: marks dropped
+    /// and counted (`marks` names the loss), anything but text dropped and counted.
+    fn text_of(&mut self, html: &str, ctx: &HtmlCtx, b: &WpBlock, marks: &str) -> (String, Value) {
+        let (doc, losses) = from_block_html(
+            html,
             &HtmlCtx {
                 kind: &ANY,
                 images: &|_| None,
-                internal: &|_| None,
+                internal: ctx.internal,
             },
+            class_name(b),
         );
-        let mut text = String::new();
-        let mut marked = false;
-        plain(&doc, &mut text, &mut marked);
-        if marked {
-            self.lose_in("caption-format", &b.name);
+        // What wasn't text is counted once, as `content`, not as each element it was.
+        let mut kept = Losses::default();
+        for (kind, n) in losses.iter() {
+            if !kind.starts_with("element:")
+                && !matches!(kind, "no-html-block" | "feature:table" | "image-link")
+            {
+                kept.add(kind, n);
+            }
         }
-        let text = text.trim();
-        (!text.is_empty()).then(|| text.to_owned())
+        self.merge(kept, Some(&b.name));
+        let mut p = Plain::default();
+        plain(&doc, &mut p);
+        if p.marked {
+            self.lose_in(marks, &b.name);
+        }
+        if p.dropped {
+            self.lose_in("content", &b.name);
+        }
+        (p.text.trim().to_owned(), doc)
+    }
+
+    /// The caption of `b` from the last `<figcaption>` in its own markup `own`.
+    fn caption(&mut self, own: &str, b: &WpBlock, ctx: &HtmlCtx) -> Option<String> {
+        let (_, inner) = figcaption(own)?;
+        let (text, _) = self.text_of(&format!("<p>{}</p>", &own[inner]), ctx, b, "caption-format");
+        (!text.is_empty()).then_some(text)
     }
 
     /// A gallery: its images, those brought in from the collection the field's `gallery`
-    /// block holds, and its caption. `true` (keep it as markup) when none are.
-    fn gallery(&mut self, b: &WpBlock, ctx: &HtmlCtx, out: &mut Vec<Value>) -> bool {
+    /// block holds, and its caption; the other blocks and markup it holds after it.
+    fn gallery(
+        &mut self,
+        src: &str,
+        b: &WpBlock,
+        ctx: &HtmlCtx,
+        depth: usize,
+        top: bool,
+        out: &mut Vec<Value>,
+    ) -> Mapped {
         let (Some(def), Some(holds)) = (the_block(ctx.kind, "gallery"), gallery_holds(ctx.kind))
         else {
-            return true;
+            return Mapped::Keep(Some(format!("kept:{}", b.name)));
         };
         let mut ids: Vec<u64> = Vec::new();
+        let mut others = Vec::new();
         for chunk in &b.inner {
             step();
             if let Chunk::Block(n) = chunk {
-                self.summary.saw(&n.name);
                 match u64_attr(&n.attrs, "id") {
-                    Some(id) if n.name == "core/image" && !n.whole => ids.push(id),
-                    _ => {
-                        self.summary.kept(&n.name);
-                        self.lose(&format!("block:{}", n.name));
+                    Some(id) if n.name == "core/image" && !n.whole => {
+                        self.summary.saw(&n.name);
+                        ids.push(id);
                     }
+                    _ => others.push(n),
                 }
             }
         }
         // Galleries before 2021 name their images in `ids`, their markup plain HTML.
-        if ids.is_empty() {
+        let old = ids.is_empty();
+        if old {
             ids = b
                 .attrs
                 .get("ids")
@@ -887,10 +1116,9 @@ impl Conv<'_> {
             }
         }
         if images.is_empty() {
-            return true;
+            return Mapped::Keep(Some(format!("kept:{}", b.name)));
         }
-        self.losses
-            .add("gallery-image", (ids.len() - images.len()) as u64);
+        self.add("gallery-image", (ids.len() - images.len()) as u64);
         if set(&b.attrs, "columns") {
             self.lose_in("columns", &b.name);
         }
@@ -904,21 +1132,32 @@ impl Conv<'_> {
         {
             self.lose_in("image-link", &b.name);
         }
+        let mut own = own_html(b);
         let mut fields = json!({"images": images});
         if has_field(def, "caption")
-            && let Some(c) = self.caption(b)
+            && let Some(c) = self.caption(&own, b, ctx)
         {
             fields["caption"] = c.into();
         }
         out.push(json!({"type": "block", "attrs": {"blockType": "gallery", "fields": fields}}));
-        false
+        // An old gallery's markup is its images; a new one's is a frame and a caption,
+        // and anything else in it stays, after it.
+        if !old {
+            if let Some((whole, _)) = figcaption(&own) {
+                own.replace_range(whole, "");
+            }
+            self.html(&own, ctx, Some(b), out);
+        }
+        for n in others {
+            self.block(src, n, ctx, depth + 1, top, out);
+        }
+        Mapped::Done
     }
 
-    /// An embed: its URL, provider and caption. `true` when the field has no `embed`
-    /// block or the URL isn't a web page's.
-    fn embed(&mut self, b: &WpBlock, ctx: &HtmlCtx, out: &mut Vec<Value>) -> bool {
+    /// An embed: its URL, provider and caption.
+    fn embed(&mut self, b: &WpBlock, ctx: &HtmlCtx, out: &mut Vec<Value>) -> Mapped {
         let Some(def) = the_block(ctx.kind, "embed") else {
-            return true;
+            return Mapped::Keep(Some(format!("kept:{}", b.name)));
         };
         let url = b
             .attrs
@@ -926,9 +1165,9 @@ impl Conv<'_> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        if !web_url(url) {
-            self.lose("unsafe-link");
-            return true;
+        let url = encode_quotes(url);
+        if !web_url(&url) {
+            return Mapped::Keep(Some("unsafe-link".into()));
         }
         let slug = |s: &str| {
             (!s.is_empty()
@@ -943,13 +1182,8 @@ impl Conv<'_> {
             .and_then(Value::as_str)
             .and_then(slug)
             .or_else(|| b.name.strip_prefix("core-embed/").and_then(slug))
-            .or_else(|| provider(url).map(str::to_owned));
-        let classes = b
-            .attrs
-            .get("className")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if classes.contains("wp-embed-aspect-") {
+            .or_else(|| provider(&url).map(str::to_owned));
+        if class_name(b).contains("wp-embed-aspect-") {
             self.lose_in("aspect-ratio", &b.name);
         }
         let mut fields = json!({"url": url});
@@ -959,78 +1193,87 @@ impl Conv<'_> {
             fields["provider"] = p.into();
         }
         if has_field(def, "caption")
-            && let Some(c) = self.caption(b)
+            && let Some(c) = self.caption(&own_html(b), b, ctx)
         {
             fields["caption"] = c.into();
         }
         out.push(json!({"type": "block", "attrs": {"blockType": "embed", "fields": fields}}));
-        false
+        Mapped::Done
     }
 
-    /// Buttons, or one button on its own: a row of `{text, url, newTab}` each.
-    fn buttons(&mut self, src: &str, b: &WpBlock, ctx: &HtmlCtx, out: &mut Vec<Value>) -> bool {
-        let Some(def) = the_block(ctx.kind, "buttons") else {
-            return true;
+    /// One button as a row of `{text, url, newTab}`, or `None` when it holds nothing;
+    /// blocks inside it go in `others`.
+    fn button<'b>(
+        &mut self,
+        n: &'b WpBlock,
+        ctx: &HtmlCtx,
+        sub: &[crate::schema::Field],
+        others: &mut Vec<&'b WpBlock>,
+    ) -> Option<Value> {
+        let has = |f: &str| sub.iter().any(|s| s.name == f);
+        let html = self.flatten(n, others);
+        let (text, doc) = self.text_of(&html, ctx, n, "text-format");
+        let mut links: Vec<Value> = Vec::new();
+        super::each_node(&doc, &mut |node| {
+            for m in node["marks"].as_array().into_iter().flatten() {
+                if m["type"] == "link" && !links.contains(&m["attrs"]) {
+                    links.push(m["attrs"].clone());
+                }
+            }
+        });
+        if links.len() > 1 {
+            self.lose_in("extra-link", &n.name);
+        }
+        let mut row = Map::new();
+        if has("text") && !text.is_empty() {
+            row.insert("text".into(), text.into());
+        }
+        if let Some(link) = links.first() {
+            if has("url")
+                && let Some(href) = link["href"].as_str()
+            {
+                row.insert("url".into(), href.into());
+            }
+            if has("newTab") && link["newTab"] == true {
+                row.insert("newTab".into(), true.into());
+            }
+        }
+        if row.is_empty() {
+            self.lose_in("empty", &n.name);
+            return None;
+        }
+        Some(Value::Object(row))
+    }
+
+    /// Buttons, or one button on its own: a row of `{text, url, newTab}` each; any other
+    /// block inside mapped on its own, after them.
+    fn buttons(
+        &mut self,
+        src: &str,
+        b: &WpBlock,
+        ctx: &HtmlCtx,
+        depth: usize,
+        top: bool,
+        out: &mut Vec<Value>,
+    ) -> Mapped {
+        let Some(sub) = the_block(ctx.kind, "buttons").and_then(|def| array_of(def, "buttons"))
+        else {
+            return Mapped::Keep(Some(format!("kept:{}", b.name)));
         };
-        let Some(sub) = array_of(def, "buttons") else {
-            return true;
-        };
-        let has = |n: &str| sub.iter().any(|f| f.name == n);
         let mut rows = Vec::new();
-        let mut one = |conv: &mut Self, n: &WpBlock| {
-            let html = conv.flatten(src, n);
-            let (doc, losses) = from_html(
-                &html,
-                &HtmlCtx {
-                    kind: &ANY,
-                    images: &|_| None,
-                    internal: &|_| None,
-                },
-            );
-            conv.losses.add("unsafe-link", losses.get("unsafe-link"));
-            let mut text = String::new();
-            let mut marked = false;
-            plain(&doc, &mut text, &mut marked);
-            let mut link = None;
-            super::each_node(&doc, &mut |node| {
-                for m in node["marks"].as_array().into_iter().flatten() {
-                    if link.is_none() && m["type"] == "link" {
-                        link = Some(m["attrs"].clone());
-                    }
-                }
-            });
-            let mut row = Map::new();
-            let text = text.trim();
-            if has("text") && !text.is_empty() {
-                row.insert("text".into(), text.into());
-            }
-            if let Some(link) = link {
-                if has("url")
-                    && let Some(href) = link["href"].as_str()
-                {
-                    row.insert("url".into(), href.into());
-                }
-                if has("newTab") && link["newTab"] == true {
-                    row.insert("newTab".into(), true.into());
-                }
-            }
-            if !row.is_empty() {
-                rows.push(Value::Object(row));
-            }
-        };
+        let mut others = Vec::new();
         if b.name == "core/button" {
-            one(self, b);
+            rows.extend(self.button(b, ctx, sub, &mut others));
         } else {
             for chunk in &b.inner {
                 step();
                 if let Chunk::Block(n) = chunk {
-                    self.summary.saw(&n.name);
                     if n.name == "core/button" && !n.whole {
+                        self.summary.saw(&n.name);
                         self.attr_losses(n);
-                        one(self, n);
+                        rows.extend(self.button(n, ctx, sub, &mut others));
                     } else {
-                        self.summary.kept(&n.name);
-                        self.lose(&format!("block:{}", n.name));
+                        others.push(n);
                     }
                 }
             }
@@ -1039,11 +1282,19 @@ impl Conv<'_> {
             out.push(json!({"type": "block", "attrs": {"blockType": "buttons",
                 "fields": {"buttons": rows}}}));
         }
-        false
+        // The frame the editor writes around buttons holds nothing; anything else stays.
+        if b.name == "core/buttons" {
+            self.html(&own_html(b), ctx, Some(b), out);
+        }
+        for n in others {
+            self.block(src, n, ctx, depth + 1, top, out);
+        }
+        Mapped::Done
     }
 
     /// Columns: a row of `{width, content}` for each column, its content rich text for
-    /// the field the `columns` block's `content` is.
+    /// the field the `columns` block's `content` is; markup or a block between columns
+    /// is a row of its own.
     fn columns(
         &mut self,
         src: &str,
@@ -1051,19 +1302,20 @@ impl Conv<'_> {
         ctx: &HtmlCtx,
         depth: usize,
         out: &mut Vec<Value>,
-    ) -> bool {
-        let Some(def) = the_block(ctx.kind, "columns") else {
-            return true;
+    ) -> Mapped {
+        let kept = || Mapped::Keep(Some(format!("kept:{}", b.name)));
+        let Some(sub) = the_block(ctx.kind, "columns").and_then(|def| array_of(def, "columns"))
+        else {
+            return kept();
         };
-        let Some(sub) = array_of(def, "columns") else {
-            return true;
+        let Some(kind) = sub
+            .iter()
+            .find(|f| f.name == "content")
+            .map(|f| &f.kind)
+            .filter(|k| matches!(k, FieldKind::RichText { .. }))
+        else {
+            return kept();
         };
-        let Some(kind) = sub.iter().find(|f| f.name == "content").map(|f| &f.kind) else {
-            return true;
-        };
-        if !matches!(kind, FieldKind::RichText { .. }) {
-            return true;
-        }
         let has_width = sub.iter().any(|f| f.name == "width");
         let inner = HtmlCtx {
             kind,
@@ -1073,36 +1325,46 @@ impl Conv<'_> {
         let mut rows = Vec::new();
         for chunk in &b.inner {
             step();
-            let Chunk::Block(n) = chunk else { continue };
             let mut content = Vec::new();
             let mut row = Map::new();
-            if n.name == "core/column" && !n.whole && depth < MAX_BLOCK_DEPTH {
-                self.summary.saw(&n.name);
-                self.attr_losses(n);
-                self.chunks(
-                    src,
-                    &n.inner,
-                    &inner,
-                    depth + 1,
-                    Some(&n.name),
-                    &mut content,
-                );
-                let width = match n.attrs.get("width") {
-                    Some(Value::String(w)) => Some(w.trim().to_owned()),
-                    Some(Value::Number(w)) => Some(format!("{w}%")),
-                    _ => None,
-                };
-                match width {
-                    Some(w) if !w.is_empty() && w.len() <= 32 && !w.contains('\0') => {
-                        if has_width {
-                            row.insert("width".into(), w.into());
+            match chunk {
+                Chunk::Html(h) => self.html(h, &inner, Some(b), &mut content),
+                Chunk::Block(n)
+                    if n.name == "core/column" && !n.whole && depth < MAX_BLOCK_DEPTH =>
+                {
+                    self.summary.saw(&n.name);
+                    self.attr_losses(n);
+                    self.chunks(
+                        src,
+                        &n.inner,
+                        &inner,
+                        depth + 1,
+                        Some(n),
+                        true,
+                        &mut content,
+                    );
+                    let width = match n.attrs.get("width") {
+                        Some(Value::String(w)) => Some(w.trim().to_owned()),
+                        Some(Value::Number(w)) => Some(format!("{w}%")),
+                        _ => None,
+                    };
+                    match width {
+                        Some(w) if !w.is_empty() && w.len() <= 32 && !w.contains('\0') => {
+                            if has_width {
+                                row.insert("width".into(), w.into());
+                            }
                         }
+                        None => {}
+                        Some(_) => self.lose_in("width", &n.name),
                     }
-                    None => {}
-                    Some(_) => self.lose_in("width", &n.name),
+                    if content.is_empty() && row.is_empty() {
+                        continue;
+                    }
                 }
-            } else {
-                self.block(src, n, &inner, depth + 1, &mut content);
+                Chunk::Block(n) => self.block(src, n, &inner, depth + 1, true, &mut content),
+            }
+            if content.is_empty() && row.is_empty() {
+                continue;
             }
             row.insert("content".into(), json!({"type": "doc", "content": content}));
             rows.push(Value::Object(row));
@@ -1111,7 +1373,7 @@ impl Conv<'_> {
             out.push(json!({"type": "block", "attrs": {"blockType": "columns",
                 "fields": {"columns": rows}}}));
         }
-        false
+        Mapped::Done
     }
 
     /// A block that only arranges what it holds: that, in order. A cover's background is
@@ -1122,11 +1384,11 @@ impl Conv<'_> {
         b: &WpBlock,
         ctx: &HtmlCtx,
         depth: usize,
+        top: bool,
         out: &mut Vec<Value>,
     ) {
         let a = &b.attrs;
         let cover = b.name == "core/cover";
-        let holds_blocks = b.inner.iter().any(|c| matches!(c, Chunk::Block(_)));
         if cover {
             if ["url", "id", "backgroundType"].iter().any(|k| set(a, k)) {
                 self.lose_in("background", &b.name);
@@ -1166,44 +1428,123 @@ impl Conv<'_> {
         for chunk in &b.inner {
             step();
             match chunk {
-                // The background image is in a cover's own markup: the blocks are its content.
-                Chunk::Html(_) if cover && holds_blocks => {}
-                Chunk::Html(h) => self.html(h, &media, Some(&b.name), out),
-                Chunk::Block(n) => self.block(src, n, ctx, depth + 1, out),
+                Chunk::Html(h) if cover => self.cover_html(h, ctx, b, out),
+                Chunk::Html(h) => self.html(h, &media, Some(b), out),
+                Chunk::Block(n) => self.block(src, n, ctx, depth + 1, top, out),
             }
         }
     }
 
-    /// A shared block: the content of the `wp_block` item it refers to, inlined. `true`
-    /// when it can't be (missing, a loop, past the budget).
-    fn shared(&mut self, b: &WpBlock, ctx: &HtmlCtx, depth: usize, out: &mut Vec<Value>) -> bool {
+    /// A cover's own markup through S5, its background left out: the image or video the
+    /// editor wrote from the cover's `url` and the span that dims it (counted, as
+    /// `background` and `overlay`, from its attributes).
+    fn cover_html(&mut self, h: &str, ctx: &HtmlCtx, b: &WpBlock, out: &mut Vec<Value>) {
+        const MARK: &str = "wp-block-cover__";
+        if h.trim().is_empty() {
+            return;
+        }
+        let images = |img: &ImgRef| match img
+            .class
+            .is_some_and(|c| c.contains("wp-block-cover__image-background"))
+        {
+            true => None,
+            false => (ctx.images)(img),
+        };
+        let sub = HtmlCtx {
+            kind: ctx.kind,
+            images: &images,
+            internal: ctx.internal,
+        };
+        let (doc, mut losses) = from_block_html(h, &sub, class_name(b));
+        let Value::Object(mut doc) = doc else { return };
+        let Some(Value::Array(content)) = doc.remove("content") else {
+            return;
+        };
+        for node in content {
+            step();
+            let code = node
+                .pointer("/attrs/fields/code")
+                .or_else(|| node.pointer("/content/0/text"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let background = code.contains(MARK)
+                && ["<img", "<video"].iter().any(|t| code.starts_with(t))
+                && !code[1..].contains('<');
+            if !background {
+                out.push(node);
+                continue;
+            }
+            let tag = if code.starts_with("<img") {
+                "img"
+            } else {
+                "video"
+            };
+            losses.take_back(&format!("element:{tag}"), 1);
+            if raw_as(ctx.kind) != RawAs::Block {
+                losses.take_back("no-html-block", 1);
+            }
+        }
+        let dims = h.matches("wp-block-cover__background").count() as u64;
+        losses.take_back("unwrapped:span", dims);
+        // The dimming span is `aria-hidden`, as the editor writes it.
+        let hidden = h.matches("aria-hidden").count() as u64;
+        losses.take_back("attribute", dims.min(hidden));
+        self.merge(losses, Some(&b.name));
+    }
+
+    /// A shared block: the content of the `wp_block` item it refers to, inlined.
+    fn shared(
+        &mut self,
+        b: &WpBlock,
+        ctx: &HtmlCtx,
+        depth: usize,
+        top: bool,
+        out: &mut Vec<Value>,
+    ) -> Mapped {
+        let keep = |why: &str| Mapped::Keep(Some(why.to_owned()));
         let Some(id) = u64_attr(&b.attrs, "ref") else {
-            self.lose("shared-block-missing");
-            return true;
+            return keep("shared-block-missing");
         };
         if self.expanding.contains(&id) || self.expanding.len() >= SHARED_DEPTH {
-            self.lose("shared-block-loop");
-            return true;
+            return keep("shared-block-loop");
         }
-        let Some(body) = (self.reusable)(id) else {
-            self.lose("shared-block-missing");
-            return true;
+        if self.shared_left == 0 {
+            return keep("too-large:core/block");
+        }
+        let body = match self.shared.get(&id) {
+            Some(Shared::Body(body)) => body.clone(),
+            Some(Shared::Missing) => return keep("shared-block-missing"),
+            Some(Shared::Large) => return keep("too-large:core/block"),
+            None => match (self.reusable)(id) {
+                None => {
+                    self.shared.insert(id, Shared::Missing);
+                    return keep("shared-block-missing");
+                }
+                // The budget only shrinks: past it once, past it for good.
+                Some(body) if body.len() > self.shared_left => {
+                    self.shared.insert(id, Shared::Large);
+                    return keep("too-large:core/block");
+                }
+                Some(body) => {
+                    let body: Rc<str> = body.into();
+                    self.shared.insert(id, Shared::Body(body.clone()));
+                    body
+                }
+            },
         };
         if body.len() > self.shared_left {
-            self.lose("too-large:core/block");
-            return true;
+            return keep("too-large:core/block");
         }
         self.shared_left -= body.len();
         let (chunks, losses) = parse_blocks(&body);
         if losses.get("too-large") > 0 {
-            self.lose("too-large:core/block");
-            return true;
+            return keep("too-large:core/block");
         }
-        self.losses.merge(losses);
+        self.merge(losses, None);
         self.lose("shared-block");
         self.expanding.push(id);
-        self.chunks(&body, &chunks, ctx, depth, None, out);
+        self.chunks(&body, &chunks, ctx, depth, None, top, out);
         self.expanding.pop();
-        false
+        Mapped::Done
     }
 }

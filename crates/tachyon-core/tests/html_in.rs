@@ -499,3 +499,13 @@ fn the_size_cap_holds_after_shortcodes_grow() {
     assert_eq!(losses.get("too-large"), 1, "{losses:?}");
     assert_eq!(validate(&doc, &full(), "body"), Ok(()));
 }
+
+/// What a comment hides inside a list or a table goes with it, counted, never unsaid.
+#[test]
+fn comments_in_lists_and_tables_are_counted() {
+    let (_, losses) = convert("<ul><!-- x --><li>a</li></ul>");
+    assert_eq!(losses.get("comment"), 1);
+    let (_, losses) =
+        convert("<table><!-- x --><tbody><!-- y --><tr><!-- z --><td>a</td></tr></tbody></table>");
+    assert_eq!(losses.get("comment"), 3);
+}

@@ -92,6 +92,16 @@ impl Losses {
         }
     }
 
+    /// Takes back `n` of `kind`, added before and no longer lost.
+    pub(super) fn take_back(&mut self, kind: &str, n: u64) {
+        if let Some(have) = self.0.get_mut(kind) {
+            *have = have.saturating_sub(n);
+            if *have == 0 {
+                self.0.remove(kind);
+            }
+        }
+    }
+
     pub fn merge(&mut self, other: Losses) {
         for (kind, n) in other.0 {
             self.add(&kind, n);
@@ -114,6 +124,56 @@ impl Losses {
 
 /// `html`, a post body, as a rich text value for `ctx.kind`, and what didn't carry over.
 pub fn from_html(html: &str, ctx: &HtmlCtx) -> (Value, Losses) {
+    convert(html, ctx, None)
+}
+
+/// `from_html` for markup the block editor wrote from a block's attributes (S6), which
+/// counts those attributes itself: the classes it generates (`wp-block-*`, `has-*`,
+/// `is-*`, `align*`, ...) and the block's own `class_name`, the style on the block's
+/// outer element, and the `rel` it adds to a link opening in a new tab aren't losses
+/// here. Anything an author wrote still is.
+pub(super) fn from_block_html(html: &str, ctx: &HtmlCtx, class_name: &str) -> (Value, Losses) {
+    convert(html, ctx, Some(class_name))
+}
+
+/// Whether `token` is a class the block editor writes for a block's attributes.
+fn generated_class(token: &str, class_name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "wp-",
+        "has-",
+        "is-",
+        "align",
+        "size-",
+        "columns-",
+        "are-",
+        "blocks-gallery-",
+        "items-justified-",
+    ];
+    PREFIXES.iter().any(|p| token.starts_with(p))
+        || class_name.split_ascii_whitespace().any(|c| c == token)
+}
+
+/// `url` with the characters that could end an attribute or start a tag where it's
+/// written percent-encoded, as a URL may always carry them.
+pub(super) fn encode_quotes(url: &str) -> Cow<'_, str> {
+    if !url.contains(['"', '\'', '<', '>', '`']) {
+        return Cow::Borrowed(url);
+    }
+    let mut out = String::with_capacity(url.len() + 8);
+    for c in url.chars() {
+        match c {
+            '"' => out.push_str("%22"),
+            '\'' => out.push_str("%27"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '`' => out.push_str("%60"),
+            c => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn convert(html: &str, ctx: &HtmlCtx, block: Option<&str>) -> (Value, Losses) {
     if html.len() > MAX_HTML {
         return whole(html, ctx, "too-large");
     }
@@ -136,6 +196,9 @@ pub fn from_html(html: &str, ctx: &HtmlCtx) -> (Value, Losses) {
         raw_as: raw_as(ctx.kind),
         losses,
         nodes: 0,
+        block,
+        wrapper_seen: false,
+        in_wrapper: false,
     };
     let body = dom.root().children().find(
         |n| matches!(n.value(), DNode::Element { name, .. } if name.local == local_name!("html")),
@@ -960,8 +1023,11 @@ const PROVIDERS: &[(&str, &str)] = &[
 ];
 
 /// An `http(s)` URL a link or an embed may hold.
+/// No `"`, `'`, `<`, `>` or `` ` `` either: a URL only carries those encoded, and one
+/// written unescaped by a template could end an attribute.
 pub(super) fn web_url(url: &str) -> bool {
     safe_href(url)
+        && !url.contains(['"', '\'', '<', '>', '`'])
         && ["http://", "https://"].iter().any(|p| {
             url.get(..p.len())
                 .is_some_and(|h| h.eq_ignore_ascii_case(p))
@@ -998,6 +1064,12 @@ struct Conv<'c, 'a> {
     /// Nodes made so far, a little over what the output holds: past `MAX_NODES` the
     /// conversion gives up and the body is kept whole.
     nodes: usize,
+    /// Markup the block editor wrote, with the block's own `className` (`from_block_html`).
+    block: Option<&'c str>,
+    /// Whether an element has been met yet, and whether the one being read is the first:
+    /// the block's outer element, whose style is the block's attributes.
+    wrapper_seen: bool,
+    in_wrapper: bool,
 }
 
 impl Conv<'_, '_> {
@@ -1068,6 +1140,13 @@ impl Conv<'_, '_> {
         self.block(flow, raw);
     }
 
+    /// Counts `n` when it's a comment, which the table or list it sits in drops.
+    fn lose_comment(&mut self, n: NodeRef<DNode>) {
+        if let DNode::Comment(_) = n.value() {
+            self.node(n, &mut Flow::default(), &mut Vec::new(), 0);
+        }
+    }
+
     fn node(&mut self, n: NodeRef<DNode>, flow: &mut Flow, marks: &mut Vec<Value>, depth: usize) {
         step();
         let (name, attrs) = match n.value() {
@@ -1097,8 +1176,11 @@ impl Conv<'_, '_> {
                 "code" => &["class"],
                 _ => &[],
             };
+            self.in_wrapper = self.block.is_some() && !self.wrapper_seen;
             self.dropped(attrs, read);
+            self.in_wrapper = false;
         }
+        self.wrapper_seen = true;
         match tag {
             "p" => {
                 self.flush(flow);
@@ -1159,7 +1241,8 @@ impl Conv<'_, '_> {
             "img" => self.image(n, attrs, flow, marks),
             "tcy-gallery" => self.gallery(n, attrs, flow, marks, depth),
             "tcy-embed" => {
-                let url = attr(attrs, "url").unwrap_or("").trim();
+                let url = encode_quotes(attr(attrs, "url").unwrap_or("").trim());
+                let url = &*url;
                 if !self.embed(flow, url) {
                     self.lose(match web_url(url) {
                         true => "shortcode:embed",
@@ -1189,10 +1272,19 @@ impl Conv<'_, '_> {
     /// as `attribute` anything else it doesn't `read`.
     fn dropped(&mut self, attrs: &[Attribute], read: &[&str]) {
         for a in attrs {
-            match &*a.name.local {
-                name if read.contains(&name) => {}
-                "style" => self.lose("style"),
-                "class" => self.lose("class"),
+            match (&*a.name.local, self.block) {
+                (name, _) if read.contains(&name) => {}
+                ("style", Some(_)) if self.in_wrapper => {}
+                ("style", _) => self.lose("style"),
+                ("class", Some(own))
+                    if a.value
+                        .split_ascii_whitespace()
+                        .all(|c| generated_class(c, own)) => {}
+                ("class", _) => self.lose("class"),
+                ("rel", Some(_))
+                    if a.value
+                        .split_ascii_whitespace()
+                        .all(|r| matches!(r, "noopener" | "noreferrer")) => {}
                 _ => self.lose("attribute"),
             }
         }
@@ -1230,6 +1322,7 @@ impl Conv<'_, '_> {
         if href.is_empty() {
             return None;
         }
+        let href = &*encode_quotes(href);
         let mut link = Map::new();
         let FieldKind::RichText { relation_to, .. } = self.ctx.kind else {
             return None;
@@ -1240,6 +1333,11 @@ impl Conv<'_, '_> {
                     "doc".into(),
                     json!({"relationTo": collection, "value": id.to_string()}),
                 );
+            }
+            // One of the site's pages, which this field can't link to: the old URL stays.
+            Some(LinkRef::Doc { .. }) if safe_href(href) => {
+                self.lose("internal-link");
+                link.insert("href".into(), href.into());
             }
             _ if safe_href(href) => {
                 link.insert("href".into(), href.into());
@@ -1436,7 +1534,11 @@ impl Conv<'_, '_> {
                     self.filled(item, depth + 2)
                 }
                 DNode::Text(t) if t.trim().is_empty() => continue,
-                DNode::Comment(_) | DNode::Doc | DNode::Other => continue,
+                DNode::Comment(_) => {
+                    self.node(item, &mut Flow::default(), &mut Vec::new(), depth);
+                    continue;
+                }
+                DNode::Doc | DNode::Other => continue,
                 _ => {
                     let mut f = Flow::default();
                     self.node(item, &mut f, &mut Vec::new(), depth + 2);
@@ -1528,12 +1630,17 @@ impl Conv<'_, '_> {
         for part in n.children() {
             step();
             let DNode::Element { name, .. } = part.value() else {
+                self.lose_comment(part);
                 continue;
             };
             match &*name.local {
                 "tr" => rows.push(part),
                 "thead" | "tbody" | "tfoot" => {
                     groups.push(part);
+                    for c in part.children() {
+                        step();
+                        self.lose_comment(c);
+                    }
                     rows.extend(part.children().filter(
                         |r| matches!(r.value(), DNode::Element { name, .. } if &*name.local == "tr"),
                     ));
@@ -1566,6 +1673,7 @@ impl Conv<'_, '_> {
                     return;
                 }
                 let DNode::Element { name, attrs } = cell.value() else {
+                    self.lose_comment(cell);
                     continue;
                 };
                 let t = match &*name.local {

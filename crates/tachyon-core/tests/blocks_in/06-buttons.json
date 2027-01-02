@@ -29,6 +29,7 @@
     "colour:core/button": 1,
     "layout:core/buttons": 1,
     "style:core/button": 1,
+    "text-format:core/button": 1,
     "unsafe-link": 1
   },
   "seen": {

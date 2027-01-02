@@ -126,7 +126,69 @@ fn check(content: &str, kind: &FieldKind) {
     };
     let (doc, losses, _) = from_blocks(content, &ctx, &reusable);
     assert_safe(&doc, &losses, kind, content);
-    all_safe(&doc, &content.chars().take(300).collect::<String>());
+    let head = content.chars().take(300).collect::<String>();
+    all_safe(&doc, &head);
+    // Nothing with text in it goes missing unsaid: a block that gave no node counted a
+    // loss, or held no text.
+    let silent = super::blocks_in::SILENT.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    if losses.get("too-large") == 0 {
+        for markup in silent {
+            let text = visible(&markup);
+            assert!(
+                text.is_empty(),
+                "{markup:?} vanished with {text:?} in it, from {head}"
+            );
+        }
+    }
+}
+
+/// The text of `markup` outside its tags and comments, blanks and `&nbsp;` left out;
+/// nothing when its tags can't be told apart without a parser (a `<` inside a tag, a
+/// tag or comment never ended), as a mutated body's often can't.
+fn visible(markup: &str) -> String {
+    #[derive(PartialEq)]
+    enum S {
+        Text,
+        Tag(Option<char>),
+        Comment,
+    }
+    let markup = markup.replace("&nbsp;", " ");
+    let mut out = String::new();
+    let mut s = S::Text;
+    let mut i = 0;
+    let b = markup.as_str();
+    while let Some(c) = b[i..].chars().next() {
+        let rest = &b[i..];
+        i += c.len_utf8();
+        s = match (s, c) {
+            (S::Text, '<') if rest.starts_with("<!--") => {
+                i += 3;
+                S::Comment
+            }
+            (S::Text, '<') => S::Tag(None),
+            (S::Text, c) => {
+                if !c.is_whitespace() && c != '\u{a0}' {
+                    out.push(c);
+                }
+                S::Text
+            }
+            (S::Comment, _) if rest.starts_with("-->") => {
+                i += 2;
+                S::Text
+            }
+            (S::Comment, _) => S::Comment,
+            (S::Tag(_), '<') => return String::new(),
+            (S::Tag(Some(q)), c) if c == q => S::Tag(None),
+            (S::Tag(Some(q)), _) => S::Tag(Some(q)),
+            (S::Tag(None), '"' | '\'') => S::Tag(Some(c)),
+            (S::Tag(None), '>') => S::Text,
+            (S::Tag(None), _) => S::Tag(None),
+        };
+    }
+    match s {
+        S::Text => out,
+        _ => String::new(),
+    }
 }
 
 const NAMES: &[&str] = &[

@@ -492,3 +492,246 @@ fn the_fixture_block_post_validates() {
     let c = text.find("fn main() {}").unwrap();
     assert!(a < b && b < c);
 }
+
+// ---------------------------------------------------------------------------------------
+// Review fixes
+
+fn para(s: &str) -> Value {
+    json!({"type": "paragraph", "content": [{"type": "text", "text": s}]})
+}
+
+#[test]
+fn blocks_inside_a_quote_are_mapped_not_dropped() {
+    let src = "<!-- wp:quote --><blockquote class=\"wp-block-quote\"><!-- wp:paragraph --><p>q</p>\
+        <!-- /wp:paragraph --><!-- wp:block {\"ref\":30} /--><!-- wp:latest-posts /-->\
+        <!-- wp:jetpack/slideshow {\"ids\":[1,2]} /--><!-- wp:image {\"id\":50} --><figure>\
+        <img src=\"x.jpg\"/></figure><!-- /wp:image --></blockquote><!-- /wp:quote -->";
+    let (doc, losses, summary) = convert(src);
+    let quote = &doc["content"][0];
+    assert_eq!(quote["type"], "blockquote");
+    let kids = quote["content"].as_array().unwrap();
+    assert_eq!(kids[0], para("q"));
+    assert_eq!(kids[1]["content"][1]["text"], "Subscribe");
+    assert_eq!(kids[2], raw("<!-- wp:latest-posts /-->"));
+    assert_eq!(
+        kids[3],
+        raw("<!-- wp:jetpack/slideshow {\"ids\":[1,2]} /-->")
+    );
+    // The image by its block's ID, though its markup names none.
+    assert_eq!(kids[4]["type"], "upload");
+    assert_eq!(losses.get("block:core/latest-posts"), 1);
+    assert_eq!(losses.get("block:jetpack/slideshow"), 1);
+    assert_eq!(losses.get("shared-block"), 1);
+    assert_eq!(summary.seen["core/latest-posts"], (1, 1));
+    assert_eq!(summary.seen["jetpack/slideshow"], (1, 1));
+}
+
+#[test]
+fn blocks_inside_a_list_that_arent_html_come_after_it() {
+    let (doc, losses, summary) = convert(
+        "<!-- wp:list --><ul><!-- wp:list-item --><li>a<!-- wp:latest-posts /--></li>\
+         <!-- /wp:list-item --></ul><!-- /wp:list -->",
+    );
+    assert_eq!(doc["content"][0]["type"], "bulletList");
+    assert_eq!(doc["content"][1], raw("<!-- wp:latest-posts /-->"));
+    assert_eq!(losses.get("block:core/latest-posts"), 1);
+    assert_eq!(summary.seen["core/latest-posts"], (1, 1));
+}
+
+#[test]
+fn a_button_keeps_only_its_text_and_counts_the_rest() {
+    let button = |inner: &str| {
+        format!(
+            "<!-- wp:buttons --><div class=\"wp-block-buttons\"><!-- wp:button -->\
+             <div class=\"wp-block-button\">{inner}</div><!-- /wp:button --></div><!-- /wp:buttons -->"
+        )
+    };
+    let (doc, losses, _) = convert(&button(
+        "<a class=\"wp-block-button__link\" href=\"https://x.test/\"><strong>Buy</strong> now\
+         <img src=\"https://x.test/i.png\"></a>",
+    ));
+    assert_eq!(
+        doc["content"][0]["attrs"]["fields"]["buttons"],
+        json!([{"text": "Buy now", "url": "https://x.test/"}])
+    );
+    assert_eq!(losses.get("text-format:core/button"), 1);
+    assert_eq!(losses.get("content:core/button"), 1);
+    assert_eq!(losses.get("element:img"), 0);
+    assert_eq!(losses.get("image-link:core/button"), 0);
+    let (doc, losses, _) = convert(&button("<a><img src=\"https://x.test/i.png\"></a>"));
+    assert!(doc["content"].as_array().unwrap().is_empty());
+    assert_eq!(losses.get("empty:core/button"), 1);
+    let (_, losses, _) = convert(&button("<a href=\"/a\">a</a> <a href=\"/b\">b</a>"));
+    assert_eq!(losses.get("extra-link:core/button"), 1);
+    // A link to one of the site's pages can't be a document in a URL field: counted.
+    let (doc, losses, _) = convert(&button(
+        "<a href=\"https://old.example.com/hello-world/\">Home</a>",
+    ));
+    assert_eq!(
+        doc["content"][0]["attrs"]["fields"]["buttons"][0]["url"],
+        "https://old.example.com/hello-world/"
+    );
+    assert_eq!(losses.get("internal-link"), 1);
+}
+
+#[test]
+fn a_caption_keeps_only_its_text_and_counts_the_rest() {
+    let (doc, losses, _) = convert(
+        "<!-- wp:embed {\"url\":\"https://vimeo.com/1\"} --><figure><div>https://vimeo.com/1</div>\
+         <figcaption>A <img src=\"x.png\"> film</figcaption></figure><!-- /wp:embed -->",
+    );
+    assert_eq!(doc["content"][0]["attrs"]["fields"]["caption"], "A film");
+    assert_eq!(losses.get("content:core/embed"), 1);
+}
+
+#[test]
+fn markup_between_columns_in_galleries_and_covers_stays() {
+    let (doc, _, _) = convert(
+        "<!-- wp:columns --><div class=\"wp-block-columns\"><p>Between</p><!-- wp:column -->\
+         <div class=\"wp-block-column\"><p>a</p></div><!-- /wp:column --></div><!-- /wp:columns -->",
+    );
+    let rows = &doc["content"][0]["attrs"]["fields"]["columns"];
+    assert_eq!(rows[0]["content"]["content"][0], para("Between"));
+    assert_eq!(rows[1]["content"]["content"][0], para("a"));
+    let (doc, _, _) = convert(
+        "<!-- wp:gallery --><figure class=\"wp-block-gallery\"><p>Also</p><!-- wp:image {\"id\":50} -->\
+         <figure><img src=\"a\"></figure><!-- /wp:image --><figcaption>Cap</figcaption></figure>\
+         <!-- /wp:gallery -->",
+    );
+    assert_eq!(doc["content"][0]["attrs"]["fields"]["caption"], "Cap");
+    assert_eq!(doc["content"][1], para("Also"));
+    assert_eq!(doc["content"].as_array().unwrap().len(), 2);
+    let (doc, _, _) = convert(
+        "<!-- wp:cover {\"url\":\"x.jpg\"} --><div class=\"wp-block-cover\"><span aria-hidden=\"true\" \
+         class=\"wp-block-cover__background has-background-dim\"></span><img class=\"wp-block-cover__image-background \
+         wp-image-50\" src=\"x.jpg\"/><p>Said</p><div class=\"wp-block-cover__inner-container\">\
+         <!-- wp:paragraph --><p>In</p><!-- /wp:paragraph --></div></div><!-- /wp:cover -->",
+    );
+    assert_eq!(doc["content"], json!([para("Said"), para("In")]));
+}
+
+#[test]
+fn internal_links_a_field_cant_hold_are_counted() {
+    let kind = field(json!({"relationTo": ["media"]}));
+    let (doc, losses, _) = convert_for(
+        "<p><a href=\"https://old.example.com/hello-world/\">home</a></p>",
+        &kind,
+    );
+    assert_eq!(
+        doc["content"][0]["content"][0]["marks"][0]["attrs"]["href"],
+        "https://old.example.com/hello-world/"
+    );
+    assert_eq!(losses.get("internal-link"), 1);
+}
+
+#[test]
+fn a_shared_block_is_asked_for_once() {
+    use std::cell::Cell;
+    let calls = Cell::new(0);
+    let big = format!("<p>{}</p>", "x".repeat(1_900_000));
+    let reusable = |id: u64| {
+        calls.set(calls.get() + 1);
+        match id {
+            5 => Some(big.clone()),
+            30 => Some("<p>small</p>".to_owned()),
+            _ => None,
+        }
+    };
+    let kind = full();
+    let ctx = HtmlCtx {
+        kind: &kind,
+        images: &|_| None,
+        internal: &|_| None,
+    };
+    let body = "<!-- wp:block {\"ref\":5} /-->".repeat(1_000);
+    let (_, losses, _) = from_blocks(&body, &ctx, &reusable);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(losses.get("shared-block"), 1);
+    assert_eq!(losses.get("too-large:core/block"), 999);
+    calls.set(0);
+    let body = "<!-- wp:block {\"ref\":30} /--><!-- wp:block {\"ref\":30} /--><!-- wp:block {\"ref\":9} /-->\
+        <!-- wp:block {\"ref\":9} /-->";
+    let (doc, _, _) = from_blocks(body, &ctx, &reusable);
+    assert_eq!(calls.get(), 2);
+    assert_eq!(doc["content"][1], para("small"));
+}
+
+#[test]
+fn what_an_author_wrote_in_block_markup_is_counted() {
+    let (_, losses, _) = convert(
+        "<!-- wp:paragraph {\"className\":\"mine\"} --><p class=\"mine has-text-color\" \
+         style=\"color:red\"><a href=\"https://x.test/\" rel=\"nofollow sponsored\" title=\"t\">a</a> \
+         <span class=\"hl\" style=\"color:blue\">b</span></p><!-- /wp:paragraph -->",
+    );
+    // The paragraph's own class and style are its attributes, counted once.
+    assert_eq!(losses.get("class:core/paragraph"), 1);
+    // The link's rel and title, and the span's class and style, are the author's.
+    assert_eq!(losses.get("attribute"), 2);
+    assert_eq!(losses.get("class"), 1);
+    assert_eq!(losses.get("style"), 1);
+    // A new tab's rel is what the editor writes for `target`.
+    let (_, losses, _) = convert(
+        "<!-- wp:paragraph --><p><a href=\"/x\" target=\"_blank\" rel=\"noreferrer noopener\">a</a></p>\
+         <!-- /wp:paragraph -->",
+    );
+    assert_eq!(losses.get("attribute"), 0);
+}
+
+#[test]
+fn urls_that_could_break_out_of_an_attribute_are_encoded() {
+    let (doc, _, _) = convert(
+        "<!-- wp:embed {\"url\":\"https://x.test/\\\"><script>alert(1)</script>\"} --><figure></figure>\
+         <!-- /wp:embed -->",
+    );
+    assert_eq!(
+        doc["content"][0]["attrs"]["fields"]["url"],
+        "https://x.test/%22%3E%3Cscript%3Ealert(1)%3C/script%3E"
+    );
+    let (doc, _, _) = convert("<p><a href=\"https://x.test/a'b&quot;c\">x</a></p>");
+    assert_eq!(
+        doc["content"][0]["content"][0]["marks"][0]["attrs"]["href"],
+        "https://x.test/a%27b%22c"
+    );
+}
+
+#[test]
+fn a_block_kept_as_markup_counts_only_why() {
+    let kind = field(json!({"blocks": standard_blocks(false)}));
+    let (_, losses, _) = convert_for(
+        "<!-- wp:columns {\"align\":\"wide\"} --><div><!-- wp:column --><div><!-- wp:jetpack/x /-->\
+         </div><!-- /wp:column --></div><!-- /wp:columns -->",
+        &kind,
+    );
+    assert_eq!(losses.get("kept:core/columns"), 1);
+    assert_eq!(losses.get("alignment:core/columns"), 0);
+    assert_eq!(losses.get("block:jetpack/x"), 0);
+    let (_, losses, summary) = convert(
+        "<!-- wp:gallery {\"columns\":3} --><figure><!-- wp:image --><figure><img src=\"a\"></figure>\
+         <!-- /wp:image --></figure><!-- /wp:gallery -->",
+    );
+    assert_eq!(losses.get("kept:core/gallery"), 1);
+    assert_eq!(losses.get("columns:core/gallery"), 0);
+    assert_eq!(summary.seen["core/gallery"], (1, 1));
+}
+
+#[test]
+fn a_child_that_wont_fit_is_kept_alone() {
+    let mut blocks = standard_blocks(false);
+    blocks[1]["fields"][2]["maxLength"] = json!(5);
+    let kind = field(json!({"blocks": blocks}));
+    let (doc, losses, _) = convert_for(
+        "<!-- wp:group --><div><!-- wp:paragraph --><p>kept</p><!-- /wp:paragraph -->\
+         <!-- wp:embed {\"url\":\"https://vimeo.com/1\"} --><figure><figcaption>far too long</figcaption>\
+         </figure><!-- /wp:embed --></div><!-- /wp:group -->",
+        &kind,
+    );
+    assert_eq!(doc["content"][0], para("kept"));
+    assert!(
+        doc["content"][1]["attrs"]["fields"]["code"]
+            .as_str()
+            .unwrap()
+            .starts_with("<!-- wp:embed")
+    );
+    assert_eq!(losses.get("unfit:core/embed"), 1);
+    assert_eq!(losses.get("unfit:core/group"), 0);
+}
