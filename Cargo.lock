@@ -3756,6 +3756,10 @@ dependencies = [
 [[package]]
 name = "tachyon-import"
 version = "0.7.0"
+dependencies = [
+ "serde_json",
+ "tachyon-core",
+]
 
 [[package]]
 name = "tachyon-media"
