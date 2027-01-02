@@ -150,7 +150,7 @@ pub async fn upload(
         if gzip {
             read::check_gzip(&path, cap)?;
         }
-        Ok::<_, ApiError>((format, read::preview(&path, format, gzip)?))
+        Ok::<_, ApiError>((format, read::preview(&path, format, gzip, None)?))
     });
     let (format, preview) = inspected
         .await
@@ -652,7 +652,7 @@ pub async fn dry_run(
             "Only a CSV or JSON import has a dry run here.".into(),
         ));
     }
-    let options = options_of(serde_json::from_slice(&body), None)?;
+    let mut options = options_of(serde_json::from_slice(&body), None)?;
     let c = crate::documents::collection(&state, &options.collection)?;
     if t.collection_id != Some(c.id) {
         return Err(ApiError::Validation(vec![FieldError {
@@ -660,7 +660,8 @@ pub async fn dry_run(
             message: "This file was uploaded for another collection.".into(),
         }]));
     }
-    let columns = import::stored_columns(&state, &t).await?;
+    let columns;
+    (columns, options.delimiter) = import::stored_columns(&state, &t, options.delimiter).await?;
     let (stored, plan) = judge(&state, &c, &options, &columns)?;
     let by = caller.unwrap_or(t.created_by);
     let key = access.key_id();
@@ -727,7 +728,11 @@ fn judge(
         }]));
     }
     let stored = serde_json::to_value(options).map_err(|e| ApiError::Internal(e.to_string()))?;
-    Ok((stored, import::schema_versions(c)))
+    // Where each column goes, for a paused run's resume to be judged against, whether or
+    // not a dry run came first.
+    let mut plan = import::schema_versions(c);
+    plan["columns"] = json!(import::mapped(&m));
+    Ok((stored, plan))
 }
 
 /// `POST /api/{collection}/import` query.
@@ -779,7 +784,7 @@ pub async fn import_rows(
         }
         false => rows_spool(&state, req).await?,
     };
-    let options = options_of(Ok(options), Some(&slug))?;
+    let mut options = options_of(Ok(options), Some(&slug))?;
     if options.collection != slug {
         return Err(ApiError::Validation(vec![FieldError {
             path: "collection".into(),
@@ -791,7 +796,8 @@ pub async fn import_rows(
         spool.head.clone(),
         state.import.max_file_size,
     );
-    let (format, columns) = tokio::task::spawn_blocking(move || {
+    let asked = read::delimiter_byte(options.delimiter);
+    let (format, (columns, delimiter)) = tokio::task::spawn_blocking(move || {
         let (format, gzip) = read::sniff(&head)?;
         if format == Format::Wxr {
             return Err(ApiError::Validation(vec![FieldError {
@@ -802,18 +808,12 @@ pub async fn import_rows(
         if gzip {
             read::check_gzip(&path, cap)?;
         }
-        let preview = read::preview(&path, format, gzip)?;
-        let columns: Vec<String> = preview["columns"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-        Ok::<_, ApiError>((format, columns))
+        let preview = read::preview(&path, format, gzip, asked)?;
+        Ok::<_, ApiError>((format, read::columns_in(&preview)))
     })
     .await
     .map_err(|e| ApiError::Internal(format!("a preview failed: {e}")))??;
+    options.delimiter = delimiter;
     let (stored, plan) = judge(&state, &c, &options, &columns)?;
     let key = access.key_id();
     let id = keep_file(&state, &spool, format, Some(c.id), created_by, key).await?;
@@ -960,8 +960,12 @@ pub async fn run(
         .clone()
         .and_then(|o| serde_json::from_value(o).ok());
     if !body.trim_ascii().is_empty() {
-        let sent: Options = serde_json::from_slice(&body)
+        let mut sent: Options = serde_json::from_slice(&body)
             .map_err(|e| ApiError::BadRequest(format!("The options can't be read: {e}")))?;
+        // No delimiter sent is the one the dry run read the file with.
+        if sent.delimiter.is_none() {
+            sent.delimiter = stored.as_ref().and_then(|o| o.delimiter);
+        }
         if stored.as_ref() != Some(&sent) {
             return Err(changed(
                 "These aren't the options the dry run checked. Dry-run again.",
@@ -1055,17 +1059,25 @@ pub async fn resume(
             );
         }
     }
+    let options: Option<Options> = t
+        .options
+        .clone()
+        .and_then(|o| serde_json::from_value(o).ok());
+    // An all-or-nothing run that stopped wrote nothing, so there's nothing to go on from.
+    if options.as_ref().is_some_and(|o| o.atomic) {
+        return Err(ApiError::Conflict(
+            "An all-or-nothing import that stopped wrote nothing; upload the file again to import it."
+                .into(),
+        )
+        .coded("atomic"));
+    }
     let mut plan = None;
     if t.state == "paused" {
-        let options: Option<Options> = t
-            .options
-            .clone()
-            .and_then(|o| serde_json::from_value(o).ok());
         let c = t.collection_id.and_then(|id| state.schemas.get_by_id(id));
         let before = t.plan.clone().unwrap_or_default();
         let fits = match (&options, &c) {
             (Some(o), Some(c)) => {
-                let columns = import::stored_columns(&state, &t).await?;
+                let (columns, _) = import::stored_columns(&state, &t, o.delimiter).await?;
                 mapping(c, &columns, &o.map, state.allow_id_on_create)
                     .is_ok_and(|m| json!(import::mapped(&m)) == before["columns"])
             }
@@ -1112,17 +1124,28 @@ pub async fn resume(
     accepted(&state, &access, t.id).await
 }
 
+/// `POST /api/admin/transfers/{id}/undo` query.
+#[derive(Debug, Deserialize)]
+pub struct UndoQuery {
+    force: Option<bool>,
+}
+
 /// `POST /api/admin/transfers/{id}/undo`: moves every document this import created to the
 /// Trash, one by one, as the caller may delete each [A8]; updates stay (each has a version
-/// to restore). Answers `{trashed, refused: [{id, title, message}]}`, a title only where
-/// the caller may read it. One already gone counts as neither.
+/// to restore). One changed since the import finished is refused, "changed since the
+/// import", unless `?force=true`: someone's later work isn't trashed unasked. Answers
+/// `{trashed, refused: [{id, title, message}]}`, a title only where the caller may read it.
+/// One already gone counts as neither.
 /// shortcut: a very large import's undo can run past the request's time limit; trashing is
 /// idempotent, so sending it again goes on. Move it to a job if that's reported.
 pub async fn undo(
     State(state): State<AppState>,
     principal: Principal,
     Path(id): Path<String>,
+    query: Result<Query<UndoQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let Query(q) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    let force = q.force.unwrap_or(false);
     let (t, access) = visible(&state, principal, &id).await?;
     if matches!(t.state.as_str(), "running" | "dry_running") {
         return Err(running());
@@ -1154,6 +1177,17 @@ pub async fn undo(
             };
             let check = crate::params::LockCheck { token: None };
             let done = in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+                if let (false, Some(finished)) = (force, t.finished_at) {
+                    let copy = a.write_copy(&c)?;
+                    let now = tachyon_db::documents::get(&mut *tx, c.id, doc, copy).await?;
+                    if now.updated_at > finished {
+                        return Err(ApiError::Conflict(
+                            "This document changed since the import; undo with force to trash it anyway."
+                                .into(),
+                        )
+                        .coded("changed"));
+                    }
+                }
                 crate::write::trash_in(tx, &ctx, &c, doc, Some(&check)).await?;
                 Ok(End::Commit(()))
             })

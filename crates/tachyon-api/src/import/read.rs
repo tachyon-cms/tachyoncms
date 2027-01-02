@@ -189,16 +189,41 @@ pub(crate) fn check_gzip(path: &Path, cap: u64) -> Result<(), ApiError> {
 /// What a person sees before mapping: `{columns, rows}` with the first five rows. A CSV's
 /// columns are its header and each row a list of cells in their order; JSON's columns are
 /// the keys of its first 100 objects, in the order first seen, and each row an object.
-pub(crate) fn preview(path: &Path, format: Format, gzip: bool) -> Result<Value, ApiError> {
+/// A CSV is read with `delimiter`, or the one its header holds most, and answers it as
+/// `delimiter`: the one its import reads it with.
+pub(crate) fn preview(
+    path: &Path,
+    format: Format,
+    gzip: bool,
+    delimiter: Option<u8>,
+) -> Result<Value, ApiError> {
     let read = open(path, gzip)?.take(PREVIEW_BYTES);
     match format {
-        Format::Csv => csv_preview(BufReader::new(read)),
+        Format::Csv => csv_preview(BufReader::new(read), delimiter),
         Format::Json | Format::Ndjson => json_preview(read, format),
         Format::Wxr => Err(ApiError::Internal("a WXR preview isn't made here".into())),
     }
 }
 
-fn csv_preview(mut read: impl BufRead) -> Result<Value, ApiError> {
+/// A preview's columns, and a CSV's delimiter.
+pub(crate) fn columns_in(preview: &Value) -> (Vec<String>, Option<char>) {
+    let columns = preview["columns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let delimiter = preview["delimiter"].as_str().and_then(|d| d.chars().next());
+    (columns, delimiter)
+}
+
+/// `delimiter` as a byte: options allow only `,`, `;` and tab.
+pub(crate) fn delimiter_byte(delimiter: Option<char>) -> Option<u8> {
+    delimiter.and_then(|d| u8::try_from(d).ok())
+}
+
+fn csv_preview(mut read: impl BufRead, delimiter: Option<u8>) -> Result<Value, ApiError> {
     let buffered = read
         .fill_buf()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -216,11 +241,13 @@ fn csv_preview(mut read: impl BufRead) -> Result<Value, ApiError> {
         buffered[..end].to_vec()
     };
     // Whichever of `,` `;` and tab the header holds most, as Excel saves by locale.
-    let delimiter = (*b",;\t")
-        .into_iter()
-        .max_by_key(|d| first_line.iter().filter(|b| *b == d).count())
-        .filter(|d| first_line.contains(d))
-        .unwrap_or(b',');
+    let delimiter = delimiter.unwrap_or_else(|| {
+        (*b",;\t")
+            .into_iter()
+            .max_by_key(|d| first_line.iter().filter(|b| *b == d).count())
+            .filter(|d| first_line.contains(d))
+            .unwrap_or(b',')
+    });
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
@@ -243,7 +270,8 @@ fn csv_preview(mut read: impl BufRead) -> Result<Value, ApiError> {
         .map_while(Result::ok)
         .map(|r| Value::Array(cells(&r)))
         .collect();
-    Ok(json!({"columns": columns, "rows": rows}))
+    let delimiter = char::from(delimiter).to_string();
+    Ok(json!({"columns": columns, "rows": rows, "delimiter": delimiter}))
 }
 
 /// Pushes each element of a JSON array into a list, up to its capacity, then stops reading.
@@ -386,6 +414,16 @@ struct Scan<R> {
     cap: usize,
 }
 
+/// Where a CSV scan is within a field.
+#[derive(Clone, Copy)]
+enum Field {
+    Start,
+    Plain,
+    Quoted,
+    /// A `"` inside a quoted field: it closes the field, or a second `"` escapes it.
+    QuoteInQuoted,
+}
+
 /// What ends a JSON array's element.
 #[derive(PartialEq)]
 enum Ends {
@@ -415,15 +453,17 @@ impl<R: BufRead> Scan<R> {
         }
     }
 
-    /// The next line-ended record, `None` at the end: with `quoted`, a newline inside
-    /// double quotes doesn't end it (CSV); the newline isn't kept.
-    fn record(&mut self, quoted: bool) -> std::io::Result<Option<Piece>> {
+    /// The next line-ended record, `None` at the end: with a CSV `delimiter`, a newline
+    /// inside a quoted field doesn't end it; the newline isn't kept. As the csv crate
+    /// reads it, a `"` opens a quoted field only at the field's start, so `27" wide`
+    /// is a plain cell.
+    fn record(&mut self, delimiter: Option<u8>) -> std::io::Result<Option<Piece>> {
         let mut piece = Piece {
             bytes: Vec::new(),
             line: self.line,
             over: false,
         };
-        let mut in_quotes = false;
+        let mut state = Field::Start;
         let mut any = false;
         loop {
             let buf = self.src.fill_buf()?;
@@ -434,17 +474,29 @@ impl<R: BufRead> Scan<R> {
             let mut used = buf.len();
             let mut ended = false;
             for (i, &b) in buf.iter().enumerate() {
-                if quoted && b == b'"' {
-                    in_quotes = !in_quotes;
-                }
                 if b == b'\n' {
                     self.line += 1;
-                    if !in_quotes {
+                }
+                let Some(d) = delimiter else {
+                    if b == b'\n' {
                         used = i + 1;
                         ended = true;
                         break;
                     }
-                }
+                    continue;
+                };
+                state = match (state, b) {
+                    (Field::Quoted, b'"') => Field::QuoteInQuoted,
+                    (Field::Quoted, _) => Field::Quoted,
+                    (Field::Start | Field::QuoteInQuoted, b'"') => Field::Quoted,
+                    (_, b'\n') => {
+                        used = i + 1;
+                        ended = true;
+                        break;
+                    }
+                    (_, b) if b == d => Field::Start,
+                    _ => Field::Plain,
+                };
             }
             let kept = if ended {
                 &buf[..used - 1]
@@ -560,8 +612,9 @@ fn unreadable(line: u32, e: &std::io::Error) -> ReadError {
     fatal(line, format!("The file can't be read past here: {e}"))
 }
 
-/// A CSV record's cells, as bytes.
-fn split_csv(bytes: &[u8], delimiter: u8) -> Vec<Vec<u8>> {
+/// A CSV record's cells, as bytes: `None` if the bytes hold more than one record (a lone
+/// `\r` ends one), so nothing is ever dropped unseen.
+fn split_csv(bytes: &[u8], delimiter: u8) -> Option<Vec<Vec<u8>>> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
@@ -569,10 +622,14 @@ fn split_csv(bytes: &[u8], delimiter: u8) -> Vec<Vec<u8>> {
         .buffer_capacity(bytes.len().clamp(64, 64 * 1024))
         .from_reader(bytes);
     let mut record = csv::ByteRecord::new();
-    match reader.read_byte_record(&mut record) {
+    // Reading bytes in memory fails on nothing but UTF-8, which isn't asked for.
+    let cells = match reader.read_byte_record(&mut record) {
         Ok(true) => record.iter().map(<[u8]>::to_vec).collect(),
-        // Reading bytes in memory fails on nothing but UTF-8, which isn't asked for.
         _ => Vec::new(),
+    };
+    match reader.read_byte_record(&mut csv::ByteRecord::new()) {
+        Ok(false) => Some(cells),
+        _ => None,
     }
 }
 
@@ -629,7 +686,11 @@ impl<R: BufRead> Rows<R> {
     fn csv_piece(&mut self) -> Result<Option<Piece>, ReadError> {
         loop {
             let line = self.scan.line;
-            let Some(piece) = self.scan.record(true).map_err(|e| unreadable(line, &e))? else {
+            let Some(piece) = self
+                .scan
+                .record(Some(self.delimiter))
+                .map_err(|e| unreadable(line, &e))?
+            else {
                 return Ok(None);
             };
             if !piece.over && blank(&piece.bytes) {
@@ -642,7 +703,10 @@ impl<R: BufRead> Rows<R> {
                 return Err(fatal(piece.line, "The header row is too large."));
             }
             let mut headers: Vec<Option<String>> = Vec::new();
-            for cell in split_csv(&piece.bytes, self.delimiter) {
+            let Some(cells) = split_csv(&piece.bytes, self.delimiter) else {
+                return Err(fatal(piece.line, "The header row holds more than one row."));
+            };
+            for cell in cells {
                 let Ok(name) = String::from_utf8(cell) else {
                     return Err(fatal(piece.line, "The header row isn't UTF-8."));
                 };
@@ -661,7 +725,7 @@ impl<R: BufRead> Rows<R> {
     fn ndjson_piece(&mut self) -> Result<Option<Piece>, ReadError> {
         loop {
             let line = self.scan.line;
-            let Some(piece) = self.scan.record(false).map_err(|e| unreadable(line, &e))? else {
+            let Some(piece) = self.scan.record(None).map_err(|e| unreadable(line, &e))? else {
                 return Ok(None);
             };
             if piece.over || !piece.bytes.iter().all(u8::is_ascii_whitespace) {
@@ -697,7 +761,9 @@ impl<R: BufRead> Rows<R> {
 
     fn csv_cells(&self, bytes: &[u8]) -> RowCells {
         let headers = self.headers.as_deref().unwrap_or_default();
-        let cells = split_csv(bytes, self.delimiter);
+        let Some(cells) = split_csv(bytes, self.delimiter) else {
+            return RowCells::Bad("This line holds more than one row.".into());
+        };
         let mut out = Vec::with_capacity(cells.len());
         for (i, cell) in cells.into_iter().enumerate() {
             let Ok(cell) = String::from_utf8(cell) else {
@@ -797,7 +863,7 @@ mod tests {
     fn preview_of(bytes: &[u8], f: Format) -> Value {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(bytes).unwrap();
-        preview(file.path(), f, false).unwrap()
+        preview(file.path(), f, false, None).unwrap()
     }
 
     #[test]
@@ -809,6 +875,7 @@ mod tests {
         assert_eq!(p["columns"], json!(["title", "price"]));
         assert_eq!(p["rows"].as_array().unwrap().len(), 5);
         assert_eq!(p["rows"][0], json!(["a;1", "2"]));
+        assert_eq!(p["delimiter"], ";", "the import reads it with the guess");
     }
 
     #[test]
@@ -867,6 +934,55 @@ mod tests {
                     cells: csv_cells(&[("title", "c"), ("price", "2")])
                 }),
             ]
+        );
+    }
+
+    #[test]
+    fn a_bare_quote_inside_a_cell_drops_no_rows() {
+        let file = b"title,price\nMonitor 27\" wide,100\nKeyboard,20\nCable 6\" long,5\nMouse,10\n";
+        let got = all(file, Format::Csv, b',', &Default::default());
+        let seen: Vec<_> = got
+            .iter()
+            .map(|r| {
+                let r = r.as_ref().unwrap();
+                (r.seq, r.line, r.cells.clone())
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    1,
+                    2,
+                    csv_cells(&[("title", "Monitor 27\" wide"), ("price", "100")])
+                ),
+                (2, 3, csv_cells(&[("title", "Keyboard"), ("price", "20")])),
+                (
+                    3,
+                    4,
+                    csv_cells(&[("title", "Cable 6\" long"), ("price", "5")])
+                ),
+                (4, 5, csv_cells(&[("title", "Mouse"), ("price", "10")])),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_holding_two_records_is_that_rows_error() {
+        let got = all(
+            b"a,b\nx,1\ry,2\nz,3\n",
+            Format::Csv,
+            b',',
+            &Default::default(),
+        );
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            matches!(&got[0].as_ref().unwrap().cells, RowCells::Bad(m) if m.contains("more than one row")),
+            "{got:?}"
+        );
+        assert_eq!(
+            got[1].as_ref().unwrap().cells,
+            csv_cells(&[("a", "z"), ("b", "3")])
         );
     }
 

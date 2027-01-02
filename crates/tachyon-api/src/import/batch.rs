@@ -45,7 +45,10 @@ pub(crate) struct Run {
     pub pass: Pass,
     pub c: Arc<Collection>,
     pub options: Options,
-    pub principal: Principal,
+    /// Who the import writes as: the transfer's creator, and its key, read afresh each
+    /// batch [M16].
+    pub created_by: Uuid,
+    pub key_id: Option<Uuid>,
     pub mapping: Mapping,
     pub tz: TimeZone,
     #[allow(dead_code)]
@@ -60,6 +63,44 @@ pub(crate) enum BatchEnd {
     Stop,
     /// The collection's schema changed: the transfer pauses [M6, R5].
     Paused,
+    /// The import can't go on, for the reason given (its account or key is gone, or may
+    /// no longer import here): the transfer fails.
+    Ended(String),
+}
+
+/// Why a run ends when its importer's account or key is gone.
+pub(crate) const GONE: &str = "The account or key that made this import is gone.";
+
+/// The importer as they are now, their role and key read again, so a change takes effect
+/// at the next batch [M16]: or why the import ends, when they're gone or may no longer
+/// create in its collection, as the import routes ask.
+async fn importer(run: &Run) -> Result<Result<Access, String>, JobError> {
+    let fault = |e: ApiError| JobError::retry(Code::Fault, format!("{e:?}"));
+    let Some(who) = Principal::for_job(&run.state, run.created_by, run.key_id)
+        .await
+        .map_err(fault)?
+    else {
+        return Ok(Err(GONE.into()));
+    };
+    let access = Access::new(&run.state, who, Reach::Everything)
+        .await
+        .map_err(fault)?;
+    let slug = &run.c.schema.slug;
+    if access.scope(Action::Create, slug).is_err() || !access.may_create(&run.c) {
+        return Ok(Err(format!(
+            "The account or key that made this import may no longer import into {slug}."
+        )));
+    }
+    Ok(Ok(access))
+}
+
+/// A refusal's detail, for a transfer that fails with it.
+fn detail(e: ApiError) -> String {
+    let (_, problem) = e.problem();
+    problem["detail"]
+        .as_str()
+        .unwrap_or("The import was refused.")
+        .to_owned()
 }
 
 /// Holds transfer `transfer`'s next batch just after its fence, before its writes, until
@@ -219,14 +260,16 @@ pub(crate) async fn write_batch(
         return Ok(BatchEnd::Paused);
     }
     // Rebuilt every batch, so a role or key change takes effect at the next one [M16].
-    let access = Access::new(state, run.principal.clone(), Reach::Everything)
-        .await
-        .map_err(|e| JobError::retry(Code::Fault, format!("{e:?}")))?;
+    let access = match importer(run).await? {
+        Ok(a) => a,
+        Err(why) => return Ok(BatchEnd::Ended(why)),
+    };
     enum First {
         Stop,
         Replay,
         Lock,
         Paused,
+        Ended(String),
         Done(Vec<Done>),
     }
     let first = in_tx::<_, JobError>(&state.pool, async |tx: &mut PgConnection| {
@@ -240,7 +283,8 @@ pub(crate) async fn write_batch(
             Err(Fail::Lock) => return Ok(End::Rollback(First::Lock)),
             Err(Fail::Paused) => return Ok(End::Rollback(First::Paused)),
             Err(Fail::Fault(e)) => return Err(e),
-            Err(Fail::Row(e, _)) => return Err(JobError::retry(Code::of(&e), format!("{e:?}"))),
+            // Refused before any row: every row would be, so the import ends.
+            Err(Fail::Row(e, _)) => return Ok(End::Rollback(First::Ended(detail(e)))),
         }
         let mut done = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -262,6 +306,7 @@ pub(crate) async fn write_batch(
     match first {
         First::Stop => Ok(BatchEnd::Stop),
         First::Paused => Ok(BatchEnd::Paused),
+        First::Ended(why) => Ok(BatchEnd::Ended(why)),
         First::Done(done) if dry => {
             note_planned(run, planned, &rows, &done);
             dry_record(run, progress, &done).await
@@ -280,6 +325,8 @@ pub(crate) enum Atomic {
     Paused,
     /// Nothing written: this many rows were refused, each in the ledger.
     Refused(usize),
+    /// Nothing written, and the import ends for the reason given, as `BatchEnd::Ended`.
+    Ended(String),
 }
 
 /// Writes every row of an all-or-nothing import in one fenced transaction with no
@@ -292,9 +339,10 @@ pub(crate) async fn write_atomic(
     progress: &Value,
 ) -> Result<Atomic, JobError> {
     let state = &run.state;
-    let access = Access::new(state, run.principal.clone(), Reach::Everything)
-        .await
-        .map_err(|e| JobError::retry(Code::Fault, format!("{e:?}")))?;
+    let access = match importer(run).await? {
+        Ok(a) => a,
+        Err(why) => return Ok(Atomic::Ended(why)),
+    };
     let planned = Planned::default();
     let lock = || {
         JobError::retry(
@@ -313,7 +361,7 @@ pub(crate) async fn write_atomic(
             Err(Fail::Lock) => return Err(lock()),
             Err(Fail::Paused) => return Ok(End::Rollback(Some(Atomic::Paused))),
             Err(Fail::Fault(e)) => return Err(e),
-            Err(Fail::Row(e, _)) => return Err(JobError::retry(Code::of(&e), format!("{e:?}"))),
+            Err(Fail::Row(e, _)) => return Ok(End::Rollback(Some(Atomic::Ended(detail(e))))),
         }
         let mut done = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -620,7 +668,11 @@ fn cell_notes(run: &Run, access: &Access, errors: &[FieldError]) -> Vec<Value> {
                 .mapping
                 .columns
                 .iter()
-                .find(|(c, _)| *c == e.path)
+                .find(|(c, _)| {
+                    e.path
+                        .strip_prefix(c.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
                 .and_then(|(_, p)| p.as_ref())
                 .map(|p| p.dotted());
             let hidden = field.is_some_and(|f| !access.reads(&run.c, &f));
@@ -822,7 +874,9 @@ async fn apply(
         },
     };
     if row.publish && c.schema.drafts() {
-        let may = a.allows(Action::Publish, c) != Compiled::Deny;
+        // A key without the publish scope saves a draft, as a role without the right does.
+        let may = a.allows(Action::Publish, c) != Compiled::Deny
+            && a.scope(Action::Publish, &c.schema.slug).is_ok();
         match (run.options.publish, may) {
             (true, true) => {
                 let body = PublishBody {
@@ -942,7 +996,8 @@ mod tests {
             c: c.clone(),
             mapping: mapping(&c, &columns, &options.map, false).unwrap(),
             options,
-            principal: who,
+            created_by: who.identity().unwrap().user_id,
+            key_id: None,
             tz: TimeZone::UTC,
             format: "json",
         };

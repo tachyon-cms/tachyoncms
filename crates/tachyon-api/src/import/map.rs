@@ -63,6 +63,8 @@ pub(crate) struct Options {
 
 /// A row note's code for a time read in the import's time zone, which the plan counts.
 pub(crate) const OFFSETLESS: &str = "offsetless";
+/// A row note's code for a JSON key the mapping never saw, which is skipped.
+pub(crate) const UNMAPPED: &str = "unmapped";
 /// A row note's code for a time in an hour the clocks repeat, read as the first of the two.
 pub(crate) const EARLIER: &str = "earlier";
 
@@ -243,6 +245,14 @@ pub(crate) fn mapping(
                 format!("Columns \"{first}\" and \"{column}\" both go to {dotted}."),
             ));
         }
+    }
+    // A map naming a column the file doesn't have maps nothing: judged with the wrong
+    // delimiter, say, every cell would go nowhere and each row write an empty document.
+    for column in map.keys().filter(|k| !columns.contains(k)) {
+        errors.push(plan_error(
+            column,
+            format!("Column \"{column}\" isn't in this file's header."),
+        ));
     }
     if !errors.is_empty() {
         return Err(errors);
@@ -439,7 +449,8 @@ fn from_cell(
 }
 
 /// A JSON row's value as field `f`'s: as it is, but a date-time read as a CSV cell's is,
-/// and rich text sent as a string read as Markdown.
+/// and rich text sent as a string read as Markdown. A `null` is written, so it clears the
+/// field, where an empty CSV cell writes nothing: CSV can't tell empty from absent.
 fn from_json(
     f: &Field,
     v: &Value,
@@ -509,6 +520,19 @@ pub(crate) fn row_input(
             }
         }
         RowCells::Json(cells) => {
+            // Columns are the keys of the first 100 objects: a key first seen later is
+            // skipped, and told, never dropped unseen.
+            for key in cells
+                .keys()
+                .filter(|k| !m.columns.iter().any(|(c, _)| c == *k))
+            {
+                notes.push(RowNote {
+                    code: UNMAPPED,
+                    message: format!(
+                        "Key \"{key}\" isn't in the file's first 100 rows, so it goes nowhere."
+                    ),
+                });
+            }
             for (column, path) in &m.columns {
                 let Some(path) = path else { continue };
                 let Some(v) = cells.get(column) else { continue };
@@ -832,6 +856,39 @@ mod tests {
         assert_eq!(
             body,
             json!({"price": 3.5, "tags": ["x"], "seo": {"title": "s"}})
+        );
+    }
+
+    #[test]
+    fn a_json_key_the_mapping_never_saw_is_told_not_dropped() {
+        let c = products();
+        let m = mapping(&c, &cols(&["title"]), &BTreeMap::new(), false).unwrap();
+        let row = SourceRow {
+            seq: 101,
+            line: 101,
+            cells: RowCells::Json(
+                json!({"title": "t", "price": 2})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        };
+        let (body, notes) = row_input(&m, &row, &jiff::tz::TimeZone::UTC).unwrap();
+        assert_eq!(body, json!({"title": "t"}));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].code, UNMAPPED);
+        assert!(notes[0].message.contains("\"price\""), "{notes:?}");
+    }
+
+    #[test]
+    fn a_mapped_column_the_file_lacks_is_a_plan_error() {
+        let c = products();
+        let map = BTreeMap::from([("price".to_owned(), Some("price".to_owned()))]);
+        let errors = mapping(&c, &cols(&["title;price"]), &map, false).unwrap_err();
+        assert_eq!(errors[0].path, "price");
+        assert!(
+            errors[0].message.contains("isn't in this file"),
+            "{errors:?}"
         );
     }
 

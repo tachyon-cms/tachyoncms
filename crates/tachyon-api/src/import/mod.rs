@@ -145,6 +145,8 @@ enum Stopped {
     Paused,
     /// An all-or-nothing run wrote nothing: this many rows were refused.
     Refused(usize),
+    /// The run can't go on, for this reason: the transfer fails.
+    Ended(String),
 }
 
 /// Runs transfer `id`'s `pass` as `attempt`, ending the transfer: reviewed, done, paused or
@@ -178,6 +180,7 @@ async fn go(state: &AppState, id: Uuid, attempt: i32, pass: Pass) -> Result<(), 
     let stopped_at = match read_and_write(state, &t, &prepared).await? {
         Ok(Ok(stopped_at)) => stopped_at,
         Ok(Err(Stopped::Lost)) => return Ok(()),
+        Ok(Err(Stopped::Ended(why))) => return fail(why, None).await,
         Ok(Err(Stopped::Refused(n))) => {
             return fail(
                 format!("Nothing was written: {n} of the rows were refused."),
@@ -269,17 +272,23 @@ async fn setup(
             "The collection changed since the dry run. Dry-run again.".into(),
         ));
     }
-    let principal = Principal::for_job(state, t.created_by, t.key_id)
+    // Checked here to fail early; each batch reads the importer again [M16].
+    Principal::for_job(state, t.created_by, t.key_id)
         .await
         .map_err(|e| Setup::Job(JobError::retry(Code::Fault, format!("{e:?}"))))?
-        .ok_or_else(|| Setup::Fail("The account or key that made this import is gone.".into()))?;
+        .ok_or_else(|| Setup::Fail(batch::GONE.into()))?;
     let file = local_copy(state, t, None).await.map_err(Setup::Job)?;
     let (format, gzip) = sniff_file(file.path())
         .await
         .map_err(|e| Setup::Fail(problem_text(e)))?;
-    let columns = columns_of(file.path(), format, gzip)
+    let (columns, delimiter) = columns_of(file.path(), format, gzip, options.delimiter)
         .await
         .map_err(|e| Setup::Fail(problem_text(e)))?;
+    // The delimiter the columns were judged with is the one the rows are read with.
+    let options = Options {
+        delimiter,
+        ..options
+    };
     let mapping = mapping(&c, &columns, &options.map, state.allow_id_on_create)
         .map_err(|errors| Setup::Fail(plan_errors_text(&errors)))?;
     let tz = match &options.time_zone {
@@ -295,7 +304,8 @@ async fn setup(
             pass,
             c,
             options,
-            principal,
+            created_by: t.created_by,
+            key_id: t.key_id,
             mapping,
             tz,
             format: match format {
@@ -410,37 +420,35 @@ async fn sniff_file(path: &std::path::Path) -> Result<(Format, bool), ApiError> 
     .map_err(|e| ApiError::Internal(e.to_string()))?
 }
 
-/// A source's columns as its preview has them: a CSV's header, or the keys of a JSON
-/// source's first 100 objects.
+/// A source's columns as its preview has them, a CSV's header read with `delimiter` (or
+/// the guess) or the keys of a JSON source's first 100 objects, and the delimiter a CSV
+/// is read with.
 pub(crate) async fn columns_of(
     path: &std::path::Path,
     format: Format,
     gzip: bool,
-) -> Result<Vec<String>, ApiError> {
+    delimiter: Option<char>,
+) -> Result<(Vec<String>, Option<char>), ApiError> {
     let path = path.to_owned();
-    let preview = tokio::task::spawn_blocking(move || read::preview(&path, format, gzip))
+    let d = read::delimiter_byte(delimiter);
+    let preview = tokio::task::spawn_blocking(move || read::preview(&path, format, gzip, d))
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))??;
-    Ok(preview["columns"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect())
+    Ok(read::columns_in(&preview))
 }
 
-/// The columns of transfer `t`'s file, read from its first 8 MiB, for options to be judged
-/// against before a run starts.
+/// The columns of transfer `t`'s file, read from its first 8 MiB with `delimiter` (or the
+/// guess), and that delimiter, for options to be judged against before a run starts.
 pub(crate) async fn stored_columns(
     state: &AppState,
     t: &Transfer,
-) -> Result<Vec<String>, ApiError> {
+    delimiter: Option<char>,
+) -> Result<(Vec<String>, Option<char>), ApiError> {
     let file = local_copy(state, t, Some(0..8 << 20))
         .await
         .map_err(|_| ApiError::Unavailable("The import's file can't be read now.".into()))?;
     let (format, gzip) = sniff_file(file.path()).await?;
-    columns_of(file.path(), format, gzip).await
+    columns_of(file.path(), format, gzip, delimiter).await
 }
 
 /// Reads the source and writes it a batch at a time from the run's cursor, until the end,
@@ -460,7 +468,7 @@ async fn read_and_write(
         .unwrap_or(0);
     let mut read = t.progress.get("read").and_then(Value::as_u64).unwrap_or(0);
     let bytes = Arc::new(AtomicU64::new(0));
-    let delimiter = p.run.options.delimiter.map_or(b',', |d| d as u8);
+    let delimiter = read::delimiter_byte(p.run.options.delimiter).unwrap_or(b',');
     let src = read::source(p.file.path(), p.gzip, cfg.max_file_size, bytes.clone())
         .map_err(|e| JobError::retry(Code::Fault, problem_text(e)))?;
     let (tx, mut rx) =
@@ -473,18 +481,26 @@ async fn read_and_write(
             }
         }
     });
-    let mut seen = plan::SeenKeys::default();
+    let mut seen = seen_before(state, t, p, cursor).await?;
     let mut planned = plan::Planned::default();
     let atomic = p.run.options.atomic;
     let mut all: Vec<SourceRow> = Vec::new();
     let outcome = loop {
         let mut batch: Vec<SourceRow> = Vec::new();
-        let started = tokio::time::Instant::now();
+        let mut started = tokio::time::Instant::now();
         let mut ended = false;
         let mut fatal = None;
         while batch.len() < state.import.batch_rows {
-            let left = BATCH_READING.saturating_sub(started.elapsed());
-            match tokio::time::timeout(left, rx.recv()).await {
+            // An empty batch waits for its first row; from there it reads for at most
+            // `BATCH_READING` before it writes.
+            let next = match batch.is_empty() {
+                true => Ok(rx.recv().await),
+                false => {
+                    let left = BATCH_READING.saturating_sub(started.elapsed());
+                    tokio::time::timeout(left, rx.recv()).await
+                }
+            };
+            match next {
                 Ok(Some(Ok(row))) if atomic && row.seq as usize > state.import.atomic_rows => {
                     let n = state.import.atomic_rows;
                     fatal = Some(ReadError::Fatal {
@@ -496,6 +512,9 @@ async fn read_and_write(
                 Ok(Some(Ok(row))) => {
                     read = read.max(u64::from(row.seq));
                     if u64::from(row.seq) > cursor {
+                        if batch.is_empty() {
+                            started = tokio::time::Instant::now();
+                        }
                         batch.push(row);
                     }
                 }
@@ -507,7 +526,6 @@ async fn read_and_write(
                     ended = true;
                     break;
                 }
-                Err(_) if batch.is_empty() => {}
                 Err(_) => break,
             }
         }
@@ -527,6 +545,7 @@ async fn read_and_write(
                 BatchEnd::Committed => {}
                 BatchEnd::Stop => break Ok(Err(Stopped::Lost)),
                 BatchEnd::Paused => break Ok(Err(Stopped::Paused)),
+                BatchEnd::Ended(why) => break Ok(Err(Stopped::Ended(why))),
             }
         }
         if let Some(e) = fatal {
@@ -546,15 +565,65 @@ async fn read_and_write(
                 Atomic::Stop => Err(Stopped::Lost),
                 Atomic::Paused => Err(Stopped::Paused),
                 Atomic::Refused(n) => Err(Stopped::Refused(n)),
+                Atomic::Ended(why) => Err(Stopped::Ended(why)),
             });
         }
         if ended {
-            break Ok(Ok(planned.stopped_at));
+            // Every row is read: how many there were, for progress to show against.
+            let progress = json!({
+                "pass": p.run.pass.as_str(),
+                "phase": "write",
+                "cursors": {"write": read},
+                "read": read,
+                "total": read,
+                "bytesRead": bytes.load(Ordering::Relaxed),
+            });
+            let fenced = in_tx::<_, JobError>(&state.pool, async |tx: &mut PgConnection| {
+                let none = json!({});
+                let fenced = transfers::fence_in(tx, t.id, p.run.attempt, &progress, &none);
+                Ok(End::Commit(fenced.await?))
+            })
+            .await?;
+            break Ok(match fenced {
+                true => Ok(planned.stopped_at),
+                false => Err(Stopped::Lost),
+            });
         }
     };
     drop(rx);
     let _ = reading.await;
     Ok(outcome)
+}
+
+/// The match keys of the rows a resumed run wrote before `cursor`, as its ledger has them,
+/// so a duplicate across the resume point is still told.
+async fn seen_before(
+    state: &AppState,
+    t: &Transfer,
+    p: &Prepared,
+    cursor: u64,
+) -> Result<plan::SeenKeys, JobError> {
+    const PAGE: i64 = 1_000;
+    let mut seen = plan::SeenKeys::default();
+    if cursor == 0 || p.run.options.mode == map::Mode::Create {
+        return Ok(seen);
+    }
+    let cap = state.import.planned_entries;
+    let pass = p.run.pass.as_str();
+    let mut after: Option<(i32, String)> = None;
+    loop {
+        let at = after.as_ref().map(|(s, phase)| (*s, phase.as_str()));
+        let page = transfers::rows_after(&state.pool, t.id, pass, None, at, PAGE).await?;
+        for r in &page {
+            if let (Some(key), Some(line)) = (&r.source_key, r.line) {
+                seen.see(key, u32::try_from(line).unwrap_or(0), cap);
+            }
+        }
+        match page.last() {
+            Some(r) if page.len() as i64 == PAGE => after = Some((r.seq, r.phase.clone())),
+            _ => return Ok(seen),
+        }
+    }
 }
 
 /// A finished dry run's plan: what it was judged against, its counts and the first

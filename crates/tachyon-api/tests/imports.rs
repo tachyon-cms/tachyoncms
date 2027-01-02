@@ -621,6 +621,16 @@ async fn atomic_writes_nothing_on_one_bad_row_and_lists_every_failure(pool: PgPo
         .collect();
     let lines: Vec<i64> = failed.iter().map(|r| r["line"].as_i64().unwrap()).collect();
     assert_eq!(lines, vec![4, 7, 10], "every failure, not only the first");
+    // It wrote nothing, so there's nothing to go on from.
+    let res = call(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/resume"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 409, "{}", res.json);
+    assert_eq!(res.json["code"], "atomic");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -1085,4 +1095,283 @@ async fn one_shot_dry_run_true_queues_a_dry_run_only(pool: PgPool) {
     let body = json!({"rows": rows_of(1, &[]), "options": {"mode": "create"}});
     let res = call(&viewer, "POST", "/api/products/import", Some(body)).await;
     assert_eq!(res.status, 403, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_bare_quote_in_a_cell_imports_every_row(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let file = b"sku,title,Price\nS-1,Monitor 27\" wide,100\nS-2,Keyboard,20\nS-3,Cable 6\" long,5\nS-4,Mouse,10\n";
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &site.admin, file, &options, true).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["counts"], json!({"created": 4}), "{t}");
+    assert_eq!(t["progress"]["total"], 4, "{t}");
+}
+
+/// The `products` drafts' `field` values, in `sku` order.
+async fn drafts_of(pool: &PgPool, field: &str) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT d.draft -> $1 FROM documents d JOIN collections c ON c.id = d.collection_id
+         WHERE c.slug = 'products' ORDER BY d.draft ->> 'sku'",
+    )
+    .bind(field)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_semicolon_file_imports_without_a_delimiter_option(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let file = b"sku;title;Price\r\nS-1;One;1\r\nS-2;Two;2\r\nS-3;Three;3\r\n";
+    let (kind, body) = common::multipart(Some(file), "eu.csv", None);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/admin/transfers?collection=products")
+        .header("content-type", kind);
+    let res = send_body(&site.admin, req, Body::from(body)).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(res.json["preview"]["delimiter"], ";", "{}", res.json);
+    assert_eq!(
+        res.json["preview"]["columns"],
+        json!(["sku", "title", "Price"])
+    );
+    let id = res.json["id"].as_str().unwrap().to_owned();
+    let options = json!({"collection": "products", "mode": "create"});
+    assert_eq!(dry_run(&site.admin, &id, &options).await.status, 202);
+    common::run_due(&pool).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "reviewed", "{t}");
+    assert_eq!(t["counts"], json!({"would_create": 3}), "{t}");
+    let res = call(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/run"),
+        Some(options),
+    )
+    .await;
+    assert_eq!(
+        res.status, 202,
+        "the options as sent still run: {}",
+        res.json
+    );
+    common::run_due(&pool).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["counts"], json!({"created": 3}), "{t}");
+    assert_eq!(
+        drafts_of(&pool, "title").await,
+        vec![json!("One"), json!("Two"), json!("Three")]
+    );
+    assert_eq!(
+        drafts_of(&pool, "price").await,
+        vec![json!(1), json!(2), json!(3)]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_map_naming_a_column_the_file_lacks_is_refused(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let id = upload(&site.admin, "products", "p.csv", &ten()).await;
+    let options = json!({"collection": "products", "mode": "create", "map": {"Cost": "price"}});
+    let res = dry_run(&site.admin, &id, &options).await;
+    assert_eq!(res.status, 422, "{}", res.json);
+    assert!(
+        res.json.to_string().contains("isn't in this file"),
+        "{}",
+        res.json
+    );
+}
+
+/// Holds transfer `id`'s first batch of a real run, runs `between` once that batch is
+/// past the importer's check, then lets it through and runs the rest.
+async fn between_batches(site: &Site, id: &str, between: impl AsyncFnOnce()) {
+    let pause = tachyon_api::pause_next_batch(id.parse().unwrap());
+    assert_eq!(run(&site.admin, id).await.status, 202);
+    due_now(&site.pool).await;
+    pause.reached().await;
+    between().await;
+    pause.resume();
+    common::run_due(&site.pool).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_revoked_key_ends_the_import_at_the_next_batch(pool: PgPool) {
+    let site = site_with(&pool, batched()).await;
+    products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &site.admin, &many(), &options, false).await;
+    let admin: Uuid = sqlx::query_scalar("SELECT user_id FROM accounts WHERE email = $1")
+        .bind(ADMIN)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let key = tachyon_db::auth::create_api_key(
+        &pool,
+        admin,
+        "import",
+        "imprtkey",
+        &[0; 32],
+        &["admin".to_owned()],
+        None,
+    )
+    .await
+    .unwrap()
+    .id;
+    sqlx::query("UPDATE transfers SET key_id = $2 WHERE id = $1")
+        .bind(id.parse::<Uuid>().unwrap())
+        .bind(key)
+        .execute(&pool)
+        .await
+        .unwrap();
+    between_batches(&site, &id, async || {
+        sqlx::query("UPDATE api_keys SET revoked_at = now() WHERE id = $1")
+            .bind(key)
+            .execute(&pool)
+            .await
+            .unwrap();
+    })
+    .await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "failed", "{t}");
+    assert_eq!(
+        t["plan"]["error"]["message"],
+        "The account or key that made this import is gone."
+    );
+    assert_eq!(
+        documents(&pool).await,
+        50,
+        "the batch under way, no later one"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_demoted_importer_ends_the_import_at_the_next_batch(pool: PgPool) {
+    let site = site_with(&pool, batched()).await;
+    products(&site, json!([])).await;
+    let author = site.as_role("author@example.com", "author").await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let id = import(&site, &author, &many(), &options, false).await;
+    between_batches(&site, &id, async || {
+        sqlx::query("UPDATE accounts SET role = 'viewer' WHERE email = 'author@example.com'")
+            .execute(&pool)
+            .await
+            .unwrap();
+    })
+    .await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "failed", "{t}");
+    let message = t["plan"]["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("may no longer import into products"),
+        "{t}"
+    );
+    assert_eq!(
+        documents(&pool).await,
+        50,
+        "the batch under way, no later one"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn undo_keeps_a_document_changed_since_the_import_unless_forced(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let options = json!({"collection": "products", "mode": "create"});
+    let file = csv_of(&["S-1,One,1", "S-2,Two,2"]);
+    let id = import(&site, &site.admin, &file, &options, true).await;
+    // Someone edits S-2 after the import.
+    sqlx::query(
+        "UPDATE documents SET updated_at = now() + interval '1 minute' WHERE draft ->> 'sku' = 'S-2'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let uri = format!("/api/admin/transfers/{id}/undo");
+    let res = ok(&site.admin, "POST", &uri, None).await;
+    assert_eq!(res["trashed"], 1, "{res}");
+    let refused = res["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 1, "{res}");
+    assert_eq!(refused[0]["title"], "Two");
+    assert!(
+        refused[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("changed since the import"),
+        "{res}"
+    );
+    let res = ok(&site.admin, "POST", &format!("{uri}?force=true"), None).await;
+    assert_eq!(
+        res,
+        json!({"trashed": 1, "refused": []}),
+        "forced, it goes too"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_paused_one_shot_run_can_resume(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!([])).await;
+    let body = json!({"rows": rows_of(3, &[]), "options": {"mode": "create"}});
+    let res = call(&site.admin, "POST", "/api/products/import", Some(body)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let id = res.json["transfer"]["id"].as_str().unwrap().to_owned();
+    let t = transfer(&site.admin, &id).await;
+    assert!(
+        t["plan"]["columns"].is_object(),
+        "judged without a dry run: {t}"
+    );
+    // As a schema change mid-run would leave it.
+    sqlx::query("UPDATE transfers SET state = 'paused' WHERE id = $1")
+        .bind(id.parse::<Uuid>().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = call(
+        &site.admin,
+        "POST",
+        &format!("/api/admin/transfers/{id}/resume"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 202, "its mapping still fits: {}", res.json);
+    common::run_due(&pool).await;
+    let t = transfer(&site.admin, &id).await;
+    assert_eq!(t["state"], "done", "{t}");
+    assert_eq!(documents(&pool).await, 3, "nothing twice");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_duplicate_key_across_a_resume_is_still_told(pool: PgPool) {
+    let site = site_with(&pool, batched()).await;
+    products(&site, json!([])).await;
+    let mut rows: Vec<String> = (1..=120).map(|i| format!("S-{i},Thing {i},{i}")).collect();
+    rows[99] = "S-10,Again,1".into();
+    let file = csv_of(&rows.iter().map(String::as_str).collect::<Vec<_>>());
+    let options = json!({"collection": "products", "mode": "upsert", "matchField": "sku"});
+    let id = import(&site, &site.admin, &file, &options, false).await;
+    let pause = tachyon_api::pause_next_batch(id.parse().unwrap());
+    assert_eq!(run(&site.admin, &id).await.status, 202);
+    due_now(&pool).await;
+    pause.reached().await;
+    let cancel = cancel_while_paused(&site, &id).await;
+    pause.resume();
+    assert_eq!(cancel.await.unwrap().status, 200);
+    common::run_due(&pool).await;
+    let uri = format!("/api/admin/transfers/{id}/resume");
+    assert_eq!(call(&site.admin, "POST", &uri, None).await.status, 202);
+    common::run_due(&pool).await;
+    let failed: Vec<Value> = ledger(&site.admin, &id, "real")
+        .await
+        .into_iter()
+        .filter(|r| r["outcome"] == "failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["line"], 101);
+    assert!(
+        failed[0]["notes"].to_string().contains("line 11"),
+        "{failed:?}"
+    );
 }
