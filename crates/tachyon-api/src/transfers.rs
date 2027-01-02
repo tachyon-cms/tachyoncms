@@ -216,7 +216,7 @@ async fn keep_file(
 
 /// The storage transfer files go to, refused when browsers can read it straight from the
 /// bucket (`public_url`): a transfer file is read only through these routes.
-fn storage(state: &AppState) -> Result<Arc<Storage>, ApiError> {
+pub(crate) fn storage(state: &AppState) -> Result<Arc<Storage>, ApiError> {
     let name = state.import.storage_name();
     let storage = state
         .media
@@ -991,7 +991,7 @@ async fn rows_spool(
 }
 
 /// 202 `{transfer}` with transfer `id` as it is now.
-async fn accepted(
+pub(crate) async fn accepted(
     state: &AppState,
     access: &Access,
     id: Uuid,
@@ -1396,7 +1396,7 @@ fn undoing() -> ApiError {
 
 /// Records `action` on transfer `t` by `actor` from `client`, in `tx`: who started a pass
 /// or an undo, which needn't be who made the transfer, whose rights it runs with.
-async fn audited(
+pub(crate) async fn audited(
     tx: &mut PgConnection,
     actor: Actor,
     client: &Client,

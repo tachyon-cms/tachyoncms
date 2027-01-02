@@ -407,6 +407,7 @@ async fn dispatch(state: &AppState, job: &Job) -> Result<(), JobError> {
         crate::media_jobs::FILE_ATTRIBUTES => crate::media_jobs::run_attributes(state, job).await,
         crate::media_jobs::HASH_FILES => crate::media_jobs::run_hashes(state, job).await,
         crate::import::KIND => crate::import::run(state, job).await,
+        crate::export::KIND => crate::export::run(state, job).await,
         #[cfg(test)]
         "test-panic" => panic!("a handler panicked"),
         #[cfg(test)]

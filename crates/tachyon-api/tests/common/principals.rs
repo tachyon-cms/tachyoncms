@@ -1373,6 +1373,13 @@ fn content(info: &RouteInfo, p: &P, caller: &Caller) -> Option<u16> {
                 refuse
             }
         }
+        // An export job makes a transfer of what its maker reads, for someone signed in.
+        ("POST", "/api/{collection}/export") => match caller {
+            Caller::Nobody => 401,
+            _ if !scoped(Read) => 403,
+            _ if coll(Read) => ok,
+            _ => refuse,
+        },
         // A one-shot import makes a transfer as an upload does, for someone signed in.
         ("POST", "/api/{collection}/import") => match caller {
             Caller::Nobody => 401,
@@ -1858,6 +1865,7 @@ pub const SUCCESS: &[(&str, &str, u16)] = &[
     ("POST", "/api/admin/transfers/{id}/undo", 200),
     ("POST", "/api/{collection}/import", 202),
     ("GET", "/api/{collection}/export", 200),
+    ("POST", "/api/{collection}/export", 202),
     ("GET", "/api/globals/{slug}", 200),
     ("PATCH", "/api/globals/{slug}", 200),
     ("POST", "/api/globals/{slug}/publish", 200),

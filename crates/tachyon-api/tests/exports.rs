@@ -531,3 +531,250 @@ async fn csv_export_reimports_with_the_same_columns(pool: PgPool) {
     assert_eq!(counts, json!({"unchanged": 2}), "{counts}");
     assert_eq!(things(&pool).await, before);
 }
+
+/// Puts `n` documents titled `t1`… straight into `slug`, priced 1 to `n`: a list page is 100.
+async fn many(pool: &PgPool, slug: &str, n: i32) -> Uuid {
+    let c: Uuid = sqlx::query_scalar("SELECT id FROM collections WHERE schema->>'slug' = $1")
+        .bind(slug)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         SELECT gen_random_uuid(), $2, $1, 'published',
+                jsonb_build_object('title', 't' || n, 'price', n)
+         FROM generate_series(1, $3) AS n",
+    )
+    .bind(c)
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(n)
+    .execute(pool)
+    .await
+    .unwrap();
+    c
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_export_job_stores_a_file_to_download(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!({})).await;
+    many(&pool, "products", 150).await;
+    let body =
+        json!({"format": "csv", "sort": "price", "limit": 120, "where": {"price": {"gt": 5}}});
+    let res = call(&site.admin, "POST", "/api/products/export", Some(body)).await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    let id = res.json["transfer"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        res.headers["location"],
+        format!("/api/admin/transfers/{id}")
+    );
+    assert_eq!(res.json["transfer"]["kind"], "export");
+    assert_eq!(
+        res.json.as_object().unwrap().len(),
+        1,
+        "only the transfer: {}",
+        res.json
+    );
+    common::run_due(&pool).await;
+    let t = ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(t["state"], "done", "{t}");
+    assert_eq!(t["counts"], json!({"rows": 120}), "{t}");
+    assert!(t["expiresAt"].is_string(), "{t}");
+    let file = raw(&site.admin, &format!("/api/admin/transfers/{id}/file")).await;
+    assert_eq!(file.status, 200);
+    assert_eq!(file.headers["content-type"], "application/octet-stream");
+    let disposition = file.headers["content-disposition"].to_str().unwrap();
+    assert!(
+        disposition.starts_with("attachment;") && disposition.contains("products.csv"),
+        "{disposition}"
+    );
+    let direct = raw(
+        &site.admin,
+        "/api/products/export?sort=price&limit=120&where[price][gt]=5",
+    )
+    .await;
+    assert_eq!(file.body.unwrap(), direct.body.unwrap());
+    assert_eq!(
+        t["size"].as_i64().unwrap() as usize,
+        file_len(&site, &id).await
+    );
+
+    // Another editor's export is missing to them, as any transfer is.
+    let editor = site.as_role("editor@example.com", "editor").await;
+    let res = call(
+        &editor,
+        "GET",
+        &format!("/api/admin/transfers/{id}/file"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 404, "{}", res.json);
+
+    for (body, says) in [
+        (
+            json!({"format": "xml"}),
+            "format must be csv, json or ndjson",
+        ),
+        (json!({"depth": 3}), "depth must be 0, 1 or 2"),
+        (json!([1]), "Send the export's parameters as a JSON object."),
+    ] {
+        let res = call(
+            &site.admin,
+            "POST",
+            "/api/products/export",
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(res.status, 400, "{body}: {}", res.json);
+        assert_eq!(res.json["detail"], says, "{body}");
+    }
+    let huge = json!({"where": {"title": {"equals": "x".repeat(70_000)}}});
+    let res = call(&site.admin, "POST", "/api/products/export", Some(huge)).await;
+    assert_eq!(res.status, 413, "{}", res.json);
+    let anonymous = call(&site.raw, "POST", "/api/products/export", Some(json!({}))).await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.json);
+}
+
+async fn file_len(site: &Site, id: &str) -> usize {
+    raw(&site.admin, &format!("/api/admin/transfers/{id}/file"))
+        .await
+        .body
+        .unwrap()
+        .len()
+}
+
+/// Runs what's due in the background, pausing the export of `c` before its second page:
+/// `between` runs there, then the run goes on to its end.
+async fn between_pages(site: &Site, c: Uuid, between: impl AsyncFnOnce()) {
+    let pause = tachyon_api::pause_next_export_page(c);
+    let pool = site.pool.clone();
+    let running = tokio::spawn(async move { common::run_due(&pool).await });
+    pause.reached().await;
+    between().await;
+    pause.resume();
+    running.await.unwrap();
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_export_job_reads_with_its_makers_rights_at_each_page(pool: PgPool) {
+    let site = site(&pool).await;
+    products(
+        &site,
+        json!({"read": {"role": ["author", "editor", "admin"]}}),
+    )
+    .await;
+    let c = many(&pool, "products", 150).await;
+    let author = site.as_role("author@example.com", "author").await;
+    let res = call(
+        &author,
+        "POST",
+        "/api/products/export",
+        Some(json!({"format": "json"})),
+    )
+    .await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    let id = res.json["transfer"]["id"].as_str().unwrap().to_owned();
+    between_pages(&site, c, async || {
+        sqlx::query("UPDATE accounts SET role = 'viewer' WHERE email = 'author@example.com'")
+            .execute(&pool)
+            .await
+            .unwrap();
+    })
+    .await;
+    let t = ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(t["state"], "failed", "{t}");
+    assert_eq!(
+        t["plan"]["error"]["message"],
+        "The account or key that made this export may no longer read products.",
+        "{t}"
+    );
+    let res = call(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}/file"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 404, "nothing stored: {}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_cancelled_export_stores_nothing(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!({})).await;
+    let c = many(&pool, "products", 150).await;
+    let res = call(&site.admin, "POST", "/api/products/export", Some(json!({}))).await;
+    let id = res.json["transfer"]["id"].as_str().unwrap().to_owned();
+    between_pages(&site, c, async || {
+        let uri = format!("/api/admin/transfers/{id}/cancel");
+        let res = call(&site.admin, "POST", &uri, None).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+    })
+    .await;
+    let t = ok(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(t["state"], "cancelled", "{t}");
+    let res = call(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{id}/file"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 404, "{}", res.json);
+    let res = call(
+        &site.admin,
+        "DELETE",
+        &format!("/api/admin/transfers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 204, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_exports_only_where_its_scopes_read(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!({})).await;
+    let other = json!({"slug": "other", "fields": [{"name": "title", "type": "text"}]});
+    ok(&site.admin, "POST", "/api/admin/collections", Some(other)).await;
+    let made = ok(
+        &site.admin,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "reader", "scopes": ["other:read"]})),
+    )
+    .await;
+    let key = made["key"].as_str().unwrap();
+    let app = common::with_key(site.raw.clone(), key);
+    for method in ["GET", "POST"] {
+        let res = call(
+            &app,
+            method,
+            "/api/products/export",
+            (method == "POST").then(|| json!({})),
+        )
+        .await;
+        assert_eq!(res.status, 403, "{method}: {}", res.json);
+    }
+    assert_eq!(raw(&app, "/api/other/export").await.status, 200);
+    let res = call(&app, "POST", "/api/other/export", Some(json!({}))).await;
+    assert_eq!(res.status, 202, "{}", res.json);
+}

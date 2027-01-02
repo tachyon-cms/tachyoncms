@@ -14,19 +14,28 @@ use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Extension, Path, RawQuery, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, LOCATION};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt as _;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use sha2::Digest as _;
+use sqlx::PgConnection;
 use tachyon_core::auth::Action;
 use tachyon_core::select::Select;
 use tachyon_core::uploads::content_disposition;
 use tachyon_core::{Field, FieldKind};
 use tachyon_db::collections::Collection;
+use tachyon_db::jobs::{self as db_jobs, Job, NewJob};
+use tachyon_db::transfers::{self, NewTransfer};
+use tachyon_db::{DEFAULT_TENANT, End, in_tx};
+use time::OffsetDateTime;
+use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
 
 use crate::access::{Access, Reach};
+use crate::auth::client::Client;
 use crate::auth::principal::Principal;
+use crate::jobs::{Code, JobError, LEASE, keep_leased};
 use crate::params::{EXPORT_PAGE, Export, ExportFormat, ListParams, export_params};
 use crate::{ApiError, AppState, Deadline};
 
@@ -278,6 +287,11 @@ fn url(v: &Value) -> Option<Value> {
     doc.get("url").filter(|u| u.is_string()).cloned()
 }
 
+/// Whether the caller may export `c`: read some of it, a key's `read` scope included, What `/api/access` answers as `export`.
+pub(crate) fn may_export(access: &Access, c: &Collection) -> bool {
+    access.scope(Action::Read, &c.schema.slug).is_ok() && access.permits_any(Action::Read, c)
+}
+
 /// Pages an export fails at, by collection, for tests: the export reads `n` pages, then
 /// the next read fails as a database would.
 static FAIL_AT: LazyLock<Mutex<HashMap<Uuid, usize>>> = LazyLock::new(Mutex::default);
@@ -353,6 +367,11 @@ impl Pages {
             started: false,
             done: false,
         }
+    }
+
+    /// The rows written so far.
+    pub(crate) fn sent(&self) -> i64 {
+        self.sent
     }
 
     /// The next bytes of the export, read as `access` may read the list now; `None` once
@@ -468,6 +487,10 @@ fn media_type(format: ExportFormat) -> (&'static str, &'static str) {
     }
 }
 
+fn format_str(format: ExportFormat) -> &'static str {
+    media_type(format).1
+}
+
 /// A query string as `parse_query` nests it.
 fn query_of(raw: Option<&str>) -> Result<Map<String, Value>, ApiError> {
     tachyon_core::query::parse_query(raw.unwrap_or_default()).map_err(ApiError::BadRequest)
@@ -551,12 +574,304 @@ async fn stream(
         .into_response())
 }
 
+/// The most an export job's parameters may hold: they're kept with its transfer.
+const PARAMS_LIMIT: usize = 64 * 1024;
+
+/// The job kind that writes an export's file.
+pub(crate) const KIND: &str = "export";
+
+/// An export's parameters sent as JSON, as a query string's `parse_query` nests them: every
+/// number and `true`/`false` as the text a query would carry.
+fn as_query(v: Value) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, as_query(v))).collect()),
+        Value::Array(a) => Value::Array(a.into_iter().map(as_query).collect()),
+        Value::Number(n) => Value::String(n.to_string()),
+        Value::Bool(b) => Value::String(b.to_string()),
+        v => v,
+    }
+}
+
+/// `POST /api/{collection}/export` with `GET`'s parameters as a JSON object: checked as
+/// `GET` checks them, then written to a transfer file by a job, as the caller and their
+/// key may read the list page by page as it runs, and kept `[import] keep_days`, to
+/// download from `GET /api/admin/transfers/{id}/file`. Answers 202 `{transfer}` with
+/// `Location`; `counts.rows` says how many rows it wrote once it's done.
+pub async fn post(
+    State(state): State<AppState>,
+    principal: Principal,
+    client: Client,
+    path: Result<Path<String>, PathRejection>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
+    let Some(created_by) = principal.identity().map(|i| i.user_id) else {
+        return Err(ApiError::Unauthorized("Sign in first.".into()));
+    };
+    let actor = crate::jobs_api::actor(&principal)?;
+    let c = crate::documents::collection(&state, &slug)?;
+    let access = Access::new(&state, principal, Reach::From(&c)).await?;
+    access.scope(Action::Read, &slug)?;
+    access.permit(Action::Read, &c)?;
+    if body.len() > PARAMS_LIMIT {
+        return Err(ApiError::BodyTooLarge(format!(
+            "An export's parameters are at most {PARAMS_LIMIT} bytes."
+        )));
+    }
+    let options = match body.trim_ascii().is_empty() {
+        true => json!({}),
+        false => serde_json::from_slice::<Value>(&body)
+            .map_err(|e| ApiError::BadRequest(format!("The body isn't JSON: {e}")))?,
+    };
+    let Value::Object(options) = as_query(options) else {
+        return Err(ApiError::BadRequest(
+            "Send the export's parameters as a JSON object.".into(),
+        ));
+    };
+    // Kept as JSON, which Postgres refuses with a NUL in it.
+    if crate::import::read::has_nul(&Value::Object(options.clone())) {
+        return Err(ApiError::BadRequest(
+            "The parameters hold a NUL character.".into(),
+        ));
+    }
+    let (_, export) = export_params(options.clone(), &c, &access)?;
+    crate::transfers::storage(&state)?;
+    let id = Uuid::now_v7();
+    let key = format!("_transfers/{DEFAULT_TENANT}/{id}");
+    let (_, ext) = media_type(export.format);
+    let filename = format!("{slug}.{ext}");
+    let new = NewTransfer {
+        id,
+        kind: "export",
+        format: format_str(export.format),
+        collection_id: Some(c.id),
+        storage: state.import.storage_name(),
+        key: &key,
+        filename: &filename,
+        size: 0,
+        sha256: &[],
+        created_by,
+        key_id: access.key_id(),
+    };
+    transfers::insert(&state.pool, &new).await?;
+    let t = transfers::get(&state.pool, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let key_id = access.key_id();
+    let options = Value::Object(options);
+    in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
+        if !transfers::begin_direct_in(tx, id, &options, &json!({})).await? {
+            return Err(ApiError::Internal("a new export wouldn't start".into()));
+        }
+        let job = NewJob {
+            kind: KIND,
+            document_id: None,
+            collection_id: None,
+            payload: json!({"transfer": id}),
+            run_at: OffsetDateTime::now_utc(),
+            dedupe_key: Some(format!("transfer:{id}")),
+            created_by: Some(created_by),
+            key_id,
+            max_attempts: None,
+        };
+        let job = db_jobs::enqueue(tx, &job).await?;
+        transfers::set_job_in(tx, id, job).await?;
+        crate::transfers::audited(tx, actor, &client, "transfer.export", &t).await?;
+        Ok(End::Commit(()))
+    })
+    .await?;
+    let (status, Json(answer)) = crate::transfers::accepted(&state, &access, id).await?;
+    let location = format!("/api/admin/transfers/{id}");
+    Ok((status, [(LOCATION, location)], Json(answer)).into_response())
+}
+
+/// The export job: takes its transfer over and writes its file page by page, the
+/// exporter's account, key and rights read again before each page, as an import's are
+/// before each batch [M16], and its fence checked with each, so a cancel stops it. A run
+/// that can't go on fails its transfer, saying why.
+pub(crate) async fn run(state: &AppState, job: &Job) -> Result<(), JobError> {
+    let id = job
+        .payload
+        .get("transfer")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .ok_or_else(|| JobError::permanent(Code::Invalid, "the job names no transfer"))?;
+    let leased = keep_leased(state, job, LEASE).await?;
+    if leased.lost() {
+        return Ok(());
+    }
+    if let Some(attempt) = transfers::take_over(&state.pool, id, "running").await? {
+        let keep_days = i32::try_from(state.import.keep_days).unwrap_or(i32::MAX);
+        if let Err(why) = write(state, id, attempt, &leased).await? {
+            let plan = json!({"error": {"message": why, "line": null}});
+            transfers::finish(
+                &state.pool,
+                id,
+                attempt,
+                "running",
+                "failed",
+                Some(&plan),
+                keep_days,
+            )
+            .await?;
+        }
+    }
+    drop(leased);
+    in_tx::<_, JobError>(&state.pool, async |tx| {
+        db_jobs::complete_in(tx, job).await?;
+        Ok(End::Commit(()))
+    })
+    .await
+}
+
+/// Why an export fails, when its maker is gone or may no longer export.
+const GONE: &str = "The account or key that made this export is gone.";
+
+/// Writes transfer `id`'s export as run `attempt`, stores it and ends the transfer done;
+/// the inner `Err` is why it can't, for the transfer to fail with. Stops, writing nothing
+/// more, once its fence is lost (cancelled, or another run took it over).
+async fn write(
+    state: &AppState,
+    id: Uuid,
+    attempt: i32,
+    leased: &crate::jobs::Leased,
+) -> Result<Result<(), String>, JobError> {
+    let fault = |e: ApiError| JobError::retry(Code::Fault, format!("{e:?}"));
+    let Some(t) = transfers::get(&state.pool, id).await? else {
+        return Ok(Ok(()));
+    };
+    let Some(c) = t.collection_id.and_then(|c| state.schemas.get_by_id(c)) else {
+        return Ok(Err("The collection this exports is gone.".into()));
+    };
+    let options = match t.options.clone() {
+        Some(Value::Object(o)) => o,
+        _ => return Ok(Err("The export's parameters can't be read.".into())),
+    };
+    let storage = state.media.storages.get(&t.storage).ok_or_else(|| {
+        JobError::permanent(
+            Code::Storage,
+            format!("storage `{}` isn't configured", t.storage),
+        )
+    })?;
+    let spool = tachyon_media::spool_in(&state.media.temp_dir)
+        .map_err(|e| JobError::retry(Code::Storage, format!("can't spool an export: {e}")))?;
+    let mut out = tokio::fs::File::from_std(
+        spool
+            .reopen()
+            .map_err(|e| JobError::retry(Code::Storage, e.to_string()))?,
+    );
+    let mut hash = sha2::Sha256::new();
+    let mut size = 0u64;
+    let mut pages: Option<Pages> = None;
+    loop {
+        if leased.lost() {
+            return Ok(Ok(()));
+        }
+        // The exporter as they are now [M16].
+        let Some(who) = Principal::for_job(state, t.created_by, t.key_id)
+            .await
+            .map_err(fault)?
+        else {
+            return Ok(Err(GONE.into()));
+        };
+        let access = Access::new(state, who, Reach::From(&c))
+            .await
+            .map_err(fault)?;
+        let Some(c) = state.schemas.get_by_id(c.id) else {
+            return Ok(Err("The collection this exports is gone.".into()));
+        };
+        if !may_export(&access, &c) {
+            return Ok(Err(format!(
+                "The account or key that made this export may no longer read {}.",
+                c.schema.slug
+            )));
+        }
+        let mut p = match export_params(options.clone(), &c, &access) {
+            Ok((p, export)) => (p, export),
+            Err(e) => return Ok(Err(problem_text(e))),
+        };
+        let pages = match &mut pages {
+            Some(pages) => {
+                // Read as the caller's rights read now, from where it got to.
+                pages.renew(&mut p.0);
+                pages
+            }
+            None => pages.insert(Pages::new(state, c.clone(), p.0, p.1, &access)),
+        };
+        let bytes = match pages.next(&access).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(e @ (ApiError::Forbidden(_) | ApiError::Unauthorized(_) | ApiError::NotFound)) => {
+                return Ok(Err(problem_text(e)));
+            }
+            Err(ApiError::BadRequest(m)) => return Ok(Err(m)),
+            Err(e) => return Err(fault(e)),
+        };
+        hash.update(&bytes);
+        size += bytes.len() as u64;
+        out.write_all(&bytes)
+            .await
+            .map_err(|e| JobError::retry(Code::Storage, format!("can't spool an export: {e}")))?;
+        let progress = json!({"phase": "write", "read": pages.sent()});
+        let fenced = in_tx::<_, JobError>(&state.pool, async |tx: &mut PgConnection| {
+            let none = json!({});
+            let fenced = transfers::fence_in(tx, id, attempt, &progress, &none);
+            Ok(End::Commit(fenced.await?))
+        })
+        .await?;
+        if !fenced {
+            return Ok(Ok(()));
+        }
+    }
+    out.flush()
+        .await
+        .map_err(|e| JobError::retry(Code::Storage, format!("can't spool an export: {e}")))?;
+    let rows = pages.as_ref().map_or(0, Pages::sent);
+    let (kind, _) = media_type(match t.format.as_str() {
+        "json" => ExportFormat::Json,
+        "ndjson" => ExportFormat::Ndjson,
+        _ => ExportFormat::Csv,
+    });
+    storage
+        .put_file(&t.key, spool.path(), kind)
+        .await
+        .map_err(|e| JobError::retry(Code::Storage, format!("can't store an export: {e}")))?;
+    let keep_days = i32::try_from(state.import.keep_days).unwrap_or(i32::MAX);
+    let size = i64::try_from(size).unwrap_or(i64::MAX);
+    let sha256 = hash.finalize().to_vec();
+    let counts = json!({"rows": rows});
+    if !transfers::finish_export(&state.pool, id, attempt, size, &sha256, &counts, keep_days)
+        .await?
+    {
+        // Cancelled as it ended: its file goes with it.
+        if let Err(e) = storage.delete(&t.key).await {
+            tracing::warn!(transfer = %id, "an export cancelled as it ended left its file for the sweep: {e}");
+        }
+    }
+    Ok(Ok(()))
+}
+
+impl Pages {
+    /// Takes `p`, read again as the exporter's rights read now, keeping where the export
+    /// got to.
+    fn renew(&mut self, p: &mut ListParams) {
+        std::mem::swap(&mut self.p, p);
+        self.p.after = p.after.take();
+    }
+}
+
+fn problem_text(e: ApiError) -> String {
+    let (_, p) = e.problem();
+    p.get("detail")
+        .and_then(Value::as_str)
+        .unwrap_or("The export can't go on.")
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use sqlx::types::Json as Stored;
-    use time::OffsetDateTime;
 
     fn collection(schema: Value) -> Arc<Collection> {
         Arc::new(Collection {

@@ -732,3 +732,33 @@ pub async fn begin_direct_in(
     .await?;
     Ok(started.rows_affected() == 1)
 }
+
+/// Ends export run `attempt` of transfer `id` done, its file stored: `size` bytes hashing
+/// to `sha256`, with `counts`, kept `keep_days` from now. False when the run no longer owns
+/// it (cancelled as it ended, say).
+pub async fn finish_export(
+    pool: &PgPool,
+    id: Uuid,
+    attempt: i32,
+    size: i64,
+    sha256: &[u8],
+    counts: &Value,
+    keep_days: i32,
+) -> Result<bool, DbError> {
+    let done = sqlx::query!(
+        r#"UPDATE transfers SET state = 'done', size = $4, sha256 = $5, counts = $6,
+               finished_at = now(), expires_at = now() + make_interval(days => $7)
+           WHERE tenant_id = $1 AND id = $2 AND attempt = $3 AND state = 'running'
+             AND kind = 'export'"#,
+        DEFAULT_TENANT,
+        id,
+        attempt,
+        size,
+        sha256,
+        counts,
+        keep_days,
+    )
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
