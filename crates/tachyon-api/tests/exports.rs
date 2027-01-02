@@ -778,3 +778,74 @@ async fn a_key_exports_only_where_its_scopes_read(pool: PgPool) {
     let res = call(&app, "POST", "/api/other/export", Some(json!({}))).await;
     assert_eq!(res.status, 202, "{}", res.json);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn export_off_refuses_both_forms(pool: PgPool) {
+    let site = site(&pool).await;
+    products(&site, json!({})).await;
+    let c = ok(&site.admin, "GET", "/api/admin/collections/products", None).await;
+    let mut schema = c["schema"].clone();
+    schema["export"] = json!(false);
+    ok(
+        &site.admin,
+        "PUT",
+        "/api/admin/collections/products",
+        Some(json!({"schema": schema})),
+    )
+    .await;
+    for method in ["GET", "POST"] {
+        let res = call(
+            &site.admin,
+            method,
+            "/api/products/export",
+            (method == "POST").then(|| json!({})),
+        )
+        .await;
+        assert_eq!(res.status, 403, "{method}: {}", res.json);
+        assert_eq!(res.json["detail"], "This collection doesn't allow export.");
+    }
+    // A file it exported before is kept from download too.
+    let t: Uuid = sqlx::query_scalar(
+        "INSERT INTO transfers (id, tenant_id, kind, format, collection_id, state, storage, key,
+                                filename, size, sha256, created_by)
+         SELECT gen_random_uuid(), $1, 'export', 'csv', c.id, 'done', 'default', 'k', 'p.csv', 0,
+                '', a.user_id
+         FROM collections c, accounts a WHERE c.schema->>'slug' = 'products' AND a.email = $2
+         RETURNING id",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(ADMIN)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let res = call(
+        &site.admin,
+        "GET",
+        &format!("/api/admin/transfers/{t}/file"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 403, "{}", res.json);
+    // The list itself still reads.
+    assert_eq!(
+        call(&site.admin, "GET", "/api/products", None).await.status,
+        200
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn users_export_never_has_credentials(pool: PgPool) {
+    let site = site(&pool).await;
+    add_user(&pool, "viewer@example.com", "viewer").await;
+    for format in ["csv", "json"] {
+        let got = raw(&site.admin, &format!("/api/users/export?format={format}")).await;
+        assert_eq!(got.status, 200);
+        let text = got.text().to_lowercase();
+        for secret in ["password", "hash", "argon", "salt", "token", "$argon2"] {
+            assert!(!text.contains(secret), "{format} holds {secret}: {text}");
+        }
+        assert!(!text.contains("@example.com"), "no account's email: {text}");
+    }
+    let rows = rows_of(&raw(&site.admin, "/api/users/export").await.text());
+    assert_eq!(rows.len(), 3, "the header and both profiles: {rows:?}");
+}

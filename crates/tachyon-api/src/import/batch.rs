@@ -83,6 +83,15 @@ async fn importer(run: &Run) -> Result<Result<Access, String>, JobError> {
         .await
         .map_err(fault)?;
     let slug = &run.c.schema.slug;
+    // The collection as it is now: its switch may have been turned off mid-import.
+    if run
+        .state
+        .schemas
+        .get_by_id(run.c.id)
+        .is_some_and(|c| !c.schema.allows_import())
+    {
+        return Ok(Err(format!("{slug} no longer allows import.")));
+    }
     if !crate::import::may_import(&access, &run.c, Some(run.options.mode)) {
         return Ok(Err(format!(
             "The account or key that made this import may no longer import into {slug}."

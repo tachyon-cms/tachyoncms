@@ -287,9 +287,22 @@ fn url(v: &Value) -> Option<Value> {
     doc.get("url").filter(|u| u.is_string()).cloned()
 }
 
-/// Whether the caller may export `c`: read some of it, a key's `read` scope included, What `/api/access` answers as `export`.
+/// Whether `c`'s schema lets anyone export it (S10): a 403 saying so when it doesn't.
+pub(crate) fn allowed(c: &Collection) -> Result<(), ApiError> {
+    match c.schema.export {
+        true => Ok(()),
+        false => Err(ApiError::Forbidden(
+            "This collection doesn't allow export.".into(),
+        )),
+    }
+}
+
+/// Whether the caller may export `c`: read some of it, a key's `read` scope included, and
+/// the collection allows export. What `/api/access` answers as `export`.
 pub(crate) fn may_export(access: &Access, c: &Collection) -> bool {
-    access.scope(Action::Read, &c.schema.slug).is_ok() && access.permits_any(Action::Read, c)
+    c.schema.export
+        && access.scope(Action::Read, &c.schema.slug).is_ok()
+        && access.permits_any(Action::Read, c)
 }
 
 /// Pages an export fails at, by collection, for tests: the export reads `n` pages, then
@@ -512,6 +525,7 @@ pub async fn get(
     // As a list: a key's 403 before an unknown slug's 404.
     access.scope(Action::Read, &slug)?;
     let c = crate::documents::collection(&state, &slug)?;
+    allowed(&c)?;
     stream(&state, access, c, raw, deadline).await
 }
 
@@ -526,6 +540,7 @@ pub async fn users(
 ) -> Result<Response, ApiError> {
     crate::auth::authorize(&principal, Action::Users, tachyon_db::auth::USERS)?;
     let users = crate::documents::any_collection(&state, tachyon_db::auth::USERS)?;
+    allowed(&users)?;
     let access = Access::new(&state, principal, Reach::From(&users)).await?;
     stream(&state, access, users, raw, deadline).await
 }
@@ -612,6 +627,7 @@ pub async fn post(
     let c = crate::documents::collection(&state, &slug)?;
     let access = Access::new(&state, principal, Reach::From(&c)).await?;
     access.scope(Action::Read, &slug)?;
+    allowed(&c)?;
     access.permit(Action::Read, &c)?;
     if body.len() > PARAMS_LIMIT {
         return Err(ApiError::BodyTooLarge(format!(
@@ -780,6 +796,9 @@ async fn write(
         let Some(c) = state.schemas.get_by_id(c.id) else {
             return Ok(Err("The collection this exports is gone.".into()));
         };
+        if !c.schema.export {
+            return Ok(Err("This collection doesn't allow export any more.".into()));
+        }
         if !may_export(&access, &c) {
             return Ok(Err(format!(
                 "The account or key that made this export may no longer read {}.",

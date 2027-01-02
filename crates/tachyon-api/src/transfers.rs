@@ -103,6 +103,7 @@ pub async fn upload(
             if !import::may_import(&access, c, None) {
                 return Err(access.refuse());
             }
+            import::allowed(c)?;
         }
         None if !access.unscoped_admin() => {
             return Err(ApiError::Forbidden(
@@ -633,13 +634,20 @@ pub async fn report(
         .into_response())
 }
 
-/// `GET /api/admin/transfers/{id}/file`: the stored file, as a download.
+/// `GET /api/admin/transfers/{id}/file`: the stored file, as a download; an export's only
+/// while its collection allows export.
 pub async fn file(
     State(state): State<AppState>,
     principal: Principal,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let (t, _) = visible(&state, principal, &id).await?;
+    // An export's file holds the collection's documents: none leaves once it's turned off.
+    if t.kind == "export"
+        && let Some(c) = t.collection_id.and_then(|c| state.schemas.get_by_id(c))
+    {
+        crate::export::allowed(&c)?;
+    }
     let storage = state.media.storages.get(&t.storage).ok_or_else(|| {
         ApiError::Unavailable(format!("storage `{}` isn't configured", t.storage))
     })?;
@@ -707,6 +715,7 @@ pub async fn dry_run(
     if !import::may_import(&access, &c, Some(options.mode)) {
         return Err(access.refuse());
     }
+    import::allowed(&c)?;
     if t.collection_id != Some(c.id) {
         return Err(ApiError::Validation(vec![FieldError {
             path: "collection".into(),
@@ -826,6 +835,7 @@ pub async fn import_rows(
     if !import::may_import(&access, &c, None) {
         return Err(access.refuse());
     }
+    import::allowed(&c)?;
     storage(&state)?;
     let (spool, options) = match crate::uploads::is_multipart(req.headers()) {
         true => {
@@ -1054,6 +1064,9 @@ pub async fn run(
         }
     }
     let c = t.collection_id.and_then(|id| state.schemas.get_by_id(id));
+    if let Some(c) = &c {
+        import::allowed(c)?;
+    }
     let plan = t.plan.clone().unwrap_or_default();
     if c.as_deref()
         .is_none_or(|c| import::schema_changed(c, &plan))
@@ -1131,6 +1144,9 @@ pub async fn resume(
                     .coded("not_stopped"),
             );
         }
+    }
+    if let Some(c) = t.collection_id.and_then(|id| state.schemas.get_by_id(id)) {
+        import::allowed(&c)?;
     }
     let options: Option<Options> = t
         .options

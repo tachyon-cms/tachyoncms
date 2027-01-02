@@ -70,10 +70,25 @@ pub struct CollectionSchema {
     /// Where the admin previews a document on the site; see `CollectionAdmin`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<CollectionAdmin>,
+    /// Whether rows may be imported into it (S10); on unless turned off, never for users
+    /// (`allows_import`).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub import: bool,
+    /// Whether its documents may be exported (S10); on unless turned off.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub export: bool,
     /// `data()`'s answer, worked out on first use. Schemas are built once and read many
     /// times; change `fields` only on a schema whose `data()` hasn't been asked for.
     #[serde(skip)]
     data: OnceLock<Vec<Field>>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 impl PartialEq for CollectionSchema {
@@ -104,7 +119,7 @@ impl PartialEq for CollectionSchema {
             other.folders,
             other.lock_documents,
             &other.admin,
-        )
+        ) && (self.import, self.export) == (other.import, other.export)
     }
 }
 
@@ -2479,6 +2494,12 @@ impl CollectionSchema {
             .collect()
     }
 
+    /// Whether rows may be imported into it: `import` is on, and it isn't users, whose
+    /// accounts an import can't make (S10).
+    pub fn allows_import(&self) -> bool {
+        self.import && self.slug != "users"
+    }
+
     /// Users, folders (the built-in one when `builtin`) and shared blocks don't lock.
     fn never_locks(&self, builtin: bool) -> bool {
         self.slug == "users"
@@ -2514,6 +2535,8 @@ impl CollectionSchema {
             folders: self.folders,
             lock_documents: self.lock_documents,
             admin: self.admin.clone(),
+            import: self.import,
+            export: self.export,
             data: OnceLock::new(),
         }
     }
@@ -3725,6 +3748,21 @@ impl CollectionSchema {
     /// before parsing `input`; unknown keys are left to `reject_unknown_options`.
     pub fn check_option_types(input: &Value) -> Result<(), SchemaError> {
         let bad = |m: &str| Err(SchemaError::InvalidOption(m.into()));
+        for option in ["import", "export"] {
+            if input.get(option).is_some_and(|v| !v.is_boolean()) {
+                return Err(
+                    SchemaError::InvalidOption(format!("{option}: must be true or false"))
+                        .at(option),
+                );
+            }
+        }
+        if input.get("slug").and_then(Value::as_str) == Some("users")
+            && input.get("import") == Some(&Value::Bool(true))
+        {
+            return Err(
+                SchemaError::InvalidOption("users: import can't be turned on".into()).at("import"),
+            );
+        }
         if let Some(u) = input.get("upload") {
             crate::uploads::check_raw(u).map_err(|m| {
                 // A header's error starts with its name, the author's own text, so it's
@@ -3782,6 +3820,9 @@ impl CollectionSchema {
             None => Value::Bool(false),
         };
         known["folders"] = Value::Bool(self.folders);
+        // Left out when on, but `true` is a known value too.
+        known["import"] = Value::Bool(self.import);
+        known["export"] = Value::Bool(self.export);
         // Left out when default, but `true` and `null` are known values too.
         if self.lock_documents == LockDocuments::Default {
             known["lockDocuments"] = Value::Null;
@@ -7448,6 +7489,43 @@ mod tests {
         assert!(!s.versioned());
         assert_eq!(s.reject_unknown_options(&off), Ok(()));
         assert_eq!(schema(serde_json::to_value(&s).unwrap()), s);
+    }
+
+    #[test]
+    fn import_and_export_default_on_and_round_trip_compactly() {
+        let plain = json!({"slug": "posts", "fields": []});
+        let s = schema(plain.clone());
+        assert!(s.import && s.export && s.allows_import());
+        let compact = s.to_compact_json();
+        assert!(compact.get("import").is_none() && compact.get("export").is_none());
+        for on in [true, false] {
+            let sent = json!({"slug": "posts", "fields": [], "import": on, "export": on});
+            let s = schema(sent.clone());
+            assert_eq!((s.import, s.export, s.allows_import()), (on, on, on));
+            assert_eq!(s.reject_unknown_options(&sent), Ok(()));
+            assert_eq!(CollectionSchema::check_option_types(&sent), Ok(()));
+            assert_eq!(schema(s.to_compact_json()), s);
+            assert_eq!(s.to_compact_json().get("import").is_some(), !on);
+        }
+        let off = schema(json!({"slug": "posts", "fields": [], "export": false}));
+        assert_ne!(off, s, "the options count in a schema's equality");
+        let bad = json!({"slug": "posts", "fields": [], "export": "no"});
+        let e = CollectionSchema::check_option_types(&bad).unwrap_err();
+        assert_eq!(e.path(), Some("export"));
+        assert_eq!(e.to_string(), "export: must be true or false");
+    }
+
+    #[test]
+    fn users_import_cannot_be_turned_on() {
+        let users = schema(json!({"slug": "users", "fields": []}));
+        assert!(!users.allows_import(), "users never import");
+        assert!(users.export, "users export as their list reads them");
+        let on = json!({"slug": "users", "fields": [], "import": true});
+        let e = CollectionSchema::check_option_types(&on).unwrap_err();
+        assert_eq!(e.to_string(), "users: import can't be turned on");
+        assert_eq!(e.path(), Some("import"));
+        let off = json!({"slug": "users", "fields": [], "import": false});
+        assert_eq!(CollectionSchema::check_option_types(&off), Ok(()));
     }
 
     #[test]

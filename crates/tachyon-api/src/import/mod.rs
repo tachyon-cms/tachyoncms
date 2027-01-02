@@ -54,6 +54,17 @@ pub(crate) fn may_import(
     }
 }
 
+/// Whether `c`'s schema lets anyone import into it (S10): a 403 saying so when it doesn't.
+/// Users never do.
+pub(crate) fn allowed(c: &Collection) -> Result<(), crate::ApiError> {
+    match c.schema.allows_import() {
+        true => Ok(()),
+        false => Err(crate::ApiError::Forbidden(
+            "This collection doesn't allow import.".into(),
+        )),
+    }
+}
+
 /// `may_import` by a key's scopes alone, whatever its owner's rules: what an Admin's key
 /// must reach to see an import of `slug`.
 pub(crate) fn key_may_import(

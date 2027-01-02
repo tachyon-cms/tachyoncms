@@ -1868,6 +1868,15 @@ impl Access {
         if c.schema.slug != USERS {
             self.history_answers(c, &mut a);
         }
+        if c.schema.kind != CollectionKind::Global {
+            // What the import and export routes would let them do (S10). Users export only
+            // for those who may list them, as their list route asks.
+            a["import"] =
+                (c.schema.allows_import() && crate::import::may_import(self, c, None)).into();
+            a["export"] = (crate::export::may_export(self, c)
+                && (c.schema.slug != USERS || self.manages_users()))
+            .into();
+        }
         a
     }
 
@@ -2171,6 +2180,9 @@ fn sent_back(list: &[String], stored: &Map<String, Value>) -> Map<String, Value>
 /// - A collection or global with drafts also answers `readDrafts` and `publish`, and one
 ///   that keeps versions `readVersions`; a `:publish` key's `publish` goes by its owner's
 ///   read rights, as publishing does.
+/// - Each collection also answers `import` (the caller may create or update some of it,
+///   as the import routes take, and it allows import; never for users) and `export` (they
+///   may read some of it, and it allows export).
 /// - `allowIDOnCreate` says whether a create keeps a sent `id`; it's there only for a
 ///   caller who may create in some collection, and absent means off.
 pub(crate) async fn report(
