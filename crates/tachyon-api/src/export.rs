@@ -1210,7 +1210,7 @@ mod tests {
     /// back, through an import's `unescape`, as it was before `escape_cell`.
     #[test]
     fn escape_and_unescape_are_inverses() {
-        let alphabet = ['\'', '=', '-', '\t', 'x', ' '];
+        let alphabet = ['\'', '=', '+', '-', '@', '\t', '\r', 'x'];
         let mut cells = vec![String::new()];
         for _ in 0..6 {
             let longer: Vec<String> = cells
@@ -1228,7 +1228,9 @@ mod tests {
                 cell,
                 "{cell:?} as {escaped:?}"
             );
-            let trigger = cell.trim_start_matches('\'').starts_with(['=', '-', '\t']);
+            let trigger = cell
+                .trim_start_matches('\'')
+                .starts_with(['=', '+', '-', '@', '\t', '\r']);
             assert_eq!(escaped.len() > cell.len(), trigger, "{cell:?}");
         }
     }
