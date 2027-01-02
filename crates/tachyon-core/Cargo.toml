@@ -8,6 +8,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+ego-tree.workspace = true
+html5ever.workspace = true
 pluralizer.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
