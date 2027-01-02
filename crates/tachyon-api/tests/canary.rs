@@ -1919,7 +1919,16 @@ async fn fail_jobs(fx: &mut Fx) {
     let dir = tempfile::tempdir().unwrap();
     let mut options = sample_options(dir.path());
     options.jobs.workers = 1;
-    let worker = tachyon_api::router_with(pool.clone(), options)
+    // A pool of its own, closed below: a router's workers run until their pool closes, not
+    // until the router drops, and one left on the fixtures' pool would go on claiming every
+    // job the tests queue after, in a temp dir deleted with `dir`.
+    let connect = (*pool.connect_options()).clone();
+    let worker_pool = PgPoolOptions::new()
+        .max_connections(10)
+        .connect_with(connect)
+        .await
+        .unwrap();
+    let worker = tachyon_api::router_with(worker_pool.clone(), options)
         .await
         .unwrap();
     // Polled to a deadline a loaded machine won't meet by accident.
@@ -1939,6 +1948,7 @@ async fn fail_jobs(fx: &mut Fx) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     drop(worker);
+    worker_pool.close().await;
     assert!(
         failed.len() == 2 && failed.iter().all(|(_, state)| state == "failed"),
         "the jobs never failed: {failed:?}"
@@ -4394,21 +4404,29 @@ async fn reviewed(fx: &Fx, id: &str) {
     until_state(fx, id, "import", "reviewed").await;
 }
 
-/// Runs `kind` jobs on a worker over `fx`'s files until transfer `id` is in `want`. The
-/// worker has a pool of its own, closed once it's there, so it runs nothing after: the
-/// sweep counts on no worker running what it queues.
+/// Runs `kind` jobs on a worker over `fx`'s files until transfer `id` is in `want`.
 async fn until_state(fx: &Fx, id: &str, kind: &str, want: &str) {
+    until_all(fx, &[id.to_owned()], kind, want).await;
+}
+
+/// Runs `kind` jobs on one worker over `fx`'s files until every transfer of `ids` is in
+/// `want`. The worker has a pool of its own, closed once they're there, so it runs nothing
+/// after: the sweep counts on no worker running what it queues. The pool has room for the
+/// worker beside what every router starts with (its schema listener, index heal, sweeps),
+/// so a job never waits on a connection they hold.
+async fn until_all(fx: &Fx, ids: &[String], kind: &str, want: &str) {
     let mut options = sample_options(fx.w.dir.path());
     options.jobs.workers = 1;
     let connect = (*fx.w.pool().connect_options()).clone();
     let pool = PgPoolOptions::new()
-        .max_connections(4)
+        .max_connections(10)
         .connect_with(connect)
         .await
         .unwrap();
     let _worker = tachyon_api::router_with(pool.clone(), options)
         .await
         .unwrap();
+    let ids: Vec<Uuid> = ids.iter().map(|id| id.parse().unwrap()).collect();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = $1 AND state = 'queued'")
@@ -4416,18 +4434,19 @@ async fn until_state(fx: &Fx, id: &str, kind: &str, want: &str) {
             .execute(fx.w.pool())
             .await
             .unwrap();
-        let (state, error): (String, Option<String>) =
-            sqlx::query_as("SELECT state, plan->>'error' FROM transfers WHERE id = $1")
-                .bind(id.parse::<Uuid>().unwrap())
-                .fetch_one(fx.w.pool())
+        let states: Vec<(Uuid, String, Option<String>)> =
+            sqlx::query_as("SELECT id, state, plan->>'error' FROM transfers WHERE id = ANY($1)")
+                .bind(&ids)
+                .fetch_all(fx.w.pool())
                 .await
                 .unwrap();
-        if state == want {
+        let behind: Vec<_> = states.iter().filter(|(_, s, _)| s != want).collect();
+        if states.len() == ids.len() && behind.is_empty() {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "transfer {id} never got to {want}: {state} {error:?}"
+            "transfers never got to {want}: {behind:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -4451,6 +4470,8 @@ async fn an_export_file_holds_only_what_its_maker_reads(
     callers.push(admin_caller(&fx));
     let mut log = Log::default();
     let uri = format!("/api/{VAULT}/export");
+    // Every caller's exports asked for first, then run by one worker, as a server would.
+    let mut made = Vec::new();
     for caller in &callers {
         for params in [
             json!({"format": "csv", "draft": true, "depth": 2}),
@@ -4471,14 +4492,28 @@ async fn an_export_file_holds_only_what_its_maker_reads(
                 );
                 continue;
             }
-            let id = raw.json()["transfer"]["id"].as_str().unwrap().to_owned();
-            until_state(&fx, &id, "export", "done").await;
-            let file = format!("/api/admin/transfers/{id}/file");
-            let raw = fx
-                .check(caller, Method::GET, &file, None, &[], &mut log)
-                .await;
-            assert_eq!(raw.status, 200, "GET {file} as {}", caller.label);
+            made.push((
+                caller,
+                raw.json()["transfer"]["id"].as_str().unwrap().to_owned(),
+            ));
         }
+    }
+    let ids: Vec<String> = made.iter().map(|(_, id)| id.clone()).collect();
+    let started = Instant::now();
+    until_all(&fx, &ids, "export", "done").await;
+    // Small exports of a few documents each: a worker gets through them in moments.
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{} exports took {:?}",
+        ids.len(),
+        started.elapsed()
+    );
+    for (caller, id) in &made {
+        let file = format!("/api/admin/transfers/{id}/file");
+        let raw = fx
+            .check(caller, Method::GET, &file, None, &[], &mut log)
+            .await;
+        assert_eq!(raw.status, 200, "GET {file} as {}", caller.label);
     }
     log.assert_clean("an export's file");
     let admin_saw = log.seen.iter().filter(|(who, _)| who == "Admin").count();
