@@ -10,6 +10,8 @@ use crate::schema::{BlockSource, Field, FieldKind};
 use crate::validate::{Errors, FieldError, slugify};
 
 mod html;
+#[cfg(test)]
+mod html_fuzz;
 pub mod html_in;
 mod loss;
 #[cfg(test)]
