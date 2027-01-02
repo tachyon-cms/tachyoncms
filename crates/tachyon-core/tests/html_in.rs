@@ -1,0 +1,283 @@
+//! Classic HTML to rich text (S5). Each `html_in/*.html` body converts to the document and
+//! losses in the `.json` beside it, and every document passes the validation a saved body
+//! does. `BLESS=1` rewrites the `.json` files from what the conversion gives.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use tachyon_core::richtext::html_in::MAX_HTML;
+use tachyon_core::richtext::{HtmlCtx, ImgRef, LinkRef, Losses, from_html, validate};
+use tachyon_core::schema::{Field, FieldKind};
+use uuid::Uuid;
+
+const POST: &str = "0199d5c4-0000-7000-8000-0000000000a1";
+
+/// A field with every feature, the `html`, `embed` and `gallery` blocks, links to posts
+/// and files from `media`.
+fn full() -> FieldKind {
+    field(json!({}))
+}
+
+/// `full`, with `extra` laid over its definition.
+fn field(extra: Value) -> FieldKind {
+    let mut def = json!({"name": "body", "type": "richText", "relationTo": ["posts", "media"],
+        "blocks": [
+            {"slug": "html", "fields": [{"name": "code", "type": "code", "language": "html"}]},
+            {"slug": "embed", "fields": [
+                {"name": "url", "type": "text"}, {"name": "provider", "type": "text"},
+                {"name": "caption", "type": "text"}]},
+            {"slug": "gallery", "fields": [
+                {"name": "images", "type": "upload", "relationTo": "media", "hasMany": true},
+                {"name": "caption", "type": "text"}]}
+        ],
+        "upload": {"collections": {"media": {}}}});
+    for (k, v) in extra.as_object().unwrap() {
+        def[k] = v.clone();
+    }
+    serde_json::from_value::<Field>(def).unwrap().kind
+}
+
+fn media(n: u64) -> Uuid {
+    Uuid::parse_str(&format!("0199d5c4-0000-7000-8000-{n:012x}")).unwrap()
+}
+
+/// Attachments 7 and 8 were brought in; so was the post at `/hello-world/`.
+fn convert_for(html: &str, kind: &FieldKind) -> (Value, Losses) {
+    let images = |img: &ImgRef| {
+        let id = img.id.or_else(|| {
+            img.class?
+                .split_whitespace()
+                .find_map(|c| c.strip_prefix("wp-image-")?.parse().ok())
+        })?;
+        (id == 7 || id == 8).then(|| LinkRef::Doc {
+            collection: "media".into(),
+            id: media(id),
+        })
+    };
+    let internal = |href: &str| {
+        href.ends_with("old.example.com/hello-world/")
+            .then(|| LinkRef::Doc {
+                collection: "posts".into(),
+                id: Uuid::parse_str(POST).unwrap(),
+            })
+    };
+    from_html(
+        html,
+        &HtmlCtx {
+            kind,
+            images: &images,
+            internal: &internal,
+        },
+    )
+}
+
+fn convert(html: &str) -> (Value, Losses) {
+    convert_for(html, &full())
+}
+
+/// What a conversion gives, as a golden holds it.
+fn shown((doc, losses): (Value, Losses)) -> Value {
+    let losses: serde_json::Map<String, Value> = losses
+        .iter()
+        .map(|(k, n)| (k.to_owned(), n.into()))
+        .collect();
+    json!({"doc": doc, "losses": losses})
+}
+
+fn goldens() -> Vec<PathBuf> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/html_in");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "html"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "the goldens are missing");
+    files
+}
+
+fn paragraph(content: Value) -> Value {
+    json!({"type": "paragraph", "content": content})
+}
+
+fn text(s: &str) -> Value {
+    json!({"type": "text", "text": s})
+}
+
+fn raw(markup: &str) -> Value {
+    json!({"type": "block", "attrs": {"blockType": "html", "fields": {"code": markup}}})
+}
+
+#[test]
+fn wpautop_matches_wordpress() {
+    let (doc, losses) = convert("a\n\nb\nc");
+    assert_eq!(
+        doc["content"],
+        json!([
+            paragraph(json!([text("a")])),
+            paragraph(json!([text("b"), {"type": "hardBreak"}, text("c")]))
+        ])
+    );
+    assert!(losses.is_empty(), "{losses:?}");
+
+    // Inside <pre> nothing is split or joined.
+    let (doc, _) = convert("<pre>x\n\ny\n  z</pre>");
+    assert_eq!(
+        doc["content"],
+        json!([{"type": "codeBlock", "content": [text("x\n\ny\n  z")]}])
+    );
+
+    // A line end beside a <br> is the same break, and block tags need none.
+    let (doc, _) = convert("a<br />\nb\n<p>c</p>\n<p>d</p>");
+    assert_eq!(
+        doc["content"],
+        json!([
+            paragraph(json!([text("a"), {"type": "hardBreak"}, text("b")])),
+            paragraph(json!([text("c")])),
+            paragraph(json!([text("d")]))
+        ])
+    );
+}
+
+#[test]
+fn mapped_elements_match_their_goldens() {
+    let bless = std::env::var_os("BLESS").is_some();
+    for html in goldens() {
+        let got = shown(convert(&std::fs::read_to_string(&html).unwrap()));
+        let golden = html.with_extension("json");
+        if bless {
+            let text = serde_json::to_string_pretty(&got).unwrap() + "\n";
+            std::fs::write(&golden, text).unwrap();
+            continue;
+        }
+        let want: Value = serde_json::from_str(&std::fs::read_to_string(&golden).unwrap())
+            .unwrap_or_else(|e| panic!("{}: {e}", golden.display()));
+        assert_eq!(got, want, "{}", html.display());
+    }
+}
+
+#[test]
+fn every_output_validates_for_its_field() {
+    let kinds = [
+        full(),
+        // Nothing but paragraphs and plain text.
+        field(json!({"features": [], "blocks": [], "upload": null})),
+        // Marks and lists, no blocks: what has no node falls back to a code block.
+        field(json!({"features": ["bold", "italic", "link", "bulletList", "codeBlock"]})),
+    ];
+    for html in goldens() {
+        let body = std::fs::read_to_string(&html).unwrap();
+        for kind in &kinds {
+            let (doc, losses) = convert_for(&body, kind);
+            assert_eq!(
+                validate(&doc, kind, "body"),
+                Ok(()),
+                "{}: {doc}",
+                html.display()
+            );
+            assert_eq!(losses.get("invalid"), 0, "{}", html.display());
+        }
+    }
+}
+
+#[test]
+fn unsafe_links_are_dropped_and_counted() {
+    let (doc, losses) = convert(concat!(
+        r#"<a href="javascript:alert(1)">a</a> <a href=" JAVASCRIPT:alert(1)">b</a> "#,
+        r#"<a href="vbscript:x">c</a> <a href="data:text/html,x">d</a> "#,
+        r#"<a href="java&#9;script:x">e</a> <a href="//evil.example">f</a>"#
+    ));
+    assert_eq!(losses.get("unsafe-link"), 6, "{losses:?}");
+    assert_eq!(
+        doc["content"],
+        json!([paragraph(json!([text("a b c d e f")]))])
+    );
+
+    let (doc, losses) = convert(r#"<a href="HTTPS://Example.com/x" target="_blank">x</a>"#);
+    assert_eq!(
+        doc["content"][0]["content"][0]["marks"],
+        json!([{"type": "link", "attrs": {"href": "https://Example.com/x", "newTab": true}}])
+    );
+    assert!(losses.is_empty());
+
+    let (doc, _) = convert(r#"<a href="https://old.example.com/hello-world/">x</a>"#);
+    assert_eq!(
+        doc["content"][0]["content"][0]["marks"],
+        json!([{"type": "link", "attrs": {"doc": {"relationTo": "posts", "value": POST}}}])
+    );
+}
+
+#[test]
+fn iframes_and_scripts_are_kept_as_html_blocks() {
+    let (doc, losses) = convert(concat!(
+        "<p>before</p>",
+        r#"<iframe src="https://example.com/x"></iframe>"#,
+        r#"<script>if (a < b) alert("x")</script>"#,
+        r#"<form><input name="q"></form>"#,
+    ));
+    assert_eq!(
+        doc["content"],
+        json!([
+            paragraph(json!([text("before")])),
+            raw(r#"<iframe src="https://example.com/x"></iframe>"#),
+            raw(r#"<script>if (a < b) alert("x")</script>"#),
+            raw(r#"<form><input name="q"></form>"#),
+        ])
+    );
+    assert_eq!(losses.get("element:iframe"), 1);
+    assert_eq!(losses.get("element:script"), 1);
+    assert_eq!(losses.get("element:form"), 1);
+
+    // Inline, it splits the paragraph rather than sitting in it.
+    let (doc, _) = convert("a <video src=x></video> b");
+    assert_eq!(
+        doc["content"],
+        json!([
+            paragraph(json!([text("a")])),
+            raw(r#"<video src="x"></video>"#),
+            paragraph(json!([text("b")]))
+        ])
+    );
+}
+
+#[test]
+fn styles_and_spans_are_dropped_and_counted() {
+    let (doc, losses) = convert(concat!(
+        r#"<p style="color:red" class="x">a <span style="b">b</span> "#,
+        r#"<font color="red">c</font> <mark>d</mark></p>"#
+    ));
+    assert_eq!(doc["content"], json!([paragraph(json!([text("a b c d")]))]));
+    assert_eq!(losses.get("style"), 2);
+    assert_eq!(losses.get("class"), 1);
+    assert_eq!(losses.get("unwrapped:span"), 1);
+    assert_eq!(losses.get("unwrapped:font"), 1);
+    assert_eq!(losses.get("unwrapped:mark"), 1);
+}
+
+#[test]
+fn a_huge_body_is_one_html_block() {
+    let body = "<p>x</p>".repeat(MAX_HTML / 8 + 1);
+    let (doc, losses) = convert(&body);
+    assert_eq!(doc["content"], json!([raw(&body)]));
+    assert_eq!(losses.get("too-large"), 1);
+
+    // Under the byte cap but past the node limit.
+    let body = "x<br>".repeat(60_000);
+    let (doc, losses) = convert(&body);
+    assert_eq!(doc["content"], json!([raw(&body)]));
+    assert_eq!(losses.get("too-large"), 1);
+}
+
+#[test]
+fn spaces_at_line_ends_go_with_the_break() {
+    let (doc, _) = convert("a \n  b<br> c\n\n<p>&nbsp;</p>");
+    assert_eq!(
+        doc["content"],
+        json!([paragraph(
+            json!([text("a"), {"type": "hardBreak"}, text("b"), {"type": "hardBreak"}, text("c")])
+        )])
+    );
+    // An unclosed quote runs to the end of the body, as the tokenizer reads it.
+    let (doc, _) = convert("<a href=\"x");
+    assert_eq!(validate(&doc, &full(), "body"), Ok(()));
+}
