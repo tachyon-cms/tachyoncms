@@ -382,8 +382,9 @@ pub async fn written_at_in(
     .flatten())
 }
 
-/// How long one hold of an undo lasts; it's renewed with each page it trashes.
-const UNDO_HOLD: &str = "5 minutes";
+/// How long one hold of an undo lasts, just past the request's 30 s time limit; it's
+/// renewed with each page it trashes.
+const UNDO_HOLD: &str = "60 seconds";
 
 /// Holds transfer `id` for an undo: until `undo_end`, or `UNDO_HOLD` past the last
 /// `undo_renew`, no run, dry run, resume or other undo starts. `Ok(None)` when it's held;

@@ -1855,3 +1855,38 @@ async fn the_audit_log_names_who_started_each_pass(pool: PgPool) {
         assert_eq!(r.3["createdBy"], json!(by), "{r:?}");
     }
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_undo_cut_off_is_recorded_and_lets_the_transfer_go(pool: PgPool) {
+    let site = site_with(&pool, batched()).await;
+    let id = paused_after_one_batch(&site).await;
+    let doc = first_created(&site, &id).await;
+    let pause = tachyon_api::pause_next_undo(doc);
+    let (app, uri) = (
+        site.admin.clone(),
+        format!("/api/admin/transfers/{id}/undo"),
+    );
+    let undo = tokio::spawn(async move { call(&app, "POST", &uri, None).await });
+    pause.reached().await;
+    // The request goes, as one past its time limit or whose client hung up does.
+    undo.abort();
+    assert!(undo.await.is_err_and(|e| e.is_cancelled()));
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'transfer.undo' AND subject_id = $1",
+    )
+    .bind(id.parse::<Uuid>().unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1, "an undo that started is on record");
+    let resume = format!("/api/admin/transfers/{id}/resume");
+    for _ in 0..50 {
+        let res = call(&site.admin, "POST", &resume, None).await;
+        if res.status == 202 {
+            return;
+        }
+        assert_eq!(res.json["code"], "undoing", "{}", res.json);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the cut-off undo still holds the transfer");
+}

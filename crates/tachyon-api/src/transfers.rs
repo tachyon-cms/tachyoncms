@@ -1208,7 +1208,11 @@ pub struct UndoQuery {
 /// to restore). One changed since the import wrote it is refused, "changed since the
 /// import", unless `?force=true`: someone's later work isn't trashed unasked. Answers
 /// `{trashed, refused: [{id, title, message}]}`, a title only where the caller may read it.
-/// One already gone counts as neither.
+/// One already gone counts as neither. Each document is locked before it's judged, and
+/// while undo runs it holds the transfer (`undo_until`): a run, dry run, resume or second
+/// undo meanwhile is 409 `undoing`. It's recorded (`transfer.undo`) as it starts. A request
+/// cut off mid-way lets the transfer go as it's dropped, or, should that fail, a minute
+/// after its last page.
 /// shortcut: a very large import's undo can run past the request's time limit; trashing is
 /// idempotent, so sending it again goes on. Move it to a job if that's reported.
 pub async fn undo(
@@ -1230,14 +1234,19 @@ pub async fn undo(
             _ => undoing(),
         });
     }
-    let undone = undo_all(&state, &t, &access, force).await;
-    transfers::undo_end(&state.pool, t.id).await?;
-    let (trashed, refused) = undone?;
+    let hold = UndoHold {
+        pool: state.pool.clone(),
+        id: Some(t.id),
+    };
+    // On record before the first document goes, so an undo cut off half-way is too.
     in_tx::<_, ApiError>(&state.pool, async |tx: &mut PgConnection| {
         audited(tx, actor, &client, "transfer.undo", &t).await?;
         Ok(End::Commit(()))
     })
     .await?;
+    let undone = undo_all(&state, &t, &access, force).await;
+    hold.end().await?;
+    let (trashed, refused) = undone?;
     let mut titles: HashMap<Uuid, Value> = HashMap::new();
     for (c, doc, _) in &refused {
         if let Some(read) = access.title_readable(c) {
@@ -1255,6 +1264,37 @@ pub async fn undo(
         .map(|(_, doc, message)| json!({"id": doc, "title": titles.get(doc), "message": message}))
         .collect();
     Ok(Json(json!({"trashed": trashed, "refused": refused})))
+}
+
+/// An undo's hold on its transfer: let go by `end`, or, when the request is dropped first
+/// (past its time limit, or its client gone), by a task of its own, so the transfer isn't
+/// held until `undo_until` passes.
+struct UndoHold {
+    pool: sqlx::PgPool,
+    id: Option<Uuid>,
+}
+
+impl UndoHold {
+    async fn end(mut self) -> Result<(), ApiError> {
+        match self.id.take() {
+            Some(id) => Ok(transfers::undo_end(&self.pool, id).await?),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for UndoHold {
+    fn drop(&mut self) {
+        let (Some(id), Ok(rt)) = (self.id.take(), tokio::runtime::Handle::try_current()) else {
+            return;
+        };
+        let pool = self.pool.clone();
+        rt.spawn(async move {
+            if let Err(e) = transfers::undo_end(&pool, id).await {
+                tracing::warn!(transfer = %id, "an undo cut off couldn't let its transfer go: {e}");
+            }
+        });
+    }
 }
 
 /// Undo's work, while it holds transfer `t`: each created document trashed, or why not.
