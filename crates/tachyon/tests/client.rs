@@ -160,6 +160,25 @@ fn match_field_and_mode_are_offered() {
     );
 }
 
+/// `content pull`'s filters are offered, each saying what it takes.
+#[test]
+fn pull_filters_are_offered() {
+    let dir = broken_config_dir();
+    let help = tachyon(dir.path())
+        .args(["content", "pull", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&help.stdout);
+    for flag in [
+        "--where <FILTER>",
+        "--fields <FIELDS>",
+        "--sort <FIELD>",
+        "--limit <N>",
+    ] {
+        assert!(help.contains(flag), "{flag}: {help}");
+    }
+}
+
 /// `--collection` names one collection folder: a path, or a name the walk hides, is
 /// refused before anything is sent. One trailing slash, as a shell completes it, is fine.
 #[test]

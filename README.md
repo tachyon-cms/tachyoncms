@@ -812,6 +812,8 @@ Each document gets one line: `+` created, `~` updated with the fields that chang
 
 `--dry-run` prints the same lines and writes nothing, and it exits the way the real push would: 1 if a file would fail. `--collection posts` (repeatable) pushes only that folder.
 
+Slugs aren't the only way in. A catalogue keyed by SKU pushes with `--match-field sku`, and each file finds its document by that field instead; a file's `id` still comes first. It has to be a field the schema marks unique, since one that two documents can share could land your edit on the wrong one, so push checks every folder before it reads a file. `--mode update` changes only what's already there and skips new files with a `!` line. `--mode create` is the reverse. The default, `upsert`, does both.
+
 Put an image beside a post and point at it, `![A cat](img/cat.png)` in the body or `cover: img/cat.png` in front matter, and push uploads it to the field's upload collection and links the post to it: `+ upload posts/img/cat.png → media (412 KB)`. The alt text you wrote becomes the new upload's `alt`, where the collection has one. An image goes up once. Push hashes the file and asks the server for an upload with the same bytes first, so the next push, the next post that uses it and a colleague's clone all find the same one. Where a field takes uploads from several collections, a file inside one of those collections' folders goes to that collection, and `--upload-to media` says where the rest go. An upload collection's own folder pushes too: `media/card.png` with a `media/card.png.json` sidecar beside it uploads with the sidecar's fields, and editing the sidecar updates them. Images come only from inside the folder you push, so a path that climbs out, a symlink, or anything under a dot-name or `_`-name fails its file before anything is read. The key needs to read `sha256` and `storedSha256` in the upload collection, or push couldn't find an image again, and it checks that before uploading anything. Links to local files that aren't images, like a PDF, aren't uploaded yet.
 
 Where a collection has drafts, push writes drafts. Add `--publish` and each one goes live after its write, marked `^ publish posts/hello-world`. The key needs to publish and to read drafts there too (`posts:publish` and `posts:read:drafts`, or the same with `*`), since push judges the draft before it publishes it. It checks both before it writes anything, so a missing right stops the run with one line saying which to add.
@@ -845,6 +847,15 @@ tachyon content pull site --markdown --files
 `--markdown` writes posts you can edit, front matter and a body with links by slug, but only where the Markdown reads back exactly as the server stores it. A post with a superscript, say, is written as JSON, with a line saying why. A collection with several rich text fields comes out as Markdown too: the first that holds something is the body, named in `_body`, and the others go in front matter as Markdown. `--files` downloads the uploads, each with a sidecar, and checks every file against the hash the server stored. Use both and posts link their images by path, so the folder pushes to another server with each file going up once. That covers an image with fields of its own, written `::media:../media/b.png{caption="…"}`, and a field that takes uploads from several collections, where the folder a file sits in says which collection it goes to. Turn on [`allow_id_on_create`](#putting-it-online) there, and every document keeps its id and its links.
 
 Pull doesn't trust the server it reads. It writes nothing outside the folder or through a link, follows a download's redirect only to a public `https` address, and never sends your key to a bucket. Files in the folder it didn't write get a `?` line and are left alone, old images in a post folder included. Pull holds one collection in memory while it writes it, so it takes up to 100,000 documents from each; `--max-documents` raises that, and the memory allowed with it.
+
+You don't have to take a whole collection. For one collection at a time, `--where`, `--sort`, `--limit` and `--fields` mean what they mean on a list:
+
+```bash
+tachyon content pull site --collection posts --where 'publishedAt[gte]=2026-12-01' \
+  --sort -publishedAt --limit 20 --fields title,summary
+```
+
+That's the twenty newest posts since the first of December, each file holding its title and summary (and its slug, which names the file). A filter judges the draft, and the published copy comes along whatever it says. Files of posts the filter left out stay as they are, with no `?` line. Push a file like that back and the fields it leaves out aren't touched.
 
 The [content as files](https://docs.tachyoncms.com/content-files) docs walk through every line push and pull print.
 

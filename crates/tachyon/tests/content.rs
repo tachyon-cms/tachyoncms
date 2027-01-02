@@ -3960,7 +3960,7 @@ mod pull_json {
         support::user_key(admin, "editor", &["notes:read:drafts"]).await
     }
 
-    fn read(dir: &Path, rel: &str) -> Value {
+    pub(super) fn read(dir: &Path, rel: &str) -> Value {
         let text = std::fs::read_to_string(dir.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
         assert!(text.ends_with("}\n"), "{rel}: {text}");
         serde_json::from_str(&text).unwrap()
@@ -3987,7 +3987,7 @@ mod pull_json {
     /// `site`, plus `pages` (drafts, with groups, arrays, blocks, links and rich text) and
     /// a `banner` global with drafts, seeded with drafts, published documents, documents
     /// whose draft differs from their published copy, and one named by its id.
-    async fn seeded(pool: PgPool) -> (u16, support::Admin, String, [String; 2]) {
+    pub(super) async fn seeded(pool: PgPool) -> (u16, support::Admin, String, [String; 2]) {
         let (port, admin, key) = site(pool).await;
         support::apply_schema(
             &admin,
@@ -4080,7 +4080,7 @@ mod pull_json {
     }
 
     /// A push of `dir` that writes nothing: every line `=`, no row or stamp changed.
-    async fn unchanged(pool: &PgPool, port: u16, key: &str, dir: &Path, extra: &[&str]) {
+    pub(super) async fn unchanged(pool: &PgPool, port: u16, key: &str, dir: &Path, extra: &[&str]) {
         let before = writes(pool).await;
         let run = push(port, key, dir, extra).await;
         assert_eq!(run.code, Some(0), "{extra:?} {run:?}");
@@ -10009,6 +10009,162 @@ mod match_and_filter {
             (docs[0]["id"].as_str(), &docs[0]["sku"]),
             (Some(old.as_str()), &json!("Z9"))
         );
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn pull_filters_sorts_and_limits(pool: PgPool) {
+        use super::pull_json::{files, read, seeded};
+        let (port, admin, key, [con, _]) = seeded(pool).await;
+        let dir = tempfile::tempdir().unwrap();
+        // A file of a document the filter leaves out: not a leftover, so no `?` line.
+        let stray = "posts/stray.json";
+        put(
+            dir.path(),
+            stray,
+            r#"{"id": "0190c5c8-7b5e-7000-8000-000000000001"}"#,
+        );
+        let filter = [
+            "--collection",
+            "posts",
+            "--where",
+            "title[not_equals]=Draft",
+            "--sort",
+            "title",
+            "--limit",
+            "2",
+        ];
+        let run = pull(port, &key, dir.path(), &filter).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            format!("! posts/{con}.json: its slug con can't be a file name; saved by id\n"),
+            "{run:?}"
+        );
+        assert_eq!(
+            run.lines().last(),
+            Some(&"pulled 2: 2 written, 0 failed"),
+            "{run:?}"
+        );
+        // Con and Live, the first two titles after Draft is left out.
+        let con_file = format!("posts/{con}.json");
+        let mut want = vec![con_file.as_str(), "posts/live.json", stray];
+        want.sort();
+        assert_eq!(files(dir.path()), want, "{run:?}");
+
+        // A draft the filter finds keeps its published copy, which the filter doesn't
+        // judge: the file says it's published, and what was published.
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(
+            port,
+            &key,
+            dir.path(),
+            &[
+                "--collection",
+                "posts",
+                "--where",
+                "where[title][equals]=New",
+            ],
+        )
+        .await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(files(dir.path()), ["posts/edited.json"], "{run:?}");
+        let edited = read(dir.path(), "posts/edited.json");
+        assert_eq!(edited["_status"], "published", "{edited}");
+        assert_eq!(edited["title"], "New", "{edited}");
+        assert_eq!(edited["_published"]["title"], "Old", "{edited}");
+
+        // The server's words for a filter it refuses fail the collection.
+        let run = pull(
+            port,
+            &key,
+            dir.path(),
+            &["--collection", "posts", "--where", "colour[equals]=red"],
+        )
+        .await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(run.stderr.contains("colour"), "{run:?}");
+
+        // Refused before anything is sent.
+        for (args, why) in [
+            (
+                &["--where", "title=New"][..],
+                "--where title=New: write it as field[operator]=value, like status[equals]=published",
+            ),
+            (
+                &["--collection", "posts", "--where", "title[equals]"][..],
+                "--where title[equals]: write it as field[operator]=value, like status[equals]=published",
+            ),
+            (
+                &["--limit", "2"][..],
+                "--limit filters one collection: name it with --collection",
+            ),
+            (
+                &[
+                    "--collection",
+                    "posts",
+                    "--collection",
+                    "pages",
+                    "--sort",
+                    "title",
+                ][..],
+                "--sort filters one collection: name it with --collection",
+            ),
+            (
+                &["--collection", "settings", "--fields", "tagline"][..],
+                "--fields filters one collection: settings is a global",
+            ),
+            (
+                &["--collection", "posts", "--fields", "title,,slug"][..],
+                "--fields title,,slug: name fields with commas between, like title,summary or seo.title",
+            ),
+        ] {
+            let empty = tempfile::tempdir().unwrap();
+            let run = pull(port, &key, empty.path(), args).await;
+            assert_eq!(run.code, Some(2), "{args:?} {run:?}");
+            assert_eq!(run.stderr, format!("{why}\n"), "{args:?} {run:?}");
+            assert!(files(empty.path()).is_empty(), "{args:?} {run:?}");
+        }
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn pull_fields_writes_only_those_fields(pool: PgPool) {
+        use super::pull_json::{read, seeded, unchanged};
+        let (port, admin, key, _) = seeded(pool.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(
+            port,
+            &key,
+            dir.path(),
+            &["--collection", "posts", "--fields", "title"],
+        )
+        .await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        // The slug comes too: it names the file.
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        let live = read(dir.path(), "posts/live.json");
+        assert_eq!(keys(&live), ["_status", "id", "slug", "title"], "{live}");
+        let edited = read(dir.path(), "posts/edited.json");
+        assert_eq!(edited["title"], "New", "{edited}");
+        assert_eq!(edited["_published"]["title"], "Old", "{edited}");
+        assert!(edited["_published"].get("summary").is_none(), "{edited}");
+
+        // A nested field, by its dotted path.
+        let run = pull(
+            port,
+            &key,
+            dir.path(),
+            &["--collection", "pages", "--fields", "seo.title"],
+        )
+        .await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let rich = read(dir.path(), "pages/rich.json");
+        assert_eq!(rich["seo"], json!({"title": "Changed"}), "{rich}");
+        assert!(rich.get("links").is_none(), "{rich}");
+
+        // Pushed back, the fields it leaves out stay as they are.
+        unchanged(&pool, port, &key, dir.path(), &[]).await;
         admin.close().await;
     }
 }
